@@ -2043,5 +2043,20 @@
   "trending.doubanTvDesc": "同步豆瓣实时热门电视剧与高分剧集，覆盖华语、日韩与欧美热播好剧",
   "trending.tmdbFullDesc": "TMDB 全球热门电影与剧集完整命中列表（最多展示 60 部）",
   "trending.doubanMovieFullDesc": "豆瓣热门电影完整命中列表（最多展示 60 部）",
-  "trending.doubanTvFullDesc": "豆瓣热门剧集完整命中列表（最多展示 60 部）"
+  "trending.doubanTvFullDesc": "豆瓣热门剧集完整命中列表（最多展示 60 部）",
+  "liveTvMapping.searchPlaceholder": "搜索频道名称或频道号...",
+  "liveTvMapping.filterAll": "全部 ({{count}})",
+  "liveTvMapping.filterMapped": "已映射 ({{count}})",
+  "liveTvMapping.filterUnmapped": "未映射 ({{count}})",
+  "liveTvMapping.paginationSummary": "第 {{start}}–{{end}} 条 / 共 {{total}} 个频道（第 {{page}} / {{totalPages}} 页）",
+  "liveTvMapping.prevPage": "上一页",
+  "liveTvMapping.nextPage": "下一页",
+  "liveTvMapping.comboboxPlaceholder": "搜索 EPG 频道或输入自定义 XMLTV ID...",
+  "liveTvMapping.clearMappingAria": "清空 {{name}} 的 EPG 映射",
+  "liveTvMapping.toggleCandidatesAria": "展开 {{name}} 的 EPG 候选列表",
+  "liveTvMapping.noMatchingEpg": "无匹配的 EPG 频道（可直接保存「{{value}}」作为自定义 ID）",
+  "liveTvMapping.noEpgCandidates": "暂无 EPG 候选频道列表，可直接输入自定义 XMLTV ID",
+  "liveTvMapping.moreMatchesHint": "仅显示前 {{shown}} / {{total}} 项匹配结果，请输入关键词缩小范围",
+  "liveTvMapping.customIdBadge": "自定义 ID",
+  "liveTvMapping.noFilteredChannels": "没有符合当前搜索或筛选条件的频道"
 }
