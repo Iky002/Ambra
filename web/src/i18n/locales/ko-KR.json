@@ -2043,5 +2043,20 @@
   "trending.doubanTvDesc": "더우반 실시간 인기 및 고평점 시리즈 차트 동기화",
   "trending.tmdbFullDesc": "TMDB 글로벌 인기 영화 및 시리즈 전체 일치 목록 (최대 60개)",
   "trending.doubanMovieFullDesc": "더우반 인기 영화 전체 일치 목록 (최대 60개)",
-  "trending.doubanTvFullDesc": "더우반 인기 시리즈 전체 일치 목록 (최대 60개)"
+  "trending.doubanTvFullDesc": "더우반 인기 시리즈 전체 일치 목록 (최대 60개)",
+  "liveTvMapping.searchPlaceholder": "채널 이름 또는 번호 검색...",
+  "liveTvMapping.filterAll": "전체 ({{count}})",
+  "liveTvMapping.filterMapped": "매핑됨 ({{count}})",
+  "liveTvMapping.filterUnmapped": "미매핑 ({{count}})",
+  "liveTvMapping.paginationSummary": "총 {{total}}개 채널 중 {{start}}–{{end}}개 표시 ({{page}} / {{totalPages}} 페이지)",
+  "liveTvMapping.prevPage": "이전",
+  "liveTvMapping.nextPage": "다음",
+  "liveTvMapping.comboboxPlaceholder": "EPG 채널 검색 또는 사용자 지정 XMLTV ID 입력...",
+  "liveTvMapping.clearMappingAria": "{{name}} EPG 매핑 지우기",
+  "liveTvMapping.toggleCandidatesAria": "{{name}} EPG 후보 목록 열기/닫기",
+  "liveTvMapping.noMatchingEpg": "일치하는 EPG 채널이 없습니다(저장 시 \"{{value}}\" 값을 사용자 지정 ID로 사용)",
+  "liveTvMapping.noEpgCandidates": "EPG 채널 목록이 없습니다. 사용자 지정 XMLTV ID를 직접 입력하세요",
+  "liveTvMapping.moreMatchesHint": "일치 항목 {{total}}개 중 상위 {{shown}}개 표시 중 — 검색어를 더 입력하세요",
+  "liveTvMapping.customIdBadge": "사용자 지정 ID",
+  "liveTvMapping.noFilteredChannels": "현재 검색 또는 필터와 일치하는 채널이 없습니다"
 }

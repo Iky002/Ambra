@@ -2043,5 +2043,20 @@
   "trending.doubanTvDesc": "Real-time popular and top-rated TV shows synced from Douban",
   "trending.tmdbFullDesc": "Full list of matched TMDB global trending movies and TV shows (up to 60 items)",
   "trending.doubanMovieFullDesc": "Full list of matched Douban hot movies (up to 60 items)",
-  "trending.doubanTvFullDesc": "Full list of matched Douban hot TV shows (up to 60 items)"
+  "trending.doubanTvFullDesc": "Full list of matched Douban hot TV shows (up to 60 items)",
+  "liveTvMapping.searchPlaceholder": "Search channel name or number...",
+  "liveTvMapping.filterAll": "All ({{count}})",
+  "liveTvMapping.filterMapped": "Mapped ({{count}})",
+  "liveTvMapping.filterUnmapped": "Unmapped ({{count}})",
+  "liveTvMapping.paginationSummary": "Showing {{start}}–{{end}} of {{total}} channels (Page {{page}} / {{totalPages}})",
+  "liveTvMapping.prevPage": "Previous",
+  "liveTvMapping.nextPage": "Next",
+  "liveTvMapping.comboboxPlaceholder": "Search EPG channel or enter custom XMLTV ID...",
+  "liveTvMapping.clearMappingAria": "Clear EPG mapping for {{name}}",
+  "liveTvMapping.toggleCandidatesAria": "Toggle EPG candidates for {{name}}",
+  "liveTvMapping.noMatchingEpg": "No matching EPG channels (save directly to use \"{{value}}\" as custom ID)",
+  "liveTvMapping.noEpgCandidates": "No EPG channel list available; enter a custom XMLTV ID directly",
+  "liveTvMapping.moreMatchesHint": "Showing first {{shown}} of {{total}} matches — refine search for more",
+  "liveTvMapping.customIdBadge": "Custom ID",
+  "liveTvMapping.noFilteredChannels": "No channels match the current search or filter"
 }

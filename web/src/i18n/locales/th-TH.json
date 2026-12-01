@@ -2043,5 +2043,20 @@
   "trending.doubanTvDesc": "ซิงค์ชาร์ตซีรีส์ยอดนิยมและคะแนนสูงแบบเรียลไทม์จาก Douban",
   "trending.tmdbFullDesc": "รายการภาพยนตร์และซีรีส์ที่ตรงกับ TMDB ยอดนิยมทั้งหมด (สูงสุด 60 รายการ)",
   "trending.doubanMovieFullDesc": "รายการภาพยนตร์ยอดนิยม Douban ที่ตรงทั้งหมด (สูงสุด 60 รายการ)",
-  "trending.doubanTvFullDesc": "รายการซีรีส์ยอดนิยม Douban ที่ตรงทั้งหมด (สูงสุด 60 รายการ)"
+  "trending.doubanTvFullDesc": "รายการซีรีส์ยอดนิยม Douban ที่ตรงทั้งหมด (สูงสุด 60 รายการ)",
+  "liveTvMapping.searchPlaceholder": "ค้นหาชื่อช่องหรือหมายเลขช่อง...",
+  "liveTvMapping.filterAll": "ทั้งหมด ({{count}})",
+  "liveTvMapping.filterMapped": "จับคู่แล้ว ({{count}})",
+  "liveTvMapping.filterUnmapped": "ยังไม่จับคู่ ({{count}})",
+  "liveTvMapping.paginationSummary": "แสดง {{start}}–{{end}} จาก {{total}} ช่อง (หน้า {{page}} / {{totalPages}})",
+  "liveTvMapping.prevPage": "ก่อนหน้า",
+  "liveTvMapping.nextPage": "ถัดไป",
+  "liveTvMapping.comboboxPlaceholder": "ค้นหาช่อง EPG หรือป้อนรหัส XMLTV กำหนดเอง...",
+  "liveTvMapping.clearMappingAria": "ล้างการจับคู่ EPG ของ {{name}}",
+  "liveTvMapping.toggleCandidatesAria": "สลับรายชื่อช่อง EPG สำหรับ {{name}}",
+  "liveTvMapping.noMatchingEpg": "ไม่พบช่อง EPG ที่ตรงกัน (กดบันทึกเพื่อใช้ \"{{value}}\" เป็นรหัสกำหนดเอง)",
+  "liveTvMapping.noEpgCandidates": "ไม่มีรายชื่อช่อง EPG กรุณาป้อนรหัส XMLTV กำหนดเองโดยตรง",
+  "liveTvMapping.moreMatchesHint": "แสดง {{shown}} รายการแรกจากทั้งหมด {{total}} รายการ — พิมพ์ค้นหาเพิ่มเติม",
+  "liveTvMapping.customIdBadge": "รหัสกำหนดเอง",
+  "liveTvMapping.noFilteredChannels": "ไม่พบช่องที่ตรงกับคำค้นหาหรือตัวกรองปัจจุบัน"
 }

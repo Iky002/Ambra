@@ -2043,5 +2043,20 @@
   "trending.doubanTvDesc": "Douban のリアルタイム人気ドラマ・高評価シリーズを同期",
   "trending.tmdbFullDesc": "TMDB グローバルトレンドに一致する映画・ドラマ一覧（最大 60 件）",
   "trending.doubanMovieFullDesc": "Douban 人気映画の一致一覧（最大 60 件）",
-  "trending.doubanTvFullDesc": "Douban 人気ドラマの一致一覧（最大 60 件）"
+  "trending.doubanTvFullDesc": "Douban 人気ドラマの一致一覧（最大 60 件）",
+  "liveTvMapping.searchPlaceholder": "チャンネル名または番号を検索...",
+  "liveTvMapping.filterAll": "すべて ({{count}})",
+  "liveTvMapping.filterMapped": "マッピング済み ({{count}})",
+  "liveTvMapping.filterUnmapped": "未マッピング ({{count}})",
+  "liveTvMapping.paginationSummary": "{{total}} 件中 {{start}}–{{end}} 件を表示（{{page}} / {{totalPages}} ページ）",
+  "liveTvMapping.prevPage": "前へ",
+  "liveTvMapping.nextPage": "次へ",
+  "liveTvMapping.comboboxPlaceholder": "EPG チャンネルを検索、またはカスタム XMLTV ID を入力...",
+  "liveTvMapping.clearMappingAria": "{{name}} の EPG マッピングをクリア",
+  "liveTvMapping.toggleCandidatesAria": "{{name}} の EPG 候補リストを開閉",
+  "liveTvMapping.noMatchingEpg": "一致する EPG チャンネルがありません（そのまま保存して「{{value}}」をカスタム ID として使用可能）",
+  "liveTvMapping.noEpgCandidates": "EPG 候補リストがありません。カスタム XMLTV ID を直接入力してください",
+  "liveTvMapping.moreMatchesHint": "一致した {{total}} 件のうち先頭 {{shown}} 件を表示中 — キーワードで絞り込んでください",
+  "liveTvMapping.customIdBadge": "カスタム ID",
+  "liveTvMapping.noFilteredChannels": "検索条件に一致するチャンネルがありません"
 }

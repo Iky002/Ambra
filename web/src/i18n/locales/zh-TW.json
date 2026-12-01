@@ -2043,5 +2043,20 @@
   "trending.doubanTvDesc": "同步豆瓣即時熱門電視劇與高分劇集，涵蓋華語、日韓與歐美熱播好劇",
   "trending.tmdbFullDesc": "TMDB 全球熱門電影與劇集完整命中清單（最多顯示 60 部）",
   "trending.doubanMovieFullDesc": "豆瓣熱門電影完整命中清單（最多顯示 60 部）",
-  "trending.doubanTvFullDesc": "豆瓣熱門劇集完整命中清單（最多顯示 60 部）"
+  "trending.doubanTvFullDesc": "豆瓣熱門劇集完整命中清單（最多顯示 60 部）",
+  "liveTvMapping.searchPlaceholder": "搜尋頻道名稱或頻道號...",
+  "liveTvMapping.filterAll": "全部 ({{count}})",
+  "liveTvMapping.filterMapped": "已映射 ({{count}})",
+  "liveTvMapping.filterUnmapped": "未映射 ({{count}})",
+  "liveTvMapping.paginationSummary": "第 {{start}}–{{end}} 條 / 共 {{total}} 個頻道（第 {{page}} / {{totalPages}} 頁）",
+  "liveTvMapping.prevPage": "上一頁",
+  "liveTvMapping.nextPage": "下一頁",
+  "liveTvMapping.comboboxPlaceholder": "搜尋 EPG 頻道或輸入自訂 XMLTV ID...",
+  "liveTvMapping.clearMappingAria": "清空 {{name}} 的 EPG 映射",
+  "liveTvMapping.toggleCandidatesAria": "展開 {{name}} 的 EPG 候選清單",
+  "liveTvMapping.noMatchingEpg": "無匹配的 EPG 頻道（可直接保存「{{value}}」作為自訂 ID）",
+  "liveTvMapping.noEpgCandidates": "暫無 EPG 候選頻道清單，可直接輸入自訂 XMLTV ID",
+  "liveTvMapping.moreMatchesHint": "僅顯示前 {{shown}} / {{total}} 項匹配結果，請輸入關鍵字縮小範圍",
+  "liveTvMapping.customIdBadge": "自訂 ID",
+  "liveTvMapping.noFilteredChannels": "沒有符合目前搜尋或篩選條件的頻道"
 }

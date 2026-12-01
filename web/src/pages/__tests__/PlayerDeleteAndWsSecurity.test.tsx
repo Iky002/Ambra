@@ -635,12 +635,13 @@ describe('Subagent 4 Audit Remediation Suite (C-01, H-14, H-15, M-16..M-18, L-11
 
     // 3.2-5: 切换到频道映射 tab，选择空值解绑并点击保存
     await user.click(await screen.findByRole('tab', { name: /频道映射|映射|Mapping/i }))
-    const mapSelect = (await screen.findByLabelText('CCTV-1 EPG 频道映射')) as HTMLSelectElement
+    const mapSelect = (await screen.findByLabelText('CCTV-1 EPG 频道映射')) as HTMLInputElement
     expect(mapSelect.value).toBe('epg-1')
     const saveBtn = screen.getByRole('button', { name: /保存映射/i })
     expect(saveBtn).toBeDisabled()
 
-    await user.selectOptions(mapSelect, '')
+    await user.click(mapSelect)
+    await user.click(await screen.findByRole('option', { name: /未绑定|Unassigned/i }))
     expect(saveBtn).not.toBeDisabled()
     await user.click(saveBtn)
     await waitFor(() => {
