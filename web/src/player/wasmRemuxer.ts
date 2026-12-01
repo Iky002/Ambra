@@ -373,7 +373,16 @@ export async function fetchVerifiedCoreBlobUrl(
     )
   }
 
-  const arrayBuffer = await res.arrayBuffer()
+  let arrayBuffer: ArrayBuffer
+  try {
+    arrayBuffer = await res.arrayBuffer()
+  } catch (err) {
+    if (opts?.signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      throw new WasmRemuxFallbackError('aborted', '已取消客户端转封装')
+    }
+    const msg = err instanceof Error ? err.message : '读取响应体失败'
+    throw new WasmRemuxFallbackError('load_failed', `读取 WASM 资产失败 (${url}): ${msg}`)
+  }
   const bytes = new Uint8Array(arrayBuffer)
   if (bytes.byteLength === 0) {
     throw new WasmRemuxFallbackError('load_failed', `WASM 资产内容为空: ${url}`)
@@ -575,6 +584,13 @@ export class WasmRemuxer {
           if (err instanceof WasmRemuxFallbackError && err.reason === 'aborted') {
             throw err
           }
+          if (
+            opts?.signal?.aborted ||
+            this.disposed ||
+            (err instanceof DOMException && err.name === 'AbortError')
+          ) {
+            throw new WasmRemuxFallbackError('aborted', '已取消客户端转封装')
+          }
         } finally {
           opts?.signal?.removeEventListener('abort', onOuterAbort)
         }
@@ -742,6 +758,9 @@ export class WasmRemuxer {
 
       // 4. 读取输出并构造 Blob URL
       const rawOutput = await ffmpeg.readFile(outputName, undefined, { signal })
+      if (this.disposed || signal?.aborted) {
+        throw new WasmRemuxFallbackError('aborted', '已取消客户端转封装')
+      }
       const outputBytes =
         typeof rawOutput === 'string'
           ? new TextEncoder().encode(rawOutput)

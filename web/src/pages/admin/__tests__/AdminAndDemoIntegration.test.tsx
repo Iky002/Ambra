@@ -260,6 +260,85 @@ describe('v0.9.5 Admin Error States, Modals, ActivityLog, WeeklyTrigger & Demo M
     expect(screen.getByText(/第 2 \/ 2 页/)).toBeInTheDocument()
   })
 
+  it('DashboardTab 点击 Warn 筛选时向服务端传递 Severity=Warning，并将 Critical 级别渲染为红色错误徽章', async () => {
+    vi.spyOn(api, 'getSystemInfo').mockResolvedValue({
+      Id: 'srv-1',
+      ServerName: 'Ambra Test',
+      Version: '0.12.5',
+    })
+    vi.spyOn(api, 'getSessions').mockResolvedValue([])
+    vi.spyOn(api, 'getScanProgress').mockResolvedValue({
+      running: false,
+      paused: false,
+      phase: 'idle',
+      total: 0,
+      processed: 0,
+      added: 0,
+      updated: 0,
+      skipped: 0,
+      failed: 0,
+      percentage: 0,
+    })
+
+    const requestedUrls: string[] = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input)
+      requestedUrls.push(url)
+      if (url.includes('/emby/System/ActivityLog/Entries')) {
+        const parsed = new URL(url, 'http://localhost')
+        const sev = parsed.searchParams.get('Severity')
+        const items: ActivityLogEntry[] =
+          sev === 'Warning'
+            ? [
+                {
+                  Id: 101,
+                  Name: '后端 Warning 磁盘空间告警',
+                  Type: 'DiskSpaceWarning',
+                  Date: new Date().toISOString(),
+                  Severity: 'Warning',
+                },
+              ]
+            : [
+                {
+                  Id: 102,
+                  Name: '数据库损坏致命告警',
+                  Type: 'DatabaseCritical',
+                  Date: new Date().toISOString(),
+                  Severity: 'Critical',
+                },
+              ]
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ Items: items, TotalRecordCount: items.length } satisfies QueryResult<ActivityLogEntry>),
+          text: async () => '',
+        } as Response
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => ({}),
+        text: async () => '{}',
+      } as Response
+    })
+
+    renderWithQueryClient(<DashboardTab />)
+
+    expect(await screen.findByText('数据库损坏致命告警')).toBeInTheDocument()
+    const criticalBadge = screen.getByText('Critical')
+    expect(criticalBadge.className).toContain('bg-red-500/15')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Warn' }))
+    expect(await screen.findByText('后端 Warning 磁盘空间告警')).toBeInTheDocument()
+    expect(
+      requestedUrls.some((u) =>
+        u.includes('/emby/System/ActivityLog/Entries?StartIndex=0&Limit=20&Severity=Warning'),
+      ),
+    ).toBe(true)
+  })
+
   it('TasksLogsTab 支持 WeeklyTrigger 触发规则配置及服务器日志文件下载', async () => {
     vi.spyOn(api, 'getScheduledTasks').mockResolvedValue([
       {

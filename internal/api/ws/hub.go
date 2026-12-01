@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -29,11 +28,13 @@ import (
 )
 
 const (
-	keepAliveSeconds    = 60
-	writeTimeout        = 10 * time.Second
-	defaultReadTimeout  = time.Duration(keepAliveSeconds*3) * time.Second
-	defaultMaxWSClients = 1024
-	defaultMaxWSPerUser = 32
+	keepAliveSeconds         = 60
+	writeTimeout             = 10 * time.Second
+	defaultReadTimeout       = time.Duration(keepAliveSeconds*3) * time.Second
+	defaultMaxWSClients      = 1024
+	defaultMaxWSPerUser      = 32
+	maxProxyHeaderValues     = 8
+	maxProxyHeaderValueBytes = 512
 )
 
 // Message is the standard Emby WebSocket envelope.
@@ -50,13 +51,15 @@ type incomingMessage struct {
 }
 
 type clientConn struct {
-	id       string
-	userID   string
-	user     *sqlite.UserRecord
-	deviceID string
+	id              string
+	userID          string
+	user            *sqlite.UserRecord
+	deviceID        string
 	token           string
 	clientIP        string
 	remotePeerIP    string
+	rawRemoteAddr   string
+	proxyHeaders    http.Header
 	hasProxyHeaders bool
 	wasLocal        bool
 	isAPIKey bool
@@ -577,6 +580,50 @@ func hasAnyProxyHeader(h http.Header) bool {
 	return false
 }
 
+func truncateProxyHeaderValue(v string, rightmost bool) string {
+	if len(v) <= maxProxyHeaderValueBytes {
+		return v
+	}
+	if !rightmost {
+		return v[:maxProxyHeaderValueBytes]
+	}
+	tail := v[len(v)-maxProxyHeaderValueBytes:]
+	if idx := strings.IndexByte(tail, ','); idx >= 0 && idx+1 < len(tail) {
+		return tail[idx+1:]
+	}
+	return "invalid"
+}
+
+func cloneBoundedProxyHeaders(h http.Header) http.Header {
+	if len(h) == 0 {
+		return nil
+	}
+	out := make(http.Header, 4)
+	for _, name := range []string{"X-Forwarded-For", "Forwarded", "X-Real-IP", "CF-Connecting-IP"} {
+		vals := h.Values(name)
+		if len(vals) == 0 {
+			continue
+		}
+		rightmost := name == "X-Forwarded-For" || name == "Forwarded"
+		if len(vals) > maxProxyHeaderValues {
+			if rightmost {
+				vals = vals[len(vals)-maxProxyHeaderValues:]
+			} else {
+				vals = vals[:maxProxyHeaderValues]
+			}
+		}
+		copied := make([]string, len(vals))
+		for i, v := range vals {
+			copied[i] = truncateProxyHeaderValue(v, rightmost)
+		}
+		out[http.CanonicalHeaderKey(name)] = copied
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	allowedOrigin, originPatterns := h.checkWSOrigin(r)
 	if !allowedOrigin {
@@ -595,13 +642,18 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	isLocal := netutil.IsLocalOrLANRequest(r)
 	clientIP := netutil.ClientIP(r)
-	remotePeerIP := strings.TrimSpace(r.RemoteAddr)
+	rawRemoteAddr := strings.TrimSpace(r.RemoteAddr)
+	remotePeerIP := rawRemoteAddr
 	if host, _, err := net.SplitHostPort(remotePeerIP); err == nil {
 		remotePeerIP = strings.Trim(host, "[]")
 	} else {
 		remotePeerIP = strings.Trim(remotePeerIP, "[]")
 	}
 	hasProxyHeaders := hasAnyProxyHeader(r.Header)
+	var proxyHeaders http.Header
+	if hasProxyHeaders {
+		proxyHeaders = cloneBoundedProxyHeaders(r.Header)
+	}
 	if !id.IsAPIKey && !isLocal {
 		if !h.isGlobalRemoteAccessEnabled() {
 			httpx.Error(w, http.StatusForbidden, "Remote access is disabled on this server")
@@ -667,6 +719,8 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		token:           id.Token,
 		clientIP:        clientIP,
 		remotePeerIP:    remotePeerIP,
+		rawRemoteAddr:   rawRemoteAddr,
+		proxyHeaders:    proxyHeaders,
 		hasProxyHeaders: hasProxyHeaders,
 		wasLocal:        isLocal,
 		isAPIKey:        id.IsAPIKey,
@@ -1033,14 +1087,18 @@ func (h *Hub) DisconnectRemoteClients() {
 		if c.isAPIKey {
 			continue
 		}
-		addr, err := netip.ParseAddr(strings.TrimSpace(c.clientIP))
-		isRemote := !c.wasLocal || err != nil || !netutil.IsLANIP(addr)
-		if !isRemote && c.hasProxyHeaders {
-			peerAddr, peerErr := netip.ParseAddr(strings.TrimSpace(c.remotePeerIP))
-			if peerErr != nil || !netutil.IsTrustedProxyIP(peerAddr) {
-				isRemote = true
-			}
+		rawAddr := c.rawRemoteAddr
+		if rawAddr == "" {
+			rawAddr = c.remotePeerIP
 		}
+		if rawAddr == "" {
+			rawAddr = c.clientIP
+		}
+		probeReq := &http.Request{
+			RemoteAddr: rawAddr,
+			Header:     c.proxyHeaders,
+		}
+		isRemote := !c.wasLocal || !netutil.IsLocalOrLANRequest(probeReq)
 		if !isRemote {
 			continue
 		}

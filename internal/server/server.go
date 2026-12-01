@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -318,17 +319,11 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		switch pluginID {
 		case "ambra.builtin.tmdb":
 			explicitAPIKey := false
-			baseURLChanged := false
 			for k, v := range incoming {
 				nk := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(k), "_", ""))
 				if nk == "apikey" {
 					if s, ok := v.(string); ok && strings.TrimSpace(s) != "********" {
 						explicitAPIKey = true
-					}
-				}
-				if nk == "baseurl" {
-					if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-						baseURLChanged = true
 					}
 				}
 			}
@@ -344,12 +339,19 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 				}
 			})
 			_ = cfg.Save()
-			if preserveEnvKey && !baseURLChanged {
+			if preserveEnvKey {
 				if p, ok := registry.Get("ambra.builtin.tmdb"); ok {
-					curSnap := cfg.Snapshot()
-					_ = p.Configure(map[string]any{
-						"api_key": curSnap.TMDBApiKey,
-					})
+					effBaseURL, savedKey := loadSavedTMDBBaseURLAndKey(context.Background(), userRepo, p, saved)
+					if isDefaultTMDBBaseURL(effBaseURL) {
+						curSnap := cfg.Snapshot()
+						_ = p.Configure(map[string]any{
+							"api_key": curSnap.TMDBApiKey,
+						})
+					} else if savedKey == "" {
+						_ = p.Configure(map[string]any{
+							"api_key": "",
+						})
+					}
 				}
 			}
 		case "ambra.builtin.strm":
@@ -368,10 +370,17 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	}
 	if cfg.IsTMDBKeyEnvOverridden() {
 		if p, ok := registry.Get("ambra.builtin.tmdb"); ok {
-			curSnap := cfg.Snapshot()
-			_ = p.Configure(map[string]any{
-				"api_key": curSnap.TMDBApiKey,
-			})
+			effBaseURL, savedKey := loadSavedTMDBBaseURLAndKey(ctx, userRepo, p, nil)
+			if isDefaultTMDBBaseURL(effBaseURL) {
+				curSnap := cfg.Snapshot()
+				_ = p.Configure(map[string]any{
+					"api_key": curSnap.TMDBApiKey,
+				})
+			} else if savedKey == "" {
+				_ = p.Configure(map[string]any{
+					"api_key": "",
+				})
+			}
 		}
 	}
 
@@ -604,8 +613,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	migrator := migration.NewMigrator(store, userRepo)
 	migrator.SetSelfServer(snap.HTTPAddr, snap.ServerID)
 	migrator.SetOnUserUpdated(authSvc.InvalidateUserCache)
-	migrator.SetOnUserRevoked(func(c context.Context, userID string) {
-		_ = userRepo.DeleteTokensByUser(c, userID)
+	migrator.SetOnUserRevoked(func(_ context.Context, userID string) {
 		authSvc.InvalidateUserCache(userID)
 		sessionMgr.RemoveSessionsByUser(userID)
 		wsHub.DisconnectUser(userID)
@@ -696,7 +704,8 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		callerID := userIDFromCtx(c)
 		ac, ok := middleware.AuthFromContext(c)
 		isAdmin := ok && ac != nil && ac.IsAdmin()
-		if isAdmin {
+		targetID := compatext.NotificationTestTargetIDFromContext(c)
+		if isAdmin && targetID == "" {
 			payload := plugins.NotificationPayload{
 				Event:   "NotificationTest",
 				Title:   title,
@@ -710,8 +719,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 				}
 			}
 		}
-		targetID := compatext.NotificationTestTargetIDFromContext(c)
-		return notifH.SendTestNotificationForService(c, callerID, targetID, title, description)
+		return notifH.SendTestNotificationWithScope(c, callerID, targetID, isAdmin, title, description)
 	})
 	compatExtH := compatExtSvc.BuildRouter(compatext.AuthFuncs{
 		RequireAuth:   authMW.RequireAuth,
@@ -1253,3 +1261,61 @@ func buildWebHandler(webDir string) http.Handler {
 		fileServer.ServeHTTP(w, r2)
 	})
 }
+
+func isDefaultTMDBBaseURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return true
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.User != nil {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	return strings.EqualFold(u.Hostname(), "api.themoviedb.org")
+}
+
+func extractTMDBField(m map[string]any, normKey string) string {
+	for k, v := range m {
+		nk := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(k), "_", ""))
+		if nk == normKey {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
+
+func loadSavedTMDBBaseURLAndKey(ctx context.Context, userRepo *sqlite.UserRepo, p plugins.Plugin, saved map[string]any) (string, string) {
+	var effBaseURL, savedKey string
+	if saved != nil {
+		effBaseURL = extractTMDBField(saved, "baseurl")
+		savedKey = extractTMDBField(saved, "apikey")
+	}
+	if (effBaseURL == "" || saved == nil) && userRepo != nil {
+		if raw, err := userRepo.GetServerConfig(ctx, "plugin:ambra.builtin.tmdb"); err == nil && strings.TrimSpace(raw) != "" {
+			var dbCfg map[string]any
+			if json.Unmarshal([]byte(raw), &dbCfg) == nil {
+				if effBaseURL == "" {
+					effBaseURL = extractTMDBField(dbCfg, "baseurl")
+				}
+				if saved == nil {
+					savedKey = extractTMDBField(dbCfg, "apikey")
+				}
+			}
+		}
+	}
+	if effBaseURL == "" && p != nil {
+		if exporter, ok := p.(plugins.DefaultConfigExporter); ok {
+			effBaseURL = extractTMDBField(exporter.DefaultConfig(), "baseurl")
+		}
+	}
+	if effBaseURL == "" {
+		effBaseURL = "https://api.themoviedb.org/3"
+	}
+	return effBaseURL, savedKey
+}
+

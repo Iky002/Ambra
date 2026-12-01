@@ -721,7 +721,12 @@ func (h *Handler) handleDLNAStream(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusNotFound, "media item not found")
 		return
 	}
-	if pol, _ := h.resolvePolicyForRequest(r.Context(), r); pol != nil && !pol.IsAdministrator && !pol.EnableMediaPlayback {
+	pol, denyAll := h.resolvePolicyForRequest(r.Context(), r)
+	if denyAll {
+		httpx.Error(w, http.StatusForbidden, "access denied")
+		return
+	}
+	if pol != nil && !pol.IsAdministrator && !pol.EnableMediaPlayback {
 		httpx.Error(w, http.StatusForbidden, "Media playback is disabled for this user")
 		return
 	}
@@ -1100,21 +1105,25 @@ func (h *Handler) resolveDLNAMediaPath(ctx context.Context, itemID string) (*sql
 }
 
 func (h *Handler) resolveDLNAMediaPathForRequest(ctx context.Context, r *http.Request, itemID string) (*sqlite.ItemRecord, string, error) {
+	policy, denyAll := h.resolvePolicyForRequest(ctx, r)
+	if denyAll {
+		return nil, "", sqlite.ErrNotFound
+	}
 	item, itemErr := h.libRepo.GetItemRecordByID(ctx, itemID)
-	if itemErr == nil && item != nil {
-		policy, denyAll := h.resolvePolicyForRequest(ctx, r)
-		if denyAll || !h.isDLNAVisibleItem(ctx, item.Type, item.ID) || !h.isItemAllowedByPolicy(ctx, item, policy) {
-			return nil, "", sqlite.ErrNotFound
-		}
+	if itemErr != nil {
+		return nil, "", itemErr
+	}
+	if item == nil {
+		return nil, "", sqlite.ErrNotFound
+	}
+	if !h.isDLNAVisibleItem(ctx, item.Type, item.ID) || !h.isItemAllowedByPolicy(ctx, item, policy) {
+		return nil, "", sqlite.ErrNotFound
 	}
 	sources, err := h.libRepo.GetMediaSourcesByItemID(ctx, itemID)
 	if err == nil && len(sources) > 0 && strings.TrimSpace(sources[0].Path) != "" {
 		return item, sources[0].Path, nil
 	}
-	if itemErr != nil {
-		return nil, "", itemErr
-	}
-	if item == nil || strings.TrimSpace(item.Path) == "" {
+	if strings.TrimSpace(item.Path) == "" {
 		return nil, "", sqlite.ErrNotFound
 	}
 	return item, item.Path, nil

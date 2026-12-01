@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -46,7 +47,7 @@ func TestV0110_SyncWorkerPureHelpersAndEdgeBranches(t *testing.T) {
 
 	// 2. buildSyncFFmpegArgs for Audio (normal & >320k cap) + HTTP Video + low bitrate floor
 	audioArgs := strings.Join(buildSyncFFmpegArgs("/media/song.flac", "/tmp/out.mp4", "Audio", 500_000), " ")
-	if !strings.Contains(audioArgs, "-vn -c:a aac -b:a 192000") || !strings.Contains(audioArgs, "-protocol_whitelist file,crypto,data") {
+	if !strings.Contains(audioArgs, "-vn -c:a aac -b:a 192000") || !strings.Contains(audioArgs, "-protocol_whitelist file,pipe") {
 		t.Fatalf("unexpected audio sync args: %s", audioArgs)
 	}
 	httpVideoArgs := strings.Join(buildSyncFFmpegArgs("http://127.0.0.1:9999/stream.mp4", "/tmp/v.mp4", "Video", 200_000), " ")
@@ -469,5 +470,110 @@ func TestV0110_SyncRBACContainersTargetsAndLibraryEvents(t *testing.T) {
 	disabledUser.IsDisabled = true
 	if r := doSyncV109AuthReq(t, mux, &middleware.AuthContext{User: &disabledUser}, http.MethodGet, "/Sync/Items/Ready", nil); r.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for disabled user in ReadyItems fallback, got %d", r.Code)
+	}
+}
+
+func TestSyncWorkerFailClosedStrmAndLocalInputValidation(t *testing.T) {
+	h, _, _, cfg := setupSyncTest(t)
+	ctx := context.Background()
+
+	mediaDir := t.TempDir()
+	strmFile := filepath.Join(mediaDir, "cloud.strm")
+	if err := os.WriteFile(strmFile, []byte("https://example.com/movie.mp4"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Missing FFmpeg binary MUST fail closed for .strm and remote HTTP inputs (never expose raw srcPath).
+	h.SetFFmpegPath(filepath.Join(mediaDir, "no-such-ffmpeg"))
+	cfg.FFmpegPath = filepath.Join(mediaDir, "no-such-ffmpeg-2")
+
+	h.mu.Lock()
+	h.state.Jobs = []SyncJob{{Id: "job-noff", Name: "NoFF", Quality: "medium", Status: "Queued", UserId: "u1", TargetId: "d1"}}
+	h.state.JobItems = []SyncJobItem{
+		{Id: "ji-noff-strm", JobId: "job-noff", ItemId: "i1", SourcePath: strmFile, MediaType: "Video", Status: "Queued", TargetId: "d1"},
+		{Id: "ji-noff-http", JobId: "job-noff", ItemId: "i2", SourcePath: "https://93.184.216.34/remote.mp4", MediaType: "Video", Status: "Queued", TargetId: "d1"},
+	}
+	h.mu.Unlock()
+
+	h.processQueuedSyncItem(ctx, &queuedSyncWork{
+		job: h.state.Jobs[0], jobItem: h.state.JobItems[0], srcPath: strmFile, mediaType: "Video", bitrate: 2_000_000,
+	})
+	h.processQueuedSyncItem(ctx, &queuedSyncWork{
+		job: h.state.Jobs[0], jobItem: h.state.JobItems[1], srcPath: "https://93.184.216.34/remote.mp4", mediaType: "Video", bitrate: 2_000_000,
+	})
+
+	for _, id := range []string{"ji-noff-strm", "ji-noff-http"} {
+		it, _, _ := h.GetJobItemForCaller(id, "u1", true)
+		if it == nil || it.Status != "Failed" || it.OutputPath != "" {
+			t.Fatalf("%s: expected Failed with empty OutputPath when ffmpeg is missing, got %+v", id, it)
+		}
+	}
+
+	// 2. With FFmpeg configured: .strm fails closed on nil/error/empty/non-HTTP resolver,
+	// and non-HTTP inputs reject "://", "data:", directories, and missing files without invoking FFmpeg.
+	invokedMarker := filepath.Join(mediaDir, "ffmpeg-invoked.marker")
+	fakeFFmpeg := filepath.Join(mediaDir, "fake-ffmpeg.sh")
+	script := "#!/bin/sh\necho invoked >> " + invokedMarker + "\nexit 0\n"
+	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h.SetFFmpegPath(fakeFFmpeg)
+	h.StartWorker(ctx)
+	defer h.StopWorker()
+
+	runItem := func(id, src string) {
+		t.Helper()
+		ji := SyncJobItem{Id: id, JobId: "job-noff", ItemId: id, SourcePath: src, MediaType: "Video", Status: "Queued", TargetId: "d1"}
+		h.mu.Lock()
+		h.state.Jobs[0].Status = "Queued"
+		h.state.JobItems = append(h.state.JobItems, ji)
+		h.mu.Unlock()
+		h.wakeWorker()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			got, _, _ := h.GetJobItemForCaller(id, "u1", true)
+			if got != nil && got.Status != "Queued" && got.Status != "Converting" {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		got, _, _ := h.GetJobItemForCaller(id, "u1", true)
+		if got == nil || got.Status != "Failed" {
+			t.Fatalf("%s (%q): expected Failed, got %+v", id, src, got)
+		}
+	}
+
+	// nil resolver
+	h.SetStreamResolverWithHeaders(nil)
+	runItem("ji-strm-nilres", strmFile)
+
+	// error resolver
+	h.SetStreamResolverWithHeaders(func(_ context.Context, _ string) (*plugins.StreamResolveResult, error) {
+		return nil, errors.New("resolver failed")
+	})
+	runItem("ji-strm-errres", strmFile)
+
+	// nil result
+	h.SetStreamResolverWithHeaders(func(_ context.Context, _ string) (*plugins.StreamResolveResult, error) {
+		return nil, nil
+	})
+	runItem("ji-strm-emptyres", strmFile)
+
+	// non-HTTP resolved URL (local path / file://)
+	h.SetStreamResolverWithHeaders(func(_ context.Context, _ string) (*plugins.StreamResolveResult, error) {
+		return &plugins.StreamResolveResult{URL: "/etc/hosts"}, nil
+	})
+	runItem("ji-strm-localres", strmFile)
+
+	// Non-HTTP scheme / data URI / directory / missing file
+	runItem("ji-scheme-ftp", "ftp://example.com/video.mp4")
+	runItem("ji-scheme-file", "file:///etc/hosts")
+	runItem("ji-scheme-data", "DATA:text/plain;base64,QQ==")
+	runItem("ji-dir-input", mediaDir)
+	runItem("ji-missing-input", filepath.Join(mediaDir, "does-not-exist.mkv"))
+
+	if _, err := os.Stat(invokedMarker); !os.IsNotExist(err) {
+		t.Fatalf("expected FFmpeg never invoked for rejected inputs, stat err=%v", err)
 	}
 }

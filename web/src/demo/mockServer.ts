@@ -470,7 +470,7 @@ function createInitialDemoSyncJobs(): DemoSyncJob[] {
       Quality: 'High',
       Profile: '1080p H.264',
       Bitrate: 8_000_000,
-      UserId: 'demo-user-admin',
+      UserId: 'user-demo-admin',
       ItemCount: 1,
       DateCreated: new Date(now - 25 * 60_000).toISOString(),
       DateLastModified: new Date(now - 2 * 60_000).toISOString(),
@@ -485,7 +485,7 @@ function createInitialDemoSyncJobs(): DemoSyncJob[] {
       Quality: 'Medium',
       Profile: '720p H.264',
       Bitrate: 4_000_000,
-      UserId: 'demo-user-admin',
+      UserId: 'user-demo-admin',
       ItemCount: 8,
       DateCreated: new Date(now - 3 * 3600_000).toISOString(),
       DateLastModified: new Date(now - 45 * 60_000).toISOString(),
@@ -732,35 +732,119 @@ let demoWebhooks: WebhookInfo[] = createInitialDemoWebhooks()
 
 const DEMO_PARENTAL_RATINGS: ParentalRatingOption[] = [
   { Name: 'G', Value: 1 },
+  { Name: 'TV-Y', Value: 1 },
+  { Name: 'TV-G', Value: 1 },
   { Name: 'PG', Value: 5 },
+  { Name: 'TV-PG', Value: 5 },
   { Name: 'PG-13', Value: 7 },
+  { Name: 'TV-14', Value: 8 },
   { Name: 'R', Value: 9 },
+  { Name: 'TV-MA', Value: 9 },
   { Name: 'NC-17', Value: 10 },
 ]
 
+const DEMO_PARENTAL_SCORE_MAP: Record<string, number> = {
+  G: 1,
+  'TV-Y': 1,
+  'TV-G': 1,
+  U: 1,
+  '0': 1,
+  '0+': 1,
+  I: 1,
+  'FSK-0': 1,
+  ALL: 1,
+  AL: 1,
+  APPROVED: 1,
+  PASSED: 1,
+  'TV-Y7': 4,
+  'TV-Y7-FV': 4,
+  '6': 4,
+  '6+': 4,
+  'FSK-6': 4,
+  PG: 5,
+  'TV-PG': 5,
+  IIA: 5,
+  '7+': 5,
+  'PG-12': 7,
+  PG12: 7,
+  'PG-13': 7,
+  PG13: 7,
+  '12': 7,
+  '12A': 7,
+  '12+': 7,
+  '13+': 7,
+  'FSK-12': 7,
+  M: 7,
+  'TV-14': 8,
+  '14A': 8,
+  '14+': 8,
+  '15': 8,
+  '15+': 8,
+  IIB: 8,
+  'MA15+': 8,
+  'MA-15+': 8,
+  'R-15': 8,
+  R15: 8,
+  'R15+': 8,
+  R: 9,
+  'TV-MA': 9,
+  '16': 9,
+  '16+': 9,
+  '17+': 9,
+  '18': 9,
+  '18+': 9,
+  '18A': 9,
+  III: 9,
+  'CAT-III': 9,
+  M18: 9,
+  'FSK-16': 9,
+  'FSK-18': 9,
+  'R+': 9,
+  NR: 9,
+  UNRATED: 9,
+  'NOT-RATED': 9,
+  'NOT RATED': 9,
+  'R18+': 9,
+  '19': 10,
+  '19+': 10,
+  'R-18': 10,
+  R18: 10,
+  'R-18+': 10,
+  R21: 10,
+  'NC-17': 10,
+  NC17: 10,
+  AO: 10,
+  ADULT: 10,
+  EXPLICIT: 10,
+  X: 10,
+  XXX: 10,
+}
+
 function parseParentalRatingValue(raw?: string): number | null {
   if (!raw) return null
-  const upper = raw.trim().toUpperCase()
-  if (!upper || upper === 'NR' || upper === 'UNRATED' || upper === 'NOT RATED') {
-    return null
+  let key = raw.trim().toUpperCase()
+  if (!key) return null
+  if (key in DEMO_PARENTAL_SCORE_MAP) {
+    return DEMO_PARENTAL_SCORE_MAP[key]
   }
-  if (upper === 'G' || upper === 'TV-Y' || upper === 'TV-G' || upper === 'ALL' || upper === '0+') {
-    return 1
+  const colonIdx = key.indexOf(':')
+  if (colonIdx > 0 && colonIdx < key.length - 1) {
+    key = key.slice(colonIdx + 1).trim()
+    if (key in DEMO_PARENTAL_SCORE_MAP) {
+      return DEMO_PARENTAL_SCORE_MAP[key]
+    }
   }
-  if (upper === 'PG' || upper === 'TV-Y7' || upper === 'TV-PG' || upper === '7+' || upper === '6+') {
-    return 5
+  const norm = key.replace(/[\s_]+/g, '-').replace(/-+/g, '-')
+  if (norm in DEMO_PARENTAL_SCORE_MAP) {
+    return DEMO_PARENTAL_SCORE_MAP[norm]
   }
-  if (upper === 'PG-13' || upper === 'TV-14' || upper === '12' || upper === '12+' || upper === '13+') {
-    return 7
-  }
-  if (upper === 'R' || upper === 'TV-MA' || upper === '15' || upper === '16+' || upper === '18') {
-    return 9
-  }
-  if (upper === 'NC-17' || upper === '18+' || upper === 'X' || upper === 'AO') {
-    return 10
-  }
-  const matched = DEMO_PARENTAL_RATINGS.find((r) => r.Name.toUpperCase() === upper)
-  return matched ? matched.Value : null
+  if (norm.startsWith('TV-MA-')) return 9
+  if (norm.startsWith('TV-14-')) return 8
+  if (norm.startsWith('TV-PG-')) return 5
+  if (norm.startsWith('TV-Y7-')) return 4
+  if (norm.startsWith('TV-G-') || norm.startsWith('TV-Y-')) return 1
+  const matched = DEMO_PARENTAL_RATINGS.find((r) => r.Name.toUpperCase() === key)
+  return matched ? matched.Value : 100
 }
 
 function createInitialDemoBackups(): BackupFileInfo[] {
@@ -804,7 +888,7 @@ function createInitialDemoNotifications(): DemoNotificationRecord[] {
     {
       Id: 'notif-demo-01',
       Date: new Date(now - 15 * 60_000).toISOString(),
-      Name: '欢迎体验 Ambra v0.12.4',
+      Name: '欢迎体验 Ambra v0.12.5',
       Description: '已上线应用内通知中心、家长控制分级过滤与 Quick Connect 设备授权码登录。',
       Level: 'Normal',
       readByUsers: new Set(),
@@ -1163,12 +1247,15 @@ function resolveDemoCaller(options: RequestInit, qs: URLSearchParams): DemoCalle
           isAdmin: Boolean(rec.user.Policy?.IsAdministrator),
         }
       }
-      return {
-        token,
-        userId: stored.userId,
-        user: undefined,
-        isAdmin: Boolean(stored.isAdmin),
+      if (import.meta.env.MODE === 'test') {
+        return {
+          token,
+          userId: stored.userId,
+          user: undefined,
+          isAdmin: Boolean(stored.isAdmin),
+        }
       }
+      return unauthenticated
     }
     return unauthenticated
   }
@@ -1184,13 +1271,16 @@ function resolveDemoCaller(options: RequestInit, qs: URLSearchParams): DemoCalle
         isAdmin: Boolean(rec.user.Policy?.IsAdministrator),
       }
     }
-    // 兼容单元测试中构造的虚拟 userId（如 user-admin）
-    return {
-      token,
-      userId: stored.userId,
-      user: undefined,
-      isAdmin: Boolean(stored.isAdmin),
+    // 仅在单元测试模式下兼容虚拟 userId（如 user-admin）；生产/演示构建严格拒绝未知用户
+    if (import.meta.env.MODE === 'test') {
+      return {
+        token,
+        userId: stored.userId,
+        user: undefined,
+        isAdmin: Boolean(stored.isAdmin),
+      }
     }
+    return unauthenticated
   }
 
   return unauthenticated
@@ -1381,25 +1471,28 @@ export function canDemoUserAccessItem(
   visitedContainer = new Set<string>(),
 ): boolean {
   const policy = user?.Policy
+  if (item.Type === 'Playlist') {
+    const ownerId = demoPlaylistOwners.get(item.Id)
+    if (ownerId && !policy?.IsAdministrator && user?.Id !== ownerId) {
+      return false
+    }
+  }
   if (!policy) return true
 
   // BoxSet / Playlist 容器按子项可见性及自身标签判定
   if (item.Type === 'BoxSet' || item.Type === 'Playlist') {
-    if (item.Type === 'Playlist') {
-      const ownerId = demoPlaylistOwners.get(item.Id)
-      if (ownerId && !policy.IsAdministrator && user?.Id !== ownerId) {
-        return false
-      }
-    }
     if (visitedContainer.has(item.Id)) return true
     visitedContainer.add(item.Id)
-    const childIds = store.libraryItems.get(item.Id) || []
     if (policy.BlockedTags && policy.BlockedTags.length > 0) {
       const ownTags = getEffectiveItemTags(item)
       if (policy.BlockedTags.some((bt) => bt.trim() && ownTags.has(bt.trim().toLowerCase()))) {
         return false
       }
     }
+    if (item.Type === 'Playlist') {
+      return true
+    }
+    const childIds = store.libraryItems.get(item.Id) || []
     if (childIds.length === 0) {
       return true
     }
@@ -1462,6 +1555,71 @@ export function canDemoUserAccessItem(
     }
   }
 
+  return true
+}
+
+const VIRTUAL_NON_DISK_DEMO_TYPES = new Set([
+  'BoxSet',
+  'Playlist',
+  'CollectionFolder',
+  'MusicArtist',
+  'Person',
+])
+
+function isVirtualNonDiskDemoType(itemType: string | undefined): boolean {
+  return Boolean(itemType && VIRTUAL_NON_DISK_DEMO_TYPES.has(itemType))
+}
+
+function filterValidPlaylistMemberIds(
+  ids: string[],
+  targetUser: UserDto | undefined,
+): string[] {
+  const result: string[] = []
+  const seen = new Set<string>()
+  for (const rawId of ids) {
+    const id = rawId.trim()
+    if (!id || seen.has(id)) continue
+    const item = store.items.get(id)
+    if (!item) continue
+    if (item.Type === 'BoxSet' || item.Type === 'Playlist' || item.Type === 'CollectionFolder') {
+      continue
+    }
+    if (!canDemoUserAccessItem(targetUser, item)) continue
+    seen.add(id)
+    result.push(id)
+  }
+  return result
+}
+
+function canNonAdminDeleteDemoItem(caller: DemoCaller, item: BaseItemDto): boolean {
+  if (!caller.user?.Policy?.EnableContentDeletion) {
+    return false
+  }
+  if (!canDemoUserAccessItem(caller.user, item)) {
+    return false
+  }
+  if (item.Type === 'Playlist') {
+    const ownerUserId = demoPlaylistOwners.get(item.Id)
+    return Boolean(caller.userId && ownerUserId && caller.userId === ownerUserId)
+  }
+  if (isVirtualNonDiskDemoType(item.Type)) {
+    return false
+  }
+  if (item.Type === 'Series') {
+    const seasons = store.seasonsBySeries.get(item.Id) || []
+    for (const s of seasons) {
+      if (!canDemoUserAccessItem(caller.user, s)) return false
+      const eps = store.episodesBySeason.get(s.Id) || []
+      for (const ep of eps) {
+        if (!canDemoUserAccessItem(caller.user, ep)) return false
+      }
+    }
+  } else if (item.Type === 'Season') {
+    const eps = store.episodesBySeason.get(item.Id) || []
+    for (const ep of eps) {
+      if (!canDemoUserAccessItem(caller.user, ep)) return false
+    }
+  }
   return true
 }
 
@@ -2796,13 +2954,15 @@ export async function demoFetch<T>(
     const requestedUserId = String(qs.get('UserId') || body.UserId || '').trim()
     if (requestedUserId) requireSelfOrAdmin(caller, requestedUserId)
     const ownerUserId = requestedUserId || caller.userId
+    const ownerUser = resolveUserDto(ownerUserId, caller)
     const name = String(qs.get('Name') || body.Name || '').trim()
     if (!name) throw new ApiError(400, '播放列表名称不能为空')
     const idsRaw = qs.get('Ids') || (Array.isArray(body.Ids) ? body.Ids.join(',') : '')
-    const ids = idsRaw
+    const rawIds = idsRaw
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean)
+    const ids = filterValidPlaylistMemberIds(rawIds, ownerUser)
     const id = `pl-demo-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
     const dto: BaseItemDto = {
       Id: id,
@@ -2816,7 +2976,7 @@ export async function demoFetch<T>(
       DateCreated: new Date().toISOString(),
     }
     store.items.set(id, dto)
-    store.libraryItems.set(id, Array.from(new Set(ids)))
+    store.libraryItems.set(id, ids)
     demoPlaylistOwners.set(id, ownerUserId)
     pushActivity(`已创建播放列表「${name}」`, 'PlaylistCreated', undefined, caller.userId)
     return { Id: id, Name: name } as T
@@ -2881,10 +3041,17 @@ export async function demoFetch<T>(
       }
       const body = parseJsonBody(options)
       const idsRaw = qs.get('Ids') || (Array.isArray(body.Ids) ? body.Ids.join(',') : '')
-      const toAdd = idsRaw
+      const rawToAdd = idsRaw
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean)
+      const toAdd =
+        containerKind === 'Playlists'
+          ? filterValidPlaylistMemberIds(rawToAdd, caller.user)
+          : rawToAdd.filter((mid) => {
+              const it = store.items.get(mid)
+              return Boolean(it && it.Type !== 'BoxSet' && it.Type !== 'Playlist')
+            })
       const existing = store.libraryItems.get(containerId) || []
       const merged = Array.from(new Set([...existing, ...toAdd]))
       store.libraryItems.set(containerId, merged)
@@ -3028,8 +3195,12 @@ export async function demoFetch<T>(
     const userId = decodeURIComponent(hideResumeMatch[1])
     const itemId = decodeURIComponent(hideResumeMatch[2])
     requireSelfOrAdmin(caller, userId)
+    const targetUser = resolveUserDto(userId, caller)
     const item = store.items.get(itemId)
     if (!item) throw new ApiError(404, '项目不存在')
+    if (!canDemoUserAccessItem(targetUser, item)) {
+      throw new ApiError(403, '受家长控制或媒体库访问权限限制，无权操作该条目')
+    }
     const ud = ensureUserDataForUser(userId, itemId)
     const hide = qs.get('Hide') !== 'false'
     if (hide) {
@@ -3044,8 +3215,12 @@ export async function demoFetch<T>(
     const userId = decodeURIComponent(userItemRatingMatch[1])
     const itemId = decodeURIComponent(userItemRatingMatch[2])
     requireSelfOrAdmin(caller, userId)
+    const targetUser = resolveUserDto(userId, caller)
     const item = store.items.get(itemId)
     if (!item) throw new ApiError(404, '项目不存在')
+    if (!canDemoUserAccessItem(targetUser, item)) {
+      throw new ApiError(403, '受家长控制或媒体库访问权限限制，无权操作该条目')
+    }
     const ud = ensureUserDataForUser(userId, itemId)
     if (method === 'DELETE') {
       delete ud.Likes
@@ -3061,8 +3236,12 @@ export async function demoFetch<T>(
     const userId = decodeURIComponent(favMatch[1])
     const itemId = decodeURIComponent(favMatch[2])
     requireSelfOrAdmin(caller, userId)
+    const targetUser = resolveUserDto(userId, caller)
     const item = store.items.get(itemId)
     if (!item) throw new ApiError(404, '项目不存在')
+    if (!canDemoUserAccessItem(targetUser, item)) {
+      throw new ApiError(403, '受家长控制或媒体库访问权限限制，无权操作该条目')
+    }
     const ud = ensureUserDataForUser(userId, itemId)
     ud.IsFavorite = method === 'POST'
     return { ...ud } as T
@@ -3073,8 +3252,12 @@ export async function demoFetch<T>(
     const userId = decodeURIComponent(playedMatch[1])
     const itemId = decodeURIComponent(playedMatch[2])
     requireSelfOrAdmin(caller, userId)
+    const targetUser = resolveUserDto(userId, caller)
     const item = store.items.get(itemId)
     if (!item) throw new ApiError(404, '项目不存在')
+    if (!canDemoUserAccessItem(targetUser, item)) {
+      throw new ApiError(403, '受家长控制或媒体库访问权限限制，无权操作该条目')
+    }
     const ud = ensureUserDataForUser(userId, itemId)
     ud.Played = method === 'POST'
     if (ud.Played) {
@@ -3086,14 +3269,18 @@ export async function demoFetch<T>(
       ud.PlayedPercentage = 0
     }
     if (item.Type === 'Series') {
-      const seasons = store.seasonsBySeries.get(itemId) || []
+      const seasons = (store.seasonsBySeries.get(itemId) || []).filter((s) =>
+        canDemoUserAccessItem(targetUser, s),
+      )
       let totalEps = 0
       for (const season of seasons) {
         const sUd = ensureUserDataForUser(userId, season.Id)
         sUd.Played = ud.Played
         sUd.PlayedPercentage = ud.Played ? 100 : 0
         if (ud.Played) sUd.PlaybackPositionTicks = 0
-        const eps = store.episodesBySeason.get(season.Id) || []
+        const eps = (store.episodesBySeason.get(season.Id) || []).filter((ep) =>
+          canDemoUserAccessItem(targetUser, ep),
+        )
         totalEps += eps.length
         sUd.UnplayedItemCount = ud.Played ? 0 : eps.length
         for (const ep of eps) {
@@ -3109,7 +3296,9 @@ export async function demoFetch<T>(
       }
       ud.UnplayedItemCount = ud.Played ? 0 : totalEps
     } else if (item.Type === 'Season') {
-      const eps = store.episodesBySeason.get(itemId) || []
+      const eps = (store.episodesBySeason.get(itemId) || []).filter((ep) =>
+        canDemoUserAccessItem(targetUser, ep),
+      )
       for (const ep of eps) {
         const epUd = ensureUserDataForUser(userId, ep.Id)
         epUd.Played = ud.Played
@@ -3130,7 +3319,16 @@ export async function demoFetch<T>(
     const userId = decodeURIComponent(localTrailersMatch[1])
     const itemId = decodeURIComponent(localTrailersMatch[2])
     requireSelfOrAdmin(caller, userId)
-    const trailers = store.localTrailersByItemId.get(itemId) || []
+    const targetUser = resolveUserDto(userId, caller)
+    const rawTrailers = store.localTrailersByItemId.get(itemId)
+    const item =
+      store.items.get(itemId) ||
+      (rawTrailers?.[0]?.ParentId ? store.items.get(rawTrailers[0].ParentId) : undefined)
+    if (!item && !rawTrailers) throw new ApiError(404, '项目不存在')
+    if (item && !canDemoUserAccessItem(targetUser, item)) {
+      throw new ApiError(403, '受家长控制或媒体库访问权限限制，无权查看该条目预告片')
+    }
+    const trailers = (rawTrailers || []).filter((t) => canDemoUserAccessItem(targetUser, t))
     return trailers.map((t) => projectItemForUser(t, userId)) as T
   }
 
@@ -3141,7 +3339,16 @@ export async function demoFetch<T>(
     const userId = decodeURIComponent(specialFeaturesMatch[1])
     const itemId = decodeURIComponent(specialFeaturesMatch[2])
     requireSelfOrAdmin(caller, userId)
-    const extras = store.specialFeaturesByItemId.get(itemId) || []
+    const targetUser = resolveUserDto(userId, caller)
+    const rawExtras = store.specialFeaturesByItemId.get(itemId)
+    const item =
+      store.items.get(itemId) ||
+      (rawExtras?.[0]?.ParentId ? store.items.get(rawExtras[0].ParentId) : undefined)
+    if (!item && !rawExtras) throw new ApiError(404, '项目不存在')
+    if (item && !canDemoUserAccessItem(targetUser, item)) {
+      throw new ApiError(403, '受家长控制或媒体库访问权限限制，无权查看该条目花絮')
+    }
+    const extras = (rawExtras || []).filter((e) => canDemoUserAccessItem(targetUser, e))
     return extras.map((e) => projectItemForUser(e, userId)) as T
   }
 
@@ -3149,6 +3356,15 @@ export async function demoFetch<T>(
   const audioLyricsMatch = pathname.match(/^\/emby\/Audio\/([^/]+)\/Lyrics$/)
   if (audioLyricsMatch && method === 'GET') {
     const itemId = decodeURIComponent(audioLyricsMatch[1])
+    const item =
+      store.items.get(itemId) ||
+      (itemId.startsWith('theme-') ? store.items.get(itemId.slice('theme-'.length)) : undefined)
+    if (!item) {
+      throw new ApiError(404, '音频不存在')
+    }
+    if (!canDemoUserAccessItem(caller.user, item)) {
+      throw new ApiError(403, '受家长控制或媒体库访问权限限制，无权访问该音频歌词')
+    }
     const lyrics = store.lyricsByItemId.get(itemId)
     if (lyrics) {
       return lyrics as T
@@ -3182,8 +3398,12 @@ export async function demoFetch<T>(
   const videoAttachmentsMatch = pathname.match(/^\/emby\/Videos\/([^/]+)\/([^/]+)\/Attachments$/)
   if (videoAttachmentsMatch && method === 'GET') {
     const itemId = decodeURIComponent(videoAttachmentsMatch[1])
-    if (!store.items.has(itemId)) {
+    const item = store.items.get(itemId)
+    if (!item) {
       throw new ApiError(404, '项目不存在')
+    }
+    if (!canDemoUserAccessItem(caller.user, item)) {
+      throw new ApiError(403, '受家长控制或媒体库访问权限限制，无权访问该条目附件')
     }
     return [] as T
   }
@@ -3191,8 +3411,12 @@ export async function demoFetch<T>(
   const videoBifMatch = pathname.match(/^\/emby\/Videos\/([^/]+)\/index\.bif$/)
   if (videoBifMatch && method === 'GET') {
     const itemId = decodeURIComponent(videoBifMatch[1])
-    if (!store.items.has(itemId)) {
+    const item = store.items.get(itemId)
+    if (!item) {
       throw new ApiError(404, 'BIF 预览图不存在')
+    }
+    if (!canDemoUserAccessItem(caller.user, item)) {
+      throw new ApiError(403, '受家长控制或媒体库访问权限限制，无权访问该预览图')
     }
     return makeDemoBifBuffer() as T
   }
@@ -3200,8 +3424,12 @@ export async function demoFetch<T>(
   const thumbnailSetMatch = pathname.match(/^\/emby\/Items\/([^/]+)\/ThumbnailSet$/)
   if (thumbnailSetMatch && method === 'GET') {
     const itemId = decodeURIComponent(thumbnailSetMatch[1])
-    if (!store.items.has(itemId)) {
+    const item = store.items.get(itemId)
+    if (!item) {
       throw new ApiError(404, '缩略图集不存在')
+    }
+    if (!canDemoUserAccessItem(caller.user, item)) {
+      throw new ApiError(403, '受家长控制或媒体库访问权限限制，无权访问该缩略图集')
     }
     return {
       AspectRatio: 1.777,
@@ -3218,12 +3446,18 @@ export async function demoFetch<T>(
       pathname === '/emby/Sessions/Playing/Stopped') &&
     method === 'POST'
   ) {
+    if (caller.user?.Policy?.EnableMediaPlayback === false) {
+      throw new ApiError(403, '当前账号已被禁止播放媒体')
+    }
     const body = parseJsonBody(options)
     const itemId = String(body.ItemId || '')
     const posTicks = Number(body.PositionTicks || 0)
     const sessionUserId = caller.userId || 'user-demo-admin'
     const item = store.items.get(itemId)
     if (item) {
+      if (!canDemoUserAccessItem(caller.user, item)) {
+        throw new ApiError(403, '受家长控制或媒体库访问权限限制，无权播放该媒体')
+      }
       const ud = ensureUserDataForUser(sessionUserId, itemId)
       ud.PlaybackPositionTicks = posTicks
       ud.LastPlayedDate = new Date().toISOString()
@@ -3250,7 +3484,7 @@ export async function demoFetch<T>(
           UserId: sessionUserId,
           UserName: caller.user?.Name || sessionUserId,
           Client: 'Ambra Web',
-          ApplicationVersion: '0.12.4',
+          ApplicationVersion: '0.12.5',
           DeviceName: 'Web Browser (Demo)',
           DeviceId: `dev-web-${sessionUserId}`,
           LastActivityDate: new Date().toISOString(),
@@ -3837,6 +4071,20 @@ export async function demoFetch<T>(
       if (store.items.has(id) && !deletedIds.includes(id)) {
         store.items.delete(id)
         deletedIds.push(id)
+      }
+    }
+    if (deletedIds.length > 0) {
+      const deletedSet = new Set(deletedIds)
+      for (const id of deletedSet) {
+        store.libraryItems.delete(id)
+      }
+      for (const [libId, libIds] of store.libraryItems.entries()) {
+        if (libIds.some((id) => deletedSet.has(id))) {
+          store.libraryItems.set(
+            libId,
+            libIds.filter((id) => !deletedSet.has(id)),
+          )
+        }
       }
     }
     pushActivity(`已清理 ${deletedIds.length} 条磁盘孤立记录`, 'OrphansCleaned', undefined, caller.userId)
@@ -5314,6 +5562,9 @@ export async function demoFetch<T>(
     const param = decodeURIComponent(remoteSubtitlesMatch[2])
     const item = store.items.get(itemId)
     if (!item) throw new ApiError(404, '项目不存在')
+    if (!canDemoUserAccessItem(caller.user, item)) {
+      throw new ApiError(403, '受家长控制或媒体库访问权限限制，无权搜索或下载该条目字幕')
+    }
 
     if (method === 'GET') {
       const lang = param || 'chi'
@@ -5553,6 +5804,9 @@ export async function demoFetch<T>(
     const itemId = decodeURIComponent(itemImagesListMatch[1])
     const item = store.items.get(itemId)
     if (!item) throw new ApiError(404, '项目不存在')
+    if (!canDemoUserAccessItem(caller.user, item)) {
+      throw new ApiError(403, '受家长控制或媒体库访问权限限制，无权访问该条目图片')
+    }
     const art = store.artById.get(itemId)
     const list: ItemImageInfo[] = []
     if (item.ImageTags?.Primary && art?.poster) {
@@ -5898,14 +6152,22 @@ export async function demoFetch<T>(
   if (singleItemDeleteInfoMatch && method === 'GET') {
     const itemId = decodeURIComponent(singleItemDeleteInfoMatch[1])
     const item = store.items.get(itemId)
-    if (!item) throw new ApiError(404, '项目不存在')
-    if (!caller.isAdmin) {
-      const canUserDelete =
-        Boolean(caller.user?.Policy?.EnableContentDeletion) &&
-        canDemoUserAccessItem(caller.user, item)
-      if (!canUserDelete) {
-        throw new ApiError(403, '无权查看删除信息（需要管理员或 EnableContentDeletion 权限）')
+    if (!item) {
+      if (store.libraries.some((l) => l.ItemId === itemId)) {
+        if (!caller.isAdmin) {
+          throw new ApiError(403, '无权查看虚拟媒体库删除信息')
+        }
+        return { Paths: [] } as T
       }
+      throw new ApiError(404, '项目不存在')
+    }
+    if (!caller.isAdmin) {
+      if (!canNonAdminDeleteDemoItem(caller, item)) {
+        throw new ApiError(403, '无权查看删除信息（需要管理员或完整的删除访问权限）')
+      }
+    }
+    if (isVirtualNonDiskDemoType(item.Type)) {
+      return { Paths: [] } as T
     }
 
     const paths: string[] = []
@@ -6032,38 +6294,71 @@ export async function demoFetch<T>(
       : singleItemDeletePostMatch![1]
     const itemId = decodeURIComponent(rawId)
     const item = store.items.get(itemId)
-    if (item?.Type === 'Playlist') {
-      const ownerUserId = demoPlaylistOwners.get(itemId)
-      if (ownerUserId) requireSelfOrAdmin(caller, ownerUserId)
-    }
     if (!caller.isAdmin) {
-      const canUserDelete =
-        Boolean(caller.user?.Policy?.EnableContentDeletion) &&
-        (!item || canDemoUserAccessItem(caller.user, item))
-      if (!canUserDelete) {
+      if (store.libraries.some((l) => l.ItemId === itemId)) {
+        throw new ApiError(403, '无权删除媒体库顶层容器')
+      }
+      if (!caller.user?.Policy?.EnableContentDeletion) {
         throw new ApiError(403, '无权删除媒体内容（需要管理员或 EnableContentDeletion 权限）')
+      }
+      if (item && !canNonAdminDeleteDemoItem(caller, item)) {
+        throw new ApiError(403, '无权删除该媒体内容或其受限子项')
       }
     }
     if (item) {
+      const removedIds = new Set<string>([itemId])
       store.items.delete(itemId)
       store.artById.delete(itemId)
+      store.libraryItems.delete(itemId)
       demoPlaylistOwners.delete(itemId)
-      const seasons = store.seasonsBySeries.get(itemId) || []
-      for (const s of seasons) {
-        const eps = store.episodesBySeason.get(s.Id) || []
+      if (item.Type === 'Series') {
+        const seasons = store.seasonsBySeries.get(itemId) || []
+        for (const s of seasons) {
+          removedIds.add(s.Id)
+          const eps = store.episodesBySeason.get(s.Id) || []
+          for (const ep of eps) {
+            removedIds.add(ep.Id)
+            store.items.delete(ep.Id)
+            store.artById.delete(ep.Id)
+          }
+          store.episodesBySeason.delete(s.Id)
+          store.items.delete(s.Id)
+          store.artById.delete(s.Id)
+        }
+        store.seasonsBySeries.delete(itemId)
+      } else if (item.Type === 'Season') {
+        const eps = store.episodesBySeason.get(itemId) || []
         for (const ep of eps) {
+          removedIds.add(ep.Id)
           store.items.delete(ep.Id)
           store.artById.delete(ep.Id)
         }
-        store.episodesBySeason.delete(s.Id)
-        store.items.delete(s.Id)
+        store.episodesBySeason.delete(itemId)
+        if (item.SeriesId) {
+          const prevSeasons = store.seasonsBySeries.get(item.SeriesId)
+          if (prevSeasons) {
+            store.seasonsBySeries.set(
+              item.SeriesId,
+              prevSeasons.filter((s) => s.Id !== itemId),
+            )
+          }
+        }
+      } else if (item.Type === 'Episode' && item.SeasonId) {
+        const prevEps = store.episodesBySeason.get(item.SeasonId)
+        if (prevEps) {
+          store.episodesBySeason.set(
+            item.SeasonId,
+            prevEps.filter((ep) => ep.Id !== itemId),
+          )
+        }
       }
-      store.seasonsBySeries.delete(itemId)
       for (const [libId, libIds] of store.libraryItems.entries()) {
-        store.libraryItems.set(
-          libId,
-          libIds.filter((id) => id !== itemId),
-        )
+        if (libIds.some((id) => removedIds.has(id))) {
+          store.libraryItems.set(
+            libId,
+            libIds.filter((id) => !removedIds.has(id)),
+          )
+        }
       }
       pushActivity(`已删除媒体「${item.Name}」`, 'ItemDeleted', undefined, caller.userId)
     }
@@ -6241,7 +6536,7 @@ export async function demoFetch<T>(
       DeviceId: 'dev-demo-web-01',
       DeviceName: 'Ambra Web Demo',
       AppName: 'Ambra Web',
-      AppVersion: '0.12.4',
+      AppVersion: '0.12.5',
       DateAdded: new Date().toISOString(),
     }
     demoQuickConnectSessions.set(secret, session)
@@ -6310,12 +6605,14 @@ export async function demoFetch<T>(
       throw new ApiError(401, 'Quick Connect 尚未完成授权或已过期')
     }
     demoQuickConnectSessions.delete(secret)
-    const rec =
-      store.users.find((u) => u.user.Id === session.AuthorizedUserId) ||
-      store.users.find((u) => u.user.Policy?.IsAdministrator) ||
-      store.users[0]
+    const rec = session.AuthorizedUserId
+      ? store.users.find((u) => u.user.Id === session.AuthorizedUserId)
+      : store.users.find((u) => u.user.Policy?.IsAdministrator) || store.users[0]
     if (!rec) {
       throw new ApiError(401, 'Demo 用户不存在')
+    }
+    if (rec.user.Policy?.IsDisabled) {
+      throw new ApiError(403, `账号「${rec.user.Name}」已被管理员禁用`)
     }
     const now = new Date().toISOString()
     rec.user.LastLoginDate = now
@@ -6356,6 +6653,25 @@ export async function demoFetch<T>(
       if (idx >= 0) {
         const [removed] = store.users.splice(idx, 1)
         store.userDataByUser.delete(userId)
+        for (const [tok, uid] of demoTokenUserMap.entries()) {
+          if (uid === userId) {
+            demoTokenUserMap.delete(tok)
+            demoRevokedTokens.add(tok)
+          }
+        }
+        const currentStored = getStoredAuth()
+        if (currentStored?.userId === userId && currentStored.accessToken) {
+          demoRevokedTokens.add(currentStored.accessToken)
+        }
+        store.sessions = store.sessions.filter((s) => s.UserId !== userId)
+        for (const [playlistId, ownerId] of demoPlaylistOwners.entries()) {
+          if (ownerId === userId) {
+            demoPlaylistOwners.delete(playlistId)
+            store.items.delete(playlistId)
+            store.libraryItems.delete(playlistId)
+          }
+        }
+        demoTraktAccounts.delete(userId)
         pushActivity(`已删除用户「${removed.user.Name}」`, 'UserDeleted', undefined, caller.userId)
       }
       return undefined as T

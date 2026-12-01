@@ -759,4 +759,104 @@ describe('wasmRemuxer - H-07 完整性校验、HTML/404 快速失败与 VFS 泄�
       remuxer2.dispose()
     }
   })
+
+  it('fetchVerifiedCoreBlobUrl / ensureLoaded 将信号中止归类为 aborted，且 remuxToMP4 在 readFile 期间 dispose 时不泄漏输出 Blob URL', async () => {
+    // 1. fetchVerifiedCoreBlobUrl: 读取响应体期间被中止时抛出 aborted 而非 load_failed
+    const abortCtrl1 = new AbortController()
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      redirected: false,
+      url: '/web/ffmpeg/ffmpeg-core.js',
+      headers: new Headers({ 'content-type': 'application/javascript' }),
+      arrayBuffer: async () => {
+        abortCtrl1.abort()
+        throw new DOMException('The operation was aborted.', 'AbortError')
+      },
+    } as unknown as Response)
+
+    await expect(
+      fetchVerifiedCoreBlobUrl('/web/ffmpeg/ffmpeg-core.js', 'text/javascript', {
+        signal: abortCtrl1.signal,
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof WasmRemuxFallbackError && err.reason === 'aborted',
+    )
+
+    // 2. ensureLoaded: ffmpeg.load 被中止或实例已 dispose 时抛出 aborted 而非遍历完回退为 load_failed
+    const jsBytes = new TextEncoder().encode('export default function createFFmpegCore() {}')
+    const wasmBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
+    const abortCtrl2 = new AbortController()
+    ffmpegMockHooks.load = async () => {
+      abortCtrl2.abort()
+      throw new DOMException('Aborted', 'AbortError')
+    }
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.endsWith('.js')) {
+        return new Response(jsBytes, {
+          status: 200,
+          headers: { 'content-type': 'application/javascript' },
+        })
+      }
+      return new Response(wasmBytes, {
+        status: 200,
+        headers: { 'content-type': 'application/wasm' },
+      })
+    })
+
+    const remuxerLoadAbort = new WasmRemuxer()
+    try {
+      await expect(
+        // @ts-expect-error 访问私有方法验证加载期中止归类
+        remuxerLoadAbort.ensureLoaded({ coreBaseUrl: '/web/ffmpeg', signal: abortCtrl2.signal }),
+      ).rejects.toSatisfy(
+        (err: unknown) => err instanceof WasmRemuxFallbackError && err.reason === 'aborted',
+      )
+    } finally {
+      ffmpegMockHooks.load = null
+      remuxerLoadAbort.dispose()
+    }
+
+    // 3. remuxToMP4: readFile 解析前触发 dispose()，不应创建或残留输出 Blob URL
+    const createdOutputUrls: string[] = []
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => {
+      const u = `blob:mp4-out-${createdOutputUrls.length + 1}`
+      createdOutputUrls.push(u)
+      return u
+    })
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(new Uint8Array([0x1a, 0x45, 0xdf, 0xa3]), {
+        status: 200,
+        headers: { 'content-length': '4' },
+      }),
+    )
+
+    const remuxerDisposeDuringRead = new WasmRemuxer()
+    const fakeLoadedFfmpeg = {
+      writeFile: vi.fn().mockResolvedValue(true),
+      exec: vi.fn().mockResolvedValue(0),
+      readFile: vi.fn().mockImplementation(async () => {
+        remuxerDisposeDuringRead.dispose()
+        return new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70])
+      }),
+      deleteFile: vi.fn().mockResolvedValue(true),
+      on: vi.fn(),
+      off: vi.fn(),
+      terminate: vi.fn(),
+    }
+    // @ts-expect-error 注入已加载的伪造 FFmpeg 实例以精确覆盖 readFile 后 dispose 竞态
+    remuxerDisposeDuringRead.ffmpeg = fakeLoadedFfmpeg
+    // @ts-expect-error 标记已加载
+    remuxerDisposeDuringRead.loaded = true
+
+    await expect(
+      remuxerDisposeDuringRead.remuxToMP4('/emby/Videos/race/stream.mkv', undefined, {
+        container: 'mkv',
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof WasmRemuxFallbackError && err.reason === 'aborted',
+    )
+    expect(createdOutputUrls).toHaveLength(0)
+  })
 })

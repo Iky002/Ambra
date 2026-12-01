@@ -326,7 +326,7 @@ func (r *Registry) MetadataProvidersWithFilter(enabledNamesOrIDs []string, order
 	var out []MetadataProvider
 	for _, p := range r.plugins {
 		mf := p.Manifest()
-		if !mf.Enabled {
+		if !mf.Enabled || !manifestSupportsKind(mf, KindMetadata) {
 			continue
 		}
 		mp, ok := p.(MetadataProvider)
@@ -359,6 +359,18 @@ func (r *Registry) MetadataProvidersWithFilter(enabledNamesOrIDs []string, order
 		return mi.ID < mj.ID
 	})
 	return out
+}
+
+func manifestSupportsKind(mf Manifest, want Kind) bool {
+	if len(mf.Kinds) == 0 {
+		return true
+	}
+	for _, k := range mf.Kinds {
+		if k == want {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeProviderToken(s string) string {
@@ -406,7 +418,8 @@ func (r *Registry) StreamResolvers() []StreamResolver {
 	defer r.mu.RUnlock()
 	var out []StreamResolver
 	for _, p := range r.plugins {
-		if !p.Manifest().Enabled {
+		mf := p.Manifest()
+		if !mf.Enabled || !manifestSupportsKind(mf, KindStream) {
 			continue
 		}
 		if sr, ok := p.(StreamResolver); ok {
@@ -424,7 +437,8 @@ func (r *Registry) SubtitleProviders() []SubtitleProvider {
 	defer r.mu.RUnlock()
 	var out []SubtitleProvider
 	for _, p := range r.plugins {
-		if !p.Manifest().Enabled {
+		mf := p.Manifest()
+		if !mf.Enabled || !manifestSupportsKind(mf, KindSubtitle) {
 			continue
 		}
 		if sp, ok := p.(SubtitleProvider); ok {
@@ -442,7 +456,8 @@ func (r *Registry) ImageProviders() []ImageProvider {
 	defer r.mu.RUnlock()
 	var out []ImageProvider
 	for _, p := range r.plugins {
-		if !p.Manifest().Enabled {
+		mf := p.Manifest()
+		if !mf.Enabled || !manifestSupportsKind(mf, KindImage) {
 			continue
 		}
 		if ip, ok := p.(ImageProvider); ok {
@@ -460,7 +475,8 @@ func (r *Registry) Notifiers() []Notifier {
 	defer r.mu.RUnlock()
 	var out []Notifier
 	for _, p := range r.plugins {
-		if !p.Manifest().Enabled {
+		mf := p.Manifest()
+		if !mf.Enabled || !manifestSupportsKind(mf, KindNotifier) {
 			continue
 		}
 		if np, ok := p.(Notifier); ok {

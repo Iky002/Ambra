@@ -460,6 +460,10 @@ func (h *Handler) processQueuedSyncItem(ctx context.Context, work *queuedSyncWor
 
 	ffmpegBin := h.resolveFFmpegBinary()
 	if ffmpegBin == "" {
+		if strings.EqualFold(filepath.Ext(strings.TrimSpace(work.srcPath)), ".strm") || isSyncHTTPURL(work.srcPath) {
+			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, "ffmpeg is required to sync remote or strm media")
+			return
+		}
 		// Smooth fallback when FFmpeg becomes unavailable at runtime.
 		h.mu.Lock()
 		for i := range h.state.JobItems {
@@ -515,18 +519,23 @@ func (h *Handler) processQueuedSyncItem(ctx context.Context, work *queuedSyncWor
 	tmpOut := finalOut + ".tmp"
 	_ = os.Remove(tmpOut)
 
-	ffInput := work.srcPath
+	ffInput := strings.TrimSpace(work.srcPath)
 	var inputHeaders map[string]string
 	if strings.EqualFold(filepath.Ext(ffInput), ".strm") {
 		h.mu.RLock()
 		resolver := h.streamResolverWithHeaders
 		h.mu.RUnlock()
-		if resolver != nil {
-			if res, err := resolver(itemCtx, ffInput); err == nil && res != nil && strings.TrimSpace(res.URL) != "" {
-				ffInput = strings.TrimSpace(res.URL)
-				inputHeaders = res.Headers
-			}
+		if resolver == nil {
+			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, "no stream resolver configured for strm media")
+			return
 		}
+		res, rErr := resolver(itemCtx, ffInput)
+		if rErr != nil || res == nil || !isSyncHTTPURL(strings.TrimSpace(res.URL)) {
+			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, "failed to resolve strm media to remote http stream")
+			return
+		}
+		ffInput = strings.TrimSpace(res.URL)
+		inputHeaders = res.Headers
 	}
 	if isSyncHTTPURL(ffInput) {
 		if err := netutil.ValidateRemoteURLNoLoopback(ffInput, true); err != nil {
@@ -545,6 +554,22 @@ func (h *Handler) processQueuedSyncItem(ctx context.Context, work *queuedSyncWor
 		}
 		defer proxy.Close()
 		ffInput = proxy.URL()
+	} else {
+		if ffInput == "" || strings.Contains(ffInput, "://") || strings.HasPrefix(strings.ToLower(ffInput), "data:") {
+			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, "unsupported sync input scheme")
+			return
+		}
+		absPath, absErr := filepath.Abs(ffInput)
+		if absErr != nil {
+			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, absErr.Error())
+			return
+		}
+		fi, stErr := os.Stat(absPath)
+		if stErr != nil || !fi.Mode().IsRegular() {
+			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, "sync source is not a regular file")
+			return
+		}
+		ffInput = absPath
 	}
 
 	args := netutil.FilterFFmpegArgs(ffmpegBin, buildSyncFFmpegArgs(ffInput, tmpOut, work.mediaType, work.bitrate))
@@ -638,7 +663,7 @@ func buildSyncFFmpegArgs(inputPath, outPath, mediaType string, targetBitrate int
 			"-rw_timeout", "15000000",
 		)
 	} else {
-		args = append(args, "-protocol_whitelist", "file,crypto,data")
+		args = append(args, "-protocol_whitelist", "file,pipe")
 	}
 	args = append(args, "-i", inputPath)
 

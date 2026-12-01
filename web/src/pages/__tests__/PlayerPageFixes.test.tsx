@@ -8,7 +8,7 @@ import { saveAuth } from '../../api/client'
 import type { BaseItemDto, MediaStream } from '../../api/types'
 import { MediaCard } from '../../components/MediaCard'
 import { AudioPlayerProvider, useAudioPlayer } from '../../context/AudioPlayerContext'
-import { AuthProvider } from '../../context/AuthContext'
+import { AuthProvider, useAuth } from '../../context/AuthContext'
 import {
   pickPreferredAudioIndex,
   pickPreferredSubtitleIndex,
@@ -1078,5 +1078,300 @@ describe('Stream C: PlayerPage 综合修复 (P0-1/P0-2/P0-3/P1-10/P1-11/P0-5)', 
 
     const video = container.querySelector('video') as HTMLVideoElement
     expect(video.src).not.toContain('AudioStreamIndex=5')
+  })
+
+  it('播放结束触发 reportStopped 后，ended=true 时的并发 pause 与 10 秒心跳均不会误发 reportProgress，重播后正常恢复', async () => {
+    const progressPayloads: Array<Record<string, unknown>> = []
+    const stoppedPayloads: Array<Record<string, unknown>> = []
+    const heartbeatCallbacks: Array<() => void> = []
+    const origSetInterval = window.setInterval.bind(window)
+
+    vi.spyOn(window, 'setInterval').mockImplementation(((
+      handler: TimerHandler,
+      timeout?: number,
+      ...args: unknown[]
+    ) => {
+      if (timeout === 10_000 && typeof handler === 'function') {
+        heartbeatCallbacks.push(handler as () => void)
+      }
+      return origSetInterval(handler, timeout, ...args)
+    }) as typeof window.setInterval)
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input)
+      if (url === '/emby/Users/u-1') {
+        return jsonRes({
+          Id: 'u-1',
+          Name: 'Tester',
+          ServerId: 'srv-1',
+          Policy: { IsAdministrator: true },
+        })
+      }
+      if (url === '/emby/Users/u-1/Items/movie-ended') {
+        return jsonRes({
+          Id: 'movie-ended',
+          Name: '结局测试电影',
+          Type: 'Movie',
+          RunTimeTicks: 3_600 * 10_000_000,
+          UserData: { Played: false, PlaybackPositionTicks: 0 },
+        })
+      }
+      if (url.startsWith('/emby/Items/movie-ended/PlaybackInfo')) {
+        return jsonRes({
+          PlaySessionId: 'sess-ended-1',
+          MediaSources: [
+            {
+              Id: 'src-ended-1',
+              Container: 'mp4',
+              SupportsDirectPlay: true,
+              DirectStreamUrl: '/emby/Videos/movie-ended/stream?Static=true&MediaSourceId=src-ended-1',
+              MediaStreams: [
+                { Index: 0, Type: 'Video', Codec: 'h264', Width: 1920, Height: 1080 },
+                { Index: 1, Type: 'Audio', Codec: 'aac', Channels: 2, Language: 'chi' },
+              ],
+            },
+          ],
+        })
+      }
+      if (url === '/emby/Sessions/Playing/Progress') {
+        progressPayloads.push(JSON.parse(String(init?.body || '{}')))
+        return { ok: true, status: 204, headers: new Headers(), json: async () => undefined, text: async () => '' } as Response
+      }
+      if (url === '/emby/Sessions/Playing/Stopped') {
+        stoppedPayloads.push(JSON.parse(String(init?.body || '{}')))
+        return { ok: true, status: 204, headers: new Headers(), json: async () => undefined, text: async () => '' } as Response
+      }
+      if (url === '/emby/Sessions/Playing') {
+        return { ok: true, status: 204, headers: new Headers(), json: async () => undefined, text: async () => '' } as Response
+      }
+      return jsonRes({})
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <AuthProvider>
+          <AudioPlayerProvider>
+            <MemoryRouter initialEntries={['/play/movie-ended']}>
+              <Routes>
+                <Route path="/play/:id" element={<PlayerPage />} />
+              </Routes>
+            </MemoryRouter>
+          </AudioPlayerProvider>
+        </AuthProvider>
+      </QueryClientProvider>,
+    )
+
+    const video = await waitFor(() => {
+      const el = container.querySelector('video') as HTMLVideoElement | null
+      expect(el).toBeTruthy()
+      expect(heartbeatCallbacks.length).toBeGreaterThan(0)
+      return el!
+    })
+
+    // 模拟 HTML5 规范的播放结束事件序列：ended 置为 true -> 触发 pause -> 触发 ended
+    Object.defineProperty(video, 'currentTime', { configurable: true, writable: true, value: 3598 })
+    Object.defineProperty(video, 'ended', { configurable: true, value: true })
+    fireEvent.pause(video)
+    fireEvent.ended(video)
+
+    await waitFor(() => {
+      expect(stoppedPayloads).toHaveLength(1)
+    })
+    expect(progressPayloads).toHaveLength(0)
+
+    // 完播后再次触发 pause 或 10s 定时心跳，均不应发送 Progress 复活残余进度
+    fireEvent.pause(video)
+    act(() => {
+      for (const cb of heartbeatCallbacks) {
+        cb()
+      }
+    })
+    expect(progressPayloads).toHaveLength(0)
+
+    // 用户重新点击播放（ended 恢复 false 且触发 play）后，正常恢复进度上报
+    Object.defineProperty(video, 'currentTime', { configurable: true, writable: true, value: 0 })
+    Object.defineProperty(video, 'ended', { configurable: true, value: false })
+    fireEvent.play(video)
+    await waitFor(() => {
+      expect(progressPayloads.some((p) => p.EventName === 'Unpause')).toBe(true)
+    })
+  })
+
+  it('直接切换账号时不会用新账号 Token 发送旧账号的视频或音乐 Stopped/Progress 上报，并重置同路由续播状态', async () => {
+    const authCalls: Array<{ url: string; authHeader: string; body: Record<string, unknown> }> = []
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input)
+      const hdrs = new Headers(init?.headers || {})
+      const authHeader = hdrs.get('Authorization') || ''
+      if (url === '/emby/Users/u-1') {
+        return jsonRes({
+          Id: 'u-1',
+          Name: 'UserA',
+          ServerId: 'srv-1',
+          Policy: { IsAdministrator: true },
+        })
+      }
+      if (url === '/emby/Users/u-2') {
+        return jsonRes({
+          Id: 'u-2',
+          Name: 'UserB',
+          ServerId: 'srv-1',
+          Policy: { IsAdministrator: false },
+        })
+      }
+      if (url === '/emby/Users/u-1/Items/movie-shared') {
+        return jsonRes({
+          Id: 'movie-shared',
+          Name: '共享电影',
+          Type: 'Movie',
+          RunTimeTicks: 3_600 * 10_000_000,
+          UserData: { Played: false, PlaybackPositionTicks: 900 * 10_000_000 },
+        })
+      }
+      if (url === '/emby/Users/u-2/Items/movie-shared') {
+        return jsonRes({
+          Id: 'movie-shared',
+          Name: '共享电影',
+          Type: 'Movie',
+          RunTimeTicks: 3_600 * 10_000_000,
+          UserData: { Played: false, PlaybackPositionTicks: 15 * 10_000_000 },
+        })
+      }
+      if (url.startsWith('/emby/Items/movie-shared/PlaybackInfo')) {
+        const isUserB = url.includes('UserId=u-2')
+        return jsonRes({
+          PlaySessionId: isUserB ? 'sess-video-u2' : 'sess-video-u1',
+          MediaSources: [
+            {
+              Id: 'src-shared',
+              Container: 'mp4',
+              SupportsDirectPlay: true,
+              DirectStreamUrl: '/emby/Videos/movie-shared/stream?Static=true&MediaSourceId=src-shared',
+              MediaStreams: [
+                { Index: 0, Type: 'Video', Codec: 'h264', Width: 1920, Height: 1080 },
+                { Index: 1, Type: 'Audio', Codec: 'aac', Channels: 2, Language: 'chi' },
+              ],
+            },
+          ],
+        })
+      }
+      if (url.startsWith('/emby/Sessions/Playing')) {
+        authCalls.push({
+          url,
+          authHeader,
+          body: init?.body ? JSON.parse(String(init.body)) : {},
+        })
+        return { ok: true, status: 204, headers: new Headers(), json: async () => undefined, text: async () => '' } as Response
+      }
+      return jsonRes({})
+    })
+
+    function DirectAccountSwitchControls() {
+      const { applyAuthResult } = useAuth()
+      const audio = useAudioPlayer()
+      return (
+        <div>
+          <button
+            type="button"
+            onClick={() =>
+              audio.playTrack({
+                Id: 'song-u1',
+                Name: 'UserA Track',
+                Type: 'Audio',
+                MediaType: 'Audio',
+                RunTimeTicks: 180 * 10_000_000,
+              })
+            }
+          >
+            播放用户A音乐
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              applyAuthResult({
+                AccessToken: 'tok-user-b',
+                ServerId: 'srv-1',
+                User: {
+                  Id: 'u-2',
+                  Name: 'UserB',
+                  ServerId: 'srv-1',
+                  Policy: { IsAdministrator: false },
+                },
+              })
+            }
+          >
+            直切用户B
+          </button>
+        </div>
+      )
+    }
+
+    const user = userEvent.setup()
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <AuthProvider>
+          <AudioPlayerProvider>
+            <MemoryRouter initialEntries={['/play/movie-shared']}>
+              <DirectAccountSwitchControls />
+              <Routes>
+                <Route path="/play/:id" element={<PlayerPage />} />
+              </Routes>
+            </MemoryRouter>
+          </AudioPlayerProvider>
+        </AuthProvider>
+      </QueryClientProvider>,
+    )
+
+    // 1) 等待用户 A 的视频会话上报开始，并定位到 900s
+    await waitFor(() => {
+      expect(
+        authCalls.some(
+          (c) => c.url === '/emby/Sessions/Playing' && c.body.PlaySessionId === 'sess-video-u1',
+        ),
+      ).toBe(true)
+    })
+    const video = container.querySelector('video') as HTMLVideoElement
+    Object.defineProperty(video, 'readyState', { configurable: true, value: 1 })
+    fireEvent.loadedMetadata(video)
+    await waitFor(() => {
+      expect(video.currentTime).toBe(900)
+    })
+
+    // 2) 同时启动用户 A 的全局音乐会话
+    await user.click(screen.getByRole('button', { name: '播放用户A音乐' }))
+    await waitFor(() => {
+      expect(
+        authCalls.some((c) => c.url === '/emby/Sessions/Playing' && c.body.ItemId === 'song-u1'),
+      ).toBe(true)
+    })
+
+    // 3) 不经过 logout 直接切换为用户 B
+    await user.click(screen.getByRole('button', { name: '直切用户B' }))
+
+    // 等待用户 B 的新视频会话建立
+    await waitFor(() => {
+      expect(
+        authCalls.some(
+          (c) => c.url === '/emby/Sessions/Playing' && c.body.PlaySessionId === 'sess-video-u2',
+        ),
+      ).toBe(true)
+    })
+
+    // 4) 核心断言：绝没有任何携带 tok-user-b 的请求上报用户 A 的 song-u1 或 sess-video-u1 Stopped/Progress
+    const contaminatedCalls = authCalls.filter(
+      (c) =>
+        c.authHeader.includes('tok-user-b') &&
+        (c.body.ItemId === 'song-u1' || c.body.PlaySessionId === 'sess-video-u1'),
+    )
+    expect(contaminatedCalls).toHaveLength(0)
+
+    // 5) 验证同路由切换账号重置了 initialSeekDoneRef，使用户 B 能自动续播到自己的 15s
+    fireEvent.loadedMetadata(video)
+    await waitFor(() => {
+      expect(video.currentTime).toBe(15)
+    })
   })
 })

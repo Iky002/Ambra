@@ -599,6 +599,13 @@ func (h *Handler) handleSendAdmin(w http.ResponseWriter, r *http.Request) {
 	httpx.JSON(w, http.StatusOK, n)
 }
 
+type notifDispatchScope struct {
+	eventName       string
+	targetServiceID string
+	callerID        string
+	callerIsAdmin   bool
+}
+
 func (h *Handler) appendNotification(ctx context.Context, n Notification) error {
 	return h.appendNotificationWithEvent(ctx, n, "")
 }
@@ -613,6 +620,13 @@ func (h *Handler) SendTestNotification(ctx context.Context, userID, title, descr
 // and dispatches configured HTTP notification channels, optionally scoped to a single targetServiceID.
 func (h *Handler) SendTestNotificationForService(ctx context.Context, userID, targetServiceID, title, description string) error {
 	normUID := guid.Normalize(userID)
+	return h.SendTestNotificationWithScope(ctx, userID, targetServiceID, normUID == "", title, description)
+}
+
+// SendTestNotificationWithScope records a test notification and dispatches matching configured HTTP
+// notification services according to callerIsAdmin and targetServiceID scoping rules.
+func (h *Handler) SendTestNotificationWithScope(ctx context.Context, callerID, targetServiceID string, callerIsAdmin bool, title, description string) error {
+	normUID := guid.Normalize(callerID)
 	n := Notification{
 		Id:          guid.New(),
 		UserId:      normUID,
@@ -621,9 +635,14 @@ func (h *Handler) SendTestNotificationForService(ctx context.Context, userID, ta
 		Name:        title,
 		Description: description,
 		Level:       "Normal",
-		AdminOnly:   normUID == "",
+		AdminOnly:   callerIsAdmin || normUID == "",
 	}
-	return h.appendNotificationWithEventAndTarget(ctx, n, "NotificationTest", strings.TrimSpace(targetServiceID))
+	return h.appendNotificationWithScope(ctx, n, notifDispatchScope{
+		eventName:       "NotificationTest",
+		targetServiceID: strings.TrimSpace(targetServiceID),
+		callerID:        normUID,
+		callerIsAdmin:   callerIsAdmin,
+	})
 }
 
 func (h *Handler) appendNotificationWithEvent(ctx context.Context, n Notification, eventName string) error {
@@ -631,6 +650,16 @@ func (h *Handler) appendNotificationWithEvent(ctx context.Context, n Notificatio
 }
 
 func (h *Handler) appendNotificationWithEventAndTarget(ctx context.Context, n Notification, eventName, targetServiceID string) error {
+	normUID := guid.Normalize(n.UserId)
+	return h.appendNotificationWithScope(ctx, n, notifDispatchScope{
+		eventName:       eventName,
+		targetServiceID: strings.TrimSpace(targetServiceID),
+		callerID:        normUID,
+		callerIsAdmin:   normUID == "",
+	})
+}
+
+func (h *Handler) appendNotificationWithScope(ctx context.Context, n Notification, scope notifDispatchScope) error {
 	if n.Id == "" {
 		n.Id = guid.New()
 	}
@@ -649,7 +678,7 @@ func (h *Handler) appendNotificationWithEventAndTarget(ctx context.Context, n No
 	}
 	h.mu.Unlock()
 	if err == nil {
-		h.dispatchConfiguredNotificationServices(ctx, n, eventName, targetServiceID)
+		h.dispatchConfiguredNotificationServices(ctx, n, scope)
 	}
 	return err
 }
@@ -686,7 +715,7 @@ func matchesConfiguredEvents(events []string, eventName, notifName string) bool 
 	return false
 }
 
-func (h *Handler) dispatchConfiguredNotificationServices(ctx context.Context, n Notification, eventName, targetServiceID string) {
+func (h *Handler) dispatchConfiguredNotificationServices(ctx context.Context, n Notification, scope notifDispatchScope) {
 	if h.store == nil || h.store.Reader == nil {
 		return
 	}
@@ -710,7 +739,9 @@ func (h *Handler) dispatchConfiguredNotificationServices(ctx context.Context, n 
 	customClient := h.customHTTPClient
 	h.mu.RUnlock()
 
-	targetServiceID = strings.TrimSpace(targetServiceID)
+	eventName := scope.eventName
+	targetServiceID := strings.TrimSpace(scope.targetServiceID)
+	callerNorm := guid.Normalize(scope.callerID)
 
 	type resolvedTarget struct {
 		svc         configuredNotifService
@@ -722,25 +753,45 @@ func (h *Handler) dispatchConfiguredNotificationServices(ctx context.Context, n 
 		if !svc.Enabled {
 			continue
 		}
-		if targetServiceID != "" && strings.TrimSpace(svc.Id) != targetServiceID {
-			continue
-		}
 		targetURL := configuredServiceURL(svc.Options)
 		if targetURL == "" {
 			continue
 		}
 		isUserOwned := strings.TrimSpace(svc.UserId) != ""
-		if n.AdminOnly && isUserOwned {
-			continue
-		}
-		if eventName == "NotificationTest" && n.UserId != "" && !isUserOwned {
-			continue
-		}
-		if n.UserId != "" && isUserOwned && guid.Normalize(svc.UserId) != guid.Normalize(n.UserId) {
-			continue
-		}
-		if !matchesConfiguredEvents(svc.Events, eventName, n.Name) {
-			continue
+		if eventName == "NotificationTest" {
+			if targetServiceID != "" {
+				if strings.TrimSpace(svc.Id) != targetServiceID {
+					continue
+				}
+				if !scope.callerIsAdmin {
+					if !isUserOwned || callerNorm == "" || guid.Normalize(svc.UserId) != callerNorm {
+						continue
+					}
+				}
+			} else {
+				if scope.callerIsAdmin {
+					if isUserOwned {
+						continue
+					}
+				} else {
+					if !isUserOwned || callerNorm == "" || guid.Normalize(svc.UserId) != callerNorm {
+						continue
+					}
+				}
+			}
+		} else {
+			if targetServiceID != "" && strings.TrimSpace(svc.Id) != targetServiceID {
+				continue
+			}
+			if n.AdminOnly && isUserOwned {
+				continue
+			}
+			if n.UserId != "" && isUserOwned && guid.Normalize(svc.UserId) != guid.Normalize(n.UserId) {
+				continue
+			}
+			if !matchesConfiguredEvents(svc.Events, eventName, n.Name) {
+				continue
+			}
 		}
 		var deliveryClient *http.Client
 		closeClient := false

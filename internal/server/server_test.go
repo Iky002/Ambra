@@ -860,4 +860,115 @@ func TestServerTMDBEnvOverridePreservedAcrossEnableAndLanguageUpdates(t *testing
 	}
 }
 
+func TestServerTMDBEnvKeyBaseURLHostGuardAndNotificationScope(t *testing.T) {
+	ctx := context.Background()
+
+	// Part A: Startup with custom base_url in SQLite must NOT inject AMBRA_TMDB_API_KEY.
+	customStartupDir := t.TempDir()
+	preStore, err := sqlite.Open(filepath.Join(customStartupDir, "ambra.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	preUserRepo := sqlite.NewUserRepo(preStore)
+	if err := preUserRepo.SetServerConfig(ctx, "plugin:ambra.builtin.tmdb", `{"base_url":"https://93.184.216.34/3","language":"en-US"}`); err != nil {
+		_ = preStore.Close()
+		t.Fatal(err)
+	}
+	_ = preStore.Close()
+
+	t.Setenv("AMBRA_TMDB_API_KEY", "env-guarded-tmdb-key")
+	cfgStartup, err := config.Load(customStartupDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvStartup, err := New(ctx, cfgStartup)
+	if err != nil {
+		t.Fatalf("server.New custom startup: %v", err)
+	}
+	pStartup, _ := srvStartup.Registry.Get("ambra.builtin.tmdb")
+	if gotKey, _ := pStartup.(*tmdb.Provider).DefaultConfig()["api_key"].(string); gotKey != "" {
+		_ = srvStartup.Close()
+		t.Fatalf("expected empty api_key on startup when custom base_url is configured, got %q", gotKey)
+	}
+	_ = srvStartup.Close()
+
+	// Part B: Runtime default base_url preserves AMBRA_TMDB_API_KEY, while custom base_url clears it.
+	dir := t.TempDir()
+	storeSeed, err := sqlite.Open(filepath.Join(dir, "ambra.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedRepo := sqlite.NewUserRepo(storeSeed)
+	if err := seedRepo.SetServerConfig(ctx, "plugin:ambra.builtin.tmdb", `{"api_key":"stale-db-key","language":"zh-CN"}`); err != nil {
+		_ = storeSeed.Close()
+		t.Fatal(err)
+	}
+	_ = storeSeed.Close()
+
+	cfg, err := config.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(ctx, cfg)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	apiKey, err := srv.Auth.CreateAPIKey(ctx, "admin-guard-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doAdminJSON := func(method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Emby-Token", apiKey.Token)
+		rec := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	pLive, _ := srv.Registry.Get("ambra.builtin.tmdb")
+	tp := pLive.(*tmdb.Provider)
+
+	// Saving default https://api.themoviedb.org/3 from PluginsTab with masked secret keeps env key!
+	if rec := doAdminJSON(http.MethodPost, "/Plugins/ambra.builtin.tmdb/Configuration",
+		`{"base_url":"https://api.themoviedb.org/3","language":"ko-KR","api_key":"********"}`); rec.Code != http.StatusOK {
+		t.Fatalf("save default base_url failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if gotKey, _ := tp.DefaultConfig()["api_key"].(string); gotKey != "env-guarded-tmdb-key" {
+		t.Fatalf("expected AMBRA_TMDB_API_KEY preserved when saving default api.themoviedb.org base_url, got %q", gotKey)
+	}
+
+	// Saving custom third-party base_url clears live api_key and never injects AMBRA_TMDB_API_KEY!
+	if rec := doAdminJSON(http.MethodPost, "/Plugins/ambra.builtin.tmdb/Configuration",
+		`{"base_url":"https://93.184.216.34/3","language":"ko-KR","api_key":"********"}`); rec.Code != http.StatusOK {
+		t.Fatalf("save custom base_url failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if gotKey, _ := tp.DefaultConfig()["api_key"].(string); gotKey != "" {
+		t.Fatalf("expected live api_key cleared for custom base_url, got %q", gotKey)
+	}
+
+	// Part C: Admin testing a specific notification service ID does NOT broadcast to global registry.Notifiers().
+	np := &testNotifierPlugin{id: "ext.scoped.notifier"}
+	srv.Registry.Register(np)
+	defer srv.Registry.Unregister(np.id)
+
+	if rec := doAdminJSON(http.MethodPost, "/Notifications/Services/Configured",
+		`{"Id":"svc-global-1","Name":"Global Svc","Enabled":true}`); rec.Code != http.StatusOK {
+		t.Fatalf("create global notif service: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doAdminJSON(http.MethodPost, "/Notifications/Services/Test", `{"Id":"svc-global-1"}`); rec.Code != http.StatusNoContent {
+		t.Fatalf("targeted admin notif test expected 204, got %d %s", rec.Code, rec.Body.String())
+	}
+	if np.calls.Load() != 0 {
+		t.Fatalf("expected 0 global notifier plugin calls when admin specifies target service Id, got %d", np.calls.Load())
+	}
+	if rec := doAdminJSON(http.MethodPost, "/Notifications/Services/Test", `{"Id":"missing-svc-id"}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown target service Id expected 404, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+
 
