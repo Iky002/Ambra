@@ -744,3 +744,140 @@ func TestCompatMediaCoverageBoostV0103(t *testing.T) {
 		}
 	})
 }
+
+func TestDeleteSubtitleDownloadedCacheContainment(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default(tmp)
+	store, err := sqlite.Open(filepath.Join(tmp, "sub_cache_del.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	repo := sqlite.NewLibraryRepo(store)
+	userRepo := sqlite.NewUserRepo(store)
+	admin := &sqlite.UserRecord{ID: guid.New(), Name: "admin", IsAdmin: true, Policy: sqlite.DefaultUserPolicy(true)}
+	if err := userRepo.CreateUser(ctx, admin); err != nil {
+		t.Fatal(err)
+	}
+	libDir := filepath.Join(tmp, "media")
+	if err := os.MkdirAll(libDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lib, err := repo.CreateLibrary(ctx, "Movies", "movies", []string{libDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	movieA := &sqlite.ItemRecord{ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video", Name: "Movie A", Path: "http://example.com/a.strm", IsStrm: true}
+	movieB := &sqlite.ItemRecord{ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video", Name: "Movie B", Path: "http://example.com/b.strm", IsStrm: true}
+	for _, m := range []*sqlite.ItemRecord{movieA, movieB} {
+		if err := repo.UpsertItem(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.ReplaceMediaSourcesAndStreams(ctx, m.ID, []sqlite.MediaSourceRecord{{ID: m.ID, ItemID: m.ID, Path: m.Path}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	h := New(repo, nil, nil, nil, store, cfg)
+	h.SetUserRepo(userRepo)
+
+	callDelete := func(handler *Handler, itemID, index string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodDelete, "/Videos/"+itemID+"/Subtitles/"+index, nil)
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("Id", itemID)
+		rctx.URLParams.Add("Index", index)
+		req = req.WithContext(context.WithValue(middleware.WithAuthContext(ctx, &middleware.AuthContext{User: admin}), chi.RouteCtxKey, rctx))
+		rec := httptest.NewRecorder()
+		handler.handleDeleteSubtitle(rec, req)
+		return rec
+	}
+
+	// 1. Subtitle inside movieA's configured downloaded cache dir -> 204 and file removed.
+	cacheDirA := filepath.Join(cfg.SubtitleCacheDir(), "downloaded", guid.Normalize(movieA.ID))
+	if err := os.MkdirAll(cacheDirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	subFileA := filepath.Join(cacheDirA, guid.Normalize(movieA.ID)+".en.srt")
+	if err := os.WriteFile(subFileA, []byte("1\n00:00:01,000 --> 00:00:02,000\nHi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Writer.ExecContext(ctx, `
+		INSERT INTO item_media_streams(media_source_id, item_id, stream_index, stream_type, codec, is_external, path)
+		VALUES(?, ?, 1, 'Subtitle', 'srt', 1, ?)`, movieA.ID, movieA.ID, subFileA); err != nil {
+		t.Fatal(err)
+	}
+	if rec := callDelete(h, movieA.ID, "1"); rec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 deleting downloaded cache subtitle, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(subFileA); !os.IsNotExist(err) {
+		t.Fatalf("expected cached subtitle file removed, stat err=%v", err)
+	}
+
+	// 2. Subtitle inside movieB's downloaded cache dir referenced from movieA -> 403 Forbidden and file untouched.
+	cacheDirB := filepath.Join(cfg.SubtitleCacheDir(), "downloaded", guid.Normalize(movieB.ID))
+	if err := os.MkdirAll(cacheDirB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	subFileB := filepath.Join(cacheDirB, guid.Normalize(movieB.ID)+".en.srt")
+	if err := os.WriteFile(subFileB, []byte("B-SUB"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Writer.ExecContext(ctx, `
+		INSERT INTO item_media_streams(media_source_id, item_id, stream_index, stream_type, codec, is_external, path)
+		VALUES(?, ?, 2, 'Subtitle', 'srt', 1, ?)`, movieA.ID, movieA.ID, subFileB); err != nil {
+		t.Fatal(err)
+	}
+	if rec := callDelete(h, movieA.ID, "2"); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 deleting another item's cached subtitle, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(subFileB); err != nil {
+		t.Fatalf("expected movieB cached subtitle to remain intact, stat err=%v", err)
+	}
+
+	// 3. Symlink inside movieA's cache dir escaping outside -> 403 Forbidden and target untouched.
+	outsideTarget := filepath.Join(tmp, "keep.txt")
+	if err := os.WriteFile(outsideTarget, []byte("KEEP"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	escapeLink := filepath.Join(cacheDirA, "escape.srt")
+	if err := os.Symlink(outsideTarget, escapeLink); err == nil {
+		if _, err := store.Writer.ExecContext(ctx, `
+			INSERT INTO item_media_streams(media_source_id, item_id, stream_index, stream_type, codec, is_external, path)
+			VALUES(?, ?, 3, 'Subtitle', 'srt', 1, ?)`, movieA.ID, movieA.ID, escapeLink); err != nil {
+			t.Fatal(err)
+		}
+		if rec := callDelete(h, movieA.ID, "3"); rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for escaping symlink in subtitle cache, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if _, err := os.Stat(outsideTarget); err != nil {
+			t.Fatalf("expected outside target to remain intact, stat err=%v", err)
+		}
+	}
+
+	// 4. Nil cfg fallback cache directory (<TempDir>/ambra-subtitles/<itemID>) -> 204 and file removed.
+	hNilCfg := New(repo, nil, nil, nil, store, nil)
+	hNilCfg.SetUserRepo(userRepo)
+	tmpFallbackDir := filepath.Join(os.TempDir(), "ambra-subtitles", guid.Normalize(movieA.ID))
+	if err := os.MkdirAll(tmpFallbackDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpFallbackDir) })
+	tmpFallbackFile := filepath.Join(tmpFallbackDir, guid.Normalize(movieA.ID)+".es.srt")
+	if err := os.WriteFile(tmpFallbackFile, []byte("TMP-SUB"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Writer.ExecContext(ctx, `
+		INSERT INTO item_media_streams(media_source_id, item_id, stream_index, stream_type, codec, is_external, path)
+		VALUES(?, ?, 4, 'Subtitle', 'srt', 1, ?)`, movieA.ID, movieA.ID, tmpFallbackFile); err != nil {
+		t.Fatal(err)
+	}
+	if rec := callDelete(hNilCfg, movieA.ID, "4"); rec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 deleting fallback temp subtitle cache file, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(tmpFallbackFile); !os.IsNotExist(err) {
+		t.Fatalf("expected fallback temp subtitle file removed, stat err=%v", err)
+	}
+}

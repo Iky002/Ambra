@@ -602,3 +602,41 @@ func newHugeAndHeaderTestServer(t *testing.T) *httptest.Server {
 	return httptest.NewServer(mux)
 }
 
+func TestWasmPluginMetadataOnlyExcludedFromNotifiersAndNotifyNoOps(t *testing.T) {
+	ctx := context.Background()
+	host, err := NewHost(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close(ctx)
+
+	// Export ambra_notify that would fail with non-zero exit if ever invoked.
+	wasmBytes := buildNotifyStderrExitModule("unexpected-notify-exec", 1)
+	metaOnly, err := host.LoadModule(ctx, plugins.Manifest{
+		ID:      "ext.wasm.metaonly",
+		Name:    "Meta Only Wasm",
+		Enabled: true,
+		Kinds:   []plugins.Kind{plugins.KindMetadata},
+	}, wasmBytes, 2*time.Second)
+	if err != nil {
+		t.Fatalf("LoadModule: %v", err)
+	}
+
+	reg := plugins.NewRegistry()
+	reg.Register(metaOnly)
+	if got := reg.Notifiers(); len(got) != 0 {
+		t.Fatalf("expected metadata-only WASM plugin excluded from Notifiers(), got %+v", got)
+	}
+	if got := reg.MetadataProviders(); len(got) != 1 || got[0].Manifest().ID != "ext.wasm.metaonly" {
+		t.Fatalf("expected metadata-only WASM plugin in MetadataProviders(), got %+v", got)
+	}
+
+	if err := metaOnly.Notify(ctx, plugins.NotificationPayload{
+		Event:   "library.item_added",
+		Title:   "Movie",
+		Message: "Should be skipped",
+	}); err != nil {
+		t.Fatalf("expected Notify() on metadata-only WASM plugin to no-op cleanly, got %v", err)
+	}
+}
+

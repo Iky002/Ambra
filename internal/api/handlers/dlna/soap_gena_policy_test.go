@@ -787,3 +787,84 @@ func TestV0110_SOAPContainersTranscodeStreamAndGENANotify(t *testing.T) {
 		t.Fatalf("expected 403 when EnableDLNA=false, got %d", wDis.Code)
 	}
 }
+
+func TestDLNAStreamDenyAllAndMissingItemGuard(t *testing.T) {
+	ctx := context.Background()
+	h, mux, libRepo, st := setupDLNATestEnv(t)
+	userRepo := sqlite.NewUserRepo(st)
+	h.SetUserRepo(userRepo)
+
+	libDir := t.TempDir()
+	lib, err := libRepo.CreateLibrary(ctx, "Movies", "movies", []string{libDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mediaFile := filepath.Join(libDir, "sample.mp4")
+	if err := os.WriteFile(mediaFile, []byte("MP4DATA"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	movie := &sqlite.ItemRecord{
+		ID:        guid.New(),
+		LibraryID: lib.ID,
+		ParentID:  lib.ID,
+		Type:      "Movie",
+		MediaType: "Video",
+		Name:      "Sample",
+		Path:      mediaFile,
+	}
+	if err := libRepo.UpsertItem(ctx, movie); err != nil {
+		t.Fatal(err)
+	}
+	if err := libRepo.ReplaceMediaSourcesAndStreams(ctx, movie.ID, []sqlite.MediaSourceRecord{{
+		ID:     "ms-" + movie.ID,
+		ItemID: movie.ID,
+		Path:   mediaFile,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	disabledUser := &sqlite.UserRecord{
+		ID:         guid.New(),
+		Name:       "disabled_dlna_viewer",
+		IsDisabled: true,
+		Policy:     sqlite.DefaultUserPolicy(false),
+	}
+	if err := userRepo.CreateUser(ctx, disabledUser); err != nil {
+		t.Fatal(err)
+	}
+
+	exp := time.Now().UTC().Add(time.Hour).Unix()
+	expStr := strconv.FormatInt(exp, 10)
+	sig := h.signStreamToken(movie.ID, exp)
+
+	// 1. Authenticated disabled user (denyAll=true) hits handleDLNAStream -> 403 immediately.
+	reqDisabled := httptest.NewRequest(http.MethodGet, "/Dlna/srv-1/stream/"+movie.ID+"?exp="+expStr+"&sig="+sig, nil)
+	reqDisabled.RemoteAddr = "192.168.1.55:40000"
+	reqDisabled = reqDisabled.WithContext(middleware.WithAuthContext(reqDisabled.Context(), &middleware.AuthContext{User: disabledUser}))
+	recDisabled := httptest.NewRecorder()
+	mux.ServeHTTP(recDisabled, reqDisabled)
+	if recDisabled.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when resolvePolicyForRequest returns denyAll=true, got %d body=%s", recDisabled.Code, recDisabled.Body.String())
+	}
+
+	// 2. Configured DLNADefaultUserID pointing to disabled user (denyAll=true) -> 403 on handleDLNAStream and ErrNotFound on resolveDLNAMediaPathForRequest.
+	h.SetDefaultUserID(disabledUser.ID)
+	reqDefaultDeny := httptest.NewRequest(http.MethodGet, "/Dlna/srv-1/stream/"+movie.ID+"?exp="+expStr+"&sig="+sig, nil)
+	reqDefaultDeny.RemoteAddr = "192.168.1.55:40001"
+	recDefaultDeny := httptest.NewRecorder()
+	mux.ServeHTTP(recDefaultDeny, reqDefaultDeny)
+	if recDefaultDeny.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when default DLNA user is disabled (denyAll), got %d body=%s", recDefaultDeny.Code, recDefaultDeny.Body.String())
+	}
+	if gotItem, gotPath, rErr := h.resolveDLNAMediaPathForRequest(ctx, nil, movie.ID); rErr != sqlite.ErrNotFound || gotItem != nil || gotPath != "" {
+		t.Fatalf("expected ErrNotFound under denyAll, got item=%+v path=%q err=%v", gotItem, gotPath, rErr)
+	}
+
+	// 3. Reset default user and verify canceled/errored item lookup returns itemErr immediately without falling through to media sources.
+	h.SetDefaultUserID("")
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if gotItem, gotPath, rErr := h.resolveDLNAMediaPathForRequest(canceledCtx, nil, movie.ID); rErr == nil || gotItem != nil || gotPath != "" {
+		t.Fatalf("expected error on canceled context before media source lookup, got item=%+v path=%q err=%v", gotItem, gotPath, rErr)
+	}
+}

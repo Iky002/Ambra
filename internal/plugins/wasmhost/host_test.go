@@ -273,10 +273,10 @@ func TestHostLoadFromDirAndExecutePlugins(t *testing.T) {
 	}
 
 	providers := reg.MetadataProviders()
-	if len(providers) != 2 {
-		t.Fatalf("expected 2 metadata providers registered, got %d", len(providers))
+	if len(providers) != 1 {
+		t.Fatalf("expected 1 metadata provider registered, got %d", len(providers))
 	}
-	// First by priority (10) is douban-wasm (ID defaulted from dir name).
+	// douban-wasm (ID defaulted from dir name).
 	if providers[0].Manifest().ID != "douban-wasm" || providers[0].Manifest().Name != "douban-wasm" {
 		t.Fatalf("unexpected manifest: %+v", providers[0].Manifest())
 	}
@@ -297,7 +297,10 @@ func TestHostLoadFromDirAndExecutePlugins(t *testing.T) {
 	}
 
 	resolvers := reg.StreamResolvers()
-	streamRes, err := resolvers[1].ResolveStream(ctx, "/alist/movies/earth.strm")
+	if len(resolvers) != 1 {
+		t.Fatalf("expected 1 stream resolver registered, got %d", len(resolvers))
+	}
+	streamRes, err := resolvers[0].ResolveStream(ctx, "/alist/movies/earth.strm")
 	if err != nil {
 		t.Fatalf("ResolveStream failed: %v", err)
 	}

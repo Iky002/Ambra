@@ -108,23 +108,40 @@ func readLimitedNFO(path string) ([]byte, error) {
 	if linfo.IsDir() {
 		return nil, fmt.Errorf("nfo path %q is a directory", path)
 	}
+	openPath := path
 	if linfo.Mode()&os.ModeSymlink != 0 {
+		realTarget, err := filepath.EvalSymlinks(filepath.Clean(path))
+		if err != nil {
+			return nil, err
+		}
 		if !isNFOSymlinkWithinDir(path) {
 			return nil, fmt.Errorf("nfo symlink %q escapes media directory", path)
 		}
+		tfi, err := os.Stat(realTarget)
+		if err != nil {
+			return nil, err
+		}
+		if !tfi.Mode().IsRegular() {
+			return nil, fmt.Errorf("nfo symlink target %q is not a regular file", path)
+		}
+		openPath = realTarget
+	} else if !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("nfo path %q is not a regular file", path)
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(openPath)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	if fi, err := f.Stat(); err == nil {
-		if fi.IsDir() {
-			return nil, fmt.Errorf("nfo path %q is a directory", path)
-		}
-		if fi.Size() > maxNFOFileSize {
-			return nil, fmt.Errorf("nfo file exceeds maximum size of %d bytes", maxNFOFileSize)
-		}
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("nfo path %q is not a regular file", path)
+	}
+	if fi.Size() > maxNFOFileSize {
+		return nil, fmt.Errorf("nfo file exceeds maximum size of %d bytes", maxNFOFileSize)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxNFOFileSize+1))
 	if err != nil {
