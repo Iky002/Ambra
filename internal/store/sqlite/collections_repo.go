@@ -1718,13 +1718,16 @@ func (r *LibraryRepo) GetMovieRecommendationsWithUserPolicy(
 
 // QueryFiltersFilter scopes GET /Items/Filters and GET /Items/Filters2.
 type QueryFiltersFilter struct {
-	ParentID          string
-	IncludeItemTypes  []string
-	AllowedLibraryIDs []string
-	MaxParentalRating *int
-	BlockUnratedItems []string
-	BlockedTags       []string
-	AllowedTags       []string
+	ParentID              string
+	IncludeItemTypes      []string
+	AllowedLibraryIDs     []string
+	MaxParentalRating     *int
+	BlockUnratedItems     []string
+	BlockedTags           []string
+	AllowedTags           []string
+	PlaylistViewerUserID  string
+	PlaylistViewerIsAdmin bool
+	PlaylistPublicOnly    bool
 }
 
 // QueryFiltersResult holds distinct filter dimensions for /Items/Filters and /Items/Filters2.
@@ -1754,6 +1757,11 @@ func (r *LibraryRepo) GetQueryFilters(ctx context.Context, f QueryFiltersFilter)
 		conds = []string{`i.extra_type = ''`}
 		args  []any
 	)
+	publicOnly := f.PlaylistPublicOnly || (!f.PlaylistViewerIsAdmin && guid.Normalize(f.PlaylistViewerUserID) == "")
+	if plClause, plArgs := appendPlaylistVisibilitySQL("i", f.PlaylistViewerUserID, f.PlaylistViewerIsAdmin, publicOnly); plClause != "" {
+		conds = append(conds, plClause)
+		args = append(args, plArgs...)
+	}
 	if parentID != "" {
 		conds = append(conds, `(i.library_id = ? OR i.parent_id = ? OR EXISTS (SELECT 1 FROM item_ancestors ia WHERE ia.ancestor_id = ? AND ia.descendant_id = i.id AND ia.depth > 0))`)
 		args = append(args, parentID, parentID, parentID)
@@ -1940,6 +1948,21 @@ func (r *LibraryRepo) ListFilterValuesWithUserPolicy(
 	allowedLibraryIDs []string,
 	policy dto.UserPolicy,
 ) ([]dto.BaseItemDto, int, error) {
+	return r.ListFilterValuesForUser(ctx, serverID, dimension, parentID, includeItemTypes, startIndex, limit, allowedLibraryIDs, policy, "", true)
+}
+
+// ListFilterValuesForUser dynamically aggregates distinct filter values while enforcing
+// library RBAC, the full user policy, and playlist visibility for non-admin callers.
+func (r *LibraryRepo) ListFilterValuesForUser(
+	ctx context.Context,
+	serverID, dimension, parentID string,
+	includeItemTypes []string,
+	startIndex, limit int,
+	allowedLibraryIDs []string,
+	policy dto.UserPolicy,
+	viewerUserID string,
+	viewerIsAdmin bool,
+) ([]dto.BaseItemDto, int, error) {
 	allowedLibraryIDs = r.excludeLiveTvFromAllowedLibraries(ctx, allowedLibraryIDs, policy)
 	if allowedLibraryIDs != nil && len(allowedLibraryIDs) == 0 {
 		return []dto.BaseItemDto{}, 0, nil
@@ -1949,6 +1972,7 @@ func (r *LibraryRepo) ListFilterValuesWithUserPolicy(
 	}
 	parentID = guid.Normalize(parentID)
 	pPol := policyFromUserPolicy(policy)
+	publicOnly := !viewerIsAdmin && guid.Normalize(viewerUserID) == ""
 
 	var (
 		query   string
@@ -1959,6 +1983,10 @@ func (r *LibraryRepo) ListFilterValuesWithUserPolicy(
 	itemScopeClause := func(alias string) (string, []any) {
 		conds := []string{fmt.Sprintf(`%s.extra_type = ''`, alias)}
 		var a []any
+		if plClause, plArgs := appendPlaylistVisibilitySQL(alias, viewerUserID, viewerIsAdmin, publicOnly); plClause != "" {
+			conds = append(conds, plClause)
+			a = append(a, plArgs...)
+		}
 		if parentID != "" {
 			conds = append(conds, fmt.Sprintf(`(%s.library_id = ? OR %s.parent_id = ? OR EXISTS (SELECT 1 FROM item_ancestors ia WHERE ia.ancestor_id = ? AND ia.descendant_id = %s.id AND ia.depth > 0))`, alias, alias, alias))
 			a = append(a, parentID, parentID, parentID)
