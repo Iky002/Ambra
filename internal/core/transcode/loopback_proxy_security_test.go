@@ -156,9 +156,10 @@ func TestAuditWave1_H06_LoopbackStreamProxyHLSManifestRewriteAndSSRF(t *testing.
 
 	// (b) Legitimate multi-segment master -> variant -> init.mp4 + seg0.ts + seg1.ts with custom InputHeaders!
 	goodProxy, err := StartLoopbackStreamProxy(LoopbackProxyOptions{
-		TargetURL: originSrv.URL + "/live/master.m3u8",
-		Headers:   map[string]string{"Authorization": "Bearer strm-token-123"},
-		Client:    originSrv.Client(),
+		TargetURL:       originSrv.URL + "/live/master.m3u8",
+		Headers:         map[string]string{"Authorization": "Bearer strm-token-123"},
+		Client:          originSrv.Client(),
+		AllowPrivateLAN: true,
 	})
 	if err != nil {
 		t.Fatalf("StartLoopbackStreamProxy(good): %v", err)
@@ -676,4 +677,22 @@ func TestLoopbackStreamProxyCrossOriginSubPrivateLANBlocked(t *testing.T) {
 		_ = proxy.Close()
 	}
 }
+
+func TestStartLoopbackStreamProxyFailClosedWhenAllowPrivateLANFalse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// AllowPrivateLAN: false with DisallowLoopback omitted (false) MUST fail closed and reject 127.0.0.1.
+	proxy, err := StartLoopbackStreamProxy(LoopbackProxyOptions{
+		TargetURL:       srv.URL + "/stream.m3u8",
+		AllowPrivateLAN: false,
+	})
+	if err == nil {
+		_ = proxy.Close()
+		t.Fatalf("expected StartLoopbackStreamProxy to reject loopback %s when AllowPrivateLAN=false", srv.URL)
+	}
+}
+
 

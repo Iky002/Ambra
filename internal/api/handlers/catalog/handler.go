@@ -277,13 +277,38 @@ type queryFilters2Response struct {
 	Studios         []dto.NameIdPair `json:"Studios"`
 }
 
+func (h *Handler) playlistViewerForRequest(r *http.Request) (string, bool) {
+	if ac, ok := middleware.AuthFromContext(r.Context()); ok && ac != nil && (ac.User != nil || ac.IsAPIKey) {
+		if ac.IsAdmin() {
+			return "", true
+		}
+		return guid.Normalize(ac.UserID()), false
+	}
+	if h.auth.UserIDFromCtx != nil {
+		callerID := guid.Normalize(h.auth.UserIDFromCtx(r.Context()))
+		if callerID != "" {
+			if h.userRepo != nil {
+				if u, err := h.userRepo.GetUserByID(r.Context(), callerID); err == nil && u != nil && (u.IsAdmin || u.Policy.IsAdministrator) {
+					return callerID, true
+				}
+			}
+			return callerID, false
+		}
+	}
+	return "", true
+}
+
 func (h *Handler) buildQueryFiltersFilter(r *http.Request, q httpx.Query, userID string) sqlite.QueryFiltersFilter {
 	allowed := h.allowedLibrariesForRequest(r, userID)
 	userPol := h.userPolicyForRequest(r, userID)
+	viewerUID, viewerIsAdmin := h.playlistViewerForRequest(r)
 	f := sqlite.QueryFiltersFilter{
-		ParentID:          q.Get("ParentId"),
-		IncludeItemTypes:  q.List("IncludeItemTypes"),
-		AllowedLibraryIDs: allowed,
+		ParentID:              q.Get("ParentId"),
+		IncludeItemTypes:      q.List("IncludeItemTypes"),
+		AllowedLibraryIDs:     allowed,
+		PlaylistViewerUserID:  viewerUID,
+		PlaylistViewerIsAdmin: viewerIsAdmin,
+		PlaylistPublicOnly:    !viewerIsAdmin && viewerUID == "",
 	}
 	if !userPol.IsAdministrator {
 		f.MaxParentalRating = userPol.MaxParentalRating
@@ -853,7 +878,8 @@ func (h *Handler) handleFilterDimension(dimension string) http.HandlerFunc {
 		userID := h.resolveUserID(r, q)
 		allowed := h.allowedLibrariesForRequest(r, userID)
 		userPol := h.userPolicyForRequest(r, userID)
-		items, total, err := h.repo.ListFilterValuesWithUserPolicy(
+		viewerUID, viewerIsAdmin := h.playlistViewerForRequest(r)
+		items, total, err := h.repo.ListFilterValuesForUser(
 			r.Context(),
 			h.serverID(),
 			dimension,
@@ -863,6 +889,8 @@ func (h *Handler) handleFilterDimension(dimension string) http.HandlerFunc {
 			clampCatalogLimit(q.Int("Limit", 200), 200, maxCatalogQueryLimit),
 			allowed,
 			userPol,
+			viewerUID,
+			viewerIsAdmin,
 		)
 		if err != nil {
 			slog.Error("internal error in catalog handler", "error", err)

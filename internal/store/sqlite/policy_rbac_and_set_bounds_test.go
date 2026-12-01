@@ -644,4 +644,231 @@ func TestGetItemCountsForUserTrailerParentPolicyAndEmptyUserPlaylistVisibility(t
 	}
 }
 
+func TestSearchHintsPrivatePlaylistFailClosed(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := NewLibraryRepo(st)
+	userRepo := NewUserRepo(st)
 
+	alice := &UserRecord{ID: guid.New(), Name: "alice_hints", Policy: DefaultUserPolicy(false), Config: DefaultUserConfig()}
+	if err := userRepo.CreateUser(ctx, alice); err != nil {
+		t.Fatal(err)
+	}
+
+	privPl, err := repo.CreatePlaylist(ctx, "Nebula Private Mix", "Video", alice.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubPl, err := repo.CreatePlaylist(ctx, "Nebula Public Mix", "Video", alice.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := userRepo.SetServerConfig(ctx, "item_visibility_"+guid.Normalize(pubPl.ID), `{"IsPublic":true}`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Index both playlists in FTS so SearchHints can match them.
+	for _, pl := range []*ItemRecord{privPl, pubPl} {
+		if err := repo.UpsertItemsBatch(ctx, []BatchItemInput{{
+			Item:           pl,
+			FTSTitleRaw:    pl.Name,
+			FTSTitleTokens: "nebula mix",
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Non-admin with empty PlaylistViewerUserID must fail closed: hide private playlist, return public playlist.
+	anonHints, anonTotal, err := repo.SearchHints(ctx, SearchHintFilter{
+		SearchTerm:            "Nebula",
+		PlaylistViewerIsAdmin: false,
+		PlaylistViewerUserID:  "",
+		Limit:                 20,
+	})
+	if err != nil {
+		t.Fatalf("SearchHints empty viewer: %v", err)
+	}
+	if anonTotal != 1 || len(anonHints) != 1 || guid.Normalize(anonHints[0].Id) != guid.Normalize(pubPl.ID) {
+		t.Fatalf("expected only public playlist %s for empty-UID non-admin, got total=%d hints=%+v", pubPl.ID, anonTotal, anonHints)
+	}
+
+	// Owner sees both playlists.
+	ownerHints, ownerTotal, err := repo.SearchHints(ctx, SearchHintFilter{
+		SearchTerm:            "Nebula",
+		PlaylistViewerIsAdmin: false,
+		PlaylistViewerUserID:  alice.ID,
+		Limit:                 20,
+	})
+	if err != nil {
+		t.Fatalf("SearchHints owner: %v", err)
+	}
+	if ownerTotal != 2 || len(ownerHints) != 2 {
+		t.Fatalf("expected owner to see 2 playlists, got total=%d hints=%+v", ownerTotal, ownerHints)
+	}
+
+	// Admin sees both playlists.
+	adminHints, adminTotal, err := repo.SearchHints(ctx, SearchHintFilter{
+		SearchTerm:            "Nebula",
+		PlaylistViewerIsAdmin: true,
+		PlaylistViewerUserID:  "",
+		Limit:                 20,
+	})
+	if err != nil {
+		t.Fatalf("SearchHints admin: %v", err)
+	}
+	if adminTotal != 2 || len(adminHints) != 2 {
+		t.Fatalf("expected admin to see 2 playlists, got total=%d hints=%+v", adminTotal, adminHints)
+	}
+}
+
+func TestPrivatePlaylistMetadataNoLeakInFiltersAndTaxonomies(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := NewLibraryRepo(st)
+	userRepo := NewUserRepo(st)
+
+	alice := &UserRecord{ID: guid.New(), Name: "alice_meta", Policy: DefaultUserPolicy(false), Config: DefaultUserConfig()}
+	bob := &UserRecord{ID: guid.New(), Name: "bob_meta", Policy: DefaultUserPolicy(false), Config: DefaultUserConfig()}
+	if err := userRepo.CreateUser(ctx, alice); err != nil {
+		t.Fatal(err)
+	}
+	if err := userRepo.CreateUser(ctx, bob); err != nil {
+		t.Fatal(err)
+	}
+
+	privPl, err := repo.CreatePlaylist(ctx, "Alice Secret Playlist", "Video", alice.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privPl.OfficialRating = "SECRET-RATING"
+	privPl.ProductionYear = intPtr(2099)
+	if err := repo.UpsertItem(ctx, privPl); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReplaceItemTaxonomies(ctx, privPl.ID, "tag", []string{"secret-pl-tag"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReplaceItemTaxonomies(ctx, privPl.ID, "genre", []string{"SecretPlGenre"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReplaceItemTaxonomies(ctx, privPl.ID, "studio", []string{"SecretPlStudio"}); err != nil {
+		t.Fatal(err)
+	}
+
+	pubPl, err := repo.CreatePlaylist(ctx, "Alice Public Playlist", "Video", alice.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubPl.OfficialRating = "PG"
+	pubPl.ProductionYear = intPtr(2024)
+	if err := repo.UpsertItem(ctx, pubPl); err != nil {
+		t.Fatal(err)
+	}
+	if err := userRepo.SetServerConfig(ctx, "item_visibility_"+guid.Normalize(pubPl.ID), `{"IsPublic":true}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReplaceItemTaxonomies(ctx, pubPl.ID, "tag", []string{"public-pl-tag"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReplaceItemTaxonomies(ctx, pubPl.ID, "genre", []string{"PublicPlGenre"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReplaceItemTaxonomies(ctx, pubPl.ID, "studio", []string{"PublicPlStudio"}); err != nil {
+		t.Fatal(err)
+	}
+
+	bobPol := DefaultUserPolicy(false)
+
+	// 1. GetQueryFilters for Bob must NOT leak Alice's private playlist metadata, while returning public playlist metadata.
+	bobQF, err := repo.GetQueryFilters(ctx, QueryFiltersFilter{
+		PlaylistViewerUserID:  bob.ID,
+		PlaylistViewerIsAdmin: false,
+	})
+	if err != nil {
+		t.Fatalf("GetQueryFilters bob: %v", err)
+	}
+	for _, g := range bobQF.Genres {
+		if g.Name == "SecretPlGenre" {
+			t.Fatalf("GetQueryFilters leaked private playlist genre to Bob: %+v", bobQF.Genres)
+		}
+	}
+	for _, s := range bobQF.Studios {
+		if s.Name == "SecretPlStudio" {
+			t.Fatalf("GetQueryFilters leaked private playlist studio to Bob: %+v", bobQF.Studios)
+		}
+	}
+	for _, tag := range bobQF.Tags {
+		if tag == "secret-pl-tag" {
+			t.Fatalf("GetQueryFilters leaked private playlist tag to Bob: %+v", bobQF.Tags)
+		}
+	}
+	for _, r := range bobQF.OfficialRatings {
+		if r == "SECRET-RATING" {
+			t.Fatalf("GetQueryFilters leaked private playlist rating to Bob: %+v", bobQF.OfficialRatings)
+		}
+	}
+	for _, y := range bobQF.Years {
+		if y == 2099 {
+			t.Fatalf("GetQueryFilters leaked private playlist year to Bob: %+v", bobQF.Years)
+		}
+	}
+	if len(bobQF.Tags) != 1 || bobQF.Tags[0] != "public-pl-tag" {
+		t.Fatalf("expected Bob to see only public-pl-tag in GetQueryFilters, got %+v", bobQF.Tags)
+	}
+
+	// Alice (owner) sees both private and public playlist tags in GetQueryFilters.
+	aliceQF, err := repo.GetQueryFilters(ctx, QueryFiltersFilter{
+		PlaylistViewerUserID:  alice.ID,
+		PlaylistViewerIsAdmin: false,
+	})
+	if err != nil {
+		t.Fatalf("GetQueryFilters alice: %v", err)
+	}
+	if len(aliceQF.Tags) != 2 {
+		t.Fatalf("expected Alice to see 2 playlist tags in GetQueryFilters, got %+v", aliceQF.Tags)
+	}
+
+	// 2. ListFilterValuesForUser for Bob must NOT leak private playlist tags or ratings.
+	bobTags, bobTagTotal, err := repo.ListFilterValuesForUser(ctx, "srv1", "Tag", "", nil, 0, 50, nil, bobPol, bob.ID, false)
+	if err != nil {
+		t.Fatalf("ListFilterValuesForUser(Tag) bob: %v", err)
+	}
+	if bobTagTotal != 1 || len(bobTags) != 1 || bobTags[0].Name != "public-pl-tag" {
+		t.Fatalf("ListFilterValuesForUser(Tag) leaked to Bob: total=%d items=%+v", bobTagTotal, bobTags)
+	}
+	bobRatings, bobRatingTotal, err := repo.ListFilterValuesForUser(ctx, "srv1", "OfficialRating", "", nil, 0, 50, nil, bobPol, bob.ID, false)
+	if err != nil {
+		t.Fatalf("ListFilterValuesForUser(OfficialRating) bob: %v", err)
+	}
+	if bobRatingTotal != 1 || len(bobRatings) != 1 || bobRatings[0].Name != "PG" {
+		t.Fatalf("ListFilterValuesForUser(OfficialRating) leaked to Bob: total=%d items=%+v", bobRatingTotal, bobRatings)
+	}
+
+	// 3. ListTaxonomiesForUser for Bob must NOT leak private playlist genres, studios, tags, or years.
+	for _, tc := range []struct {
+		kind string
+		want string
+	}{
+		{"genre", "PublicPlGenre"},
+		{"studio", "PublicPlStudio"},
+		{"tag", "public-pl-tag"},
+		{"year", "2024"},
+	} {
+		items, total, err := repo.ListTaxonomiesForUser(ctx, "srv1", tc.kind, "", 0, 50, nil, bobPol, bob.ID, false)
+		if err != nil {
+			t.Fatalf("ListTaxonomiesForUser(%s) bob: %v", tc.kind, err)
+		}
+		if total != 1 || len(items) != 1 || items[0].Name != tc.want {
+			t.Fatalf("ListTaxonomiesForUser(%s) leaked to Bob: total=%d items=%+v (want only %s)", tc.kind, total, items, tc.want)
+		}
+	}
+
+	// Alice (owner) sees both private and public playlist genres in ListTaxonomiesForUser.
+	aliceGenres, aliceGenreTotal, err := repo.ListTaxonomiesForUser(ctx, "srv1", "genre", "", 0, 50, nil, bobPol, alice.ID, false)
+	if err != nil {
+		t.Fatalf("ListTaxonomiesForUser(genre) alice: %v", err)
+	}
+	if aliceGenreTotal != 2 || len(aliceGenres) != 2 {
+		t.Fatalf("expected Alice to see 2 genres in ListTaxonomiesForUser, got total=%d items=%+v", aliceGenreTotal, aliceGenres)
+	}
+}

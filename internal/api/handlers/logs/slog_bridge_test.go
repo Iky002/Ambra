@@ -65,8 +65,9 @@ func TestLogsCovV0112_SlogBridgeRetentionGroupsAndPruning(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(logsDir, "subdir"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	nowUTC := time.Now().UTC()
 	oldFile := filepath.Join(logsDir, "ambra-2020-01-01.log")
-	freshFile := filepath.Join(logsDir, "ambra-2026-11-25.log")
+	freshFile := filepath.Join(logsDir, "ambra-"+nowUTC.AddDate(0, 0, -2).Format("2006-01-02")+".log")
 	otherFile := filepath.Join(logsDir, "other.txt")
 	badDateFile := filepath.Join(logsDir, "ambra-2026-99-99.log")
 	for _, f := range []string{oldFile, freshFile, otherFile, badDateFile} {
@@ -78,7 +79,7 @@ func TestLogsCovV0112_SlogBridgeRetentionGroupsAndPruning(t *testing.T) {
 
 	var stdout bytes.Buffer
 	lh := New(nil)
-	startLogPath := filepath.Join(logsDir, "ambra-2026-11-26.log")
+	startLogPath := filepath.Join(logsDir, "ambra-"+nowUTC.AddDate(0, 0, -1).Format("2006-01-02")+".log")
 	mh := NewMultiSlogHandler(&stdout, nil, startLogPath).WithRetentionDays(5).WithLevel(slog.LevelDebug)
 	mh.SetLogsHandler(lh)
 	defer mh.Close()
@@ -90,7 +91,7 @@ func TestLogsCovV0112_SlogBridgeRetentionGroupsAndPruning(t *testing.T) {
 	grouped := mh.WithGroup("api").WithAttrs([]slog.Attr{slog.String("ver", "1")})
 	logger := slog.New(grouped)
 
-	rec := slog.NewRecord(time.Date(2026, 11, 27, 1, 2, 3, 0, time.UTC), slog.LevelInfo, "hello\nworld", 0)
+	rec := slog.NewRecord(nowUTC, slog.LevelInfo, "hello\nworld", 0)
 	rec.AddAttrs(
 		slog.Attr{},
 		slog.Group("empty_grp"),

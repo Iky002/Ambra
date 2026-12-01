@@ -1501,6 +1501,24 @@ func (h *Handler) handleNotificationServiceDefaults(w http.ResponseWriter, r *ht
 	})
 }
 
+type notificationTestTargetIDKey struct{}
+
+// WithNotificationTestTargetID attaches an optional target notification service ID
+// to ctx for POST /Notifications/Services/Test callbacks.
+func WithNotificationTestTargetID(ctx context.Context, targetID string) context.Context {
+	return context.WithValue(ctx, notificationTestTargetIDKey{}, strings.TrimSpace(targetID))
+}
+
+// NotificationTestTargetIDFromContext returns the optional target notification service ID
+// attached by POST /Notifications/Services/Test, or empty string if none was specified.
+func NotificationTestTargetIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(notificationTestTargetIDKey{}).(string)
+	return strings.TrimSpace(v)
+}
+
 func (h *Handler) handleTestNotificationService(w http.ResponseWriter, r *http.Request) {
 	q := httpx.ParseQuery(r)
 	targetID := strings.TrimSpace(q.Get("Id"))
@@ -1559,7 +1577,11 @@ func (h *Handler) handleTestNotificationService(w http.ResponseWriter, r *http.R
 	h.mu.Unlock()
 
 	if tester != nil {
-		if err := tester(r.Context(), "Ambra Test Notification", "This is a test notification from Ambra."); err != nil {
+		testCtx := r.Context()
+		if targetID != "" {
+			testCtx = WithNotificationTestTargetID(testCtx, targetID)
+		}
+		if err := tester(testCtx, "Ambra Test Notification", "This is a test notification from Ambra."); err != nil {
 			slog.Error("notification test delivery failed", "service_id", targetID, "error", err)
 			httpx.Error(w, http.StatusBadGateway, "notification test delivery failed")
 			return

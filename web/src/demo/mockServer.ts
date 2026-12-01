@@ -804,7 +804,7 @@ function createInitialDemoNotifications(): DemoNotificationRecord[] {
     {
       Id: 'notif-demo-01',
       Date: new Date(now - 15 * 60_000).toISOString(),
-      Name: '欢迎体验 Ambra v0.12.3',
+      Name: '欢迎体验 Ambra v0.12.4',
       Description: '已上线应用内通知中心、家长控制分级过滤与 Quick Connect 设备授权码登录。',
       Level: 'Normal',
       readByUsers: new Set(),
@@ -1385,6 +1385,12 @@ export function canDemoUserAccessItem(
 
   // BoxSet / Playlist 容器按子项可见性及自身标签判定
   if (item.Type === 'BoxSet' || item.Type === 'Playlist') {
+    if (item.Type === 'Playlist') {
+      const ownerId = demoPlaylistOwners.get(item.Id)
+      if (ownerId && !policy.IsAdministrator && user?.Id !== ownerId) {
+        return false
+      }
+    }
     if (visitedContainer.has(item.Id)) return true
     visitedContainer.add(item.Id)
     const childIds = store.libraryItems.get(item.Id) || []
@@ -2851,6 +2857,10 @@ export async function demoFetch<T>(
       throw new ApiError(404, '合集或播放列表不存在')
     }
     if (method === 'GET') {
+      if (containerKind === 'Playlists') {
+        const ownerUserId = demoPlaylistOwners.get(containerId)
+        if (ownerUserId) requireSelfOrAdmin(caller, ownerUserId)
+      }
       const qUserId = qs.get('UserId') || caller.userId
       if (qs.get('UserId')) requireSelfOrAdmin(caller, qUserId)
       const targetUser = resolveUserDto(qUserId, caller)
@@ -3240,7 +3250,7 @@ export async function demoFetch<T>(
           UserId: sessionUserId,
           UserName: caller.user?.Name || sessionUserId,
           Client: 'Ambra Web',
-          ApplicationVersion: '0.12.3',
+          ApplicationVersion: '0.12.4',
           DeviceName: 'Web Browser (Demo)',
           DeviceId: `dev-web-${sessionUserId}`,
           LastActivityDate: new Date().toISOString(),
@@ -6022,6 +6032,10 @@ export async function demoFetch<T>(
       : singleItemDeletePostMatch![1]
     const itemId = decodeURIComponent(rawId)
     const item = store.items.get(itemId)
+    if (item?.Type === 'Playlist') {
+      const ownerUserId = demoPlaylistOwners.get(itemId)
+      if (ownerUserId) requireSelfOrAdmin(caller, ownerUserId)
+    }
     if (!caller.isAdmin) {
       const canUserDelete =
         Boolean(caller.user?.Policy?.EnableContentDeletion) &&
@@ -6033,6 +6047,7 @@ export async function demoFetch<T>(
     if (item) {
       store.items.delete(itemId)
       store.artById.delete(itemId)
+      demoPlaylistOwners.delete(itemId)
       const seasons = store.seasonsBySeries.get(itemId) || []
       for (const s of seasons) {
         const eps = store.episodesBySeason.get(s.Id) || []
@@ -6226,7 +6241,7 @@ export async function demoFetch<T>(
       DeviceId: 'dev-demo-web-01',
       DeviceName: 'Ambra Web Demo',
       AppName: 'Ambra Web',
-      AppVersion: '0.12.3',
+      AppVersion: '0.12.4',
       DateAdded: new Date().toISOString(),
     }
     demoQuickConnectSessions.set(secret, session)

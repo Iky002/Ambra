@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -110,10 +111,10 @@ func TestV0110_SyncWorkerRecoveryFailuresStrmResolverAndCancellation(t *testing.
 		_ = os.WriteFile(p, []byte("MEDIA"), 0o644)
 	}
 
-	// Upstream HTTP server for resolved .strm source
-	var gotUpstreamAuth string
+	// Upstream HTTP server on loopback (127.0.0.1) for resolved .strm source — must be blocked by SSRF guard.
+	var upstreamHits int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotUpstreamAuth = r.Header.Get("X-Test-Auth")
+		atomic.AddInt32(&upstreamHits, 1)
 		w.Header().Set("Content-Type", "video/mp4")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("UPSTREAM-VIDEO-STREAM"))
@@ -181,7 +182,7 @@ esac
 	// - ji-virtual: SourcePath="" & no ItemId -> virtual item transitions directly to "ReadyToTransfer"!
 	// - ji-fail: input fail.mkv -> transitions to "Failed" via markSyncItemFailed!
 	// - ji-noout: input emptyout.mkv -> transitions to "Failed" (produced no output file)!
-	// - ji-strm: input remote.strm -> resolved to upstream HTTP URL via LoopbackStreamProxy -> "ReadyToTransfer"!
+	// - ji-strm: input remote.strm -> resolved to loopback HTTP URL -> blocked by SSRF guard -> "Failed"!
 	h.mu.Lock()
 	h.state.Jobs = []SyncJob{
 		{Id: "job-rec", Name: "Recovery Job", Quality: "medium", Status: "Converting", UserId: "user-1", TargetId: "dev1"},
@@ -211,7 +212,7 @@ esac
 		it5, _, _ := h.GetJobItemForCaller("ji-noout", "user-1", true)
 		if it1 != nil && it1.Status == "ReadyToTransfer" &&
 			it2 != nil && it2.Status == "ReadyToTransfer" &&
-			it3 != nil && it3.Status == "ReadyToTransfer" &&
+			it3 != nil && it3.Status == "Failed" &&
 			it4 != nil && it4.Status == "Failed" &&
 			it5 != nil && it5.Status == "Failed" {
 			break
@@ -222,11 +223,11 @@ esac
 	it1, _, _ := h.GetJobItemForCaller("ji-interrupted", "user-1", true)
 	it3, _, _ := h.GetJobItemForCaller("ji-strm", "user-1", true)
 	it4, _, _ := h.GetJobItemForCaller("ji-fail", "user-1", true)
-	if it1.Status != "ReadyToTransfer" || it3.Status != "ReadyToTransfer" || it4.Status != "Failed" {
+	if it1.Status != "ReadyToTransfer" || it3.Status != "Failed" || it4.Status != "Failed" {
 		t.Fatalf("unexpected settled statuses: it1=%+v it3=%+v it4=%+v", it1, it3, it4)
 	}
-	if gotUpstreamAuth != "" && gotUpstreamAuth != "token-strm-123" {
-		t.Fatalf("unexpected upstream auth header: %q", gotUpstreamAuth)
+	if hits := atomic.LoadInt32(&upstreamHits); hits != 0 {
+		t.Fatalf("expected loopback upstream to be blocked with 0 hits, got %d", hits)
 	}
 
 	// Test smooth fallback when FFmpeg becomes unavailable at runtime

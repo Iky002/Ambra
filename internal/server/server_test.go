@@ -754,3 +754,110 @@ func TestServerTMDBEnvKeyPrecedenceOverSavedPluginConfig(t *testing.T) {
 	}
 }
 
+func TestServerTMDBEnvOverridePreservedAcrossEnableAndLanguageUpdates(t *testing.T) {
+	dir := t.TempDir()
+	// Pre-seed SQLite with a stale plugin:ambra.builtin.tmdb api_key.
+	store, err := sqlite.Open(filepath.Join(dir, "ambra.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	userRepo := sqlite.NewUserRepo(store)
+	if err := userRepo.SetServerConfig(context.Background(), "plugin:ambra.builtin.tmdb", `{"api_key":"stale-db-key","language":"en-US"}`); err != nil {
+		_ = store.Close()
+		t.Fatal(err)
+	}
+	_ = store.Close()
+
+	t.Setenv("AMBRA_TMDB_API_KEY", "env-secret-tmdb-key")
+	cfg, err := config.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	apiKey, err := srv.Auth.CreateAPIKey(context.Background(), "admin-tmdb-env-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p, ok := srv.Registry.Get("ambra.builtin.tmdb")
+	if !ok {
+		t.Fatal("expected ambra.builtin.tmdb registered")
+	}
+	tmdbProvider, ok := p.(*tmdb.Provider)
+	if !ok {
+		t.Fatalf("expected *tmdb.Provider, got %T", p)
+	}
+
+	doAdminPost := func(path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Emby-Token", apiKey.Token)
+		rec := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Toggling plugin Enable/Disable must preserve AMBRA_TMDB_API_KEY and IsTMDBKeyEnvOverridden().
+	if rec := doAdminPost("/Plugins/ambra.builtin.tmdb/Enable", `{"enabled":false}`); rec.Code != http.StatusOK {
+		t.Fatalf("disable tmdb plugin: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doAdminPost("/Plugins/ambra.builtin.tmdb/Enable", `{"enabled":true}`); rec.Code != http.StatusOK {
+		t.Fatalf("enable tmdb plugin: %d %s", rec.Code, rec.Body.String())
+	}
+	if !cfg.IsTMDBKeyEnvOverridden() {
+		t.Fatal("expected IsTMDBKeyEnvOverridden() == true after Enable toggle")
+	}
+	if got := cfg.Snapshot().TMDBApiKey; got != "env-secret-tmdb-key" {
+		t.Fatalf("expected live cfg.TMDBApiKey=env-secret-tmdb-key, got %q", got)
+	}
+	if gotKey, _ := tmdbProvider.DefaultConfig()["api_key"].(string); gotKey != "env-secret-tmdb-key" {
+		t.Fatalf("expected live tmdb provider api_key=env-secret-tmdb-key after Enable toggle, got %q", gotKey)
+	}
+	if rawCfg, rErr := os.ReadFile(filepath.Join(dir, "ambra.json")); rErr == nil {
+		if strings.Contains(string(rawCfg), "stale-db-key") || strings.Contains(string(rawCfg), "env-secret-tmdb-key") {
+			t.Fatalf("ambra.json must not contain stale or env TMDB key: %s", string(rawCfg))
+		}
+	}
+
+	// 2. Updating only language (with api_key omitted or masked) must preserve AMBRA_TMDB_API_KEY.
+	if rec := doAdminPost("/Plugins/ambra.builtin.tmdb/Configuration", `{"language":"ja-JP"}`); rec.Code != http.StatusOK {
+		t.Fatalf("update language: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doAdminPost("/Plugins/ambra.builtin.tmdb/Configuration", `{"language":"de-DE","api_key":"********"}`); rec.Code != http.StatusOK {
+		t.Fatalf("update language with masked api_key: %d %s", rec.Code, rec.Body.String())
+	}
+	if !cfg.IsTMDBKeyEnvOverridden() {
+		t.Fatal("expected IsTMDBKeyEnvOverridden() == true after language-only config updates")
+	}
+	if got := cfg.Snapshot().TMDBLanguage; got != "de-DE" {
+		t.Fatalf("expected TMDBLanguage=de-DE, got %q", got)
+	}
+	if got := cfg.Snapshot().TMDBApiKey; got != "env-secret-tmdb-key" {
+		t.Fatalf("expected live cfg.TMDBApiKey=env-secret-tmdb-key, got %q", got)
+	}
+	if gotKey, _ := tmdbProvider.DefaultConfig()["api_key"].(string); gotKey != "env-secret-tmdb-key" {
+		t.Fatalf("expected live tmdb provider api_key=env-secret-tmdb-key after language update, got %q", gotKey)
+	}
+
+	// 3. Explicitly providing a new non-masked api_key updates cfg.TMDBApiKey and clears env override.
+	if rec := doAdminPost("/Plugins/ambra.builtin.tmdb/Configuration", `{"api_key":"explicit-admin-key"}`); rec.Code != http.StatusOK {
+		t.Fatalf("update explicit api_key: %d %s", rec.Code, rec.Body.String())
+	}
+	if cfg.IsTMDBKeyEnvOverridden() {
+		t.Fatal("expected IsTMDBKeyEnvOverridden() == false after explicit api_key update")
+	}
+	if got := cfg.Snapshot().TMDBApiKey; got != "explicit-admin-key" {
+		t.Fatalf("expected TMDBApiKey=explicit-admin-key, got %q", got)
+	}
+	if gotKey, _ := tmdbProvider.DefaultConfig()["api_key"].(string); gotKey != "explicit-admin-key" {
+		t.Fatalf("expected live tmdb provider api_key=explicit-admin-key, got %q", gotKey)
+	}
+}
+
+

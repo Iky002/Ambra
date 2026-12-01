@@ -529,14 +529,15 @@ func (h *Handler) processQueuedSyncItem(ctx context.Context, work *queuedSyncWor
 		}
 	}
 	if isSyncHTTPURL(ffInput) {
-		if err := netutil.ValidateRemoteURL(ffInput, true); err != nil {
+		if err := netutil.ValidateRemoteURLNoLoopback(ffInput, true); err != nil {
 			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, err.Error())
 			return
 		}
 		proxy, pErr := transcode.StartLoopbackStreamProxy(transcode.LoopbackProxyOptions{
-			TargetURL:       ffInput,
-			Headers:         inputHeaders,
-			AllowPrivateLAN: true,
+			TargetURL:        ffInput,
+			Headers:          inputHeaders,
+			AllowPrivateLAN:  true,
+			DisallowLoopback: true,
 		})
 		if pErr != nil {
 			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, pErr.Error())

@@ -398,6 +398,7 @@ func StartLoopbackStreamProxy(opts LoopbackProxyOptions) (*LoopbackStreamProxy, 
 			// must ALWAYS block both loopback and private LAN, even when opts.AllowPrivateLAN is true.
 			disallowSubLoopback := opts.DisallowLoopback || !sameHost
 			allowSubPrivateLAN := opts.AllowPrivateLAN && sameHost
+			allowSubLoopback := allowSubPrivateLAN && !disallowSubLoopback
 
 			subHTTPClient := client
 			if opts.Client == nil && !sameHost {
@@ -408,7 +409,7 @@ func StartLoopbackStreamProxy(opts LoopbackProxyOptions) (*LoopbackStreamProxy, 
 					return
 				}
 				defer subHTTPClient.CloseIdleConnections()
-			} else if _, pinErr := resolveAndPinHost(reqCtx, subHost, allowSubPrivateLAN, !disallowSubLoopback); pinErr != nil {
+			} else if _, pinErr := resolveAndPinHost(reqCtx, subHost, allowSubPrivateLAN, allowSubLoopback); pinErr != nil {
 				http.Error(w, "blocked upstream sub-resource", http.StatusForbidden)
 				return
 			}
@@ -778,10 +779,11 @@ func newSafeSubResourceClient(ctx context.Context, subHost string, allowPrivateL
 }
 
 func resolveAndPinHost(ctx context.Context, host string, allowPrivateLAN, allowLoopback bool) ([]string, error) {
+	permitLoopback := allowPrivateLAN && allowLoopback
 	if addr, err := netip.ParseAddr(host); err == nil {
 		unmapped := addr.WithZone("").Unmap()
 		if unmapped.IsLoopback() {
-			if !allowLoopback {
+			if !permitLoopback {
 				return nil, fmt.Errorf("blocked loopback address %s", unmapped)
 			}
 			return []string{unmapped.String()}, nil
@@ -793,7 +795,7 @@ func resolveAndPinHost(ctx context.Context, host string, allowPrivateLAN, allowL
 	}
 
 	lowerHost := strings.ToLower(strings.TrimSuffix(host, "."))
-	if !allowLoopback && (lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost")) {
+	if !permitLoopback && (lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost")) {
 		return nil, fmt.Errorf("blocked loopback hostname %q", host)
 	}
 
@@ -813,7 +815,7 @@ func resolveAndPinHost(ctx context.Context, host string, allowPrivateLAN, allowL
 		}
 		unmapped := addr.WithZone("").Unmap()
 		if unmapped.IsLoopback() {
-			if !allowLoopback {
+			if !permitLoopback {
 				return nil, fmt.Errorf("host %q: blocked loopback address %s", host, unmapped)
 			}
 			pinned = append(pinned, unmapped.String())
@@ -835,7 +837,7 @@ func newPinnedClientWithPublicFallback(ctx context.Context, initialHost string, 
 	dnsCtx, cancel := context.WithTimeout(ctx, loopbackDNSLookupTimeout)
 	defer cancel()
 
-	pinnedIPs, err := resolveAndPinHost(dnsCtx, initialHost, allowPrivateLAN, !disallowLoopback)
+	pinnedIPs, err := resolveAndPinHost(dnsCtx, initialHost, allowPrivateLAN, allowPrivateLAN && !disallowLoopback)
 	if err != nil {
 		return nil, err
 	}

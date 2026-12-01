@@ -3531,7 +3531,8 @@ func (r *LibraryRepo) SearchHints(ctx context.Context, f SearchHintFilter) ([]dt
 
 	// Exclude local extras (trailers, special features, theme songs/videos) from normal library/poster-wall queries.
 	where = append(where, `i.extra_type = ''`)
-	if plClause, plArgs := appendPlaylistVisibilitySQL("i", f.PlaylistViewerUserID, f.PlaylistViewerIsAdmin, false); plClause != "" {
+	publicOnly := !f.PlaylistViewerIsAdmin && guid.Normalize(f.PlaylistViewerUserID) == ""
+	if plClause, plArgs := appendPlaylistVisibilitySQL("i", f.PlaylistViewerUserID, f.PlaylistViewerIsAdmin, publicOnly); plClause != "" {
 		where = append(where, plClause)
 		args = append(args, plArgs...)
 	}
@@ -3640,6 +3641,12 @@ func (r *LibraryRepo) ListTaxonomiesWithPolicy(ctx context.Context, serverID, ki
 
 // ListTaxonomiesWithUserPolicy lists Genres, Studios, Persons, or Years scoped to allowedLibraryIDs and the full user policy.
 func (r *LibraryRepo) ListTaxonomiesWithUserPolicy(ctx context.Context, serverID, kind, parentID string, startIndex, limit int, allowedLibraryIDs []string, policy dto.UserPolicy) ([]dto.BaseItemDto, int, error) {
+	return r.ListTaxonomiesForUser(ctx, serverID, kind, parentID, startIndex, limit, allowedLibraryIDs, policy, "", true)
+}
+
+// ListTaxonomiesForUser lists Genres, Studios, Persons, or Years scoped to allowedLibraryIDs,
+// the full user policy, and playlist visibility for non-admin callers.
+func (r *LibraryRepo) ListTaxonomiesForUser(ctx context.Context, serverID, kind, parentID string, startIndex, limit int, allowedLibraryIDs []string, policy dto.UserPolicy, viewerUserID string, viewerIsAdmin bool) ([]dto.BaseItemDto, int, error) {
 	allowedLibraryIDs = r.excludeLiveTvFromAllowedLibraries(ctx, allowedLibraryIDs, policy)
 	if limit <= 0 {
 		limit = 200
@@ -3650,6 +3657,8 @@ func (r *LibraryRepo) ListTaxonomiesWithUserPolicy(ctx context.Context, serverID
 	parentID = guid.Normalize(parentID)
 	pPolicy := policyFromUserPolicy(policy)
 	hasParental := pPolicy.hasRestriction()
+	publicOnly := !viewerIsAdmin && guid.Normalize(viewerUserID) == ""
+	plClause, plArgs := appendPlaylistVisibilitySQL("i", viewerUserID, viewerIsAdmin, publicOnly)
 
 	libInClause := func(col string) (string, []any) {
 		if len(allowedLibraryIDs) == 0 {
@@ -3674,6 +3683,10 @@ func (r *LibraryRepo) ListTaxonomiesWithUserPolicy(ctx context.Context, serverID
 		if parentID != "" {
 			parentJoin = `INNER JOIN item_ancestors anc ON anc.descendant_id = i.id AND anc.ancestor_id = ? AND anc.depth > 0`
 			args = append(args, parentID)
+		}
+		if plClause != "" {
+			extraWhere.WriteString(" AND " + plClause)
+			args = append(args, plArgs...)
 		}
 		if clause, vals := libInClause("i.library_id"); clause != "" {
 			extraWhere.WriteString(" AND " + clause)
@@ -3724,6 +3737,10 @@ func (r *LibraryRepo) ListTaxonomiesWithUserPolicy(ctx context.Context, serverID
 			joins = append(joins, "JOIN item_ancestors anc ON anc.descendant_id = ip.item_id")
 			conds = append(conds, "anc.ancestor_id = ? AND anc.depth > 0")
 			args = append(args, parentID)
+		}
+		if plClause != "" {
+			conds = append(conds, plClause)
+			args = append(args, plArgs...)
 		}
 		if clause, vals := libInClause("i.library_id"); clause != "" {
 			conds = append(conds, clause)
@@ -3794,6 +3811,10 @@ func (r *LibraryRepo) ListTaxonomiesWithUserPolicy(ctx context.Context, serverID
 			joins = append(joins, "JOIN item_ancestors anc ON anc.descendant_id = it.item_id")
 			conds = append(conds, "anc.ancestor_id = ? AND anc.depth > 0")
 			args = append(args, parentID)
+		}
+		if plClause != "" {
+			conds = append(conds, plClause)
+			args = append(args, plArgs...)
 		}
 		if clause, vals := libInClause("i.library_id"); clause != "" {
 			conds = append(conds, clause)
