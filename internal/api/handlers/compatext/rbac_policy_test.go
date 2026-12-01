@@ -253,3 +253,166 @@ func TestAuditWave1_CompatExtHardeningAndRBAC(t *testing.T) {
 		t.Fatalf("3.2-5: expected 403 on ChannelMappingOptions for user without EnableLiveTvManagement, got %d", code)
 	}
 }
+
+func TestOfflineActionsCascadePolicyAndChannelMappingBounds(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default(dataDir)
+	store, err := sqlite.Open(filepath.Join(dataDir, "ce_bounds.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	libRepo := sqlite.NewLibraryRepo(store)
+	userRepo := sqlite.NewUserRepo(store)
+	authSvc := auth.NewService(userRepo, cfg)
+
+	admin, _ := authSvc.CreateUser(ctx, "adm_ce", "admpw123", true)
+	kid, _ := authSvc.CreateUser(ctx, "kid_ce", "kidpw123", false)
+
+	libAllowed, _ := libRepo.CreateLibrary(ctx, "Allowed", "movies", []string{filepath.Join(tmp, "a")})
+	libSecret, _ := libRepo.CreateLibrary(ctx, "Secret", "movies", []string{filepath.Join(tmp, "b")})
+
+	maxPG := 5
+	kidPol := kid.Policy
+	kidPol.EnableAllFolders = false
+	kidPol.EnabledFolders = []string{libAllowed.ID}
+	kidPol.MaxParentalRating = &maxPG
+	_ = userRepo.UpdateUserPolicy(ctx, kid.ID, kidPol)
+
+	movG := &sqlite.ItemRecord{ID: guid.New(), LibraryID: libAllowed.ID, ParentID: libAllowed.ID, Type: "Movie", Name: "G Mov", OfficialRating: "G"}
+	movR := &sqlite.ItemRecord{ID: guid.New(), LibraryID: libAllowed.ID, ParentID: libAllowed.ID, Type: "Movie", Name: "R Mov", OfficialRating: "R"}
+	movSecret := &sqlite.ItemRecord{ID: guid.New(), LibraryID: libSecret.ID, ParentID: libSecret.ID, Type: "Movie", Name: "Sec Mov", OfficialRating: "G"}
+	for _, m := range []*sqlite.ItemRecord{movG, movR, movSecret} {
+		_ = libRepo.UpsertItem(ctx, m)
+	}
+	box, _ := libRepo.CreateCollection(ctx, "Kid Mixed Box", "", []string{movG.ID, movR.ID, movSecret.ID})
+	box.OfficialRating = "G"
+	_ = libRepo.UpsertItem(ctx, box)
+
+	var guideRefreshHits atomic.Int32
+	epgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		guideRefreshHits.Add(1)
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><tv><channel id="epg-1"><display-name>One</display-name></channel></tv>`))
+	}))
+	defer epgSrv.Close()
+
+	_, err = store.Writer.ExecContext(ctx, `
+		INSERT INTO server_config (key, value_json, updated_at)
+		VALUES ('livetv:state', ?, 1)
+		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`,
+		`{"listing_providers":[{"Id":"prov-1","Type":"xmltv","Path":"`+epgSrv.URL+`/epg.xml","AllowPrivateNetwork":true,"NetworkPolicySet":true}]}`,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ltReload := livetv.New(store, cfg)
+	defer ltReload.Close()
+	ltReload.SetUserRepo(userRepo)
+	ltReload.SetHTTPClient(epgSrv.Client())
+
+	h := New(store, cfg)
+	h.SetLibraryRepo(libRepo)
+	h.SetUserRepo(userRepo)
+	h.SetLiveTV(ltReload)
+
+	authMW := middleware.NewAuth(authSvc, nil)
+	router := h.BuildRouter(AuthFuncs{
+		RequireAuth:  authMW.RequireAuth,
+		RequireAdmin: authMW.RequireAdmin,
+	})
+
+	admLogin, _ := authSvc.AuthenticateByName(ctx, "adm_ce", "admpw123", "", auth.ClientInfo{DeviceID: "d1"})
+	kidLogin, _ := authSvc.AuthenticateByName(ctx, "kid_ce", "kidpw123", "", auth.ClientInfo{DeviceID: "d2"})
+
+	postJSON := func(tok, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("X-Emby-Token", tok)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+	_ = admin
+
+	// 1. [H-06] OfflineActions Played/Unplayed on BoxSet enforces kid's policy (movR and movSecret untouched)!
+	if rec := postJSON(kidLogin.AccessToken, "/Sync/OfflineActions", `[{"ItemId":"`+box.ID+`","Type":"Played"}]`); rec.Code != http.StatusNoContent {
+		t.Fatalf("OfflineActions Played got %d: %s", rec.Code, rec.Body.String())
+	}
+	udG, _ := libRepo.GetUserItemData(ctx, kid.ID, movG.ID)
+	udR, _ := libRepo.GetUserItemData(ctx, kid.ID, movR.ID)
+	udSec, _ := libRepo.GetUserItemData(ctx, kid.ID, movSecret.ID)
+	if !udG.Played || udR.Played || udSec.Played {
+		t.Fatalf("expected only movG played via OfflineActions, got G=%v R=%v Sec=%v", udG.Played, udR.Played, udSec.Played)
+	}
+	_, _ = libRepo.MarkPlayed(ctx, kid.ID, movR.ID)
+	_, _ = libRepo.MarkPlayed(ctx, kid.ID, movSecret.ID)
+	if rec := postJSON(admLogin.AccessToken, "/Sync/OfflineActions", `[{"ItemId":"`+box.ID+`","UserId":"`+kid.ID+`","Type":"Unplayed"}]`); rec.Code != http.StatusNoContent {
+		t.Fatalf("OfflineActions admin-for-kid Unplayed got %d", rec.Code)
+	}
+	udG, _ = libRepo.GetUserItemData(ctx, kid.ID, movG.ID)
+	udR, _ = libRepo.GetUserItemData(ctx, kid.ID, movR.ID)
+	udSec, _ = libRepo.GetUserItemData(ctx, kid.ID, movSecret.ID)
+	if udG.Played || !udR.Played || !udSec.Played {
+		t.Fatalf("expected movG unplayed and movR/movSecret still played, got G=%v R=%v Sec=%v", udG.Played, udR.Played, udSec.Played)
+	}
+
+	// 2. [L-03] handleSetChannelMapping bounds & unchanged-mapping guide refresh suppression!
+	// Empty ProviderId -> 400
+	if rec := postJSON(admLogin.AccessToken, "/LiveTv/ChannelMappings", `{"TunerChannelId":"ch-1","ProviderChannelId":"epg-1"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty ProviderId, got %d", rec.Code)
+	}
+	// >256 runes -> 400
+	tooLong := strings.Repeat("x", 257)
+	for _, payload := range []string{
+		`{"ProviderId":"` + tooLong + `","TunerChannelId":"ch-1","ProviderChannelId":"epg-1"}`,
+		`{"ProviderId":"prov-1","TunerChannelId":"` + tooLong + `","ProviderChannelId":"epg-1"}`,
+		`{"ProviderId":"prov-1","TunerChannelId":"ch-1","ProviderChannelId":"` + tooLong + `"}`,
+	} {
+		if rec := postJSON(admLogin.AccessToken, "/LiveTv/ChannelMappings", payload); rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for >256 rune field, got %d", rec.Code)
+		}
+	}
+
+	// First valid mapping triggers RefreshAllGuides (hits == 1); identical repeat does NOT trigger RefreshAllGuides (hits remains 1)!
+	guideRefreshHits.Store(0)
+	if rec := postJSON(admLogin.AccessToken, "/LiveTv/ChannelMappings", `{"ProviderId":"prov-1","TunerChannelId":"ch-1","ProviderChannelId":"epg-1"}`); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 setting initial mapping, got %d", rec.Code)
+	}
+	if got := guideRefreshHits.Load(); got != 1 {
+		t.Fatalf("expected 1 RefreshAllGuides hit on changed mapping, got %d", got)
+	}
+	if rec := postJSON(admLogin.AccessToken, "/LiveTv/ChannelMappings", `{"ProviderId":"prov-1","TunerChannelId":"ch-1","ProviderChannelId":"epg-1"}`); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on idempotent mapping, got %d", rec.Code)
+	}
+	if got := guideRefreshHits.Load(); got != 1 {
+		t.Fatalf("expected RefreshAllGuides skipped on unchanged mapping (want 1, got %d)", got)
+	}
+
+	// Provider cap (64) and per-provider mapping cap (10000) -> 400!
+	h.mu.Lock()
+	for i := 0; i < 64; i++ {
+		pid := "p-cap-" + string(rune('A'+i/26)) + string(rune('a'+i%26))
+		h.state.ChannelMappings[pid] = []ChannelMapping{{Name: "c1", Value: "e1"}}
+	}
+	bigList := make([]ChannelMapping, 10000)
+	for i := range bigList {
+		bigList[i] = ChannelMapping{Name: "c-" + guid.New()[:8], Value: "e"}
+	}
+	h.state.ChannelMappings["prov-1"] = bigList
+	h.mu.Unlock()
+
+	if rec := postJSON(admLogin.AccessToken, "/LiveTv/ChannelMappings", `{"ProviderId":"new-prov-65","TunerChannelId":"ch-1","ProviderChannelId":"epg-1"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when >64 distinct ProviderId keys, got %d", rec.Code)
+	}
+	if rec := postJSON(admLogin.AccessToken, "/LiveTv/ChannelMappings", `{"ProviderId":"prov-1","TunerChannelId":"ch-10001","ProviderChannelId":"epg-1"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when >10000 mappings for a provider, got %d", rec.Code)
+	}
+}
+

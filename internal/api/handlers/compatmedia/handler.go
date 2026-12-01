@@ -555,16 +555,6 @@ func (h *Handler) userExtendedPolicyForRequest(r *http.Request, fallbackUserID s
 	return sqlite.DefaultUserPolicy(true)
 }
 
-func (h *Handler) isAuthenticated(r *http.Request) bool {
-	if ac, ok := middleware.AuthFromContext(r.Context()); ok && ac != nil && (ac.User != nil || ac.IsAPIKey) {
-		return true
-	}
-	if h.auth.UserIDFromCtx != nil && strings.TrimSpace(h.auth.UserIDFromCtx(r.Context())) != "" {
-		return true
-	}
-	return false
-}
-
 func (h *Handler) isPlaylistPublic(ctx context.Context, playlistID string) bool {
 	normID := guid.Normalize(playlistID)
 	if normID == "" {

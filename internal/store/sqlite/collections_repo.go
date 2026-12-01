@@ -320,6 +320,19 @@ func deleteItemIDsTx(ctx context.Context, tx *sql.Tx, seedIDs []string) (int64, 
 			args[i] = id
 		}
 
+		visArgs := make([]any, 0, len(batch)*2)
+		for _, id := range batch {
+			normKey := "item_visibility_" + guid.Normalize(id)
+			visArgs = append(visArgs, normKey)
+			rawKey := "item_visibility_" + strings.ToLower(strings.TrimSpace(id))
+			if rawKey != normKey {
+				visArgs = append(visArgs, rawKey)
+			}
+		}
+		visPlaceholders := strings.TrimSuffix(strings.Repeat("?,", len(visArgs)), ",")
+		if _, err := tx.ExecContext(ctx, `DELETE FROM server_config WHERE key IN (`+visPlaceholders+`)`, visArgs...); err != nil {
+			return 0, err
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM item_images WHERE item_id IN (`+placeholders+`)`, args...); err != nil {
 			return 0, err
 		}
@@ -1771,7 +1784,7 @@ func (r *LibraryRepo) GetQueryFilters(ctx context.Context, f QueryFiltersFilter)
 		args = append(args, incArgs...)
 	}
 	if alClause, alArgs := appendSafeIDSetSQL("i.library_id", f.AllowedLibraryIDs, false); alClause != "" {
-		conds = append(conds, alClause)
+		conds = append(conds, "("+alClause+" OR i.library_id = 'playlists')")
 		args = append(args, alArgs...)
 	}
 	if pClauses, pArgs := appendParentalPolicySQL("i", parentalPolicy{
@@ -1931,6 +1944,7 @@ func (r *LibraryRepo) ListFilterValuesWithPolicy(
 	blockedTags []string,
 ) ([]dto.BaseItemDto, int, error) {
 	return r.ListFilterValuesWithUserPolicy(ctx, serverID, dimension, parentID, includeItemTypes, startIndex, limit, allowedLibraryIDs, dto.UserPolicy{
+		IsAdministrator:    allowedLibraryIDs == nil && maxParentalRating == nil && len(blockedTags) == 0,
 		EnableAllFolders:   allowedLibraryIDs == nil,
 		EnabledFolders:     allowedLibraryIDs,
 		EnableLiveTvAccess: true,
@@ -1948,7 +1962,7 @@ func (r *LibraryRepo) ListFilterValuesWithUserPolicy(
 	allowedLibraryIDs []string,
 	policy dto.UserPolicy,
 ) ([]dto.BaseItemDto, int, error) {
-	return r.ListFilterValuesForUser(ctx, serverID, dimension, parentID, includeItemTypes, startIndex, limit, allowedLibraryIDs, policy, "", true)
+	return r.ListFilterValuesForUser(ctx, serverID, dimension, parentID, includeItemTypes, startIndex, limit, allowedLibraryIDs, policy, "", policy.IsAdministrator)
 }
 
 // ListFilterValuesForUser dynamically aggregates distinct filter values while enforcing
@@ -1996,7 +2010,7 @@ func (r *LibraryRepo) ListFilterValuesForUser(
 			a = append(a, incArgs...)
 		}
 		if alClause, alArgs := appendSafeIDSetSQL(alias+".library_id", allowedLibraryIDs, false); alClause != "" {
-			conds = append(conds, alClause)
+			conds = append(conds, fmt.Sprintf(`(%s OR %s.library_id = 'playlists')`, alClause, alias))
 			a = append(a, alArgs...)
 		}
 		if pClauses, pArgs := appendParentalPolicySQL(alias, pPol); len(pClauses) > 0 {

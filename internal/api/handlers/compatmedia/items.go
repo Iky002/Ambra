@@ -1265,7 +1265,7 @@ func (h *Handler) canAccessItem(r *http.Request, item *sqlite.ItemRecord) bool {
 		if !h.canViewPlaylist(r, item.ID, item.ParentID) {
 			return false
 		}
-	} else {
+	} else if !strings.EqualFold(item.Type, "BoxSet") && !strings.EqualFold(item.LibraryID, "collections") {
 		allowed := h.allowedLibrariesForRequest(r, "")
 		if !isLibraryAllowed(item.LibraryID, allowed) {
 			return false
@@ -1294,6 +1294,47 @@ func (h *Handler) canAccessItemID(r *http.Request, itemID string) bool {
 		return false
 	}
 	return h.canAccessItem(r, rec)
+}
+
+func (h *Handler) canAccessItemOrEntityID(r *http.Request, itemID string) bool {
+	if h.repo == nil || itemID == "" {
+		return true
+	}
+	rec, err := h.repo.GetItemRecordByID(r.Context(), itemID)
+	if err == nil && rec != nil {
+		return h.canAccessItem(r, rec)
+	}
+	if !errors.Is(err, sqlite.ErrNotFound) {
+		return false
+	}
+	if !h.isNonAdminCaller(r) {
+		return true
+	}
+	allowed := h.allowedLibrariesForRequest(r, "")
+	pol := h.userExtendedPolicyForRequest(r, "")
+	if lib, lErr := h.repo.GetLibrary(r.Context(), itemID); lErr == nil && lib != nil {
+		return isLibraryAllowed(lib.ID, allowed)
+	} else if lErr != nil && !errors.Is(lErr, sqlite.ErrNotFound) {
+		return false
+	}
+	if h.store != nil {
+		var exists int
+		pErr := h.store.Reader.QueryRowContext(r.Context(), `SELECT 1 FROM people WHERE id = ? LIMIT 1`, itemID).Scan(&exists)
+		if pErr == nil {
+			return h.isPersonAccessibleByPolicy(r, itemID, allowed, pol)
+		}
+		if !errors.Is(pErr, sql.ErrNoRows) {
+			return false
+		}
+		tErr := h.store.Reader.QueryRowContext(r.Context(), `SELECT 1 FROM taxonomies WHERE id = ? LIMIT 1`, itemID).Scan(&exists)
+		if tErr == nil {
+			return h.isTaxonomyAccessibleByPolicy(r, itemID, allowed, pol)
+		}
+		if !errors.Is(tErr, sql.ErrNoRows) {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *Handler) callerIdentity(r *http.Request) (userID string, isAdmin bool) {
@@ -1363,20 +1404,7 @@ func (h *Handler) handleItemFile(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusForbidden, "downloading .strm files is not allowed")
 		return
 	}
-	fi, err := os.Stat(rec.Path)
-	if err != nil {
-		if errors.Is(err, os.ErrPermission) {
-			logAndWritePermissionDenied(w, rec.Path, err)
-			return
-		}
-		httpx.Error(w, http.StatusNotFound, "file not found on disk")
-		return
-	}
-	if fi.IsDir() {
-		httpx.Error(w, http.StatusBadRequest, "cannot download directory")
-		return
-	}
-	f, err := os.Open(rec.Path)
+	realPath, err := filepath.EvalSymlinks(rec.Path)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
 			logAndWritePermissionDenied(w, rec.Path, err)
@@ -1386,15 +1414,67 @@ func (h *Handler) handleItemFile(w http.ResponseWriter, r *http.Request) {
 			httpx.Error(w, http.StatusNotFound, "file not found on disk")
 			return
 		}
-		slog.Error("failed to open item file", "path", rec.Path, "error", err)
+		httpx.Error(w, http.StatusNotFound, "file not found on disk")
+		return
+	}
+	if strings.EqualFold(filepath.Ext(realPath), ".strm") {
+		httpx.Error(w, http.StatusForbidden, "downloading .strm files is not allowed")
+		return
+	}
+	if hasPaths, lErr := h.hasConfiguredLibraryPaths(r.Context()); lErr != nil || (hasPaths && !h.isPathWithinLibraryRoots(r.Context(), realPath)) {
+		httpx.Error(w, http.StatusForbidden, "file path outside configured library roots")
+		return
+	}
+	fi, err := os.Lstat(realPath)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			logAndWritePermissionDenied(w, realPath, err)
+			return
+		}
+		httpx.Error(w, http.StatusNotFound, "file not found on disk")
+		return
+	}
+	if fi.IsDir() {
+		httpx.Error(w, http.StatusBadRequest, "cannot download directory")
+		return
+	}
+	if !fi.Mode().IsRegular() {
+		httpx.Error(w, http.StatusForbidden, "cannot download non-regular file")
+		return
+	}
+	f, err := os.Open(realPath)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			logAndWritePermissionDenied(w, realPath, err)
+			return
+		}
+		if os.IsNotExist(err) {
+			httpx.Error(w, http.StatusNotFound, "file not found on disk")
+			return
+		}
+		slog.Error("failed to open item file", "path", realPath, "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "failed to open item file")
 		return
 	}
 	defer f.Close()
+	fStat, err := f.Stat()
+	if err != nil {
+		slog.Error("failed to stat open item file", "path", realPath, "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "failed to open item file")
+		return
+	}
+	if fStat.IsDir() {
+		httpx.Error(w, http.StatusBadRequest, "cannot download directory")
+		return
+	}
+	if !fStat.Mode().IsRegular() {
+		httpx.Error(w, http.StatusForbidden, "cannot download non-regular file")
+		return
+	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, sanitizeContentDispositionFilename(filepath.Base(rec.Path))))
-	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
+	http.ServeContent(w, r, fStat.Name(), fStat.ModTime(), f)
 }
 
 func (h *Handler) handleSimilar(w http.ResponseWriter, r *http.Request) {
@@ -1830,6 +1910,24 @@ func (h *Handler) isPathWithinItemSubtitleCache(itemID, targetPath string) bool 
 		return false
 	}
 	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func (h *Handler) hasConfiguredLibraryPaths(ctx context.Context) (bool, error) {
+	if h.repo == nil {
+		return false, nil
+	}
+	libs, err := h.repo.ListLibraries(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, lib := range libs {
+		for _, rootPath := range lib.Paths {
+			if strings.TrimSpace(rootPath) != "" {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func (h *Handler) isPathWithinLibraryRoots(ctx context.Context, targetPath string) bool {
@@ -2440,6 +2538,8 @@ func (h *Handler) handleDownloadRemoteSubtitle(w http.ResponseWriter, r *http.Re
 }
 
 func (h *Handler) handleProviderSubtitleDownload(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	subID := strings.TrimSpace(chi.URLParam(r, "Id"))
 	if subID != "" && h.registry != nil && len(h.registry.SubtitleProviders()) > 0 {
 		if dlRes, err := h.downloadSubtitleFromRegistry(r.Context(), subID); err == nil && dlRes != nil && len(dlRes.Content) > 0 && len(dlRes.Content) <= maxSubtitleUploadBytes {
@@ -2455,7 +2555,56 @@ func (h *Handler) handleProviderSubtitleDownload(w http.ResponseWriter, r *http.
 	_, _ = w.Write([]byte("WEBVTT\n\n"))
 }
 
+func (h *Handler) validateLocalMediaForExtraction(ctx context.Context, w http.ResponseWriter, mediaPath string, emptyArrayOnNotFound bool) (string, bool) {
+	if isHTTPURL(mediaPath) || strings.EqualFold(filepath.Ext(mediaPath), ".strm") {
+		return mediaPath, true
+	}
+	writeNotFound := func(msg string) {
+		if emptyArrayOnNotFound {
+			httpx.JSON(w, http.StatusOK, []videoAttachmentDTO{})
+			return
+		}
+		httpx.Error(w, http.StatusNotFound, msg)
+	}
+	realMedia, err := filepath.EvalSymlinks(mediaPath)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			logAndWritePermissionDenied(w, mediaPath, err)
+			return "", false
+		}
+		writeNotFound("media file not found")
+		return "", false
+	}
+	if strings.EqualFold(filepath.Ext(realMedia), ".strm") {
+		httpx.Error(w, http.StatusForbidden, "downloading .strm files is not allowed")
+		return "", false
+	}
+	if hasPaths, lErr := h.hasConfiguredLibraryPaths(ctx); lErr != nil || (hasPaths && !h.isPathWithinLibraryRoots(ctx, realMedia)) {
+		httpx.Error(w, http.StatusForbidden, "media path outside configured library roots")
+		return "", false
+	}
+	fi, err := os.Lstat(realMedia)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			logAndWritePermissionDenied(w, realMedia, err)
+			return "", false
+		}
+		writeNotFound("media file not found")
+		return "", false
+	}
+	if !fi.Mode().IsRegular() {
+		httpx.Error(w, http.StatusForbidden, "invalid media file")
+		return "", false
+	}
+	return realMedia, true
+}
+
 func (h *Handler) handleSubtitleStream(w http.ResponseWriter, r *http.Request) {
+	pol := h.userExtendedPolicyForRequest(r, "")
+	if !pol.IsAdministrator && !pol.EnableMediaPlayback {
+		httpx.Error(w, http.StatusForbidden, "media playback is disabled")
+		return
+	}
 	itemID := guid.Normalize(chi.URLParam(r, "Id"))
 	mediaSourceID := guid.Normalize(chi.URLParam(r, "MediaSourceId"))
 	if !h.canAccessItemID(r, itemID) {
@@ -2508,12 +2657,13 @@ func (h *Handler) handleSubtitleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	subPath := p.String
+	subPath := strings.TrimSpace(p.String)
 	effectiveMSID := mediaSourceID
 	if effectiveMSID == "" && rowMSID.Valid {
 		effectiveMSID = rowMSID.String
 	}
 
+	extracted := false
 	if isExternal == 0 && subPath == "" {
 		if h.extractor == nil {
 			httpx.Error(w, http.StatusNotFound, "subtitle stream not found")
@@ -2522,6 +2672,11 @@ func (h *Handler) handleSubtitleStream(w http.ResponseWriter, r *http.Request) {
 		mediaPath := h.resolveMediaSourcePath(r.Context(), itemID, effectiveMSID)
 		if mediaPath == "" {
 			httpx.Error(w, http.StatusNotFound, "media file not found for subtitle extraction")
+			return
+		}
+		var ok bool
+		mediaPath, ok = h.validateLocalMediaForExtraction(r.Context(), w, mediaPath, false)
+		if !ok {
 			return
 		}
 		var extractHeaders map[string]string
@@ -2546,10 +2701,51 @@ func (h *Handler) handleSubtitleStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		subPath = extractedPath
+		extracted = true
 	}
 	if subPath == "" {
 		httpx.Error(w, http.StatusNotFound, "subtitle stream not found")
 		return
+	}
+
+	if !extracted {
+		if strings.EqualFold(filepath.Ext(subPath), ".strm") {
+			httpx.Error(w, http.StatusForbidden, "downloading .strm files is not allowed")
+			return
+		}
+		realSub, err := filepath.EvalSymlinks(subPath)
+		if err != nil {
+			if errors.Is(err, os.ErrPermission) {
+				logAndWritePermissionDenied(w, subPath, err)
+				return
+			}
+			httpx.Error(w, http.StatusNotFound, "subtitle file missing")
+			return
+		}
+		if strings.EqualFold(filepath.Ext(realSub), ".strm") {
+			httpx.Error(w, http.StatusForbidden, "downloading .strm files is not allowed")
+			return
+		}
+		if !h.isPathWithinItemSubtitleCache(itemID, realSub) {
+			if hasPaths, lErr := h.hasConfiguredLibraryPaths(r.Context()); lErr != nil || (hasPaths && !h.isPathWithinLibraryRoots(r.Context(), realSub)) {
+				httpx.Error(w, http.StatusForbidden, "subtitle path outside configured library roots")
+				return
+			}
+		}
+		fi, err := os.Lstat(realSub)
+		if err != nil {
+			if errors.Is(err, os.ErrPermission) {
+				logAndWritePermissionDenied(w, realSub, err)
+				return
+			}
+			httpx.Error(w, http.StatusNotFound, "subtitle file missing")
+			return
+		}
+		if !fi.Mode().IsRegular() {
+			httpx.Error(w, http.StatusForbidden, "invalid subtitle file")
+			return
+		}
+		subPath = realSub
 	}
 
 	ct, data, err := playback.ServeSubtitleWithVTTTimeMap(subPath, format, startTicks, addVttTimeMap)
@@ -2569,6 +2765,8 @@ func (h *Handler) handleSubtitleStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(data)
@@ -2637,7 +2835,18 @@ func isHTTPURL(s string) bool {
 }
 
 func readFirstLineStrmURL(strmPath string) (string, error) {
-	f, err := os.Open(strmPath)
+	realStrm, err := filepath.EvalSymlinks(strmPath)
+	if err != nil {
+		return "", err
+	}
+	fi, err := os.Lstat(realStrm)
+	if err != nil {
+		return "", err
+	}
+	if !fi.Mode().IsRegular() {
+		return "", errors.New("strm path must be a regular file")
+	}
+	f, err := os.Open(realStrm)
 	if err != nil {
 		return "", err
 	}
@@ -2710,6 +2919,11 @@ func (h *Handler) resolveExtractionMediaTarget(ctx context.Context, mediaPath st
 }
 
 func (h *Handler) handleListVideoAttachments(w http.ResponseWriter, r *http.Request) {
+	pol := h.userExtendedPolicyForRequest(r, "")
+	if !pol.IsAdministrator && !pol.EnableMediaPlayback {
+		httpx.Error(w, http.StatusForbidden, "media playback is disabled")
+		return
+	}
 	itemID := guid.Normalize(chi.URLParam(r, "Id"))
 	mediaSourceID := guid.Normalize(chi.URLParam(r, "MediaSourceId"))
 	if !h.canAccessItemID(r, itemID) {
@@ -2719,6 +2933,11 @@ func (h *Handler) handleListVideoAttachments(w http.ResponseWriter, r *http.Requ
 	mediaPath := h.resolveMediaSourcePath(r.Context(), itemID, mediaSourceID)
 	if mediaPath == "" || h.extractor == nil {
 		httpx.JSON(w, http.StatusOK, []videoAttachmentDTO{})
+		return
+	}
+	var ok bool
+	mediaPath, ok = h.validateLocalMediaForExtraction(r.Context(), w, mediaPath, true)
+	if !ok {
 		return
 	}
 	mediaPath, extractHeaders, err := h.resolveExtractionMediaTarget(r.Context(), mediaPath)
@@ -2746,6 +2965,11 @@ func (h *Handler) handleListVideoAttachments(w http.ResponseWriter, r *http.Requ
 }
 
 func (h *Handler) handleVideoAttachmentStream(w http.ResponseWriter, r *http.Request) {
+	pol := h.userExtendedPolicyForRequest(r, "")
+	if !pol.IsAdministrator && !pol.EnableMediaPlayback {
+		httpx.Error(w, http.StatusForbidden, "media playback is disabled")
+		return
+	}
 	itemID := guid.Normalize(chi.URLParam(r, "Id"))
 	mediaSourceID := guid.Normalize(chi.URLParam(r, "MediaSourceId"))
 	if !h.canAccessItemID(r, itemID) {
@@ -2762,6 +2986,11 @@ func (h *Handler) handleVideoAttachmentStream(w http.ResponseWriter, r *http.Req
 		httpx.Error(w, http.StatusNotFound, "attachment stream not found")
 		return
 	}
+	var ok bool
+	mediaPath, ok = h.validateLocalMediaForExtraction(r.Context(), w, mediaPath, false)
+	if !ok {
+		return
+	}
 	var extractHeaders map[string]string
 	mediaPath, extractHeaders, err = h.resolveExtractionMediaTarget(r.Context(), mediaPath)
 	if err != nil {
@@ -2775,6 +3004,11 @@ func (h *Handler) handleVideoAttachmentStream(w http.ResponseWriter, r *http.Req
 		return
 	}
 	fontPath := fonts[idx]
+	lfi, err := os.Lstat(fontPath)
+	if err != nil || !lfi.Mode().IsRegular() {
+		httpx.Error(w, http.StatusNotFound, "attachment file not found")
+		return
+	}
 	f, err := os.Open(fontPath)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
@@ -2786,7 +3020,7 @@ func (h *Handler) handleVideoAttachmentStream(w http.ResponseWriter, r *http.Req
 	}
 	defer f.Close()
 	stat, err := f.Stat()
-	if err != nil || stat.IsDir() {
+	if err != nil || !stat.Mode().IsRegular() {
 		httpx.Error(w, http.StatusNotFound, "attachment file not found")
 		return
 	}

@@ -1181,10 +1181,13 @@ func (h *Handler) isTaxonomyAccessibleByPolicy(r *http.Request, taxonomyID strin
 		if recErr != nil || rec == nil {
 			continue
 		}
-		if allowed != nil && rec.LibraryID != "" && !isLibraryAllowed(rec.LibraryID, allowed) {
+		if allowed != nil && rec.LibraryID != "" && !strings.EqualFold(rec.Type, "BoxSet") && !strings.EqualFold(rec.LibraryID, "collections") && !strings.EqualFold(rec.LibraryID, "playlists") && !isLibraryAllowed(rec.LibraryID, allowed) {
 			continue
 		}
-		if hasPolicyItemRestriction(pol) {
+		if strings.EqualFold(rec.Type, "Playlist") && !h.canViewPlaylist(r, rec.ID, rec.ParentID) {
+			continue
+		}
+		if hasPolicyItemRestriction(pol) || strings.EqualFold(rec.Type, "BoxSet") {
 			if blocked, bErr := h.repo.IsItemBlockedByPolicy(r.Context(), rec, pol); bErr != nil || blocked {
 				continue
 			}
@@ -1293,10 +1296,13 @@ func (h *Handler) isPersonAccessibleByPolicy(r *http.Request, personID string, a
 		if recErr != nil || rec == nil {
 			continue
 		}
-		if allowed != nil && rec.LibraryID != "" && !isLibraryAllowed(rec.LibraryID, allowed) {
+		if allowed != nil && rec.LibraryID != "" && !strings.EqualFold(rec.Type, "BoxSet") && !strings.EqualFold(rec.LibraryID, "collections") && !strings.EqualFold(rec.LibraryID, "playlists") && !isLibraryAllowed(rec.LibraryID, allowed) {
 			continue
 		}
-		if hasPolicyItemRestriction(pol) {
+		if strings.EqualFold(rec.Type, "Playlist") && !h.canViewPlaylist(r, rec.ID, rec.ParentID) {
+			continue
+		}
+		if hasPolicyItemRestriction(pol) || strings.EqualFold(rec.Type, "BoxSet") {
 			if blocked, bErr := h.repo.IsItemBlockedByPolicy(r.Context(), rec, pol); bErr != nil || blocked {
 				continue
 			}
@@ -1362,20 +1368,30 @@ func (h *Handler) handlePersonCredits(w http.ResponseWriter, r *http.Request) {
 	userID := h.resolveUserID(r, q)
 	allowed := h.allowedLibrariesForRequest(r, userID)
 	pol := h.userExtendedPolicyForRequest(r, userID)
+	viewerUID, viewerIsAdmin := h.callerIdentity(r)
+	if viewerUID == "" {
+		viewerUID = guid.Normalize(userID)
+	}
+	if pol.IsAdministrator {
+		viewerIsAdmin = true
+	}
 	personID := guid.Normalize(chi.URLParam(r, "Id"))
 	items, total, err := h.repo.QueryItems(r.Context(), sqlite.ItemFilter{
-		ServerID:          h.serverID(),
-		UserID:            userID,
-		AllowedLibraryIDs: allowed,
-		MaxParentalRating: pol.MaxParentalRating,
-		BlockedTags:       pol.BlockedTags,
-		BlockUnratedItems: pol.BlockUnratedItems,
-		AllowedTags:       pol.AllowedTags,
-		Recursive:         true,
-		PersonIDs:         []string{personID},
-		StartIndex:        q.Int("StartIndex", 0),
-		Limit:             q.Int("Limit", 0),
-		Fields:            q.List("Fields"),
+		ServerID:              h.serverID(),
+		UserID:                userID,
+		PlaylistViewerUserID:  viewerUID,
+		PlaylistViewerIsAdmin: viewerIsAdmin,
+		PlaylistPublicOnly:    !viewerIsAdmin && viewerUID == "",
+		AllowedLibraryIDs:     allowed,
+		MaxParentalRating:     pol.MaxParentalRating,
+		BlockedTags:           pol.BlockedTags,
+		BlockUnratedItems:     pol.BlockUnratedItems,
+		AllowedTags:           pol.AllowedTags,
+		Recursive:             true,
+		PersonIDs:             []string{personID},
+		StartIndex:            q.Int("StartIndex", 0),
+		Limit:                 q.Int("Limit", 0),
+		Fields:                q.List("Fields"),
 	})
 	if err != nil {
 		slog.Error("internal error in compatmedia encoding handler", "error", err)
