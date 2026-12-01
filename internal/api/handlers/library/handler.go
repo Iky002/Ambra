@@ -601,6 +601,7 @@ func (h *Handler) handleQueryItems(w http.ResponseWriter, r *http.Request) {
 		UserID:                    userID,
 		PlaylistViewerUserID:      viewerUID,
 		PlaylistViewerIsAdmin:     viewerIsAdmin,
+		PlaylistPublicOnly:        !viewerIsAdmin && viewerUID == "",
 		ParentID:                  q.Get("ParentId"),
 		AllowedLibraryIDs:         allowedLibs,
 		MaxParentalRating:         maxRating,
@@ -858,6 +859,7 @@ func (h *Handler) handleItemCounts(w http.ResponseWriter, r *http.Request) {
 		UserID:                 userID,
 		PlaylistViewerUserID:   viewerUID,
 		PlaylistViewerIsAdmin:  viewerIsAdmin,
+		PlaylistPublicOnly:     !viewerIsAdmin && viewerUID == "",
 		AllowedLibraryIDs:      allowed,
 		MaxParentalRating:      maxRating,
 		BlockUnratedItems:      blockUnrated,
@@ -1244,6 +1246,7 @@ func (h *Handler) handleTaxonomies(kind string) http.HandlerFunc {
 		userID := h.resolveUserID(r, q)
 		allowed := h.allowedLibrariesForRequest(r, userID)
 		userPol := h.userPolicyForRequest(r, userID)
+		viewerUID, viewerIsAdmin := h.playlistViewerForRequest(r)
 		searchTerm := strings.TrimSpace(q.Get("SearchTerm"))
 		nameStartsWith := strings.TrimSpace(q.Get("NameStartsWith"))
 		sortBy := q.List("SortBy")
@@ -1257,7 +1260,7 @@ func (h *Handler) handleTaxonomies(kind string) http.HandlerFunc {
 			fetchStart, fetchLimit = 0, maxQueryItemsLimit
 		}
 
-		items, total, err := h.repo.ListTaxonomiesWithUserPolicy(
+		items, total, err := h.repo.ListTaxonomiesForUser(
 			r.Context(),
 			h.serverID(),
 			kind,
@@ -1266,6 +1269,8 @@ func (h *Handler) handleTaxonomies(kind string) http.HandlerFunc {
 			fetchLimit,
 			allowed,
 			userPol,
+			viewerUID,
+			viewerIsAdmin,
 		)
 		if err != nil {
 			slog.Error("internal error in library handler", "error", err)

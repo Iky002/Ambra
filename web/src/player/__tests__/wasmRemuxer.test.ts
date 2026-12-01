@@ -672,4 +672,91 @@ describe('wasmRemuxer - H-07 完整性校验、HTML/404 快速失败与 VFS 泄�
       remuxer.dispose()
     }
   })
+
+  it('ensureLoaded 在 core.wasm 失败时立即撤销已创建的 core.js Blob URL 并通过 attemptAbort 中止同组并发拉取', async () => {
+    const jsBytes = new TextEncoder().encode('export default function createFFmpegCore() {}')
+    const createdUrls: string[] = []
+    const revokedUrls: string[] = []
+    let urlSeq = 0
+
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => {
+      const u = `blob:partial-${++urlSeq}`
+      createdUrls.push(u)
+      return u
+    })
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation((u: string) => {
+      revokedUrls.push(u)
+    })
+
+    // 场景 1: core.js 先成功创建 Blob URL，随后 core.wasm 失败 -> 已创建的 core.js Blob URL 必须被撤销
+    // 场景 2: core.wasm 立即失败而 core.js 仍在请求中 -> attemptAbort 立即中止 core.js 的 fetch signal
+    let siblingSignal: AbortSignal | undefined
+    let resolveDelayedJs: ((res: Response) => void) | null = null
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input)
+      if (url === '/ffmpeg-case1/ffmpeg-core.js') {
+        return new Response(jsBytes, {
+          status: 200,
+          headers: { 'content-type': 'application/javascript' },
+        })
+      }
+      if (url === '/ffmpeg-case1/ffmpeg-core.wasm') {
+        // 延后一个微任务再失败，确保 core.js 已先完成并创建 Blob URL
+        await Promise.resolve()
+        return new Response(null, { status: 500 })
+      }
+      if (url === '/ffmpeg-case2/ffmpeg-core.js') {
+        siblingSignal = init?.signal ?? undefined
+        return await new Promise<Response>((resolve) => {
+          resolveDelayedJs = resolve
+        })
+      }
+      if (url === '/ffmpeg-case2/ffmpeg-core.wasm') {
+        return new Response(null, { status: 500 })
+      }
+      return new Response(null, { status: 503 })
+    })
+
+    const remuxer1 = new WasmRemuxer()
+    try {
+      await expect(
+        remuxer1.ensureLoaded({ coreBaseUrl: '/ffmpeg-case1' }),
+      ).rejects.toSatisfy(
+        (err: unknown) => err instanceof WasmRemuxFallbackError && err.reason === 'load_failed',
+      )
+      expect(createdUrls).toContain('blob:partial-1')
+      expect(revokedUrls).toContain('blob:partial-1')
+    } finally {
+      remuxer1.dispose()
+    }
+
+    const remuxer2 = new WasmRemuxer()
+    try {
+      await expect(
+        remuxer2.ensureLoaded({ coreBaseUrl: '/ffmpeg-case2' }),
+      ).rejects.toSatisfy(
+        (err: unknown) => err instanceof WasmRemuxFallbackError && err.reason === 'load_failed',
+      )
+      expect(siblingSignal).toBeDefined()
+      expect(siblingSignal?.aborted).toBe(true)
+
+      // 即使延迟的 core.js 在中止后仍 resolve，也不会泄漏未撤销的 Blob URL
+      const resolveLateJs = resolveDelayedJs as ((res: Response) => void) | null
+      if (resolveLateJs) {
+        resolveLateJs(
+          new Response(jsBytes, {
+            status: 200,
+            headers: { 'content-type': 'application/javascript' },
+          }),
+        )
+        await new Promise((r) => setTimeout(r, 0))
+      }
+      for (const u of createdUrls) {
+        expect(revokedUrls).toContain(u)
+      }
+    } finally {
+      remuxer2.dispose()
+    }
+  })
 })

@@ -168,3 +168,110 @@ func doReqWithAuthRaw(t *testing.T, mux *http.ServeMux, ac *middleware.AuthConte
 	mux.ServeHTTP(rec, req)
 	return rec
 }
+
+func TestSendTestNotificationForServiceSkipsGlobalAndOtherServices(t *testing.T) {
+	h, _, st := setupNotifTest(t)
+	defer h.Close()
+
+	var globalHits, userOwnHits, userOtherHits int
+	hitCh := make(chan string, 4)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitCh <- r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer receiver.Close()
+	h.SetHTTPClient(receiver.Client())
+
+	cfgPayload, err := json.Marshal(map[string]any{
+		"notification_services": []map[string]any{
+			{
+				"Id":      "svc-global-admin",
+				"Name":    "Global Admin Webhook",
+				"UserId":  "",
+				"Enabled": true,
+				"Events":  []string{"*"},
+				"Options": map[string]string{"Url": receiver.URL + "/global"},
+			},
+			{
+				"Id":      "svc-user-own",
+				"Name":    "Alice Own Webhook",
+				"UserId":  "user-alice",
+				"Enabled": true,
+				"Events":  []string{"*"},
+				"Options": map[string]string{"Url": receiver.URL + "/own"},
+			},
+			{
+				"Id":      "svc-user-second",
+				"Name":    "Alice Second Webhook",
+				"UserId":  "user-alice",
+				"Enabled": true,
+				"Events":  []string{"*"},
+				"Options": map[string]string{"Url": receiver.URL + "/second"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.Writer.ExecContext(context.Background(),
+		`INSERT INTO server_config (key, value_json, updated_at) VALUES (?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+		compatExtStateConfigKey, string(cfgPayload), time.Now().UTC().Unix(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.SendTestNotificationForService(context.Background(), "user-alice", "svc-user-own", "Test", "Body"); err != nil {
+		t.Fatalf("SendTestNotificationForService: %v", err)
+	}
+
+	// Wait for the targeted own service dispatch, then verify no other service was called.
+	select {
+	case p := <-hitCh:
+		switch p {
+		case "/own":
+			userOwnHits++
+		case "/global":
+			globalHits++
+		case "/second":
+			userOtherHits++
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for own user notification webhook delivery")
+	}
+
+	// Drain briefly to ensure no extra dispatches to global or other services occur.
+	select {
+	case p := <-hitCh:
+		t.Fatalf("unexpected extra webhook dispatch to %q", p)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	if userOwnHits != 1 || globalHits != 0 || userOtherHits != 0 {
+		t.Fatalf("expected own=1 global=0 other=0, got own=%d global=%d other=%d", userOwnHits, globalHits, userOtherHits)
+	}
+
+	// Even without targetServiceID, a user-scoped SendTestNotification must NEVER dispatch to global admin services.
+	if err := h.SendTestNotification(context.Background(), "user-alice", "Test2", "Body2"); err != nil {
+		t.Fatalf("SendTestNotification: %v", err)
+	}
+	seen := map[string]int{}
+	for i := 0; i < 2; i++ {
+		select {
+		case p := <-hitCh:
+			seen[p]++
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for user webhooks (got %v)", seen)
+		}
+	}
+	select {
+	case p := <-hitCh:
+		t.Fatalf("unexpected extra webhook dispatch (likely global admin service): %q", p)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if seen["/global"] != 0 || seen["/own"] != 1 || seen["/second"] != 1 {
+		t.Fatalf("expected only user webhooks (/own=1,/second=1) and /global=0, got %v", seen)
+	}
+}
+

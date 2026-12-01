@@ -1242,4 +1242,60 @@ describe('Demo Mock 引擎 - Serverless 完整闭环测试', () => {
       embyFetch(`/emby/Playlists/${encodeURIComponent(guestPl.Id)}`, { method: 'DELETE' }),
     ).resolves.toBeUndefined()
   })
+
+  it('非管理员无法读取、列出或通过通用 DELETE /emby/Items/{id} 删除他人的私有播放列表', async () => {
+    const guestLogin = await loginAsDemo('guest')
+    const guestId = guestLogin.User.Id
+
+    const adminAuth = await loginAsDemo('admin')
+    const adminId = adminAuth.User.Id
+    const adminPl = await api.createPlaylist('管理员私有片单', adminId, ['item-dune-2'], 'Video')
+
+    // 即使显式授予 guest EnableContentDeletion 权限，也不应越权访问或删除他人私有播放列表
+    const guestPolicy = await api.getUser(guestId)
+    await api.updateUserPolicy(guestId, {
+      ...guestPolicy.Policy,
+      EnableContentDeletion: true,
+    })
+
+    await loginAsDemo('guest')
+
+    // 1. 无法读取他人私有播放列表内条目
+    await expect(
+      embyFetch(`/emby/Playlists/${encodeURIComponent(adminPl.Id)}/Items`),
+    ).rejects.toMatchObject({ status: 403 })
+
+    // 2. 列出播放列表时不包含他人私有播放列表
+    const listed = await api.getItems(guestId, {
+      includeItemTypes: 'Playlist',
+      recursive: true,
+    })
+    expect(listed.Items.some((it) => it.Id === adminPl.Id)).toBe(false)
+
+    // 3. 无法通过通用 DELETE /emby/Items/{id} 或 POST /emby/Items/{id}/Delete 删除他人私有播放列表
+    await expect(
+      embyFetch(`/emby/Items/${encodeURIComponent(adminPl.Id)}`, { method: 'DELETE' }),
+    ).rejects.toMatchObject({ status: 403 })
+    await expect(
+      embyFetch(`/emby/Items/${encodeURIComponent(adminPl.Id)}/Delete`, { method: 'POST' }),
+    ).rejects.toMatchObject({ status: 403 })
+
+    // 4. guest 自己创建的播放列表可正常列出与读取
+    const guestPl = await api.createPlaylist('访客私有片单', guestId, ['item-dune-2'], 'Video')
+    const guestListed = await api.getItems(guestId, {
+      includeItemTypes: 'Playlist',
+      recursive: true,
+    })
+    expect(guestListed.Items.some((it) => it.Id === guestPl.Id)).toBe(true)
+    const guestItems = await embyFetch<{ Items: Array<{ Id: string }> }>(
+      `/emby/Playlists/${encodeURIComponent(guestPl.Id)}/Items`,
+    )
+    expect(guestItems.Items.some((it) => it.Id === 'item-dune-2')).toBe(true)
+
+    // 5. 管理员可通过通用 DELETE /emby/Items/{id} 删除播放列表
+    await loginAsDemo('admin')
+    await expect(
+      embyFetch(`/emby/Items/${encodeURIComponent(adminPl.Id)}`, { method: 'DELETE' }),
+    ).resolves.toBeUndefined()
+  })
 })

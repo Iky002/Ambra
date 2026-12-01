@@ -566,6 +566,17 @@ func defaultFilterLibraryChange(user *sqlite.UserRecord, payload any) (any, bool
 	return map[string]any{"LibraryChanged": true}, true
 }
 
+func hasAnyProxyHeader(h http.Header) bool {
+	for _, name := range []string{"X-Forwarded-For", "Forwarded", "X-Real-IP", "CF-Connecting-IP"} {
+		for _, v := range h.Values(name) {
+			if strings.TrimSpace(v) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	allowedOrigin, originPatterns := h.checkWSOrigin(r)
 	if !allowedOrigin {
@@ -590,10 +601,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		remotePeerIP = strings.Trim(remotePeerIP, "[]")
 	}
-	hasProxyHeaders := strings.TrimSpace(r.Header.Get("X-Forwarded-For")) != "" ||
-		strings.TrimSpace(r.Header.Get("Forwarded")) != "" ||
-		strings.TrimSpace(r.Header.Get("X-Real-IP")) != "" ||
-		strings.TrimSpace(r.Header.Get("CF-Connecting-IP")) != ""
+	hasProxyHeaders := hasAnyProxyHeader(r.Header)
 	if !id.IsAPIKey && !isLocal {
 		if !h.isGlobalRemoteAccessEnabled() {
 			httpx.Error(w, http.StatusForbidden, "Remote access is disabled on this server")

@@ -606,6 +606,12 @@ func (h *Handler) appendNotification(ctx context.Context, n Notification) error 
 // SendTestNotification records a test notification for userID (or AdminOnly when userID is empty)
 // and dispatches any matching configured HTTP notification channels.
 func (h *Handler) SendTestNotification(ctx context.Context, userID, title, description string) error {
+	return h.SendTestNotificationForService(ctx, userID, "", title, description)
+}
+
+// SendTestNotificationForService records a test notification for userID (or AdminOnly when userID is empty)
+// and dispatches configured HTTP notification channels, optionally scoped to a single targetServiceID.
+func (h *Handler) SendTestNotificationForService(ctx context.Context, userID, targetServiceID, title, description string) error {
 	normUID := guid.Normalize(userID)
 	n := Notification{
 		Id:          guid.New(),
@@ -617,10 +623,14 @@ func (h *Handler) SendTestNotification(ctx context.Context, userID, title, descr
 		Level:       "Normal",
 		AdminOnly:   normUID == "",
 	}
-	return h.appendNotificationWithEvent(ctx, n, "NotificationTest")
+	return h.appendNotificationWithEventAndTarget(ctx, n, "NotificationTest", strings.TrimSpace(targetServiceID))
 }
 
 func (h *Handler) appendNotificationWithEvent(ctx context.Context, n Notification, eventName string) error {
+	return h.appendNotificationWithEventAndTarget(ctx, n, eventName, "")
+}
+
+func (h *Handler) appendNotificationWithEventAndTarget(ctx context.Context, n Notification, eventName, targetServiceID string) error {
 	if n.Id == "" {
 		n.Id = guid.New()
 	}
@@ -639,7 +649,7 @@ func (h *Handler) appendNotificationWithEvent(ctx context.Context, n Notificatio
 	}
 	h.mu.Unlock()
 	if err == nil {
-		h.dispatchConfiguredNotificationServices(ctx, n, eventName)
+		h.dispatchConfiguredNotificationServices(ctx, n, eventName, targetServiceID)
 	}
 	return err
 }
@@ -676,7 +686,7 @@ func matchesConfiguredEvents(events []string, eventName, notifName string) bool 
 	return false
 }
 
-func (h *Handler) dispatchConfiguredNotificationServices(ctx context.Context, n Notification, eventName string) {
+func (h *Handler) dispatchConfiguredNotificationServices(ctx context.Context, n Notification, eventName, targetServiceID string) {
 	if h.store == nil || h.store.Reader == nil {
 		return
 	}
@@ -700,6 +710,8 @@ func (h *Handler) dispatchConfiguredNotificationServices(ctx context.Context, n 
 	customClient := h.customHTTPClient
 	h.mu.RUnlock()
 
+	targetServiceID = strings.TrimSpace(targetServiceID)
+
 	type resolvedTarget struct {
 		svc         configuredNotifService
 		client      *http.Client
@@ -710,20 +722,26 @@ func (h *Handler) dispatchConfiguredNotificationServices(ctx context.Context, n 
 		if !svc.Enabled {
 			continue
 		}
+		if targetServiceID != "" && strings.TrimSpace(svc.Id) != targetServiceID {
+			continue
+		}
 		targetURL := configuredServiceURL(svc.Options)
 		if targetURL == "" {
 			continue
 		}
-		if n.AdminOnly && svc.UserId != "" {
+		isUserOwned := strings.TrimSpace(svc.UserId) != ""
+		if n.AdminOnly && isUserOwned {
 			continue
 		}
-		if n.UserId != "" && svc.UserId != "" && guid.Normalize(svc.UserId) != guid.Normalize(n.UserId) {
+		if eventName == "NotificationTest" && n.UserId != "" && !isUserOwned {
+			continue
+		}
+		if n.UserId != "" && isUserOwned && guid.Normalize(svc.UserId) != guid.Normalize(n.UserId) {
 			continue
 		}
 		if !matchesConfiguredEvents(svc.Events, eventName, n.Name) {
 			continue
 		}
-		isUserOwned := strings.TrimSpace(svc.UserId) != ""
 		var deliveryClient *http.Client
 		closeClient := false
 		if customClient {

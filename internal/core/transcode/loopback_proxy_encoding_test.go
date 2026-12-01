@@ -129,8 +129,11 @@ func TestCovV0112_LoopbackProxyHelpersAndHTTPBranches(t *testing.T) {
 	if _, err := resolveAndPinHost(ctx, "127.0.0.1", false, false); err == nil {
 		t.Fatal("expected loopback IP blocked when allowLoopback=false")
 	}
-	if ips, err := resolveAndPinHost(ctx, "127.0.0.1", false, true); err != nil || len(ips) != 1 {
-		t.Fatalf("expected loopback IP allowed when allowLoopback=true, got (%v, %v)", ips, err)
+	if _, err := resolveAndPinHost(ctx, "127.0.0.1", false, true); err == nil {
+		t.Fatal("expected loopback IP blocked when allowPrivateLAN=false even if allowLoopback=true")
+	}
+	if ips, err := resolveAndPinHost(ctx, "127.0.0.1", true, true); err != nil || len(ips) != 1 {
+		t.Fatalf("expected loopback IP allowed when allowPrivateLAN=true and allowLoopback=true, got (%v, %v)", ips, err)
 	}
 	if _, err := resolveAndPinHost(ctx, "10.1.2.3", false, false); err == nil {
 		t.Fatal("expected RFC1918 IP blocked when allowPrivateLAN=false")
@@ -199,9 +202,10 @@ func TestCovV0112_LoopbackProxyHelpersAndHTTPBranches(t *testing.T) {
 	defer upstream.Close()
 
 	proxy, err := StartLoopbackStreamProxy(LoopbackProxyOptions{
-		TargetURL: upstream.URL + "/live.m3u8",
-		Headers:   map[string]string{"X-Token": "abc"},
-		Client:    upstream.Client(),
+		TargetURL:       upstream.URL + "/live.m3u8",
+		Headers:         map[string]string{"X-Token": "abc"},
+		Client:          upstream.Client(),
+		AllowPrivateLAN: true,
 	})
 	if err != nil {
 		t.Fatal(err)

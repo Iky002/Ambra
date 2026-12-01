@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import Hls from 'hls.js'
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { saveAuth } from '../../api/client'
 import type { BaseItemDto, MediaStream } from '../../api/types'
@@ -908,5 +908,175 @@ describe('Stream C: PlayerPage 综合修复 (P0-1/P0-2/P0-3/P1-10/P1-11/P0-5)', 
       ItemId: 'ext-audio-1',
       PositionTicks: 245 * 10_000_000,
     })
+  })
+
+  it('切回已缓存剧集时不携带上一集的陈旧 audioIndex / subtitleIndex 上报 Sessions/Playing', async () => {
+    const playingPayloads: Array<Record<string, unknown>> = []
+    const requestedUrls: string[] = []
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input)
+      requestedUrls.push(url)
+      if (url === '/emby/Users/u-1') {
+        return jsonRes({
+          Id: 'u-1',
+          Name: 'Tester',
+          ServerId: 'srv-1',
+          Policy: { IsAdministrator: true },
+        })
+      }
+      if (url === '/emby/Users/u-1/Items/ep-cache-1') {
+        return jsonRes({
+          Id: 'ep-cache-1',
+          Name: '第 1 集',
+          Type: 'Episode',
+          RunTimeTicks: 1_800 * 10_000_000,
+        })
+      }
+      if (url === '/emby/Users/u-1/Items/ep-cache-2') {
+        return jsonRes({
+          Id: 'ep-cache-2',
+          Name: '第 2 集',
+          Type: 'Episode',
+          RunTimeTicks: 1_800 * 10_000_000,
+        })
+      }
+      if (url.startsWith('/emby/Items/ep-cache-1/PlaybackInfo')) {
+        return jsonRes({
+          PlaySessionId: 'sess-ep-1',
+          MediaSources: [
+            {
+              Id: 'src-ep-1',
+              Container: 'mp4',
+              SupportsDirectPlay: true,
+              DefaultAudioStreamIndex: 1,
+              DefaultSubtitleStreamIndex: 2,
+              MediaStreams: [
+                { Index: 0, Type: 'Video', Codec: 'h264', Width: 1920, Height: 1080 },
+                { Index: 1, Type: 'Audio', Codec: 'aac', Channels: 2, Language: 'chi' },
+                { Index: 2, Type: 'Subtitle', Codec: 'subrip', Language: 'chi', DisplayTitle: '中字' },
+              ],
+            },
+          ],
+        })
+      }
+      if (url.startsWith('/emby/Items/ep-cache-2/PlaybackInfo')) {
+        return jsonRes({
+          PlaySessionId: 'sess-ep-2',
+          MediaSources: [
+            {
+              Id: 'src-ep-2',
+              Container: 'mp4',
+              SupportsDirectPlay: true,
+              DefaultAudioStreamIndex: 5,
+              DefaultSubtitleStreamIndex: 6,
+              MediaStreams: [
+                { Index: 0, Type: 'Video', Codec: 'h264', Width: 1920, Height: 1080 },
+                { Index: 5, Type: 'Audio', Codec: 'aac', Channels: 2, Language: 'jpn' },
+                { Index: 6, Type: 'Subtitle', Codec: 'subrip', Language: 'jpn', DisplayTitle: '日字' },
+              ],
+            },
+          ],
+        })
+      }
+      if (url.includes('/Subtitles/') && url.includes('/Stream.vtt')) {
+        return textRes('WEBVTT\n\n00:00:00.000 --> 00:01:00.000\n测试字幕\n')
+      }
+      if (url === '/emby/Sessions/Playing') {
+        if (init?.body) {
+          playingPayloads.push(JSON.parse(String(init.body)))
+        }
+        return {
+          ok: true,
+          status: 204,
+          headers: new Headers(),
+          json: async () => undefined,
+          text: async () => '',
+        } as Response
+      }
+      if (url.startsWith('/emby/Sessions/Playing')) {
+        return {
+          ok: true,
+          status: 204,
+          headers: new Headers(),
+          json: async () => undefined,
+          text: async () => '',
+        } as Response
+      }
+      return jsonRes({})
+    })
+
+    function EpisodeSwitcher() {
+      const navigate = useNavigate()
+      return (
+        <div>
+          <button type="button" onClick={() => navigate('/play/ep-cache-1')}>
+            切回第1集
+          </button>
+          <button type="button" onClick={() => navigate('/play/ep-cache-2')}>
+            切到第2集
+          </button>
+        </div>
+      )
+    }
+
+    const user = userEvent.setup()
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 60_000 } },
+    })
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <AuthProvider>
+          <AudioPlayerProvider>
+            <MemoryRouter initialEntries={['/play/ep-cache-1']}>
+              <EpisodeSwitcher />
+              <Routes>
+                <Route path="/play/:id" element={<PlayerPage />} />
+              </Routes>
+            </MemoryRouter>
+          </AudioPlayerProvider>
+        </AuthProvider>
+      </QueryClientProvider>,
+    )
+
+    // 1) 首次进入第 1 集并等待 Sessions/Playing 上报完成
+    await waitFor(() => {
+      expect(playingPayloads.some((p) => p.ItemId === 'ep-cache-1')).toBe(true)
+    })
+
+    // 2) 切换到第 2 集并等待第 2 集音轨(5)/字幕(6)初始化及上报完成
+    await user.click(screen.getByRole('button', { name: '切到第2集' }))
+    await waitFor(() => {
+      expect(playingPayloads.some((p) => p.ItemId === 'ep-cache-2')).toBe(true)
+    })
+    await waitFor(() => {
+      expect(
+        requestedUrls.some((u) => u.includes('/emby/Videos/ep-cache-2/src-ep-2/Subtitles/6/Stream.vtt')),
+      ).toBe(true)
+    })
+
+    const playingCountBeforeReturn = playingPayloads.length
+
+    // 3) 切回已缓存的第 1 集：首帧 playbackInfo 立即命中缓存，绝不能以第 2 集的 audioIndex=5 / subtitleIndex=6 触发上报或挂载流
+    await user.click(screen.getByRole('button', { name: '切回第1集' }))
+    await waitFor(() => {
+      expect(
+        playingPayloads
+          .slice(playingCountBeforeReturn)
+          .some((p) => p.ItemId === 'ep-cache-1'),
+      ).toBe(true)
+    })
+
+    const returnedEp1Payloads = playingPayloads
+      .slice(playingCountBeforeReturn)
+      .filter((p) => p.ItemId === 'ep-cache-1')
+    expect(returnedEp1Payloads.length).toBeGreaterThanOrEqual(1)
+    for (const payload of returnedEp1Payloads) {
+      expect(payload.AudioStreamIndex).not.toBe(5)
+      expect(payload.SubtitleStreamIndex).not.toBe(6)
+    }
+
+    const video = container.querySelector('video') as HTMLVideoElement
+    expect(video.src).not.toContain('AudioStreamIndex=5')
   })
 })

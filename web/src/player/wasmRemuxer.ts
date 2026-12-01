@@ -502,6 +502,24 @@ export class WasmRemuxer {
         const isLocalBase = isLocalCoreBase(base)
         const loadTimeoutMs = isLocalBase ? DEFAULT_LOCAL_LOAD_TIMEOUT_MS : DEFAULT_CDN_LOAD_TIMEOUT_MS
         const pendingBlobUrls: string[] = []
+        const attemptAbort = new AbortController()
+        let attemptFailed = false
+        const onOuterAbort = () => attemptAbort.abort()
+        if (opts?.signal) {
+          if (opts.signal.aborted) {
+            attemptAbort.abort()
+          } else {
+            opts.signal.addEventListener('abort', onOuterAbort, { once: true })
+          }
+        }
+        const registerBlobUrl = (u: string): string => {
+          if (attemptFailed || attemptAbort.signal.aborted) {
+            URL.revokeObjectURL(u)
+            return u
+          }
+          pendingBlobUrls.push(u)
+          return u
+        }
         try {
           opts?.onProgress?.(
             'init',
@@ -512,22 +530,21 @@ export class WasmRemuxer {
             Promise.all([
               fetchVerifiedCoreBlobUrl(`${base}/ffmpeg-core.js`, 'text/javascript', {
                 expectedSha256: resolveExpectedCoreSha256(base, 'ffmpeg-core.js'),
-                signal: opts?.signal,
-              }),
+                signal: attemptAbort.signal,
+              }).then(registerBlobUrl),
               fetchVerifiedCoreBlobUrl(`${base}/ffmpeg-core.wasm`, 'application/wasm', {
                 expectedSha256: resolveExpectedCoreSha256(base, 'ffmpeg-core.wasm'),
-                signal: opts?.signal,
-              }),
+                signal: attemptAbort.signal,
+              }).then(registerBlobUrl),
             ]),
             loadTimeoutMs,
             'timeout',
             '加载 FFmpeg WASM 核心超时，自动回退服务端 HLS',
           )
-          pendingBlobUrls.push(coreURL, wasmURL)
 
           opts?.onProgress?.('init', 80, '正在启动 WASM Worker...')
           await withTimeout(
-            ffmpeg.load({ coreURL, wasmURL }, { signal: opts?.signal }),
+            ffmpeg.load({ coreURL, wasmURL }, { signal: attemptAbort.signal }),
             loadTimeoutMs,
             'timeout',
             '启动 FFmpeg WASM Worker 超时，自动回退服务端 HLS',
@@ -543,6 +560,8 @@ export class WasmRemuxer {
           opts?.onProgress?.('init', 100, 'WASM 引擎就绪')
           return
         } catch (err) {
+          attemptFailed = true
+          attemptAbort.abort()
           try {
             ffmpeg.terminate()
           } catch {
@@ -551,10 +570,13 @@ export class WasmRemuxer {
           for (const url of pendingBlobUrls) {
             URL.revokeObjectURL(url)
           }
+          pendingBlobUrls.length = 0
           lastErr = err
           if (err instanceof WasmRemuxFallbackError && err.reason === 'aborted') {
             throw err
           }
+        } finally {
+          opts?.signal?.removeEventListener('abort', onOuterAbort)
         }
       }
 

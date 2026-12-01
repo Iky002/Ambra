@@ -216,8 +216,10 @@ func TestAuditWave1_CompatExtHardeningAndRBAC(t *testing.T) {
 	// 5. 3.1-8: SetNotificationTester dispatches real test notification and propagates errors as 502;
 	// non-admin empty-body global test is rejected with 403!
 	var notifCalls atomic.Int32
-	h.SetNotificationTester(func(_ context.Context, title, desc string) error {
+	var gotTargetID string
+	h.SetNotificationTester(func(ctx context.Context, title, desc string) error {
 		notifCalls.Add(1)
+		gotTargetID = NotificationTestTargetIDFromContext(ctx)
 		if title == "" || desc == "" {
 			return errors.New("empty payload")
 		}
@@ -229,8 +231,8 @@ func TestAuditWave1_CompatExtHardeningAndRBAC(t *testing.T) {
 	if rec := call(dvrMgrLogin.AccessToken, "", http.MethodPost, "/Notifications/Services/Configured", `{"Id":"svc-dvrmgr","Name":"My Hook","Enabled":true}`); rec.Code != http.StatusOK {
 		t.Fatalf("failed to configure own notification service: %d %s", rec.Code, rec.Body.String())
 	}
-	if code := call(dvrMgrLogin.AccessToken, "", http.MethodPost, "/Notifications/Services/Test", `{"Id":"svc-dvrmgr"}`).Code; code != http.StatusNoContent || notifCalls.Load() != 1 {
-		t.Fatalf("3.1-8: expected 204 and 1 notification tester invocation, got code=%d calls=%d", code, notifCalls.Load())
+	if code := call(dvrMgrLogin.AccessToken, "", http.MethodPost, "/Notifications/Services/Test", `{"Id":"svc-dvrmgr"}`).Code; code != http.StatusNoContent || notifCalls.Load() != 1 || gotTargetID != "svc-dvrmgr" {
+		t.Fatalf("3.1-8: expected 204, 1 invocation, targetID=svc-dvrmgr, got code=%d calls=%d targetID=%q", code, notifCalls.Load(), gotTargetID)
 	}
 	h.SetNotificationTester(func(_ context.Context, _, _ string) error {
 		return errors.New("webhook unreachable")
