@@ -121,7 +121,7 @@ export function DashboardTab() {
         Limit: String(ACTIVITY_PAGE_SIZE),
       })
       if (severityFilter !== 'All') {
-        params.set('Severity', severityFilter)
+        params.set('Severity', severityFilter === 'Warn' ? 'Warning' : severityFilter)
       }
       if (trimmedLogSearch) {
         params.set('SearchTerm', trimmedLogSearch)
@@ -1060,7 +1060,7 @@ function SessionCard({
 function SeverityBadge({ severity }: { severity?: string }) {
   const s = (severity || 'Info').toLowerCase()
   const cls =
-    s === 'error' || s === 'fatal'
+    s === 'error' || s === 'fatal' || s === 'critical'
       ? 'bg-red-500/15 text-red-300 ring-red-500/30'
       : s === 'warn' || s === 'warning'
         ? 'bg-amber-500/15 text-amber-300 ring-amber-500/30'

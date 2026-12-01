@@ -93,12 +93,15 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
   const tRef = useRef(t)
   tRef.current = t
   const authUserId = auth?.userId ?? null
+  const authUserIdRef = useRef<string | null>(authUserId)
+  authUserIdRef.current = authUserId
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const playSeqRef = useRef<number>(0)
   const activeSessionRef = useRef<{
     itemId: string
     playSessionId: string
     lastPositionTicks: number
+    userId: string | null
   } | null>(null)
   const [queue, setQueue] = useState<BaseItemDto[]>([])
   const [currentIndex, setCurrentIndex] = useState<number>(-1)
@@ -153,8 +156,14 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
   const reportActiveStopped = useCallback(() => {
     const active = activeSessionRef.current
     if (!active) return
+    const storedAuth = getStoredAuth()
+    const storedUid = storedAuth?.userId
+    if (active.userId && storedUid && storedUid !== active.userId) {
+      activeSessionRef.current = null
+      return
+    }
     activeSessionRef.current = null
-    if (!getStoredAuth()?.accessToken) return
+    if (!storedAuth?.accessToken) return
     const audio = audioRef.current
     const posTicks =
       audio && Number.isFinite(audio.currentTime) && audio.currentTime > 0
@@ -170,12 +179,14 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
 
   const reportActiveStart = useCallback((trackId: string) => {
     const playSessionId = `audio-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+    const storedAuth = getStoredAuth()
     activeSessionRef.current = {
       itemId: trackId,
       playSessionId,
       lastPositionTicks: 0,
+      userId: authUserIdRef.current || storedAuth?.userId || null,
     }
-    if (!getStoredAuth()?.accessToken) return
+    if (!storedAuth?.accessToken) return
     void api.reportPlaybackStart({
       ItemId: trackId,
       MediaSourceId: trackId,
@@ -190,7 +201,9 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
 
   const reportActiveProgress = useCallback((eventName?: string, forcedPaused?: boolean) => {
     const active = activeSessionRef.current
-    if (!active || !getStoredAuth()?.accessToken) return
+    const storedAuth = getStoredAuth()
+    if (!active || !storedAuth?.accessToken) return
+    if (active.userId && storedAuth.userId && storedAuth.userId !== active.userId) return
     const audio = audioRef.current
     const curSec = audio && Number.isFinite(audio.currentTime) ? audio.currentTime : 0
     const posTicks = Math.max(0, Math.floor(curSec * 10_000_000))

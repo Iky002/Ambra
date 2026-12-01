@@ -303,7 +303,11 @@ export function PlayerPage() {
   const subtitleExplicitlyOffRef = useRef<boolean>(rawInitialSubtitle === 'off')
   const stopReportedRef = useRef<boolean>(false)
   const lastVideoTimeSecRef = useRef(0)
-  const activeSessionSnapshotRef = useRef<{ itemId: string; lastPositionSec: number } | null>(null)
+  const activeSessionSnapshotRef = useRef<{
+    itemId: string
+    userId?: string
+    lastPositionSec: number
+  } | null>(null)
   const lastSeekReportRef = useRef(0)
   const resumeSecRef = useRef<number | null>(null)
   const hlsRecoveryCountRef = useRef(0)
@@ -436,7 +440,7 @@ export function PlayerPage() {
       setBuffering(true)
       setEpisodeIdSynced(id)
     }
-  }, [id])
+  }, [id, userId])
 
   // WebVTT / SRT 文本字幕状态 & 字幕微调偏好（按 userId 作用域隔离）
   const [textCues, setTextCues] = useState<TextSubtitleCue[]>([])
@@ -570,7 +574,8 @@ export function PlayerPage() {
       }),
     enabled: Boolean(id) && episodeIdSynced === id,
     staleTime: 0,
-    placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === id ? prev : undefined),
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[1] === id && prevQuery?.queryKey[2] === userId ? prev : undefined,
   })
 
   const activeSource: MediaSourceInfo | undefined = useMemo(() => {
@@ -1650,6 +1655,7 @@ export function PlayerPage() {
       eventName?: string,
       sessionOverride?: {
         itemId: string
+        userId?: string
         mediaSourceId?: string
         playSessionId?: string
         initialStartTicks: number
@@ -1662,6 +1668,16 @@ export function PlayerPage() {
       const targetItemId = sessionOverride?.itemId ?? id
       const videoEl = videoRef.current
       if (!targetItemId || (!videoEl && type !== 'stop')) return
+      const snapshotUserId = sessionOverride?.userId ?? activeSessionSnapshotRef.current?.userId
+      if (type === 'stop' || type === 'progress') {
+        const storedUid = getStoredAuth()?.userId
+        if (snapshotUserId && storedUid && storedUid !== snapshotUserId) {
+          return
+        }
+      }
+      if (type === 'progress' && (stopReportedRef.current || videoEl?.ended)) {
+        return
+      }
       const hasActiveMedia = Boolean(
         videoEl &&
           renderedItemIdRef.current === targetItemId &&
@@ -1775,6 +1791,7 @@ export function PlayerPage() {
     if (!hasPlaybackInfo || !id) return
     const sessionSnapshot = {
       itemId: id,
+      userId,
       mediaSourceId: playbackMetaRef.current.mediaSourceId,
       playSessionId: playbackMetaRef.current.playSessionId,
       initialStartTicks: playbackMetaRef.current.effectiveStartTicks,
@@ -1824,13 +1841,14 @@ export function PlayerPage() {
         activeSessionSnapshotRef.current = null
       }
     }
-  }, [hasPlaybackInfo, id, reportState])
+  }, [hasPlaybackInfo, id, userId, reportState])
 
   // 页面关闭或刷新时通过 keepalive 上报最新播放进度，避免丢失续播点
   useEffect(() => {
     if (!hasPlaybackInfo || !id || isDemoMode()) return
     const sessionSnapshot = {
       itemId: id,
+      userId,
       mediaSourceId: playbackMetaRef.current.mediaSourceId,
       playSessionId: playbackMetaRef.current.playSessionId,
       initialStartTicks: playbackMetaRef.current.effectiveStartTicks,
@@ -1842,6 +1860,16 @@ export function PlayerPage() {
     let unloadReported = false
     const sendKeepaliveStop = () => {
       if (unloadReported || stopReportedRef.current) return
+      const storedAuth = getStoredAuth()
+      const token = storedAuth?.accessToken
+      if (!token) return
+      if (
+        sessionSnapshot.userId &&
+        storedAuth?.userId &&
+        storedAuth.userId !== sessionSnapshot.userId
+      ) {
+        return
+      }
       const videoEl = videoRef.current
       if (renderedItemIdRef.current === sessionSnapshot.itemId) {
         sessionSnapshot.initialStartTicks = Math.max(
@@ -1854,9 +1882,6 @@ export function PlayerPage() {
       }
       unloadReported = true
       stopReportedRef.current = true
-      const storedAuth = getStoredAuth()
-      const token = storedAuth?.accessToken
-      if (!token) return
       if (renderedItemIdRef.current === sessionSnapshot.itemId) {
         sessionSnapshot.audioIndex = playbackMetaRef.current.audioIndex
         sessionSnapshot.subtitleIndex = playbackMetaRef.current.subtitleIndex
@@ -1909,7 +1934,7 @@ export function PlayerPage() {
       window.removeEventListener('pagehide', sendKeepaliveStop)
       window.removeEventListener('beforeunload', sendKeepaliveStop)
     }
-  }, [hasPlaybackInfo, id])
+  }, [hasPlaybackInfo, id, userId])
 
   const reportSeekProgress = useCallback(() => {
     const now = Date.now()
@@ -2393,13 +2418,15 @@ export function PlayerPage() {
           }
           reportState('progress', 'Unpause')
         }}
-        onPause={() => {
+        onPause={(e) => {
           setPlaying(false)
           setOsdVisible(true)
           if (isHybridVideoOnly && hybridAudioRef.current) {
             hybridAudioRef.current.pause()
           }
-          reportState('progress', 'Pause')
+          if (!e.currentTarget.ended) {
+            reportState('progress', 'Pause')
+          }
         }}
         onWaiting={() => {
           setBuffering(true)
