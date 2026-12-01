@@ -28,6 +28,7 @@ import { Link, useSearchParams } from 'react-router-dom'
 import {
   api,
   buildEmbyAuthHeader,
+  getDeviceId,
   getLiveTvChannelStreamUrl,
   getLiveTvRecordingHlsUrl,
   getLiveTvRecordingStreamUrl,
@@ -904,6 +905,7 @@ export function LiveTvPage() {
           recordingHlsRef.current = null
         }
         hls = null
+        void api.stopActiveEncodings?.({ deviceId: getDeviceId() })?.catch(() => undefined)
       }
       setRecordingPlaybackError(null)
       setRecordingFallbackDirect(true)
@@ -917,6 +919,7 @@ export function LiveTvPage() {
           recordingHlsRef.current = null
         }
         hls = null
+        void api.stopActiveEncodings?.({ deviceId: getDeviceId() })?.catch(() => undefined)
       }
     }
   }, [shouldUseRecordingHls, playingRecording])

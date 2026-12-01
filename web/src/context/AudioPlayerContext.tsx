@@ -95,6 +95,9 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
   const authUserId = auth?.userId ?? null
   const authUserIdRef = useRef<string | null>(authUserId)
   authUserIdRef.current = authUserId
+  const authAccessToken = auth?.accessToken ?? null
+  const authAccessTokenRef = useRef<string | null>(authAccessToken)
+  authAccessTokenRef.current = authAccessToken
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const playSeqRef = useRef<number>(0)
   const activeSessionRef = useRef<{
@@ -102,6 +105,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     playSessionId: string
     lastPositionTicks: number
     userId: string | null
+    accessToken: string | null
   } | null>(null)
   const [queue, setQueue] = useState<BaseItemDto[]>([])
   const [currentIndex, setCurrentIndex] = useState<number>(-1)
@@ -158,33 +162,48 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     if (!active) return
     const storedAuth = getStoredAuth()
     const storedUid = storedAuth?.userId
-    if (active.userId && storedUid && storedUid !== active.userId) {
-      activeSessionRef.current = null
+    activeSessionRef.current = null
+    const isAccountSwitch = Boolean(active.userId && storedUid && storedUid !== active.userId)
+    let stopOptions: { accessToken: string } | undefined
+    if (isAccountSwitch) {
+      if (!active.accessToken || active.accessToken === storedAuth?.accessToken) {
+        return
+      }
+      stopOptions = { accessToken: active.accessToken }
+    } else if (!storedAuth?.accessToken) {
       return
     }
-    activeSessionRef.current = null
-    if (!storedAuth?.accessToken) return
     const audio = audioRef.current
     const posTicks =
       audio && Number.isFinite(audio.currentTime) && audio.currentTime > 0
         ? Math.floor(audio.currentTime * 10_000_000)
         : active.lastPositionTicks
-    void api.reportPlaybackStopped({
+    const payload = {
       ItemId: active.itemId,
       MediaSourceId: active.itemId,
       PlaySessionId: active.playSessionId,
       PositionTicks: posTicks,
-    })
+    }
+    void (stopOptions
+      ? api.reportPlaybackStopped(payload, stopOptions)
+      : api.reportPlaybackStopped(payload)
+    )?.catch(() => undefined)
   }, [])
 
   const reportActiveStart = useCallback((trackId: string) => {
     const playSessionId = `audio-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
     const storedAuth = getStoredAuth()
+    const effectiveUserId = authUserIdRef.current || storedAuth?.userId || null
+    const effectiveToken =
+      (storedAuth?.userId && storedAuth.userId === effectiveUserId
+        ? storedAuth.accessToken
+        : authAccessTokenRef.current || storedAuth?.accessToken) || null
     activeSessionRef.current = {
       itemId: trackId,
       playSessionId,
       lastPositionTicks: 0,
-      userId: authUserIdRef.current || storedAuth?.userId || null,
+      userId: effectiveUserId,
+      accessToken: effectiveToken,
     }
     if (!storedAuth?.accessToken) return
     void api.reportPlaybackStart({
@@ -575,11 +594,13 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
       if (cmd.PlaySessionId && cmd.PlaySessionId !== activeSessionId) {
         return
       }
+      const videoRouteRe = /(^|\/)(play\/|livetv(\/|$))/
       const hashPath =
-        typeof window !== 'undefined' ? (window.location?.hash || '').replace(/^#/, '') : ''
+        typeof window !== 'undefined'
+          ? (window.location?.hash || '').replace(/^#/, '').split(/[?#]/)[0]
+          : ''
       const pathName = typeof window !== 'undefined' ? window.location?.pathname || '' : ''
-      const onVideoPlayerRoute =
-        hashPath.startsWith('/play/') || /(?:^|\/)play\//.test(pathName)
+      const onVideoPlayerRoute = videoRouteRe.test(pathName) || videoRouteRe.test(hashPath)
       if (onVideoPlayerRoute && (!cmd.PlaySessionId || cmd.PlaySessionId !== activeSessionId)) {
         return
       }

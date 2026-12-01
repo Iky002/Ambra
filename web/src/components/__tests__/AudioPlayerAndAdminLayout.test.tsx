@@ -344,7 +344,38 @@ describe('Batch 4C Web UI 功能测试 (Admin Tab 滚动保持 + 全局音乐播
       })
       expect(pauseSpy).not.toHaveBeenCalled()
 
-      // 离开视频播放路由后，同样无 PlaySessionId 的 Pause 指令正常生效
+      // BrowserRouter /livetv 与 #/livetv 直播路由下同样抑制未携带匹配 PlaySessionId 的远端指令
+      window.location.hash = ''
+      const prevUrl = window.location.pathname + window.location.search
+      window.history.pushState({}, '', '/livetv')
+      try {
+        act(() => {
+          for (const cb of listeners) {
+            cb({ Command: 'Pause' })
+          }
+        })
+        expect(pauseSpy).not.toHaveBeenCalled()
+
+        window.history.pushState({}, '', '/livetv/recordings')
+        act(() => {
+          for (const cb of listeners) {
+            cb({ Command: 'Pause' })
+          }
+        })
+        expect(pauseSpy).not.toHaveBeenCalled()
+      } finally {
+        window.history.pushState({}, '', prevUrl || '/')
+      }
+
+      window.location.hash = '#/livetv'
+      act(() => {
+        for (const cb of listeners) {
+          cb({ Command: 'Pause' })
+        }
+      })
+      expect(pauseSpy).not.toHaveBeenCalled()
+
+      // 离开视频/直播路由后，同样无 PlaySessionId 的 Pause 指令正常生效
       window.location.hash = '#/music'
       act(() => {
         for (const cb of listeners) {

@@ -974,6 +974,7 @@ const DEMO_IMDB_TOP250_TMDB_IDS = new Set([
 
 const demoRevokedTokens = new Set<string>()
 const demoPlaylistOwners = new Map<string, string>()
+let demoPendingForgotUsername: string | null = null
 
 /**
  * 重置 Demo 内存态数据（供单元测试与演示重置使用）
@@ -984,6 +985,7 @@ export function resetDemoStore(): void {
   demoTokenUserMap.clear()
   demoRevokedTokens.clear()
   demoPlaylistOwners.clear()
+  demoPendingForgotUsername = null
   seedInitialApiKeys()
   rankingsState = createInitialRankingsState()
   activeDemoScan = null
@@ -1286,7 +1288,17 @@ function resolveDemoCaller(options: RequestInit, qs: URLSearchParams): DemoCalle
   return unauthenticated
 }
 
+function requireDemoAuth(caller: DemoCaller): void {
+  if (!caller.token || !caller.userId) {
+    throw new ApiError(401, '未登录或登录已过期')
+  }
+  if (caller.user?.Policy?.IsDisabled) {
+    throw new ApiError(403, `账号「${caller.user.Name}」已被管理员禁用`)
+  }
+}
+
 function requireDemoAdmin(caller: DemoCaller): void {
+  requireDemoAuth(caller)
   if (!caller.isAdmin) {
     throw new ApiError(403, '需要管理员权限 (403 Forbidden)')
   }
@@ -1294,6 +1306,7 @@ function requireDemoAdmin(caller: DemoCaller): void {
 
 function requireSelfOrAdmin(caller: DemoCaller, targetUserId: string): void {
   if (!targetUserId) return
+  requireDemoAuth(caller)
   if (!caller.isAdmin && caller.userId !== targetUserId) {
     throw new ApiError(403, '无权访问或修改其他用户的数据 (403 Forbidden)')
   }
@@ -1472,7 +1485,7 @@ export function canDemoUserAccessItem(
 ): boolean {
   const policy = user?.Policy
   if (item.Type === 'Playlist') {
-    const ownerId = demoPlaylistOwners.get(item.Id)
+    const ownerId = demoPlaylistOwners.get(item.Id) || item.ParentId
     if (ownerId && !policy?.IsAdministrator && user?.Id !== ownerId) {
       return false
     }
@@ -1599,7 +1612,7 @@ function canNonAdminDeleteDemoItem(caller: DemoCaller, item: BaseItemDto): boole
     return false
   }
   if (item.Type === 'Playlist') {
-    const ownerUserId = demoPlaylistOwners.get(item.Id)
+    const ownerUserId = demoPlaylistOwners.get(item.Id) || item.ParentId
     return Boolean(caller.userId && ownerUserId && caller.userId === ownerUserId)
   }
   if (isVirtualNonDiskDemoType(item.Type)) {
@@ -2175,8 +2188,9 @@ export async function demoFetch<T>(
   if (pathname === '/emby/Users/ForgotPassword' && method === 'POST') {
     const body = parseJsonBody(options)
     const entered = String(body.EnteredUsername || '').trim()
+    demoPendingForgotUsername = entered || 'admin'
     pushActivity(
-      `收到账号「${entered || 'admin'}」的密码重置请求`,
+      `收到账号「${demoPendingForgotUsername}」的密码重置请求`,
       'ForgotPasswordRequested',
     )
     return {
@@ -2192,10 +2206,22 @@ export async function demoFetch<T>(
     if (!/^[0-9A-Fa-f]{6}$/.test(pin)) {
       throw new ApiError(400, 'PIN 验证码无效，请输入 6 位十六进制字符（Demo 可使用 123456 或 A1B2C3）')
     }
+    const targetUsername = (demoPendingForgotUsername || 'admin').trim()
+    demoPendingForgotUsername = null
+    const rec = store.users.find(
+      (u) => u.user.Name.toLowerCase() === targetUsername.toLowerCase(),
+    )
+    const usersReset: string[] = []
+    if (rec) {
+      rec.password = ''
+      rec.user.HasPassword = false
+      rec.user.HasConfiguredPassword = false
+      usersReset.push(rec.user.Name)
+    }
     pushActivity('已通过 PIN 码完成密码重置（Demo 模式）', 'ForgotPasswordReset')
     return {
       Success: true,
-      UsersReset: ['admin'],
+      UsersReset: usersReset.length > 0 ? usersReset : [targetUsername],
     } as T
   }
 
@@ -2950,10 +2976,11 @@ export async function demoFetch<T>(
   }
 
   if (pathname === '/emby/Playlists' && method === 'POST') {
+    requireDemoAuth(caller)
     const body = parseJsonBody(options)
-    const requestedUserId = String(qs.get('UserId') || body.UserId || '').trim()
-    if (requestedUserId) requireSelfOrAdmin(caller, requestedUserId)
-    const ownerUserId = requestedUserId || caller.userId
+    const qUserId = String(qs.get('UserId') || body.UserId || '').trim()
+    if (qUserId) requireSelfOrAdmin(caller, qUserId)
+    const ownerUserId = qUserId || caller.userId
     const ownerUser = resolveUserDto(ownerUserId, caller)
     const name = String(qs.get('Name') || body.Name || '').trim()
     if (!name) throw new ApiError(400, '播放列表名称不能为空')
@@ -2969,6 +2996,7 @@ export async function demoFetch<T>(
       Name: name,
       SortName: name.toLowerCase(),
       ServerId: DEMO_SERVER_ID,
+      ParentId: ownerUserId,
       Type: 'Playlist',
       MediaType: String(body.MediaType || 'Video'),
       IsFolder: true,
@@ -2986,6 +3014,7 @@ export async function demoFetch<T>(
     /^\/emby\/Playlists\/([^/]+)\/Items\/([^/]+)\/Move\/(-?\d+)$/,
   )
   if (movePlaylistItemMatch && method === 'POST') {
+    requireDemoAuth(caller)
     const playlistId = decodeURIComponent(movePlaylistItemMatch[1])
     const itemId = decodeURIComponent(movePlaylistItemMatch[2])
     const newIndexRaw = Number(movePlaylistItemMatch[3])
@@ -2993,8 +3022,12 @@ export async function demoFetch<T>(
     if (!container || container.Type !== 'Playlist') {
       throw new ApiError(404, '播放列表不存在')
     }
-    const ownerUserId = demoPlaylistOwners.get(playlistId)
-    if (ownerUserId) requireSelfOrAdmin(caller, ownerUserId)
+    const ownerUserId = demoPlaylistOwners.get(playlistId) || container.ParentId
+    if (ownerUserId) {
+      requireSelfOrAdmin(caller, ownerUserId)
+    } else {
+      requireDemoAdmin(caller)
+    }
     const list = [...(store.libraryItems.get(playlistId) || [])]
     const fromIdx = list.indexOf(itemId)
     if (fromIdx < 0) {
@@ -3018,7 +3051,7 @@ export async function demoFetch<T>(
     }
     if (method === 'GET') {
       if (containerKind === 'Playlists') {
-        const ownerUserId = demoPlaylistOwners.get(containerId)
+        const ownerUserId = demoPlaylistOwners.get(containerId) || container.ParentId
         if (ownerUserId) requireSelfOrAdmin(caller, ownerUserId)
       }
       const qUserId = qs.get('UserId') || caller.userId
@@ -3033,11 +3066,16 @@ export async function demoFetch<T>(
       return { Items: items, TotalRecordCount: items.length } as T
     }
     if (method === 'POST') {
+      requireDemoAuth(caller)
       if (containerKind === 'Collections') {
         requireDemoAdmin(caller)
       } else {
-        const ownerUserId = demoPlaylistOwners.get(containerId)
-        if (ownerUserId) requireSelfOrAdmin(caller, ownerUserId)
+        const ownerUserId = demoPlaylistOwners.get(containerId) || container.ParentId
+        if (ownerUserId) {
+          requireSelfOrAdmin(caller, ownerUserId)
+        } else {
+          requireDemoAdmin(caller)
+        }
       }
       const body = parseJsonBody(options)
       const idsRaw = qs.get('Ids') || (Array.isArray(body.Ids) ? body.Ids.join(',') : '')
@@ -3059,11 +3097,16 @@ export async function demoFetch<T>(
       return undefined as T
     }
     if (method === 'DELETE') {
+      requireDemoAuth(caller)
       if (containerKind === 'Collections') {
         requireDemoAdmin(caller)
       } else {
-        const ownerUserId = demoPlaylistOwners.get(containerId)
-        if (ownerUserId) requireSelfOrAdmin(caller, ownerUserId)
+        const ownerUserId = demoPlaylistOwners.get(containerId) || container.ParentId
+        if (ownerUserId) {
+          requireSelfOrAdmin(caller, ownerUserId)
+        } else {
+          requireDemoAdmin(caller)
+        }
       }
       const idsRaw = qs.get('EntryIds') || qs.get('Ids') || ''
       const toRemove = new Set(
@@ -3082,6 +3125,7 @@ export async function demoFetch<T>(
 
   const deleteContainerMatch = pathname.match(/^\/emby\/(Collections|Playlists)\/([^/]+)$/)
   if (deleteContainerMatch && method === 'DELETE') {
+    requireDemoAuth(caller)
     const containerKind = deleteContainerMatch[1]
     if (containerKind === 'Collections') {
       requireDemoAdmin(caller)
@@ -3093,8 +3137,12 @@ export async function demoFetch<T>(
       throw new ApiError(404, '合集或播放列表不存在')
     }
     if (containerKind === 'Playlists') {
-      const ownerUserId = demoPlaylistOwners.get(containerId)
-      if (ownerUserId) requireSelfOrAdmin(caller, ownerUserId)
+      const ownerUserId = demoPlaylistOwners.get(containerId) || container.ParentId
+      if (ownerUserId) {
+        requireSelfOrAdmin(caller, ownerUserId)
+      } else {
+        requireDemoAdmin(caller)
+      }
     }
     store.items.delete(containerId)
     store.libraryItems.delete(containerId)
@@ -3508,6 +3556,11 @@ export async function demoFetch<T>(
         }
       }
     }
+    return undefined as T
+  }
+
+  if (pathname === '/emby/Videos/ActiveEncodings' && method === 'DELETE') {
+    requireDemoAuth(caller)
     return undefined as T
   }
 
@@ -6552,14 +6605,26 @@ export async function demoFetch<T>(
     }
     const demoApprove = qs.get('demoApprove')
     if (demoApprove === '1' || demoApprove === 'true') {
-      session.Authenticated = true
-      session.AuthorizedUserId = caller.userId || store.users[0]?.user.Id || 'user-demo-admin'
+      if (caller.userId) {
+        session.Authenticated = true
+        session.AuthorizedUserId = caller.userId
+      } else {
+        const targetRec =
+          store.users.find((u) => u.user.Id === 'user-demo-admin') ||
+          store.users.find((u) => u.user.Policy?.IsAdministrator) ||
+          store.users[0]
+        if (targetRec && !targetRec.password && !targetRec.user.Policy?.IsDisabled) {
+          session.Authenticated = true
+          session.AuthorizedUserId = targetRec.user.Id
+        }
+      }
     }
     const { AuthorizedUserId: _ignored, ...pub } = session
     return pub as T
   }
 
   if (pathname === '/emby/QuickConnect/Authorize' && method === 'POST') {
+    requireDemoAuth(caller)
     const body = parseJsonBody(options)
     const code = String(
       qs.get('code') || qs.get('Code') || body.Code || body.code || '',
@@ -6576,7 +6641,7 @@ export async function demoFetch<T>(
     }
     if (matched) {
       matched.Authenticated = true
-      matched.AuthorizedUserId = caller.userId || store.users[0]?.user.Id || 'user-demo-admin'
+      matched.AuthorizedUserId = caller.userId
       pushActivity(
         `已通过 Quick Connect 授权新设备登录（授权码 ${code}）`,
         'QuickConnectAuthorized',
