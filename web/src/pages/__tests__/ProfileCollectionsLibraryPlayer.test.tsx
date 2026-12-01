@@ -396,4 +396,100 @@ describe('Batch 3B Web UI 功能测试 (P1-3 / P1-4 / P1-6 / P2-3)', () => {
       expect(screen.getByTestId('location-probe')).toHaveTextContent('/play/ep-2')
     })
   })
+
+  it('CollectionsPage：非管理员查看他人公开播放列表时隐藏删除、排序与移除按钮，查看自有播放列表时正常展示', async () => {
+    const user = userEvent.setup()
+    saveAuth({
+      accessToken: 'tok-uuid-user',
+      userId: '11111111-2222-3333-4444-555555555555',
+      serverId: 'srv-1',
+      userName: 'Alice',
+      isAdmin: false,
+      deviceId: 'dev-batch3b',
+    })
+
+    const publicOtherPl = {
+      Id: 'pl-public-other',
+      Name: '公共精选片单',
+      Type: 'Playlist',
+      ParentId: '99999999999999999999999999999999',
+      ChildCount: 2,
+    }
+    const ownedPl = {
+      Id: 'pl-owned',
+      Name: '我的私人片单',
+      Type: 'Playlist',
+      ParentId: '11111111222233334444555555555555',
+      ChildCount: 2,
+    }
+    const sampleMembers = [
+      { Id: 'm-1', PlaylistItemId: 'pe-1', Name: '星际穿越', Type: 'Movie' },
+      { Id: 'm-2', PlaylistItemId: 'pe-2', Name: '盗梦空间', Type: 'Movie' },
+    ]
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.startsWith('/emby/Users/11111111-2222-3333-4444-555555555555') && !url.includes('/Items')) {
+        return jsonRes({
+          Id: '11111111-2222-3333-4444-555555555555',
+          Name: 'Alice',
+          Policy: { IsAdministrator: false },
+        })
+      }
+      if (url.includes('IncludeItemTypes=BoxSet')) {
+        return jsonRes({ Items: [], TotalRecordCount: 0 })
+      }
+      if (url.includes('IncludeItemTypes=Playlist')) {
+        return jsonRes({ Items: [publicOtherPl, ownedPl], TotalRecordCount: 2 })
+      }
+      if (url.endsWith('/Items/pl-public-other')) {
+        return jsonRes(publicOtherPl)
+      }
+      if (url.endsWith('/Items/pl-owned')) {
+        return jsonRes(ownedPl)
+      }
+      if (url.includes('/emby/Playlists/pl-public-other/Items') || url.includes('/emby/Playlists/pl-owned/Items')) {
+        return jsonRes({ Items: sampleMembers, TotalRecordCount: 2 })
+      }
+      return jsonRes({})
+    })
+
+    const { unmount } = renderWithProviders(
+      <Routes>
+        <Route path="/collections" element={<CollectionsPage />} />
+        <Route path="/collections/:id" element={<CollectionsPage />} />
+      </Routes>,
+      ['/collections'],
+    )
+
+    await user.click(await screen.findByRole('button', { name: /播放列表/ }))
+    expect(await screen.findByText('公共精选片单')).toBeInTheDocument()
+    expect(screen.getByText('我的私人片单')).toBeInTheDocument()
+
+    // 列表页：非自有公共片单隐藏删除按钮，自有片单（忽略连字符大小写匹配）展示删除按钮
+    expect(screen.queryByRole('button', { name: /公共精选片单/ })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /我的私人片单/ })).toBeInTheDocument()
+
+    // 进入非自有公共片单详情页：隐藏删除播放列表、上移/下移与移除条目按钮，但保留播放全部
+    await user.click(screen.getByText('公共精选片单'))
+    expect(await screen.findByText('星际穿越')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '播放全部' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '删除播放列表' })).not.toBeInTheDocument()
+    expect(screen.queryByTitle('上移')).not.toBeInTheDocument()
+    expect(screen.queryByTitle('下移')).not.toBeInTheDocument()
+    expect(screen.queryByTitle('移出列表')).not.toBeInTheDocument()
+    unmount()
+
+    // 进入自有片单详情页：正常展示删除、上移/下移与移除按钮
+    renderWithProviders(
+      <Routes>
+        <Route path="/collections/:id" element={<CollectionsPage />} />
+      </Routes>,
+      ['/collections/pl-owned'],
+    )
+    expect(await screen.findByText('星际穿越')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '删除播放列表' })).toBeInTheDocument()
+    expect(screen.getAllByTitle('上移')).toHaveLength(2)
+    expect(screen.getAllByTitle('移出列表')).toHaveLength(2)
+  })
 })

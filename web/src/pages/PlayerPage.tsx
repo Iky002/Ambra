@@ -35,6 +35,7 @@ import {
   api,
   buildEmbyAuthHeader,
   getBifUrl,
+  getDeviceId,
   getStoredAuth,
   getUniversalAudioTranscodeUrl,
   isSameOriginUrl,
@@ -256,6 +257,8 @@ export function PlayerPage() {
   const { subscribePlaystate } = useWebSocket()
   const audioPlayer = useAudioPlayer()
   const userId = auth!.userId
+  const authAccessTokenRef = useRef<string | undefined>(auth?.accessToken)
+  authAccessTokenRef.current = auth?.accessToken
 
   // 进入视频播放页时自动暂停全局音乐播放器，避免音视频同时出声
   const audioPlayerRef = useRef(audioPlayer)
@@ -291,6 +294,7 @@ export function PlayerPage() {
   const pgsCanvasRef = useRef<HTMLCanvasElement>(null)
 
   const hlsRef = useRef<Hls | null>(null)
+  const activeServerHlsSessionRef = useRef<{ playSessionId?: string } | null>(null)
   const streamMkvRef = useRef<StreamMkvRemuxer | null>(null)
   const wasmRemuxerRef = useRef<WasmRemuxer | null>(null)
   const assRendererRef = useRef<AssJassubRenderer | null>(null)
@@ -306,6 +310,7 @@ export function PlayerPage() {
   const activeSessionSnapshotRef = useRef<{
     itemId: string
     userId?: string
+    accessToken?: string
     lastPositionSec: number
   } | null>(null)
   const lastSeekReportRef = useRef(0)
@@ -1130,6 +1135,24 @@ export function PlayerPage() {
         hlsRef.current.destroy()
         hlsRef.current = null
       }
+      if (activeServerHlsSessionRef.current) {
+        const prevSessionId = activeServerHlsSessionRef.current.playSessionId
+        activeServerHlsSessionRef.current = null
+        void api.stopActiveEncodings?.({
+          playSessionId: prevSessionId,
+          deviceId: getDeviceId(),
+        })?.catch(() => undefined)
+      }
+
+      let hlsPlaySessionId = playbackMetaRef.current.playSessionId
+      try {
+        const parsedUrl = new URL(url, window.location?.origin || 'http://localhost')
+        const urlPs =
+          parsedUrl.searchParams.get('PlaySessionId') || parsedUrl.searchParams.get('playSessionId')
+        if (urlPs) hlsPlaySessionId = urlPs
+      } catch {
+        // ignore URL parse fallback
+      }
 
       if (Hls.isSupported()) {
         const hls = new Hls({
@@ -1144,6 +1167,7 @@ export function PlayerPage() {
           },
         })
         hlsRef.current = hls
+        activeServerHlsSessionRef.current = { playSessionId: hlsPlaySessionId }
         hls.loadSource(url)
         hls.attachMedia(video)
         hls.on(Hls.Events.MANIFEST_PARSED, startPlayback)
@@ -1169,6 +1193,7 @@ export function PlayerPage() {
           setPlayerError(tRef.current('playerUi.errHlsPlayback', { details: data.details }))
         })
       } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+        activeServerHlsSessionRef.current = { playSessionId: hlsPlaySessionId }
         video.src = url
         video.addEventListener('loadedmetadata', startPlayback, { once: true })
       } else {
@@ -1356,6 +1381,14 @@ export function PlayerPage() {
       if (hlsRef.current) {
         hlsRef.current.destroy()
         hlsRef.current = null
+      }
+      if (activeServerHlsSessionRef.current) {
+        const prevSessionId = activeServerHlsSessionRef.current.playSessionId
+        activeServerHlsSessionRef.current = null
+        void api.stopActiveEncodings?.({
+          playSessionId: prevSessionId,
+          deviceId: getDeviceId(),
+        })?.catch(() => undefined)
       }
       if (streamMkvRef.current) {
         streamMkvRef.current.dispose()
@@ -1656,6 +1689,7 @@ export function PlayerPage() {
       sessionOverride?: {
         itemId: string
         userId?: string
+        accessToken?: string
         mediaSourceId?: string
         playSessionId?: string
         initialStartTicks: number
@@ -1669,9 +1703,23 @@ export function PlayerPage() {
       const videoEl = videoRef.current
       if (!targetItemId || (!videoEl && type !== 'stop')) return
       const snapshotUserId = sessionOverride?.userId ?? activeSessionSnapshotRef.current?.userId
-      if (type === 'stop' || type === 'progress') {
+      const snapshotAccessToken =
+        sessionOverride?.accessToken ?? activeSessionSnapshotRef.current?.accessToken
+      let stopOverrideToken: string | undefined
+      if (type === 'progress') {
         const storedUid = getStoredAuth()?.userId
         if (snapshotUserId && storedUid && storedUid !== snapshotUserId) {
+          return
+        }
+      } else if (type === 'stop') {
+        const storedAuth = getStoredAuth()
+        const storedUid = storedAuth?.userId
+        if (snapshotUserId && storedUid && storedUid !== snapshotUserId) {
+          if (!snapshotAccessToken || snapshotAccessToken === storedAuth?.accessToken) {
+            return
+          }
+          stopOverrideToken = snapshotAccessToken
+        } else if (!storedUid && !authAccessTokenRef.current) {
           return
         }
       }
@@ -1752,11 +1800,15 @@ export function PlayerPage() {
       if (type === 'stop') {
         if (stopReportedRef.current) return
         stopReportedRef.current = true
-        void api.reportStopped({
+        const stopPayload = {
           ...base,
           AudioStreamIndex: resolvedAudioIndex,
           SubtitleStreamIndex: resolvedSubIndex,
-        })
+        }
+        void (stopOverrideToken
+          ? api.reportStopped(stopPayload, { accessToken: stopOverrideToken })
+          : api.reportStopped(stopPayload)
+        )?.catch(() => undefined)
         return
       }
       if (type === 'start') {
@@ -1789,9 +1841,14 @@ export function PlayerPage() {
 
   useEffect(() => {
     if (!hasPlaybackInfo || !id) return
+    const storedForInit = getStoredAuth()
+    const snapshotToken =
+      (storedForInit?.userId === userId ? storedForInit?.accessToken : undefined) ||
+      authAccessTokenRef.current
     const sessionSnapshot = {
       itemId: id,
       userId,
+      accessToken: snapshotToken,
       mediaSourceId: playbackMetaRef.current.mediaSourceId,
       playSessionId: playbackMetaRef.current.playSessionId,
       initialStartTicks: playbackMetaRef.current.effectiveStartTicks,
@@ -1846,9 +1903,14 @@ export function PlayerPage() {
   // 页面关闭或刷新时通过 keepalive 上报最新播放进度，避免丢失续播点
   useEffect(() => {
     if (!hasPlaybackInfo || !id || isDemoMode()) return
+    const storedForInit = getStoredAuth()
+    const snapshotToken =
+      (storedForInit?.userId === userId ? storedForInit?.accessToken : undefined) ||
+      authAccessTokenRef.current
     const sessionSnapshot = {
       itemId: id,
       userId,
+      accessToken: snapshotToken,
       mediaSourceId: playbackMetaRef.current.mediaSourceId,
       playSessionId: playbackMetaRef.current.playSessionId,
       initialStartTicks: playbackMetaRef.current.effectiveStartTicks,
@@ -1861,15 +1923,24 @@ export function PlayerPage() {
     const sendKeepaliveStop = () => {
       if (unloadReported || stopReportedRef.current) return
       const storedAuth = getStoredAuth()
-      const token = storedAuth?.accessToken
-      if (!token) return
-      if (
+      const isAccountSwitch = Boolean(
         sessionSnapshot.userId &&
-        storedAuth?.userId &&
-        storedAuth.userId !== sessionSnapshot.userId
-      ) {
-        return
+          storedAuth?.userId &&
+          storedAuth.userId !== sessionSnapshot.userId,
+      )
+      let tokenToUse: string | undefined
+      if (isAccountSwitch) {
+        if (
+          !sessionSnapshot.accessToken ||
+          sessionSnapshot.accessToken === storedAuth?.accessToken
+        ) {
+          return
+        }
+        tokenToUse = sessionSnapshot.accessToken
+      } else {
+        tokenToUse = storedAuth?.accessToken
       }
+      if (!tokenToUse) return
       const videoEl = videoRef.current
       if (renderedItemIdRef.current === sessionSnapshot.itemId) {
         sessionSnapshot.initialStartTicks = Math.max(
@@ -1877,7 +1948,16 @@ export function PlayerPage() {
           playbackMetaRef.current.effectiveStartTicks,
         )
       }
-      if (!videoEl && lastVideoTimeSecRef.current <= 0 && sessionSnapshot.initialStartTicks <= 0) {
+      const isServerHlsActive =
+        (renderedItemIdRef.current === sessionSnapshot.itemId &&
+          playbackMetaRef.current.playMethod === 'Server HLS') ||
+        activeServerHlsSessionRef.current !== null
+      if (
+        !isServerHlsActive &&
+        !videoEl &&
+        lastVideoTimeSecRef.current <= 0 &&
+        sessionSnapshot.initialStartTicks <= 0
+      ) {
         return
       }
       unloadReported = true
@@ -1904,25 +1984,47 @@ export function PlayerPage() {
       if (!initialSeekDoneRef.current && sessionSnapshot.initialStartTicks > 0 && curSec < 1) {
         posTicks = sessionSnapshot.initialStartTicks
       }
+      const authHeaderVal = buildEmbyAuthHeader(tokenToUse)
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         Accept: 'application/json',
-        Authorization: buildEmbyAuthHeader(token),
+        Authorization: authHeaderVal,
       }
       try {
-        void fetch('/emby/Sessions/Playing/Stopped', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            ItemId: sessionSnapshot.itemId,
-            MediaSourceId: sessionSnapshot.mediaSourceId,
-            PlaySessionId: sessionSnapshot.playSessionId,
-            PositionTicks: posTicks,
-            AudioStreamIndex: sessionSnapshot.audioIndex,
-            SubtitleStreamIndex: reportedSubIndex,
+        void Promise.resolve(
+          fetch('/emby/Sessions/Playing/Stopped', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              ItemId: sessionSnapshot.itemId,
+              MediaSourceId: sessionSnapshot.mediaSourceId,
+              PlaySessionId: sessionSnapshot.playSessionId,
+              PositionTicks: posTicks,
+              AudioStreamIndex: sessionSnapshot.audioIndex,
+              SubtitleStreamIndex: reportedSubIndex,
+            }),
+            keepalive: true,
           }),
-          keepalive: true,
-        })
+        ).catch(() => undefined)
+        if (isServerHlsActive) {
+          const encParams = new URLSearchParams()
+          const devId = getDeviceId()
+          if (devId) encParams.set('DeviceId', devId)
+          const hlsPsId =
+            activeServerHlsSessionRef.current?.playSessionId || sessionSnapshot.playSessionId
+          if (hlsPsId) encParams.set('PlaySessionId', hlsPsId)
+          activeServerHlsSessionRef.current = null
+          const encQs = encParams.toString()
+          void Promise.resolve(
+            fetch(`/emby/Videos/ActiveEncodings${encQs ? `?${encQs}` : ''}`, {
+              method: 'DELETE',
+              headers: {
+                Authorization: authHeaderVal,
+              },
+              keepalive: true,
+            }),
+          ).catch(() => undefined)
+        }
       } catch {
         // 忽略页面卸载期间的网络异常
       }
@@ -2052,6 +2154,7 @@ export function PlayerPage() {
   // 订阅 WebSocket 远端播控指令 (Pause / Unpause / PlayPause / Stop / Seek)，校验 PlaySessionId 与 ItemId
   useEffect(() => {
     return subscribePlaystate((cmd) => {
+      if (cmd.PartyId) return
       if (
         (cmd.PlaySessionId && cmd.PlaySessionId !== playbackMetaRef.current.playSessionId) ||
         (cmd.ItemId && cmd.ItemId !== id)

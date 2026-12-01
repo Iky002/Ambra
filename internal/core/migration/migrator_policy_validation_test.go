@@ -124,3 +124,49 @@ func TestMigratorUsernameValidationAndPolicyTighteningRevocation(t *testing.T) {
 	}
 }
 
+func TestIsPolicyTightenedParentalPlaybackAndTagRules(t *testing.T) {
+	base := sqlite.DefaultUserPolicy(false)
+	r10 := 10
+	r5 := 5
+
+	noPlayback := base
+	noPlayback.EnableMediaPlayback = false
+	if !isPolicyTightened(base, noPlayback) {
+		t.Fatal("expected isPolicyTightened=true when EnableMediaPlayback disabled")
+	}
+
+	unrated := base
+	unrated.BlockUnratedItems = []string{"Movie"}
+	if !isPolicyTightened(base, unrated) {
+		t.Fatal("expected isPolicyTightened=true when BlockUnratedItems added")
+	}
+
+	rated10 := base
+	rated10.MaxParentalRating = &r10
+	rated5 := base
+	rated5.MaxParentalRating = &r5
+	if !isPolicyTightened(base, rated10) || !isPolicyTightened(rated10, rated5) {
+		t.Fatal("expected isPolicyTightened=true when MaxParentalRating added or lowered")
+	}
+	if isPolicyTightened(rated5, rated10) {
+		t.Fatal("expected isPolicyTightened=false when MaxParentalRating relaxed")
+	}
+
+	blockedTag := base
+	blockedTag.BlockedTags = []string{"nsfw"}
+	if !isPolicyTightened(base, blockedTag) {
+		t.Fatal("expected isPolicyTightened=true when BlockedTags added")
+	}
+
+	allowedTag := base
+	allowedTag.AllowedTags = []string{"kids"}
+	if !isPolicyTightened(base, allowedTag) {
+		t.Fatal("expected isPolicyTightened=true when AllowedTags changed")
+	}
+	sameAllowedCase := base
+	sameAllowedCase.AllowedTags = []string{" KIDS "}
+	if isPolicyTightened(allowedTag, sameAllowedCase) {
+		t.Fatal("expected isPolicyTightened=false when AllowedTags normalized set is unchanged")
+	}
+}
+

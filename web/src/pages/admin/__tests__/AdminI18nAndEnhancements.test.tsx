@@ -17,6 +17,7 @@ import { SettingsTab } from '../SettingsTab'
 import { TasksLogsTab } from '../TasksLogsTab'
 import { UsersTab } from '../UsersTab'
 import { WebhooksTab } from '../WebhooksTab'
+import { adminLabel } from '../adminUtils'
 
 function renderAdminUi(
   ui: React.ReactElement,
@@ -559,5 +560,30 @@ describe('Admin Console Enhancements, Bug Fixes & 10-Locale i18n', () => {
         }),
       )
     })
+  })
+
+  it('adminLabel 在回退模板替换中按字面量保留路径/名称中的 $& 与 $$，且保留未定义占位符', () => {
+    const identityT = (key: string) => key
+    expect(
+      adminLabel(
+        identityT,
+        'zh-CN',
+        'admin.missingKeyForTest',
+        '已挂载目录 {{ path }}（名称 {{name}}，保留 {{ unknown }}）',
+        'Mounted {{ path }} ({{name}}, {{ unknown }})',
+        { path: '/mnt/$&/$$/nas', name: "Dir$'Test" },
+      ),
+    ).toBe("已挂载目录 /mnt/$&/$$/nas（名称 Dir$'Test，保留 {{ unknown }}）")
+
+    expect(
+      adminLabel(
+        identityT,
+        'en-US',
+        'admin.missingKeyForTest',
+        '中文 {{ path }}',
+        'Path: {{path}}',
+        { path: 'C:\\Media\\$&\\$$100' },
+      ),
+    ).toBe('Path: C:\\Media\\$&\\$$100')
   })
 })

@@ -19,8 +19,10 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/ambra-media/ambra/internal/api/dto"
 	syncapi "github.com/ambra-media/ambra/internal/api/handlers/sync"
 	"github.com/ambra-media/ambra/internal/api/httpx"
+	"github.com/ambra-media/ambra/internal/api/middleware"
 	"github.com/ambra-media/ambra/internal/core/transcode"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
@@ -1136,6 +1138,28 @@ func (h *Handler) handleSyncOfflineActions(w http.ResponseWriter, r *http.Reques
 					if userRepo == nil && h.store != nil {
 						userRepo = sqlite.NewUserRepo(h.store)
 					}
+					policyForTarget := func(targetUID string) dto.UserPolicy {
+						normTarget := guid.Normalize(targetUID)
+						if userRepo != nil && normTarget != "" {
+							if u, err := userRepo.GetUserByID(r.Context(), normTarget); err == nil && u != nil {
+								if u.IsAdmin || u.Policy.IsAdministrator {
+									return sqlite.DefaultUserPolicy(true)
+								}
+								return u.Policy
+							}
+							return dto.UserPolicy{}
+						}
+						if ac, ok := middleware.AuthFromContext(r.Context()); ok && ac != nil && (ac.User != nil || ac.IsAPIKey) {
+							if ac.IsAdmin() || ac.IsAPIKey {
+								return sqlite.DefaultUserPolicy(true)
+							}
+							if ac.User != nil && guid.Normalize(ac.User.ID) == normTarget {
+								return ac.User.Policy
+							}
+							return dto.UserPolicy{}
+						}
+						return sqlite.DefaultUserPolicy(true)
+					}
 					for _, act := range allowedActions {
 						itemID := strings.TrimSpace(act.ItemId)
 						if itemID == "" {
@@ -1150,20 +1174,21 @@ func (h *Handler) handleSyncOfflineActions(w http.ResponseWriter, r *http.Reques
 						if uid == "" {
 							continue
 						}
+						targetPol := policyForTarget(uid)
 
 						markedPlayed := false
 						if act.Played != nil {
 							if *act.Played {
-								_, _ = libRepo.MarkPlayed(r.Context(), uid, itemID)
+								_, _ = libRepo.MarkPlayedWithPolicy(r.Context(), uid, itemID, targetPol)
 								markedPlayed = true
 							} else {
-								_, _ = libRepo.MarkUnplayed(r.Context(), uid, itemID)
+								_, _ = libRepo.MarkUnplayedWithPolicy(r.Context(), uid, itemID, targetPol)
 							}
 						} else if strings.EqualFold(act.Type, "Played") {
-							_, _ = libRepo.MarkPlayed(r.Context(), uid, itemID)
+							_, _ = libRepo.MarkPlayedWithPolicy(r.Context(), uid, itemID, targetPol)
 							markedPlayed = true
 						} else if strings.EqualFold(act.Type, "Unplayed") {
-							_, _ = libRepo.MarkUnplayed(r.Context(), uid, itemID)
+							_, _ = libRepo.MarkUnplayedWithPolicy(r.Context(), uid, itemID, targetPol)
 						}
 
 						pos := act.PlaybackPositionTicks

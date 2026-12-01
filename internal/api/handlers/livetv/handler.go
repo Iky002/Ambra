@@ -1,6 +1,7 @@
 package livetv
 
 import (
+	"bufio"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -1137,6 +1138,13 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, auth AuthFuncs) {
 }
 
 func (h *Handler) isSignedStreamUserAllowed(ctx context.Context, rawUID string) bool {
+	return h.isSignedStreamUserAllowedWithRemote(ctx, rawUID, false)
+}
+
+func (h *Handler) isSignedStreamUserAllowedWithRemote(ctx context.Context, rawUID string, isRemote bool) bool {
+	if isRemote && h.cfg != nil && !h.cfg.Snapshot().IsGlobalRemoteAccessEnabled() {
+		return false
+	}
 	uid := guid.Normalize(rawUID)
 	if uid == "" {
 		return true
@@ -1145,6 +1153,9 @@ func (h *Handler) isSignedStreamUserAllowed(ctx context.Context, rawUID string) 
 	if ur == nil {
 		return true
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	u, err := ur.GetUserByID(ctx, uid)
 	if err != nil || u == nil || u.IsDisabled || u.Policy.IsDisabled {
 		return false
@@ -1152,7 +1163,63 @@ func (h *Handler) isSignedStreamUserAllowed(ctx context.Context, rawUID string) 
 	if u.IsAdmin || u.Policy.IsAdministrator {
 		return true
 	}
-	return u.Policy.EnableLiveTvAccess && u.Policy.EnableMediaPlayback
+	if !u.Policy.EnableLiveTvAccess || !u.Policy.EnableMediaPlayback {
+		return false
+	}
+	if isRemote && !u.Policy.EnableRemoteAccess {
+		return false
+	}
+	return true
+}
+
+func (h *Handler) isSignedStreamAllowedForRequest(r *http.Request, rawUID string) bool {
+	if r == nil {
+		return h.isSignedStreamUserAllowedWithRemote(context.Background(), rawUID, false)
+	}
+	isRemote := !netutil.IsLocalOrLANRequest(r)
+	return h.isSignedStreamUserAllowedWithRemote(r.Context(), rawUID, isRemote)
+}
+
+func (h *Handler) isCallerRemoteAllowed(r *http.Request) bool {
+	if r == nil || netutil.IsLocalOrLANRequest(r) {
+		return true
+	}
+	if ac, ok := middleware.AuthFromContext(r.Context()); ok && ac != nil && ac.IsAPIKey {
+		return true
+	}
+	if h.cfg != nil && !h.cfg.Snapshot().IsGlobalRemoteAccessEnabled() {
+		return false
+	}
+	if ac, ok := middleware.AuthFromContext(r.Context()); ok && ac != nil && ac.User != nil {
+		if ur := h.getUserRepo(); ur != nil && strings.TrimSpace(ac.User.ID) != "" {
+			u, err := ur.GetUserByID(r.Context(), guid.Normalize(ac.User.ID))
+			if err != nil || u == nil || u.IsDisabled || u.Policy.IsDisabled {
+				return false
+			}
+			if !u.IsAdmin && !u.Policy.IsAdministrator && !u.Policy.EnableRemoteAccess {
+				return false
+			}
+			return true
+		}
+		if !ac.IsAdmin() && !ac.User.Policy.EnableRemoteAccess {
+			return false
+		}
+		return true
+	}
+	if h.auth.UserIDFromCtx != nil {
+		if ur := h.getUserRepo(); ur != nil {
+			if uid := guid.Normalize(h.auth.UserIDFromCtx(r.Context())); uid != "" {
+				u, err := ur.GetUserByID(r.Context(), uid)
+				if err != nil || u == nil || u.IsDisabled || u.Policy.IsDisabled {
+					return false
+				}
+				if !u.IsAdmin && !u.Policy.IsAdministrator && !u.Policy.EnableRemoteAccess {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 func (h *Handler) validateSignedStreamTarget(r *http.Request) (valid bool, revoked bool) {
@@ -1188,7 +1255,7 @@ func (h *Handler) validateSignedStreamTarget(r *http.Request) (valid bool, revok
 	if reqAllowLAN && !h.channelAllowsPrivateLANForChannel(ch) {
 		return false, false
 	}
-	if uidParam != "" && !h.isSignedStreamUserAllowed(r.Context(), uidParam) {
+	if !h.isSignedStreamAllowedForRequest(r, uidParam) {
 		return false, true
 	}
 	return true, false
@@ -1738,7 +1805,7 @@ func (h *Handler) handleStreamChannel(w http.ResponseWriter, r *http.Request) {
 				maxExp = parsedExp
 			}
 		}
-		if uidParam != "" && !h.isSignedStreamUserAllowed(r.Context(), uidParam) {
+		if !h.isSignedStreamAllowedForRequest(r, uidParam) {
 			httpx.Error(w, http.StatusForbidden, "Live TV stream access revoked for this user")
 			return
 		}
@@ -1750,6 +1817,10 @@ func (h *Handler) handleStreamChannel(w http.ResponseWriter, r *http.Request) {
 		allowPrivateLAN = reqAllowLAN
 		streamUID = guid.Normalize(uidParam)
 	} else {
+		if !h.isCallerRemoteAllowed(r) {
+			httpx.Error(w, http.StatusForbidden, "Remote access is disabled")
+			return
+		}
 		sessionIAT = h.nowUTC().Unix()
 		if callerID, _, hasAuth := h.callerAuthInfo(r); hasAuth && callerID != "" {
 			streamUID = guid.Normalize(callerID)
@@ -1963,32 +2034,61 @@ func (h *Handler) proxyChannelStreamWithSessionAndUser(w http.ResponseWriter, r 
 
 	ct := resp.Header.Get("Content-Type")
 	bodyReader := &watchdogReader{r: resp.Body, wd: watchdog}
-	if channelID != "" && isHLSPlaylistResponse(ct, baseURL) {
-		raw, err := io.ReadAll(io.LimitReader(bodyReader, maxHLSPlaylistBytes+1))
-		if err != nil {
-			if r.Context().Err() != nil && !watchdog.TimedOut() {
+	br := bufio.NewReaderSize(bodyReader, streamReadChunkBytes)
+
+	isHLSResp := isHLSPlaylistResponse(ct, baseURL)
+	sniffedHLS := false
+	if !isHLSResp && (r == nil || r.Method != http.MethodHead) {
+		sniffed, sniffErr := sniffEXTM3UPrefix(br)
+		if sniffErr != nil && !errors.Is(sniffErr, io.EOF) {
+			if r != nil && r.Context().Err() != nil && !watchdog.TimedOut() {
 				return
 			}
-			slog.Warn("livetv: upstream playlist read error", "channel_id", channelID, "host", redactStreamURLHost(trimmed))
-			httpx.Error(w, http.StatusBadGateway, "upstream playlist read error")
+			slog.Warn("livetv: upstream stream read error", "channel_id", channelID, "host", redactStreamURLHost(trimmed))
+			httpx.Error(w, http.StatusBadGateway, "upstream stream error")
 			return
 		}
-		if len(raw) > maxHLSPlaylistBytes {
-			httpx.Error(w, http.StatusBadGateway, "upstream HLS playlist exceeds 2 MiB limit")
-			return
+		if sniffed {
+			isHLSResp = true
+			sniffedHLS = true
 		}
+	}
 
-		proxyBase := computeHLSProxyBase(r, channelID)
-		rewritten := h.rewriteHLSPlaylistWithSessionAndUser(string(raw), originURL, baseURL, channelID, proxyBase, "", allowPrivateLAN, sessionIAT, maxExp, streamUID)
-		safeCT := sanitizeLiveTVProxyContentType(ct, "application/vnd.apple.mpegurl")
-		w.Header().Set("Content-Type", safeCT)
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Content-Security-Policy", "sandbox")
-		w.Header().Set("Cache-Control", "no-cache, no-store")
-		w.Header().Set("Content-Length", strconv.Itoa(len(rewritten)))
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, rewritten)
-		return
+	if isHLSResp {
+		if channelID != "" {
+			raw, err := io.ReadAll(io.LimitReader(br, maxHLSPlaylistBytes+1))
+			if err != nil {
+				if r.Context().Err() != nil && !watchdog.TimedOut() {
+					return
+				}
+				slog.Warn("livetv: upstream playlist read error", "channel_id", channelID, "host", redactStreamURLHost(trimmed))
+				httpx.Error(w, http.StatusBadGateway, "upstream playlist read error")
+				return
+			}
+			if len(raw) > maxHLSPlaylistBytes {
+				httpx.Error(w, http.StatusBadGateway, "upstream HLS playlist exceeds 2 MiB limit")
+				return
+			}
+
+			proxyBase := computeHLSProxyBase(r, channelID)
+			rewritten := h.rewriteHLSPlaylistWithSessionAndUser(string(raw), originURL, baseURL, channelID, proxyBase, "", allowPrivateLAN, sessionIAT, maxExp, streamUID)
+			safeCT := "application/vnd.apple.mpegurl"
+			if !sniffedHLS {
+				safeCT = sanitizeLiveTVProxyContentType(ct, "application/vnd.apple.mpegurl")
+			}
+			w.Header().Set("Content-Type", safeCT)
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Content-Security-Policy", "sandbox")
+			w.Header().Set("Cache-Control", "no-cache, no-store")
+			w.Header().Set("Content-Length", strconv.Itoa(len(rewritten)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, rewritten)
+			return
+		}
+		if _, isAdmin, hasAuth := h.callerAuthInfo(r); hasAuth && !isAdmin {
+			httpx.Error(w, http.StatusBadGateway, "unexpected upstream playlist response")
+			return
+		}
 	}
 
 	safeCT := sanitizeLiveTVProxyContentType(ct, "video/mp2t")
@@ -2002,7 +2102,7 @@ func (h *Handler) proxyChannelStreamWithSessionAndUser(w http.ResponseWriter, r 
 	if f, ok := w.(http.Flusher); ok {
 		dst = flushWriter{w: w, f: f}
 	}
-	_, _ = io.Copy(dst, bodyReader)
+	_, _ = io.Copy(dst, br)
 }
 
 func redactStreamURLHost(rawURL string) string {
@@ -2060,7 +2160,10 @@ func (h *Handler) serveMultiplexedStream(
 			originURL, _ := url.Parse(strings.TrimSpace(streamURL))
 			proxyBase := computeHLSProxyBase(r, channelID)
 			rewritten := h.rewriteHLSPlaylistWithSessionAndUser(string(b.hlsRaw), originURL, b.baseURL, channelID, proxyBase, "", allowPrivateLAN, sessionIAT, maxExp, streamUID)
-			safeCT := sanitizeLiveTVProxyContentType(b.contentType, "application/vnd.apple.mpegurl")
+			safeCT := "application/vnd.apple.mpegurl"
+			if isHLSPlaylistResponse(b.contentType, nil) {
+				safeCT = sanitizeLiveTVProxyContentType(b.contentType, "application/vnd.apple.mpegurl")
+			}
 			w.Header().Set("Content-Type", safeCT)
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("Content-Security-Policy", "sandbox")
@@ -2070,7 +2173,14 @@ func (h *Handler) serveMultiplexedStream(
 			_, _ = io.WriteString(w, rewritten)
 			return
 		}
-		safeCT := sanitizeLiveTVProxyContentType(b.contentType, "application/vnd.apple.mpegurl")
+		if _, isAdmin, hasAuth := h.callerAuthInfo(r); hasAuth && !isAdmin {
+			httpx.Error(w, http.StatusBadGateway, "unexpected upstream playlist response")
+			return
+		}
+		safeCT := "application/vnd.apple.mpegurl"
+		if isHLSPlaylistResponse(b.contentType, nil) {
+			safeCT = sanitizeLiveTVProxyContentType(b.contentType, "application/vnd.apple.mpegurl")
+		}
 		w.Header().Set("Content-Type", safeCT)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Security-Policy", "sandbox")
@@ -2262,6 +2372,7 @@ func (h *Handler) rewriteHLSPlaylistWithSessionAndUser(playlist string, originUR
 		return proxied, true
 	}
 
+	playlist = strings.TrimPrefix(playlist, "\xef\xbb\xbf")
 	normalized := strings.ReplaceAll(strings.ReplaceAll(playlist, "\r\n", "\n"), "\r", "\n")
 	lines := strings.Split(normalized, "\n")
 	out := make([]string, 0, len(lines))

@@ -99,6 +99,12 @@ func TestV0110_SyncWorkerRecoveryFailuresStrmResolverAndCancellation(t *testing.
 	ctx := context.Background()
 	libRepo := sqlite.NewLibraryRepo(st)
 	userRepo := sqlite.NewUserRepo(st)
+	_ = userRepo.CreateUser(ctx, &sqlite.UserRecord{
+		ID:     "user-1",
+		Name:   "user-1",
+		Policy: sqlite.DefaultUserPolicy(false),
+		Config: sqlite.DefaultUserConfig(),
+	})
 	h.SetLibraryRepo(libRepo)
 	h.SetUserRepo(userRepo)
 

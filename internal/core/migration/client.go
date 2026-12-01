@@ -198,6 +198,76 @@ type SourceClient struct {
 	selfServerID   string
 }
 
+func normalizeMigrationHost(raw string) string {
+	h := strings.Trim(strings.ToLower(strings.TrimSpace(raw)), "[]")
+	return strings.TrimRight(h, ".")
+}
+
+func isLocalhostDomain(host string) bool {
+	return host == "localhost" || strings.HasSuffix(host, ".localhost")
+}
+
+func isSelfDialAddr(ip netip.Addr, port int, listenAddr string) bool {
+	if !ip.IsValid() || port <= 0 {
+		return false
+	}
+	listenAddr = strings.TrimSpace(listenAddr)
+	if listenAddr == "" {
+		return false
+	}
+	listenHost, listenPortStr, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return false
+	}
+	listenPort, err := strconv.Atoi(listenPortStr)
+	if err != nil || listenPort <= 0 || port != listenPort {
+		return false
+	}
+
+	targetIP := ip.WithZone("").Unmap()
+	listenHost = normalizeMigrationHost(listenHost)
+	isWildcardListen := listenHost == "" || listenHost == "0.0.0.0" || listenHost == "::"
+
+	if isLocalhostDomain(listenHost) && targetIP.IsLoopback() {
+		return true
+	}
+	if listenIP, lErr := netip.ParseAddr(listenHost); lErr == nil {
+		listenIP = listenIP.WithZone("").Unmap()
+		if targetIP == listenIP || (targetIP.IsLoopback() && listenIP.IsLoopback()) {
+			return true
+		}
+		if listenIP.IsUnspecified() {
+			isWildcardListen = true
+		}
+	}
+	if isWildcardListen {
+		if targetIP.IsLoopback() || targetIP.IsUnspecified() {
+			return true
+		}
+		if ifaces, iErr := net.Interfaces(); iErr == nil {
+			for _, iface := range ifaces {
+				addrs, aErr := iface.Addrs()
+				if aErr != nil {
+					continue
+				}
+				for _, raw := range addrs {
+					var ifIP net.IP
+					switch v := raw.(type) {
+					case *net.IPNet:
+						ifIP = v.IP
+					case *net.IPAddr:
+						ifIP = v.IP
+					}
+					if addr, ok := netip.AddrFromSlice(ifIP); ok && addr.WithZone("").Unmap() == targetIP {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 func isSelfListenTarget(parsed *url.URL, listenAddr string) bool {
 	listenAddr = strings.TrimSpace(listenAddr)
 	if parsed == nil || listenAddr == "" {
@@ -227,12 +297,15 @@ func isSelfListenTarget(parsed *url.URL, listenAddr string) bool {
 		return false
 	}
 
-	targetHost := strings.Trim(strings.ToLower(strings.TrimSpace(parsed.Hostname())), "[]")
-	listenHost = strings.Trim(strings.ToLower(strings.TrimSpace(listenHost)), "[]")
+	targetHost := normalizeMigrationHost(parsed.Hostname())
+	listenHost = normalizeMigrationHost(listenHost)
 
 	isWildcardListen := listenHost == "" || listenHost == "0.0.0.0" || listenHost == "::"
-	if targetHost == "localhost" || targetHost == "0.0.0.0" || targetHost == "::" {
-		if isWildcardListen || listenHost == "localhost" || listenHost == "127.0.0.1" || listenHost == "::1" {
+	if isLocalhostDomain(targetHost) || targetHost == "0.0.0.0" || targetHost == "::" {
+		if isWildcardListen || isLocalhostDomain(listenHost) || listenHost == "127.0.0.1" || listenHost == "::1" {
+			return true
+		}
+		if listenIP, lErr := netip.ParseAddr(listenHost); lErr == nil && (listenIP.WithZone("").Unmap().IsLoopback() || listenIP.IsUnspecified()) {
 			return true
 		}
 	}
@@ -240,38 +313,7 @@ func isSelfListenTarget(parsed *url.URL, listenAddr string) bool {
 		return true
 	}
 	if targetIP, ipErr := netip.ParseAddr(targetHost); ipErr == nil {
-		targetIP = targetIP.WithZone("").Unmap()
-		if listenIP, lErr := netip.ParseAddr(listenHost); lErr == nil {
-			listenIP = listenIP.WithZone("").Unmap()
-			if targetIP == listenIP || (targetIP.IsLoopback() && listenIP.IsLoopback()) {
-				return true
-			}
-		}
-		if isWildcardListen {
-			if targetIP.IsLoopback() || targetIP.IsUnspecified() {
-				return true
-			}
-			if ifaces, iErr := net.Interfaces(); iErr == nil {
-				for _, iface := range ifaces {
-					addrs, aErr := iface.Addrs()
-					if aErr != nil {
-						continue
-					}
-					for _, raw := range addrs {
-						var ip net.IP
-						switch v := raw.(type) {
-						case *net.IPNet:
-							ip = v.IP
-						case *net.IPAddr:
-							ip = v.IP
-						}
-						if addr, ok := netip.AddrFromSlice(ip); ok && addr.WithZone("").Unmap() == targetIP {
-							return true
-						}
-					}
-				}
-			}
-		}
+		return isSelfDialAddr(targetIP, targetPort, listenAddr)
 	}
 	return false
 }
@@ -315,11 +357,78 @@ func NewSourceClient(baseURL, apiKey string, opts ...ClientOption) (*SourceClien
 	return sc, nil
 }
 
+func wrapDialContextAgainstSelf(baseDial func(ctx context.Context, network, addr string) (net.Conn, error), selfAddr string) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	selfAddr = strings.TrimSpace(selfAddr)
+	if selfAddr == "" {
+		return baseDial
+	}
+	_, selfPortStr, lErr := net.SplitHostPort(selfAddr)
+	selfPort, pErr := strconv.Atoi(selfPortStr)
+	hasValidSelfPort := lErr == nil && pErr == nil && selfPort > 0
+
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if hasValidSelfPort {
+			if host, portStr, err := net.SplitHostPort(addr); err == nil {
+				if port, portErr := strconv.Atoi(portStr); portErr == nil && port == selfPort {
+					normHost := normalizeMigrationHost(host)
+					if isSelfListenTarget(&url.URL{Scheme: "http", Host: net.JoinHostPort(normHost, portStr)}, selfAddr) {
+						return nil, ErrSelfSourceServer
+					}
+					if _, ipErr := netip.ParseAddr(normHost); ipErr != nil && normHost != "" {
+						if ipAddrs, rErr := net.DefaultResolver.LookupIPAddr(ctx, normHost); rErr == nil {
+							for _, ia := range ipAddrs {
+								if resolvedIP, ok := netip.AddrFromSlice(ia.IP); ok && isSelfDialAddr(resolvedIP, port, selfAddr) {
+									return nil, ErrSelfSourceServer
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		conn, err := baseDial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if hasValidSelfPort && conn != nil && conn.RemoteAddr() != nil {
+			if rHost, rPortStr, sErr := net.SplitHostPort(conn.RemoteAddr().String()); sErr == nil {
+				if rPort, rpErr := strconv.Atoi(rPortStr); rpErr == nil && rPort == selfPort {
+					if rIP, ipErr := netip.ParseAddr(strings.Trim(rHost, "[]")); ipErr == nil && isSelfDialAddr(rIP, rPort, selfAddr) {
+						_ = conn.Close()
+						return nil, ErrSelfSourceServer
+					}
+				}
+			}
+		}
+		return conn, nil
+	}
+}
+
 func wrapSourceHTTPClient(base *http.Client, selfAddr string) *http.Client {
 	if base == nil {
 		base = netutil.NewSafeHTTPClient(defaultHTTPTimeout, true)
 	}
 	cloned := *base
+	selfAddr = strings.TrimSpace(selfAddr)
+	if selfAddr != "" {
+		var baseTr *http.Transport
+		if tr, ok := base.Transport.(*http.Transport); ok && tr != nil {
+			baseTr = tr.Clone()
+		} else if base.Transport == nil {
+			if defTr, ok := http.DefaultTransport.(*http.Transport); ok && defTr != nil {
+				baseTr = defTr.Clone()
+			}
+		}
+		if baseTr != nil {
+			baseDial := baseTr.DialContext
+			if baseDial == nil {
+				d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+				baseDial = d.DialContext
+			}
+			baseTr.DialContext = wrapDialContextAgainstSelf(baseDial, selfAddr)
+			cloned.Transport = baseTr
+		}
+	}
 	prevCheck := base.CheckRedirect
 	cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {

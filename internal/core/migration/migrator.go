@@ -640,6 +640,89 @@ func (m *Migrator) execute(ctx context.Context, client *SourceClient, req Migrat
 	return finish(StatusCompleted, nil)
 }
 
+func normalizePolicyTagSet(tags []string) map[string]struct{} {
+	if len(tags) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(tags))
+	for _, raw := range tags {
+		if norm := strings.ToLower(strings.TrimSpace(raw)); norm != "" {
+			out[norm] = struct{}{}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func hasAddedNormalizedTag(oldTags, newTags []string) bool {
+	newSet := normalizePolicyTagSet(newTags)
+	if len(newSet) == 0 {
+		return false
+	}
+	oldSet := normalizePolicyTagSet(oldTags)
+	for t := range newSet {
+		if _, ok := oldSet[t]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func sameNormalizedTagSet(a, b []string) bool {
+	setA := normalizePolicyTagSet(a)
+	setB := normalizePolicyTagSet(b)
+	if len(setA) != len(setB) {
+		return false
+	}
+	for t := range setA {
+		if _, ok := setB[t]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func expandNormalizedUnratedSet(rawTypes []string) (bool, map[string]struct{}) {
+	rawSet := normalizePolicyTagSet(rawTypes)
+	if len(rawSet) == 0 {
+		return false, nil
+	}
+	out := make(map[string]struct{}, len(rawSet)+4)
+	for u := range rawSet {
+		switch u {
+		case "all", "true", "*":
+			return true, nil
+		case "music":
+			out["music"] = struct{}{}
+			out["audio"] = struct{}{}
+			out["musicalbum"] = struct{}{}
+			out["musicartist"] = struct{}{}
+		default:
+			out[u] = struct{}{}
+		}
+	}
+	return false, out
+}
+
+func hasTightenedBlockUnrated(oldUnrated, newUnrated []string) bool {
+	oldAll, oldSet := expandNormalizedUnratedSet(oldUnrated)
+	if oldAll {
+		return false
+	}
+	newAll, newSet := expandNormalizedUnratedSet(newUnrated)
+	if newAll {
+		return true
+	}
+	for t := range newSet {
+		if _, ok := oldSet[t]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
 func isPolicyTightened(prev, next dto.UserPolicy) bool {
 	if next.IsDisabled {
 		return true
@@ -648,6 +731,9 @@ func isPolicyTightened(prev, next dto.UserPolicy) bool {
 		return true
 	}
 	if prev.EnableLiveTvAccess && !next.EnableLiveTvAccess {
+		return true
+	}
+	if prev.EnableMediaPlayback && !next.EnableMediaPlayback {
 		return true
 	}
 	if prev.EnableAllFolders && !next.EnableAllFolders {
@@ -667,6 +753,18 @@ func isPolicyTightened(prev, next dto.UserPolicy) bool {
 				}
 			}
 		}
+	}
+	if next.MaxParentalRating != nil && (prev.MaxParentalRating == nil || *next.MaxParentalRating < *prev.MaxParentalRating) {
+		return true
+	}
+	if hasTightenedBlockUnrated(prev.BlockUnratedItems, next.BlockUnratedItems) {
+		return true
+	}
+	if hasAddedNormalizedTag(prev.BlockedTags, next.BlockedTags) {
+		return true
+	}
+	if !sameNormalizedTagSet(prev.AllowedTags, next.AllowedTags) {
+		return true
 	}
 	return false
 }

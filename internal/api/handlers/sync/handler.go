@@ -1146,6 +1146,22 @@ func (h *Handler) handleUpdateJob(w http.ResponseWriter, r *http.Request) {
 						httpx.Error(w, http.StatusForbidden, "transcoding is disabled by user policy")
 						return
 					}
+					for _, ji := range h.state.JobItems {
+						if ji.JobId != id {
+							continue
+						}
+						mediaType := strings.TrimSpace(ji.MediaType)
+						if mediaType == "" && h.libRepo != nil && strings.TrimSpace(ji.ItemId) != "" {
+							if rec, rErr := h.libRepo.GetItemRecordByID(r.Context(), ji.ItemId); rErr == nil && rec != nil {
+								mediaType = rec.MediaType
+							}
+						}
+						if !canUserTranscodeSyncMedia(callerUser, mediaType) {
+							h.mu.Unlock()
+							httpx.Error(w, http.StatusForbidden, "transcoding is disabled by user policy")
+							return
+						}
+					}
 				}
 			}
 			if req.Name != "" {
@@ -1425,7 +1441,7 @@ func (h *Handler) handleEnableJobItem(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusNotFound, "sync job item not found")
 		return
 	}
-	itemMediaType := ""
+	itemMediaType := strings.TrimSpace(jiSnapshot.MediaType)
 	if hasAuth && !isAdmin {
 		if !hasJob || !canAccessJob(parentJob, callerID, isAdmin, hasAuth) {
 			httpx.Error(w, http.StatusForbidden, "forbidden")
@@ -1437,7 +1453,9 @@ func (h *Handler) handleEnableJobItem(w http.ResponseWriter, r *http.Request) {
 				httpx.Error(w, http.StatusForbidden, "access denied to sync item")
 				return
 			}
-			itemMediaType = rec.MediaType
+			if strings.TrimSpace(rec.MediaType) != "" {
+				itemMediaType = rec.MediaType
+			}
 		}
 		if wantTC, _ := needsSyncTranscode(parentJob.Quality, parentJob.Bitrate); wantTC {
 			if !canUserTranscodeSyncMedia(callerUser, itemMediaType) {
@@ -1502,6 +1520,21 @@ func (h *Handler) handleEnableJobItem(w http.ResponseWriter, r *http.Request) {
 					} else if fi, statErr := os.Stat(ji.OutputPath); statErr == nil && !fi.IsDir() {
 						curOutExists = true
 					}
+					if !curOutExists {
+						ji.OutputPath = ""
+					}
+				}
+				srcTrim := strings.TrimSpace(ji.SourcePath)
+				isRemoteOrStrm := strings.EqualFold(filepath.Ext(srcTrim), ".strm") || isSyncHTTPURL(srcTrim)
+				if isRemoteOrStrm && (!wantTC || !transcodeConfigured) && ji.OutputPath == "" {
+					ji.Status = "Failed"
+					ji.OutputPath = ""
+					ji.Progress = 0
+					h.recomputeJobLocked(ji.JobId)
+					_ = h.saveStateLocked(r.Context())
+					h.mu.Unlock()
+					httpx.Error(w, http.StatusConflict, "cannot enable remote or strm sync item without active transcoding")
+					return
 				}
 				if (ji.OutputPath != "" && curOutExists) || !wantTC || !transcodeConfigured {
 					if (!wantTC || !transcodeConfigured) && ji.OutputPath == "" && ji.SourcePath != "" {

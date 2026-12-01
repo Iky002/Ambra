@@ -565,18 +565,25 @@ func (h *Handler) streamTranscodeAudioWithHeaders(w http.ResponseWriter, r *http
 			httpx.Error(w, http.StatusBadGateway, "blocked upstream audio url")
 			return
 		}
-	} else if _, err := os.Stat(mediaPath); err != nil {
-		if errors.Is(err, os.ErrPermission) {
-			logAndWritePermissionDenied(w, mediaPath, err)
+	} else {
+		fi, err := os.Stat(mediaPath)
+		if err != nil {
+			if errors.Is(err, os.ErrPermission) {
+				logAndWritePermissionDenied(w, mediaPath, err)
+				return
+			}
+			if os.IsNotExist(err) {
+				httpx.Error(w, http.StatusNotFound, "audio file missing on disk")
+				return
+			}
+			slog.Error("failed to stat audio file", "path", mediaPath, "error", err)
+			httpx.Error(w, http.StatusInternalServerError, "failed to access audio file")
 			return
 		}
-		if os.IsNotExist(err) {
+		if fi.IsDir() || !fi.Mode().IsRegular() {
 			httpx.Error(w, http.StatusNotFound, "audio file missing on disk")
 			return
 		}
-		slog.Error("failed to stat audio file", "path", mediaPath, "error", err)
-		httpx.Error(w, http.StatusInternalServerError, "failed to access audio file")
-		return
 	}
 
 	ct, muxFmt, encoder := resolveAudioTranscodeTarget(targetContainer, targetCodec)
@@ -711,6 +718,10 @@ func buildAudioFFmpegArgs(mediaPath, muxFmt, encoder string, bitrate int, startT
 
 func (h *Handler) handleLyrics(w http.ResponseWriter, r *http.Request) {
 	itemID := guid.Normalize(r.PathValue("Id"))
+	if !h.canPlayMedia(r) {
+		httpx.Error(w, http.StatusForbidden, "media playback is disabled for this user")
+		return
+	}
 	if !h.canAccessItem(r, itemID) {
 		httpx.Error(w, http.StatusForbidden, "access denied")
 		return
@@ -727,14 +738,26 @@ func (h *Handler) handleLyrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	lrcPath := findLRCFile(mediaPath)
+	lrcPath, origCandidate, lrcErr := h.resolveSafeLRCFile(r.Context(), mediaPath)
+	if lrcErr != nil && errors.Is(lrcErr, os.ErrPermission) {
+		logAndWritePermissionDenied(w, origCandidate, lrcErr)
+		return
+	}
 	if lrcPath != "" {
+		logPath := origCandidate
+		if logPath == "" {
+			logPath = lrcPath
+		}
 		fi, stErr := os.Stat(lrcPath)
 		if stErr != nil {
 			if errors.Is(stErr, os.ErrPermission) {
-				logAndWritePermissionDenied(w, lrcPath, stErr)
+				logAndWritePermissionDenied(w, logPath, stErr)
 				return
 			}
+			httpx.Error(w, http.StatusNotFound, "lyrics not found")
+			return
+		}
+		if fi.IsDir() || !fi.Mode().IsRegular() {
 			httpx.Error(w, http.StatusNotFound, "lyrics not found")
 			return
 		}
@@ -745,21 +768,32 @@ func (h *Handler) handleLyrics(w http.ResponseWriter, r *http.Request) {
 		f, openErr := os.Open(lrcPath)
 		if openErr != nil {
 			if errors.Is(openErr, os.ErrPermission) {
-				logAndWritePermissionDenied(w, lrcPath, openErr)
+				logAndWritePermissionDenied(w, logPath, openErr)
 				return
 			}
 			if os.IsNotExist(openErr) {
 				httpx.Error(w, http.StatusNotFound, "lyrics not found")
 				return
 			}
-			slog.Error("failed to read lyrics file", "path", lrcPath, "error", openErr)
+			slog.Error("failed to read lyrics file", "path", logPath, "error", openErr)
 			httpx.Error(w, http.StatusInternalServerError, "failed to read lyrics file")
+			return
+		}
+		fStat, fStatErr := f.Stat()
+		if fStatErr != nil || fStat.IsDir() || !fStat.Mode().IsRegular() {
+			_ = f.Close()
+			httpx.Error(w, http.StatusNotFound, "lyrics not found")
+			return
+		}
+		if fStat.Size() > maxExternalLRCBytes {
+			_ = f.Close()
+			httpx.Error(w, http.StatusRequestEntityTooLarge, "external lrc file exceeds 2 MiB limit")
 			return
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(f, maxExternalLRCBytes+1))
 		_ = f.Close()
 		if readErr != nil {
-			slog.Error("failed to read lyrics file", "path", lrcPath, "error", readErr)
+			slog.Error("failed to read lyrics file", "path", logPath, "error", readErr)
 			httpx.Error(w, http.StatusInternalServerError, "failed to read lyrics file")
 			return
 		}
@@ -865,7 +899,7 @@ func (h *Handler) buildAudioHLSSessionParams(r *http.Request, itemID string) (tr
 		mediaPath = resolved
 		headers = hdrs
 	} else if !isHTTPURL(mediaPath) {
-		if fi, stErr := os.Stat(mediaPath); stErr != nil || fi.IsDir() {
+		if fi, stErr := os.Stat(mediaPath); stErr != nil || fi.IsDir() || !fi.Mode().IsRegular() {
 			return transcode.SessionParams{}, nil, sqlite.ErrNotFound
 		}
 	}
@@ -882,7 +916,12 @@ func (h *Handler) buildAudioHLSSessionParams(r *http.Request, itemID string) (tr
 		rawPS = callerID + ":" + rawPS
 	}
 	segExt := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(q.Get("SegmentContainer")), "."))
-	if segExt != "mp4" && segExt != "m4s" {
+	switch segExt {
+	case "mp4", "fmp4":
+		segExt = "mp4"
+	case "m4s":
+		segExt = "m4s"
+	default:
 		segExt = "ts"
 	}
 	bitrate := q.Int("AudioBitrate", 192_000)
@@ -1059,9 +1098,7 @@ func (h *Handler) handleAudioHLSSegment(w http.ResponseWriter, r *http.Request) 
 	isInit := strings.EqualFold(segRaw, "init.mp4")
 	segIdx := 0
 	segExt := "ts"
-	if isInit {
-		segExt = "m4s"
-	} else {
+	if !isInit {
 		dot := strings.LastIndexByte(segRaw, '.')
 		if dot <= 0 {
 			httpx.Error(w, http.StatusBadRequest, "invalid audio hls segment")
@@ -1088,6 +1125,14 @@ func (h *Handler) handleAudioHLSSegment(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		httpx.Error(w, http.StatusBadGateway, "failed to resolve audio source")
 		return
+	}
+
+	if isInit {
+		if params.SegmentContainer == "mp4" || params.SegmentContainer == "m4s" {
+			segExt = params.SegmentContainer
+		} else {
+			segExt = "m4s"
+		}
 	}
 
 	ct := "audio/mp2t"
@@ -1176,6 +1221,25 @@ func (h *Handler) resolveAudioPath(ctx context.Context, itemID, mediaSourceID st
 }
 
 func serveAudioFile(w http.ResponseWriter, r *http.Request, mediaPath string) {
+	fi, err := os.Stat(mediaPath)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			logAndWritePermissionDenied(w, mediaPath, err)
+			return
+		}
+		if os.IsNotExist(err) {
+			httpx.Error(w, http.StatusNotFound, "audio file missing on disk")
+			return
+		}
+		slog.Error("failed to stat audio file", "path", mediaPath, "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "failed to open audio file")
+		return
+	}
+	if fi.IsDir() || !fi.Mode().IsRegular() {
+		httpx.Error(w, http.StatusNotFound, "audio file missing on disk")
+		return
+	}
+
 	f, err := os.Open(mediaPath)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
@@ -1198,7 +1262,7 @@ func serveAudioFile(w http.ResponseWriter, r *http.Request, mediaPath string) {
 		httpx.Error(w, http.StatusInternalServerError, "failed to read audio file")
 		return
 	}
-	if stat.IsDir() {
+	if stat.IsDir() || !stat.Mode().IsRegular() {
 		httpx.Error(w, http.StatusNotFound, "audio file missing on disk")
 		return
 	}
@@ -1268,15 +1332,109 @@ func audioContentType(path string) string {
 	}
 }
 
-func findLRCFile(audioPath string) string {
+func isAudioPathWithinDir(rootDir, targetFile string) bool {
+	if rootDir == "" || targetFile == "" {
+		return false
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	cleanTarget := filepath.Clean(targetFile)
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func (h *Handler) isPathWithinRegisteredLibraries(ctx context.Context, realTarget string) bool {
+	if h == nil || h.repo == nil || realTarget == "" {
+		return false
+	}
+	libs, err := h.repo.ListLibraries(ctx)
+	if err != nil {
+		return false
+	}
+	for _, lib := range libs {
+		for _, rawRoot := range lib.Paths {
+			rawRoot = strings.TrimSpace(rawRoot)
+			if rawRoot == "" {
+				continue
+			}
+			realRoot, err := filepath.EvalSymlinks(rawRoot)
+			if err != nil {
+				realRoot, err = filepath.Abs(rawRoot)
+				if err != nil {
+					continue
+				}
+			}
+			if isAudioPathWithinDir(realRoot, realTarget) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func resolveRealMediaDir(audioPath string) string {
+	if realMedia, err := filepath.EvalSymlinks(audioPath); err == nil {
+		return filepath.Clean(filepath.Dir(realMedia))
+	}
+	if realDir, err := filepath.EvalSymlinks(filepath.Dir(audioPath)); err == nil {
+		return filepath.Clean(realDir)
+	}
+	if absDir, err := filepath.Abs(filepath.Dir(audioPath)); err == nil {
+		return filepath.Clean(absDir)
+	}
+	return ""
+}
+
+func (h *Handler) resolveSafeLRCFile(ctx context.Context, audioPath string) (resolvedPath string, origCandidate string, permErr error) {
+	if strings.TrimSpace(audioPath) == "" || isHTTPURL(audioPath) {
+		return "", "", nil
+	}
+	realMediaDir := resolveRealMediaDir(audioPath)
 	base := strings.TrimSuffix(audioPath, filepath.Ext(audioPath))
 	for _, ext := range []string{".lrc", ".LRC"} {
 		candidate := base + ext
-		if fi, err := os.Stat(candidate); err == nil && !fi.IsDir() {
-			return candidate
+		lfi, err := os.Lstat(candidate)
+		if err != nil {
+			if errors.Is(err, os.ErrPermission) {
+				return "", candidate, err
+			}
+			continue
 		}
+		if lfi.IsDir() {
+			continue
+		}
+		isSymlink := lfi.Mode()&os.ModeSymlink != 0
+		realTarget, err := filepath.EvalSymlinks(candidate)
+		if err != nil {
+			if errors.Is(err, os.ErrPermission) {
+				return "", candidate, err
+			}
+			continue
+		}
+		realTarget = filepath.Clean(realTarget)
+		if strings.EqualFold(filepath.Ext(realTarget), ".strm") || strings.EqualFold(filepath.Ext(candidate), ".strm") {
+			continue
+		}
+		tfi, stErr := os.Stat(realTarget)
+		if stErr != nil {
+			if errors.Is(stErr, os.ErrPermission) {
+				return "", candidate, stErr
+			}
+			continue
+		}
+		if tfi.IsDir() || !tfi.Mode().IsRegular() {
+			continue
+		}
+		if isSymlink || (realMediaDir != "" && !isAudioPathWithinDir(realMediaDir, realTarget)) {
+			if !isAudioPathWithinDir(realMediaDir, realTarget) && !h.isPathWithinRegisteredLibraries(ctx, realTarget) {
+				continue
+			}
+		}
+		return realTarget, candidate, nil
 	}
-	return ""
+	return "", "", nil
 }
 
 var (

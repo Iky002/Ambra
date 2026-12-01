@@ -9,6 +9,7 @@ import type { BaseItemDto, MediaStream } from '../../api/types'
 import { MediaCard } from '../../components/MediaCard'
 import { AudioPlayerProvider, useAudioPlayer } from '../../context/AudioPlayerContext'
 import { AuthProvider, useAuth } from '../../context/AuthContext'
+import { WebSocketContext, type PlaystateCommand } from '../../context/WebSocketContext'
 import {
   pickPreferredAudioIndex,
   pickPreferredSubtitleIndex,
@@ -1360,7 +1361,8 @@ describe('Stream C: PlayerPage 综合修复 (P0-1/P0-2/P0-3/P1-10/P1-11/P0-5)', 
       ).toBe(true)
     })
 
-    // 4) 核心断言：绝没有任何携带 tok-user-b 的请求上报用户 A 的 song-u1 或 sess-video-u1 Stopped/Progress
+    // 4) 核心断言：绝没有任何携带 tok-user-b 的请求上报用户 A 的 song-u1 或 sess-video-u1 Stopped/Progress，
+    //    同时用户 A 的视频与音乐 Stopped 上报均使用保存的旧 Token (tok-stream-c) 正常落盘清理会话
     const contaminatedCalls = authCalls.filter(
       (c) =>
         c.authHeader.includes('tok-user-b') &&
@@ -1368,10 +1370,150 @@ describe('Stream C: PlayerPage 综合修复 (P0-1/P0-2/P0-3/P1-10/P1-11/P0-5)', 
     )
     expect(contaminatedCalls).toHaveLength(0)
 
+    expect(
+      authCalls.some(
+        (c) =>
+          c.url === '/emby/Sessions/Playing/Stopped' &&
+          c.authHeader.includes('tok-stream-c') &&
+          c.body.PlaySessionId === 'sess-video-u1',
+      ),
+    ).toBe(true)
+    expect(
+      authCalls.some(
+        (c) =>
+          c.url === '/emby/Sessions/Playing/Stopped' &&
+          c.authHeader.includes('tok-stream-c') &&
+          c.body.ItemId === 'song-u1',
+      ),
+    ).toBe(true)
+
     // 5) 验证同路由切换账号重置了 initialSeekDoneRef，使用户 B 能自动续播到自己的 15s
     fireEvent.loadedMetadata(video)
     await waitFor(() => {
       expect(video.currentTime).toBe(15)
     })
+  })
+
+  it('PlayerPage 忽略携带 PartyId 的 Watch Party 广播，并在 Server HLS 卸载及 pagehide 时清理 ActiveEncodings', async () => {
+    vi.spyOn(Hls, 'isSupported').mockReturnValue(true)
+    vi.spyOn(Hls.prototype, 'loadSource').mockImplementation(() => undefined)
+    vi.spyOn(Hls.prototype, 'attachMedia').mockImplementation(() => undefined)
+    vi.spyOn(Hls.prototype, 'on').mockImplementation(() => Hls.prototype)
+    vi.spyOn(Hls.prototype, 'destroy').mockImplementation(() => undefined)
+
+    const pauseSpy = vi.spyOn(HTMLMediaElement.prototype, 'pause')
+    const playstateListeners = new Set<(cmd: PlaystateCommand) => void>()
+    const activeEncodingDeletes: Array<{ url: string; keepalive?: boolean }> = []
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input)
+      const method = (init?.method || 'GET').toUpperCase()
+      if (url === '/emby/Users/u-1') {
+        return jsonRes({ Id: 'u-1', Name: 'Tester', Policy: { IsAdministrator: true } })
+      }
+      if (url === '/emby/Users/u-1/Items/hls-wp-1') {
+        return jsonRes({ Id: 'hls-wp-1', Name: 'HLS 会话清理片', Type: 'Movie' })
+      }
+      if (url.startsWith('/emby/Items/hls-wp-1/PlaybackInfo')) {
+        return jsonRes({
+          PlaySessionId: 'ps-hls-wp-1',
+          MediaSources: [
+            {
+              Id: 'src-hls-wp-1',
+              Container: 'ts',
+              SupportsDirectPlay: false,
+              SupportsDirectStream: false,
+              SupportsTranscoding: true,
+              TranscodingUrl:
+                '/emby/Videos/hls-wp-1/master.m3u8?MediaSourceId=src-hls-wp-1&PlaySessionId=ps-hls-wp-1',
+              MediaStreams: [{ Index: 0, Type: 'Video', Codec: 'hevc' }],
+            },
+          ],
+        })
+      }
+      if (url.startsWith('/emby/Videos/ActiveEncodings') && method === 'DELETE') {
+        activeEncodingDeletes.push({ url, keepalive: init?.keepalive })
+        return {
+          ok: true,
+          status: 204,
+          headers: new Headers(),
+          json: async () => undefined,
+          text: async () => '',
+        } as Response
+      }
+      if (url.startsWith('/emby/Sessions/Playing')) {
+        return {
+          ok: true,
+          status: 204,
+          headers: new Headers(),
+          json: async () => undefined,
+          text: async () => '',
+        } as Response
+      }
+      return jsonRes({})
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const { container, unmount } = render(
+      <QueryClientProvider client={qc}>
+        <AuthProvider>
+          <WebSocketContext.Provider
+            value={{
+              connected: true,
+              subscribePlaystate: (cb) => {
+                playstateListeners.add(cb)
+                return () => {
+                  playstateListeners.delete(cb)
+                }
+              },
+            }}
+          >
+            <AudioPlayerProvider>
+              <MemoryRouter initialEntries={['/play/hls-wp-1']}>
+                <Routes>
+                  <Route path="/play/:id" element={<PlayerPage />} />
+                </Routes>
+              </MemoryRouter>
+            </AudioPlayerProvider>
+          </WebSocketContext.Provider>
+        </AuthProvider>
+      </QueryClientProvider>,
+    )
+
+    const video = await waitFor(() => {
+      const el = container.querySelector('video') as HTMLVideoElement | null
+      expect(el).toBeTruthy()
+      return el!
+    })
+    await waitFor(() => {
+      expect(Hls.prototype.loadSource).toHaveBeenCalled()
+    })
+
+    pauseSpy.mockClear()
+
+    // 1) 携带 PartyId 的广播（即使 ItemId 为空串或匹配当前影片）不得劫持独立播放页
+    act(() => {
+      for (const cb of playstateListeners) {
+        cb({ Command: 'Pause', PartyId: 'party-room-1', ItemId: '' })
+        cb({ Command: 'Seek', PartyId: 'party-room-1', ItemId: 'hls-wp-1', SeekPositionTicks: 500_000_000 })
+      }
+    })
+    expect(pauseSpy).not.toHaveBeenCalled()
+    expect(video.currentTime).toBe(0)
+
+    // 2) pagehide 时对激活的 Server HLS 会话发起 keepalive DELETE /emby/Videos/ActiveEncodings
+    window.dispatchEvent(new Event('pagehide'))
+    await waitFor(() => {
+      expect(
+        activeEncodingDeletes.some(
+          (d) =>
+            d.keepalive === true &&
+            d.url.includes('PlaySessionId=ps-hls-wp-1') &&
+            d.url.includes('DeviceId='),
+        ),
+      ).toBe(true)
+    })
+
+    unmount()
   })
 })

@@ -351,11 +351,11 @@ func TestStreamingSubtitleAndChapterEdgeCoverage(t *testing.T) {
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("empty external sub path: want 404, got %d", rec.Code)
 	}
-	// 3. External sub pointing to directory -> 500
+	// 3. External sub pointing to directory -> 403
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/Videos/"+itNoMedia.ID+"/"+msNoMedia+"/Subtitles/4/Stream.vtt", nil))
-	if rec.Code != http.StatusInternalServerError {
-		t.Fatalf("dir external sub path: want 500, got %d", rec.Code)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("dir external sub path: want 403, got %d", rec.Code)
 	}
 	// 4. Embedded sub on blocked .strm -> 502
 	rec = httptest.NewRecorder()

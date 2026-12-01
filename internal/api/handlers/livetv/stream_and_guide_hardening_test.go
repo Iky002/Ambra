@@ -466,3 +466,198 @@ func (errReaderLiveTV) Read(_ []byte) (int, error) {
 	return 0, errors.New("broken stream read")
 }
 
+func TestLiveTVSignedHLSRemoteAccessAndEXTM3UBodySniffing(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := sqlite.Open(filepath.Join(tmp, "livetv_remote_sniff.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	userRepo := sqlite.NewUserRepo(store)
+
+	viewerPol := sqlite.DefaultUserPolicy(false)
+	viewerPol.EnableLiveTvAccess = true
+	viewerPol.EnableMediaPlayback = true
+	viewerPol.EnableRemoteAccess = true
+	viewer := &sqlite.UserRecord{ID: guid.New(), Name: "viewer", Policy: viewerPol}
+	if err := userRepo.CreateUser(ctx, viewer); err != nil {
+		t.Fatal(err)
+	}
+
+	adminPol := sqlite.DefaultUserPolicy(true)
+	adminPol.EnableRemoteAccess = false
+	admin := &sqlite.UserRecord{ID: guid.New(), Name: "admin", IsAdmin: true, Policy: adminPol}
+	if err := userRepo.CreateUser(ctx, admin); err != nil {
+		t.Fatal(err)
+	}
+
+	var upURL string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/live/iptvuser/s3cr3t/101.ts":
+			// Non-.m3u8 URL with video/mp2t Content-Type and UTF-8 BOM + whitespace before #EXTM3U!
+			w.Header().Set("Content-Type", "video/mp2t")
+			_, _ = w.Write([]byte("\xef\xbb\xbf  \n#EXTM3U\n#EXTINF:4.0,\n" + upURL + "/live/iptvuser/s3cr3t/variant.bin\n"))
+		case "/live/iptvuser/s3cr3t/variant.bin":
+			// Sub-target also has non-.m3u8 extension and octet-stream Content-Type, returning #EXTM3U with credentials!
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:4.0,\n" + upURL + "/live/iptvuser/s3cr3t/seg0.ts?tok=secret999\n"))
+		default:
+			w.Header().Set("Content-Type", "video/mp2t")
+			_, _ = w.Write([]byte("MPEGTS-PAYLOAD"))
+		}
+	}))
+	defer up.Close()
+	upURL = up.URL
+
+	cfg := config.Default(tmp)
+	h := New(store, cfg)
+	defer h.Close()
+	h.SetUserRepo(userRepo)
+	h.SetStreamClient(up.Client())
+
+	h.mu.Lock()
+	h.state.TunerHosts = []TunerHostInfo{{Id: "th-1", Type: "m3u", AllowPrivateNetwork: true}}
+	h.state.Channels = []ChannelInfo{{
+		Id:          "ch-sniff",
+		Name:        "IPTV Sniff",
+		Type:        "TvChannel",
+		ChannelType: "TV",
+		StreamUrl:   up.URL + "/live/iptvuser/s3cr3t/101.ts",
+		TunerHostId: "th-1",
+	}}
+	h.mu.Unlock()
+
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, AuthFuncs{
+		RequireAuth: func(next http.Handler) http.Handler { return next },
+	})
+
+	// 1. [M-01] Non-.m3u8 channel URL returning [BOM + whitespace]#EXTM3U is sniffed and rewritten in LiveStreamHub / handleStreamChannel!
+	reqCh := httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/ch-sniff/Stream", nil)
+	reqCh.RemoteAddr = "192.168.1.25:50000"
+	reqCh = reqCh.WithContext(middleware.WithAuthContext(reqCh.Context(), &middleware.AuthContext{User: viewer}))
+	recCh := httptest.NewRecorder()
+	mux.ServeHTTP(recCh, reqCh)
+	if recCh.Code != http.StatusOK {
+		t.Fatalf("expected 200 on sniffed HLS channel stream, got %d %s", recCh.Code, recCh.Body.String())
+	}
+	masterBody := recCh.Body.String()
+	if strings.Contains(masterBody, "\n"+up.URL) || strings.Contains(masterBody, "%EF%BB%BF") || !strings.Contains(masterBody, "Stream?target=") {
+		t.Fatalf("expected #EXTM3U on .ts URL to be rewritten into signed proxy URLs without raw upstream URLs or BOM URI, got:\n%s", masterBody)
+	}
+	if !strings.Contains(recCh.Header().Get("Content-Type"), "mpegurl") {
+		t.Fatalf("expected HLS Content-Type on sniffed playlist, got %q", recCh.Header().Get("Content-Type"))
+	}
+
+	// Non-admin calling ProxyChannelStream without channelID on a non-.m3u8 URL returning #EXTM3U must fail closed (502) and never leak raw #EXTM3U credentials!
+	reqNoCh := httptest.NewRequest(http.MethodGet, "/LiveTv/Stream", nil)
+	reqNoCh.RemoteAddr = "192.168.1.25:50009"
+	reqNoCh = reqNoCh.WithContext(middleware.WithAuthContext(reqNoCh.Context(), &middleware.AuthContext{User: viewer}))
+	recNoCh := httptest.NewRecorder()
+	h.ProxyChannelStream(recNoCh, reqNoCh, "", up.URL+"/live/iptvuser/s3cr3t/101.ts")
+	if recNoCh.Code != http.StatusBadGateway || strings.Contains(recNoCh.Body.String(), "s3cr3t") || strings.Contains(recNoCh.Body.String(), "#EXTM3U") {
+		t.Fatalf("expected 502 fail-closed without leaking #EXTM3U credentials when channelID is empty for non-admin, got %d %q", recNoCh.Code, recNoCh.Body.String())
+	}
+
+	var variantSignedPath string
+	for _, ln := range strings.Split(masterBody, "\n") {
+		if strings.HasPrefix(ln, "Stream?target=") {
+			variantSignedPath = "/LiveTv/Channels/ch-sniff/" + ln
+			break
+		}
+	}
+	if variantSignedPath == "" {
+		t.Fatalf("missing signed variant URL in:\n%s", masterBody)
+	}
+
+	// Follow signed sub-target (.bin returning #EXTM3U with application/octet-stream) -> also sniffed & rewritten!
+	reqVar := httptest.NewRequest(http.MethodGet, variantSignedPath, nil)
+	reqVar.RemoteAddr = "192.168.1.25:50001"
+	recVar := httptest.NewRecorder()
+	mux.ServeHTTP(recVar, reqVar)
+	if recVar.Code != http.StatusOK {
+		t.Fatalf("expected 200 on sniffed variant sub-target, got %d %s", recVar.Code, recVar.Body.String())
+	}
+	varBody := recVar.Body.String()
+	if strings.Contains(varBody, "\n"+up.URL) || !strings.Contains(varBody, "Stream?target=") {
+		t.Fatalf("expected variant #EXTM3U to be rewritten via signed Stream?target=, got:\n%s", varBody)
+	}
+
+	var segSignedPath string
+	for _, ln := range strings.Split(varBody, "\n") {
+		if strings.HasPrefix(ln, "Stream?target=") {
+			segSignedPath = "/LiveTv/Channels/ch-sniff/" + ln
+			break
+		}
+	}
+	if segSignedPath == "" {
+		t.Fatalf("missing signed segment URL in:\n%s", varBody)
+	}
+
+	// 2. [H-09] Signed HLS target enforces both global EnableRemoteAccessGlobal and per-user EnableRemoteAccess on non-LAN IPs!
+	// Remote IP succeeds initially when global remote access and viewer.Policy.EnableRemoteAccess are true.
+	reqRemoteOK := httptest.NewRequest(http.MethodGet, segSignedPath, nil)
+	reqRemoteOK.RemoteAddr = "8.8.8.8:51000"
+	recRemoteOK := httptest.NewRecorder()
+	mux.ServeHTTP(recRemoteOK, reqRemoteOK)
+	if recRemoteOK.Code != http.StatusOK || recRemoteOK.Body.String() != "MPEGTS-PAYLOAD" {
+		t.Fatalf("expected 200 on remote signed segment when remote access enabled, got %d %q", recRemoteOK.Code, recRemoteOK.Body.String())
+	}
+
+	// Disable per-user EnableRemoteAccess -> remote IP gets 403, while LAN IP still gets 200!
+	viewer.Policy.EnableRemoteAccess = false
+	if err := userRepo.UpdateUserPolicy(ctx, viewer.ID, viewer.Policy); err != nil {
+		t.Fatal(err)
+	}
+	reqRemoteUserDenied := httptest.NewRequest(http.MethodGet, segSignedPath, nil)
+	reqRemoteUserDenied.RemoteAddr = "8.8.8.8:51001"
+	recRemoteUserDenied := httptest.NewRecorder()
+	mux.ServeHTTP(recRemoteUserDenied, reqRemoteUserDenied)
+	if recRemoteUserDenied.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on remote signed segment when user EnableRemoteAccess=false, got %d", recRemoteUserDenied.Code)
+	}
+	// Direct channel stream from remote IP also denied when user EnableRemoteAccess=false.
+	reqDirectRemoteDenied := httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/ch-sniff/Stream", nil)
+	reqDirectRemoteDenied.RemoteAddr = "8.8.8.8:51002"
+	reqDirectRemoteDenied = reqDirectRemoteDenied.WithContext(middleware.WithAuthContext(reqDirectRemoteDenied.Context(), &middleware.AuthContext{User: viewer}))
+	recDirectRemoteDenied := httptest.NewRecorder()
+	mux.ServeHTTP(recDirectRemoteDenied, reqDirectRemoteDenied)
+	if recDirectRemoteDenied.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on remote channel stream when user EnableRemoteAccess=false, got %d", recDirectRemoteDenied.Code)
+	}
+	// LAN IP still succeeds for the same signed URL.
+	reqLANOK := httptest.NewRequest(http.MethodGet, segSignedPath, nil)
+	reqLANOK.RemoteAddr = "192.168.1.25:51003"
+	recLANOK := httptest.NewRecorder()
+	mux.ServeHTTP(recLANOK, reqLANOK)
+	if recLANOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 on LAN signed segment even when EnableRemoteAccess=false, got %d", recLANOK.Code)
+	}
+
+	// Re-enable user remote access, disable global remote access -> remote IP denied (even for admin!), LAN IP allowed.
+	viewer.Policy.EnableRemoteAccess = true
+	_ = userRepo.UpdateUserPolicy(ctx, viewer.ID, viewer.Policy)
+	globalOff := false
+	cfg.EnableRemoteAccessGlobal = &globalOff
+
+	reqGlobalDenied := httptest.NewRequest(http.MethodGet, segSignedPath, nil)
+	reqGlobalDenied.RemoteAddr = "8.8.8.8:51004"
+	recGlobalDenied := httptest.NewRecorder()
+	mux.ServeHTTP(recGlobalDenied, reqGlobalDenied)
+	if recGlobalDenied.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on remote signed segment when EnableRemoteAccessGlobal=false, got %d", recGlobalDenied.Code)
+	}
+	reqAdminRemoteGlobalOff := httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/ch-sniff/Stream", nil)
+	reqAdminRemoteGlobalOff.RemoteAddr = "8.8.8.8:51005"
+	reqAdminRemoteGlobalOff = reqAdminRemoteGlobalOff.WithContext(middleware.WithAuthContext(reqAdminRemoteGlobalOff.Context(), &middleware.AuthContext{User: admin}))
+	recAdminRemoteGlobalOff := httptest.NewRecorder()
+	mux.ServeHTTP(recAdminRemoteGlobalOff, reqAdminRemoteGlobalOff)
+	if recAdminRemoteGlobalOff.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on remote channel stream when EnableRemoteAccessGlobal=false even for admin, got %d", recAdminRemoteGlobalOff.Code)
+	}
+}
+
+

@@ -1,6 +1,7 @@
 package livetv
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -18,7 +19,63 @@ const (
 	streamRingMaxChunks      = 8
 	streamSubQueueDepth      = 128
 	streamReadChunkBytes     = 32 * 1024
+	maxEXTM3USniffBytes      = 512
 )
+
+func sniffEXTM3UPrefix(br *bufio.Reader) (bool, error) {
+	const sig = "#EXTM3U"
+	targetPeek := 1
+	for targetPeek <= maxEXTM3USniffBytes {
+		buf, err := br.Peek(targetPeek)
+		if len(buf) > maxEXTM3USniffBytes {
+			buf = buf[:maxEXTM3USniffBytes]
+		}
+		if buffered := br.Buffered(); buffered > len(buf) {
+			if buffered > maxEXTM3USniffBytes {
+				buffered = maxEXTM3USniffBytes
+			}
+			if extra, pErr := br.Peek(buffered); len(extra) > len(buf) {
+				buf = extra
+				if err == nil {
+					err = pErr
+				}
+			}
+		}
+		if len(buf) == 0 {
+			return false, err
+		}
+
+		s := buf
+		if len(s) < 3 && strings.HasPrefix("\xef\xbb\xbf", string(s)) {
+			if err != nil {
+				return false, nil
+			}
+			targetPeek = len(buf) + 1
+			continue
+		}
+		if len(s) >= 3 && s[0] == 0xef && s[1] == 0xbb && s[2] == 0xbf {
+			s = s[3:]
+		}
+		i := 0
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' || s[i] == '\v' || s[i] == '\f') {
+			i++
+		}
+		trimmed := s[i:]
+		if len(trimmed) >= len(sig) {
+			return strings.EqualFold(string(trimmed[:len(sig)]), sig), nil
+		}
+		if len(trimmed) > 0 {
+			if !strings.EqualFold(string(trimmed), sig[:len(trimmed)]) {
+				return false, nil
+			}
+		}
+		if err != nil || len(buf) >= maxEXTM3USniffBytes {
+			return false, nil
+		}
+		targetPeek = len(buf) + 1
+	}
+	return false, nil
+}
 
 var errUpstreamIdleTimeout = errors.New("live stream upstream idle timeout exceeded")
 
@@ -204,11 +261,33 @@ func (b *liveStreamBroadcaster) startUpstream() {
 	b.contentType = ct
 	b.baseURL = baseURL
 
-	// If upstream responded with an HLS playlist (.m3u8), read it once and share the snapshot with simultaneous callers,
-	// then release the broadcaster so future playlist polls fetch fresh manifests.
-	if isHLSPlaylistResponse(ct, baseURL) {
+	wdReader := &watchdogReader{r: resp.Body, wd: watchdog}
+	br := bufio.NewReaderSize(wdReader, streamReadChunkBytes)
+
+	isHLS := isHLSPlaylistResponse(ct, baseURL)
+	if !isHLS {
+		sniffedHLS, sniffErr := sniffEXTM3UPrefix(br)
+		if sniffErr != nil && !errors.Is(sniffErr, io.EOF) {
+			if watchdog.TimedOut() {
+				b.initErr = errUpstreamIdleTimeout
+			} else {
+				b.initErr = sniffErr
+			}
+			close(b.readyCh)
+			b.stop()
+			return
+		}
+		if sniffedHLS {
+			isHLS = true
+		}
+	}
+
+	// If upstream responded with an HLS playlist (.m3u8 or #EXTM3U body), read it once and share the snapshot
+	// with simultaneous callers (so Handler rewrites URIs per user/session), then release the broadcaster
+	// so raw #EXTM3U with credentials is never broadcast over sub.ch and future polls fetch fresh manifests.
+	if isHLS {
 		b.isHLS = true
-		raw, rErr := io.ReadAll(io.LimitReader(&watchdogReader{r: resp.Body, wd: watchdog}, maxHLSPlaylistBytes+1))
+		raw, rErr := io.ReadAll(io.LimitReader(br, maxHLSPlaylistBytes+1))
 		if rErr != nil {
 			if watchdog.TimedOut() {
 				b.initErr = errUpstreamIdleTimeout
@@ -229,9 +308,8 @@ func (b *liveStreamBroadcaster) startUpstream() {
 	close(b.readyCh)
 
 	buf := make([]byte, streamReadChunkBytes)
-	reader := &watchdogReader{r: resp.Body, wd: watchdog}
 	for {
-		n, readErr := reader.Read(buf)
+		n, readErr := br.Read(buf)
 		if n > 0 {
 			chunk := make([]byte, n)
 			copy(chunk, buf[:n])

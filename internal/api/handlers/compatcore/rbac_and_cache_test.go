@@ -380,3 +380,123 @@ func TestCompatCoreSuggestionsAndSectionsPolicyAndPersonalization(t *testing.T) 
 		t.Fatalf("expected 3 allowed items in SectionItems (favSciFi, unplayedSciFi, unplayedComedy), got %d", secItems.TotalRecordCount)
 	}
 }
+
+func TestCompatCorePlaylistGenreRBACCascadePlayedPolicyAndDeleteUserCountCache(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	authSvc := auth.NewService(env.userRepo, env.cfg)
+	authMW := middleware.NewAuth(authSvc, env.sessions)
+	env.handler.SetAuthService(authSvc)
+
+	router := env.handler.BuildRouter(AuthFuncs{
+		RequireAuth:  authMW.RequireAuth,
+		RequireAdmin: authMW.RequireAdmin,
+		UserIDFromCtx: func(c context.Context) string {
+			if ac, ok := middleware.AuthFromContext(c); ok && ac != nil {
+				return ac.UserID()
+			}
+			return ""
+		},
+	})
+
+	libAllowed, _ := env.libRepo.CreateLibrary(ctx, "AllowedMovies", "movies", []string{"/allowed"})
+	libSecret, _ := env.libRepo.CreateLibrary(ctx, "SecretMovies", "movies", []string{"/secret"})
+
+	alice, _ := authSvc.CreateUser(ctx, "alice_cc", "alicepw", false)
+	bob, _ := authSvc.CreateUser(ctx, "bob_cc", "bobpw", false)
+
+	maxPG := 5
+	alicePol := alice.Policy
+	alicePol.EnableAllFolders = false
+	alicePol.EnabledFolders = []string{libAllowed.ID}
+	alicePol.MaxParentalRating = &maxPG
+	_ = env.userRepo.UpdateUserPolicy(ctx, alice.ID, alicePol)
+	authSvc.InvalidateUserCache(alice.ID)
+
+	adminAuth, _ := authSvc.AuthenticateByName(ctx, "admin", "admin", "", auth.ClientInfo{DeviceID: "d-adm"})
+	aliceAuth, _ := authSvc.AuthenticateByName(ctx, "alice_cc", "alicepw", "", auth.ClientInfo{DeviceID: "d-alice"})
+
+	movG := &sqlite.ItemRecord{ID: guid.New(), LibraryID: libAllowed.ID, ParentID: libAllowed.ID, Type: "Movie", Name: "Family", OfficialRating: "G"}
+	movR := &sqlite.ItemRecord{ID: guid.New(), LibraryID: libAllowed.ID, ParentID: libAllowed.ID, Type: "Movie", Name: "Adult", OfficialRating: "R"}
+	movSecret := &sqlite.ItemRecord{ID: guid.New(), LibraryID: libSecret.ID, ParentID: libSecret.ID, Type: "Movie", Name: "SecretLib", OfficialRating: "G"}
+	for _, m := range []*sqlite.ItemRecord{movG, movR, movSecret} {
+		_ = env.libRepo.UpsertItem(ctx, m)
+	}
+
+	// [H-05] Bob has a private playlist with a secret genre; even if Alice favorited that ID, preferredGenresForUser must NOT leak Bob's private playlist genre!
+	bobPriv, _ := env.libRepo.CreatePlaylist(ctx, "Bob Private", "Video", bob.ID, []string{movG.ID})
+	_ = env.libRepo.ReplaceItemTaxonomies(ctx, bobPriv.ID, "genre", []string{"BobPrivateGenre"})
+	_ = env.libRepo.ReplaceItemTaxonomies(ctx, movG.ID, "genre", []string{"FamilyGenre"})
+	_, _ = env.libRepo.MarkFavorite(ctx, alice.ID, bobPriv.ID)
+	_, _ = env.libRepo.MarkFavorite(ctx, alice.ID, movG.ID)
+
+	gotGenres := env.handler.preferredGenresForUser(ctx, alice.ID, []string{libAllowed.ID}, alicePol)
+	for _, g := range gotGenres {
+		if g == "BobPrivateGenre" {
+			t.Fatalf("preferredGenresForUser leaked Bob's private playlist genre: %v", gotGenres)
+		}
+	}
+	if len(gotGenres) != 1 || gotGenres[0] != "FamilyGenre" {
+		t.Fatalf("expected only FamilyGenre for Alice, got %v", gotGenres)
+	}
+
+	// [H-06] postUserItemUserData (Played=true/false) and deleteUserPlayedItem on BoxSet enforce target user's policy!
+	box, _ := env.libRepo.CreateCollection(ctx, "Mixed Collection", "", []string{movG.ID, movR.ID, movSecret.ID})
+	box.OfficialRating = "G"
+	_ = env.libRepo.UpsertItem(ctx, box)
+
+	call := func(tok, method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:42000"
+		if tok != "" {
+			req.Header.Set("X-Emby-Token", tok)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := call(aliceAuth.AccessToken, http.MethodPost, "/Users/"+alice.ID+"/Items/"+box.ID+"/UserData", `{"Played":true}`); rec.Code != http.StatusNoContent {
+		t.Fatalf("POST UserData Played=true on box got %d: %s", rec.Code, rec.Body.String())
+	}
+	udG, _ := env.libRepo.GetUserItemData(ctx, alice.ID, movG.ID)
+	udR, _ := env.libRepo.GetUserItemData(ctx, alice.ID, movR.ID)
+	udSec, _ := env.libRepo.GetUserItemData(ctx, alice.ID, movSecret.ID)
+	if !udG.Played || udR.Played || udSec.Played {
+		t.Fatalf("expected only movG played=true, got G=%v R=%v Secret=%v", udG.Played, udR.Played, udSec.Played)
+	}
+
+	// Mark movR and movSecret played via admin repo call, then verify deleteUserPlayedItem as Alice leaves movR & movSecret played!
+	_, _ = env.libRepo.MarkPlayed(ctx, alice.ID, movR.ID)
+	_, _ = env.libRepo.MarkPlayed(ctx, alice.ID, movSecret.ID)
+	if rec := call(aliceAuth.AccessToken, http.MethodPost, "/Users/"+alice.ID+"/PlayedItems/"+box.ID+"/Delete", ""); rec.Code != http.StatusOK {
+		t.Fatalf("POST PlayedItems/Delete on box got %d", rec.Code)
+	}
+	udG, _ = env.libRepo.GetUserItemData(ctx, alice.ID, movG.ID)
+	udR, _ = env.libRepo.GetUserItemData(ctx, alice.ID, movR.ID)
+	udSec, _ = env.libRepo.GetUserItemData(ctx, alice.ID, movSecret.ID)
+	if udG.Played || !udR.Played || !udSec.Played {
+		t.Fatalf("expected movG unplayed while movR & movSecret remain played, got G=%v R=%v Secret=%v", udG.Played, udR.Played, udSec.Played)
+	}
+
+	// [L-04] deleteUser invalidates libRepo count cache when user-owned playlists are purged!
+	countsBefore, err := env.libRepo.GetItemCounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := call(adminAuth.AccessToken, http.MethodPost, "/Users/"+bob.ID+"/Delete", ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("POST /Users/bob/Delete got %d: %s", rec.Code, rec.Body.String())
+	}
+	countsAfter, err := env.libRepo.GetItemCounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if countsAfter.ItemCount != countsBefore.ItemCount-1 {
+		t.Fatalf("expected GetItemCounts cache invalidated on deleteUser (want %d, got %d)", countsBefore.ItemCount-1, countsAfter.ItemCount)
+	}
+}
+

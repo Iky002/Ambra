@@ -12,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 	"unicode/utf16"
 
 	"github.com/ambra-media/ambra/internal/api/middleware"
@@ -920,3 +922,229 @@ func TestV0110_AudioHLSPlaylistsSegmentsAndPolicies(t *testing.T) {
 		t.Fatalf("expected 502 in streamTranscodeAudio for link-local SSRF URL, got %d", wBlocked.Code)
 	}
 }
+
+func TestAudioLyricsContainmentPlayPolicyFMP4InitAndRegularFileGuards(t *testing.T) {
+	tmp := t.TempDir()
+	libDir := filepath.Join(tmp, "music-lib")
+	otherLibDir := filepath.Join(tmp, "other-lib")
+	outsideDir := filepath.Join(tmp, "outside-secret")
+	for _, d := range []string{libDir, otherLibDir, outsideDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	store, err := sqlite.Open(filepath.Join(tmp, "audio_sec.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	libRepo := sqlite.NewLibraryRepo(store)
+	userRepo := sqlite.NewUserRepo(store)
+	cfg := config.Default(tmp)
+	cfg.FFmpegPath = createFakeFFmpegScript(t, "FAKE-AUDIO", 0)
+	mgr := transcode.NewManager(cfg, transcode.WithCapabilities(transcode.SoftwareOnlyCapabilities()))
+	defer mgr.Close()
+
+	lib1, _ := libRepo.CreateLibrary(ctx, "Music", "music", []string{libDir})
+	_, _ = libRepo.CreateLibrary(ctx, "OtherMusic", "music", []string{otherLibDir})
+
+	alicePol := sqlite.DefaultUserPolicy(false)
+	alice := &sqlite.UserRecord{ID: guid.New(), Name: "alice", Policy: alicePol, Config: sqlite.DefaultUserConfig()}
+	noPlayPol := sqlite.DefaultUserPolicy(false)
+	noPlayPol.EnableMediaPlayback = false
+	noPlay := &sqlite.UserRecord{ID: guid.New(), Name: "noplay", Policy: noPlayPol, Config: sqlite.DefaultUserConfig()}
+	_ = userRepo.CreateUser(ctx, alice)
+	_ = userRepo.CreateUser(ctx, noPlay)
+
+	songPath := filepath.Join(libDir, "plain.mp3")
+	if err := os.WriteFile(songPath, []byte("1234567890abcdef"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rt := int64(120 * ticksPerSecond)
+	song := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: lib1.ID, Type: "Audio", MediaType: "Audio",
+		Name: "Plain Song", Container: "mp3", Path: songPath, RuntimeTicks: &rt,
+	}
+	if err := libRepo.UpsertItem(ctx, song); err != nil {
+		t.Fatal(err)
+	}
+	_ = libRepo.ReplaceMediaSourcesAndStreams(ctx, song.ID, []sqlite.MediaSourceRecord{
+		{ID: song.ID, ItemID: song.ID, Path: songPath, Container: "mp3", Bitrate: 192_000},
+	})
+
+	h := New(libRepo, cfg)
+	h.SetUserRepo(userRepo)
+	h.SetTranscodeManager(mgr)
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, AuthFuncs{})
+
+	doReq := func(u *sqlite.UserRecord, target string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req = req.WithContext(middleware.WithAuthContext(req.Context(), &middleware.AuthContext{User: u}))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. [H-01] EnableMediaPlayback=false is rejected with 403 Forbidden on /Lyrics.
+	if rec := doReq(noPlay, "/Audio/"+song.ID+"/Lyrics"); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on /Lyrics when EnableMediaPlayback=false, got %d", rec.Code)
+	}
+
+	// 2. [H-01] Symlink .lrc escaping registered library roots is rejected (404, no secret leak).
+	secretFile := filepath.Join(outsideDir, "secret.txt")
+	_ = os.WriteFile(secretFile, []byte("[00:01.00]TOP_SECRET_OUTSIDE_LYRIC"), 0o644)
+	lrcPath := filepath.Join(libDir, "plain.lrc")
+	if err := os.Symlink(secretFile, lrcPath); err != nil {
+		t.Fatal(err)
+	}
+	recEsc := doReq(alice, "/Audio/"+song.ID+"/Lyrics")
+	if recEsc.Code != http.StatusNotFound || strings.Contains(recEsc.Body.String(), "TOP_SECRET_OUTSIDE_LYRIC") {
+		t.Fatalf("expected 404 rejecting symlink escaping library roots, got %d %s", recEsc.Code, recEsc.Body.String())
+	}
+	_ = os.Remove(lrcPath)
+
+	// 3. [H-01] Symlink .lrc targeting a .strm file inside library is rejected (404).
+	strmTarget := filepath.Join(libDir, "secret.strm")
+	_ = os.WriteFile(strmTarget, []byte("http://internal-iptv:8080/live?token=secret"), 0o644)
+	if err := os.Symlink(strmTarget, lrcPath); err != nil {
+		t.Fatal(err)
+	}
+	recStrm := doReq(alice, "/Audio/"+song.ID+"/Lyrics")
+	if recStrm.Code != http.StatusNotFound || strings.Contains(recStrm.Body.String(), "internal-iptv") {
+		t.Fatalf("expected 404 rejecting .lrc symlink to .strm, got %d %s", recStrm.Code, recStrm.Body.String())
+	}
+	_ = os.Remove(lrcPath)
+
+	// 4. [H-01] Symlink .lrc targeting a regular .lrc file within a registered library root succeeds (200).
+	inLibLRC := filepath.Join(otherLibDir, "shared.lrc")
+	_ = os.WriteFile(inLibLRC, []byte("[00:02.00]Allowed In-Library Lyric"), 0o644)
+	if err := os.Symlink(inLibLRC, lrcPath); err != nil {
+		t.Fatal(err)
+	}
+	recInLib := doReq(alice, "/Audio/"+song.ID+"/Lyrics")
+	if recInLib.Code != http.StatusOK || !strings.Contains(recInLib.Body.String(), "Allowed In-Library Lyric") {
+		t.Fatalf("expected 200 for .lrc symlink within registered library, got %d %s", recInLib.Code, recInLib.Body.String())
+	}
+	_ = os.Remove(lrcPath)
+
+	// 5. [H-01 & L-02] FIFO .lrc, FIFO ExtractEmbeddedLyrics, and FIFO audio file are rejected promptly without hanging.
+	if err := syscall.Mkfifo(lrcPath, 0o600); err == nil {
+		done := make(chan int, 1)
+		go func() {
+			done <- doReq(alice, "/Audio/"+song.ID+"/Lyrics").Code
+		}()
+		select {
+		case code := <-done:
+			if code != http.StatusNotFound {
+				t.Fatalf("expected 404 for FIFO .lrc, got %d", code)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("handleLyrics blocked on FIFO .lrc")
+		}
+		_ = os.Remove(lrcPath)
+	}
+
+	fifoAudio := filepath.Join(libDir, "pipe.mp3")
+	if err := syscall.Mkfifo(fifoAudio, 0o600); err == nil {
+		type embRes struct {
+			txt string
+			err error
+		}
+		embDone := make(chan embRes, 1)
+		go func() {
+			txt, e := ExtractEmbeddedLyrics(fifoAudio)
+			embDone <- embRes{txt: txt, err: e}
+		}()
+		select {
+		case res := <-embDone:
+			if res.err != nil || res.txt != "" {
+				t.Fatalf("expected empty non-blocking return from ExtractEmbeddedLyrics on FIFO, got txt=%q err=%v", res.txt, res.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ExtractEmbeddedLyrics blocked on FIFO")
+		}
+
+		fifoItem := &sqlite.ItemRecord{
+			ID: guid.New(), LibraryID: lib1.ID, Type: "Audio", MediaType: "Audio",
+			Name: "FIFO Audio", Container: "mp3", Path: fifoAudio,
+		}
+		_ = libRepo.UpsertItem(ctx, fifoItem)
+		if code := doReq(alice, "/Audio/"+fifoItem.ID+"/stream").Code; code != http.StatusNotFound {
+			t.Fatalf("expected 404 streaming FIFO audio directly, got %d", code)
+		}
+		if code := doReq(alice, "/Audio/"+fifoItem.ID+"/universal.aac?Container=aac&AudioCodec=aac").Code; code != http.StatusNotFound {
+			t.Fatalf("expected 404 transcoding FIFO audio, got %d", code)
+		}
+	}
+
+	// 6. [M-02] SegmentContainer=fmp4 normalizes to "mp4", and init.mp4 preserves SegmentContainer="mp4".
+	recMainMP4 := doReq(alice, "/Audio/"+song.ID+"/main.m3u8?PlaySessionId=ps-audio-mp4&SegmentContainer=fmp4")
+	if recMainMP4.Code != http.StatusOK || !strings.Contains(recMainMP4.Body.String(), "EXT-X-MAP:URI=") {
+		t.Fatalf("expected fMP4 audio main.m3u8 with EXT-X-MAP, got %d:\n%s", recMainMP4.Code, recMainMP4.Body.String())
+	}
+	sessions := mgr.ActiveSessions()
+	if len(sessions) != 1 {
+		t.Fatalf("expected 1 registered audio fMP4 session from main.m3u8, got %d", len(sessions))
+	}
+	origKey := sessions[0].Key
+	if err := os.WriteFile(filepath.Join(sessions[0].WorkDir, "init.mp4"), []byte("AUDIO-MP4-INIT"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, sc := range []string{"mp4", "fmp4"} {
+		recInit := doReq(alice, "/Audio/"+song.ID+"/hls1/ps-audio-mp4/init.mp4?SegmentContainer="+sc)
+		if recInit.Code != http.StatusOK || recInit.Body.String() != "AUDIO-MP4-INIT" {
+			t.Fatalf("expected 200 AUDIO-MP4-INIT for SegmentContainer=%s, got %d %q", sc, recInit.Code, recInit.Body.String())
+		}
+	}
+	afterSessions := mgr.ActiveSessions()
+	if len(afterSessions) != 1 || afterSessions[0].Key != origKey {
+		t.Fatalf("expected existing mp4 session %q reused without registering new m4s session, got %+v", origKey, afterSessions)
+	}
+
+	// 7. LRC containment helper edge branches (empty/HTTP input, .lrc directory, .strm symlink, cross-library allowed symlink)
+	if isAudioPathWithinDir("", "/tmp/x") || isAudioPathWithinDir("/tmp", "/tmp") {
+		t.Fatal("expected false for empty root or identical root path in isAudioPathWithinDir")
+	}
+	if got := resolveRealMediaDir(filepath.Join(tmp, "nonexistent-subdir", "ghost.mp3")); got == "" {
+		t.Fatal("expected Abs fallback for missing parent dir in resolveRealMediaDir")
+	}
+	if p, _, _ := h.resolveSafeLRCFile(ctx, ""); p != "" {
+		t.Fatalf("expected empty LRC path on blank input, got %q", p)
+	}
+	if p, _, _ := h.resolveSafeLRCFile(ctx, "https://cdn.example.com/song.mp3"); p != "" {
+		t.Fatalf("expected empty LRC path on HTTP audio URL, got %q", p)
+	}
+	dirLrcSong := filepath.Join(libDir, "dirsong.mp3")
+	_ = os.WriteFile(dirLrcSong, []byte("ID3"), 0o644)
+	_ = os.MkdirAll(filepath.Join(libDir, "dirsong.lrc"), 0o755)
+	if p, _, _ := h.resolveSafeLRCFile(ctx, dirLrcSong); p != "" {
+		t.Fatalf("expected directory .lrc skipped, got %q", p)
+	}
+	strmTarget2 := filepath.Join(libDir, "secret2.strm")
+	_ = os.WriteFile(strmTarget2, []byte("http://internal/stream"), 0o644)
+	strmSong := filepath.Join(libDir, "strmsong.mp3")
+	_ = os.WriteFile(strmSong, []byte("ID3"), 0o644)
+	_ = os.Symlink(strmTarget2, filepath.Join(libDir, "strmsong.lrc"))
+	if p, _, _ := h.resolveSafeLRCFile(ctx, strmSong); p != "" {
+		t.Fatalf("expected .strm symlink target rejected, got %q", p)
+	}
+	lib2Dir := filepath.Join(tmp, "lib2")
+	_ = os.MkdirAll(lib2Dir, 0o755)
+	_, _ = libRepo.CreateLibrary(ctx, "Music2", "music", []string{"", filepath.Join(tmp, "missing-lib-root"), lib2Dir})
+	sharedLrc := filepath.Join(lib2Dir, "shared.lrc")
+	_ = os.WriteFile(sharedLrc, []byte("[00:01.00]Cross-lib LRC"), 0o644)
+	crossLibSong := filepath.Join(libDir, "crosslib.mp3")
+	_ = os.WriteFile(crossLibSong, []byte("ID3"), 0o644)
+	_ = os.Symlink(sharedLrc, filepath.Join(libDir, "crosslib.LRC"))
+	if p, _, err := h.resolveSafeLRCFile(ctx, crossLibSong); err != nil || p == "" {
+		t.Fatalf("expected symlink into registered library root allowed, got p=%q err=%v", p, err)
+	}
+}
+
+

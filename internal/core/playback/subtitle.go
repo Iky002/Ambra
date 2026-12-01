@@ -18,12 +18,29 @@ const (
 )
 
 func readLimitedSubtitleFile(filePath string) ([]byte, error) {
+	fi, err := os.Stat(filePath)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("subtitle file is not a regular file")
+	}
+	if fi.Size() > maxSubtitleFileSize {
+		return nil, fmt.Errorf("subtitle file exceeds maximum size of %d bytes", maxSubtitleFileSize)
+	}
 	f, err := os.Open(filePath)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	if fi, err := f.Stat(); err == nil && fi.Size() > maxSubtitleFileSize {
+	fStat, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fStat.Mode().IsRegular() {
+		return nil, fmt.Errorf("subtitle file is not a regular file")
+	}
+	if fStat.Size() > maxSubtitleFileSize {
 		return nil, fmt.Errorf("subtitle file exceeds maximum size of %d bytes", maxSubtitleFileSize)
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxSubtitleFileSize+1))
@@ -122,9 +139,12 @@ func ServeSubtitleWithVTTTimeMap(filePath, targetFormat string, startPositionTic
 		}
 		return subtitleContentType(dst), raw, nil
 	}
-	// Binary PGS (.sup) is always served verbatim
-	if srcExt == "sup" || dst == "sup" || dst == "pgssub" {
+	// Binary PGS (.sup / pgssub) is served verbatim; converting text subtitles to PGS is unsupported.
+	if srcExt == "sup" || srcExt == "pgssub" {
 		return "application/octet-stream", raw, nil
+	}
+	if dst == "sup" || dst == "pgssub" {
+		return "", nil, fmt.Errorf("cannot convert %q subtitle to binary PGS (%s)", srcExt, dst)
 	}
 	// ASS/SSA -> ASS/SSA: passthrough if no offset, else shift Dialogue timestamps in-place
 	if (srcExt == "ass" || srcExt == "ssa") && (dst == "ass" || dst == "ssa") {

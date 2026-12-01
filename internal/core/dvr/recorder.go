@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ambra-media/ambra/internal/core/transcode"
 	"github.com/ambra-media/ambra/internal/pkg/eventbus"
@@ -607,10 +608,16 @@ func (r *Recorder) SchedulerLoop(
 	}
 }
 
+const (
+	maxDVRChannelNameBytes = 48
+	maxDVRProgramNameBytes = 120
+	maxDVRTimerIDBytes     = 48
+)
+
 func buildOutputFilename(job RecordingJob, now time.Time) string {
-	ch := sanitizeFilenamePart(job.ChannelName)
-	prog := sanitizeFilenamePart(job.ProgramName)
-	id := sanitizeFilenamePart(job.TimerID)
+	ch := truncateUTF8FilenamePart(sanitizeFilenamePart(job.ChannelName), maxDVRChannelNameBytes)
+	prog := truncateUTF8FilenamePart(sanitizeFilenamePart(job.ProgramName), maxDVRProgramNameBytes)
+	id := truncateUTF8FilenamePart(sanitizeFilenamePart(job.TimerID), maxDVRTimerIDBytes)
 	parts := make([]string, 0, 4)
 	if ch != "" {
 		parts = append(parts, ch)
@@ -622,6 +629,24 @@ func buildOutputFilename(job RecordingJob, now time.Time) string {
 	return strings.Join(parts, "_") + ".mkv"
 }
 
+func truncateUTF8FilenamePart(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	end := 0
+	for i, r := range s {
+		rl := utf8.RuneLen(r)
+		if rl < 0 {
+			rl = 1
+		}
+		if i+rl > maxBytes {
+			break
+		}
+		end = i + rl
+	}
+	return strings.TrimRight(s[:end], "_")
+}
+
 func sanitizeFilenamePart(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -631,6 +656,8 @@ func sanitizeFilenamePart(s string) string {
 	b.Grow(len(s))
 	for _, r := range s {
 		switch {
+		case r == utf8.RuneError || !utf8.ValidRune(r):
+			b.WriteByte('_')
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
 			b.WriteRune(r)
 		case r > 127:

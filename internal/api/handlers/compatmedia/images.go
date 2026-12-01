@@ -28,6 +28,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/ambra-media/ambra/internal/api/httpx"
+	"github.com/ambra-media/ambra/internal/api/middleware"
 	"github.com/ambra-media/ambra/internal/core/imaging"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
@@ -62,7 +63,7 @@ type imageInfoDTO struct {
 
 func (h *Handler) handleListItemImages(w http.ResponseWriter, r *http.Request) {
 	itemID := guid.Normalize(chi.URLParam(r, "Id"))
-	if !h.canAccessItemID(r, itemID) {
+	if !h.canAccessItemOrEntityID(r, itemID) {
 		httpx.Error(w, http.StatusForbidden, "access denied")
 		return
 	}
@@ -174,12 +175,91 @@ func extractAnonymousTagParam(r *http.Request) string {
 	}
 }
 
+func (h *Handler) isGlobalRemoteAccessEnabled() bool {
+	if h.cfg != nil {
+		return h.cfg.Snapshot().IsGlobalRemoteAccessEnabled()
+	}
+	return true
+}
+
+func (h *Handler) resolveImageCaller(r *http.Request) (req *http.Request, authed bool, remoteDenied bool) {
+	isLocal := netutil.IsLocalOrLANRequest(r)
+	checkUser := func(u *sqlite.UserRecord) (bool, bool) {
+		if u == nil || u.IsDisabled || u.Policy.IsDisabled {
+			return false, !isLocal && !h.isGlobalRemoteAccessEnabled()
+		}
+		if !isLocal {
+			if !h.isGlobalRemoteAccessEnabled() {
+				return false, true
+			}
+			if !(u.IsAdmin || u.Policy.IsAdministrator) && !u.Policy.EnableRemoteAccess {
+				return false, true
+			}
+		}
+		return true, false
+	}
+
+	if ac, ok := middleware.AuthFromContext(r.Context()); ok && ac != nil && (ac.User != nil || ac.IsAPIKey) {
+		if ac.IsAPIKey {
+			return r, true, false
+		}
+		u := ac.User
+		if h.userRepo != nil && u != nil {
+			if fresh, err := h.userRepo.GetUserByID(r.Context(), guid.Normalize(u.ID)); err == nil && fresh != nil {
+				u = fresh
+			}
+		}
+		okAuth, denied := checkUser(u)
+		return r, okAuth, denied
+	}
+	if h.auth.UserIDFromCtx != nil {
+		if cid := strings.TrimSpace(h.auth.UserIDFromCtx(r.Context())); cid != "" {
+			normCID := guid.Normalize(cid)
+			if h.userRepo != nil {
+				if u, err := h.userRepo.GetUserByID(r.Context(), normCID); err == nil && u != nil {
+					okAuth, denied := checkUser(u)
+					return r, okAuth, denied
+				}
+				return r, false, !isLocal && !h.isGlobalRemoteAccessEnabled()
+			}
+			if !isLocal && !h.isGlobalRemoteAccessEnabled() {
+				return r, false, true
+			}
+			return r, true, false
+		}
+	}
+	if tok := strings.TrimSpace(middleware.ExtractClientInfo(r).Token); tok != "" && h.userRepo != nil {
+		if _, err := h.userRepo.GetAPIKey(r.Context(), tok); err == nil {
+			r = r.WithContext(middleware.WithAuthContext(r.Context(), &middleware.AuthContext{IsAPIKey: true}))
+			return r, true, false
+		}
+		if at, err := h.userRepo.GetAccessToken(r.Context(), tok); err == nil && at != nil {
+			if u, uErr := h.userRepo.GetUserByID(r.Context(), at.UserID); uErr == nil && u != nil {
+				okAuth, denied := checkUser(u)
+				if okAuth {
+					r = r.WithContext(middleware.WithAuthContext(r.Context(), &middleware.AuthContext{User: u}))
+				}
+				return r, okAuth, denied
+			}
+		}
+	}
+	if !isLocal && !h.isGlobalRemoteAccessEnabled() {
+		return r, false, true
+	}
+	return r, false, false
+}
+
 func (h *Handler) handleServeItemImageFull(w http.ResponseWriter, r *http.Request) {
 	itemID := guid.Normalize(chi.URLParam(r, "Id"))
 	imageType := chi.URLParam(r, "Type")
 	idx, err := strconv.Atoi(chi.URLParam(r, "Index"))
 	if err != nil || idx < 0 {
 		httpx.Error(w, http.StatusBadRequest, "invalid image index")
+		return
+	}
+	r, authed, remoteDenied := h.resolveImageCaller(r)
+	if remoteDenied {
+		httpx.Error(w, http.StatusForbidden, "remote access is disabled")
 		return
 	}
 	maxW, _ := strconv.Atoi(chi.URLParam(r, "MaxWidth"))
@@ -196,7 +276,7 @@ func (h *Handler) handleServeItemImageFull(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if h.isAuthenticated(r) {
+	if authed {
 		if h.repo != nil {
 			itemRec, itemErr := h.repo.GetItemRecordByID(r.Context(), itemID)
 			if itemErr != nil && !errors.Is(itemErr, sqlite.ErrNotFound) {
@@ -204,7 +284,12 @@ func (h *Handler) handleServeItemImageFull(w http.ResponseWriter, r *http.Reques
 				httpx.Error(w, http.StatusInternalServerError, "failed to serve item image")
 				return
 			}
-			if itemRec != nil && !h.canAccessItem(r, itemRec) {
+			if itemRec != nil {
+				if !h.canAccessItem(r, itemRec) {
+					httpx.Error(w, http.StatusForbidden, "access denied")
+					return
+				}
+			} else if !h.canAccessItemOrEntityID(r, itemID) {
 				httpx.Error(w, http.StatusForbidden, "access denied")
 				return
 			}
@@ -1145,13 +1230,19 @@ func (h *Handler) handleEntityImage(kind string) http.HandlerFunc {
 			idx = parsed
 		}
 
+		r, authed, remoteDenied := h.resolveImageCaller(r)
+		if remoteDenied {
+			httpx.Error(w, http.StatusForbidden, "remote access is disabled")
+			return
+		}
+
 		entityID := h.resolveEntityID(r.Context(), kind, name)
 		if entityID == "" || h.imaging == nil {
 			httpx.Error(w, http.StatusNotFound, "image not found")
 			return
 		}
 		q := httpx.ParseQuery(r)
-		if h.isAuthenticated(r) {
+		if authed {
 			if h.isNonAdminCaller(r) {
 				allowed := h.allowedLibrariesForRequest(r, "")
 				pol := h.userExtendedPolicyForRequest(r, "")
@@ -1162,7 +1253,19 @@ func (h *Handler) handleEntityImage(kind string) http.HandlerFunc {
 						return
 					}
 				case "artist":
-					if !h.canAccessItemID(r, entityID) && !h.isTaxonomyAccessibleByPolicy(r, entityID, allowed, pol) {
+					if h.repo != nil {
+						if rec, recErr := h.repo.GetItemRecordByID(r.Context(), entityID); recErr == nil && rec != nil {
+							if !h.canAccessItem(r, rec) {
+								httpx.Error(w, http.StatusNotFound, "image not found")
+								return
+							}
+							break
+						} else if recErr != nil && !errors.Is(recErr, sqlite.ErrNotFound) {
+							httpx.Error(w, http.StatusInternalServerError, "failed to serve image")
+							return
+						}
+					}
+					if !h.isTaxonomyAccessibleByPolicy(r, entityID, allowed, pol) {
 						httpx.Error(w, http.StatusNotFound, "image not found")
 						return
 					}

@@ -1573,4 +1573,48 @@ describe('Demo Mock 引擎 - Serverless 完整闭环测试', () => {
     const colItemsAfterOrphan = await api.getCollectionItems(colWithOrphan.Id, 'user-demo-admin')
     expect(colItemsAfterOrphan.Items.some((i) => i.Id === 'item-inception')).toBe(false)
   })
+
+  it('支持 DELETE /emby/Videos/ActiveEncodings、ForgotPassword/Pin 真实清空目标用户密码，以及 POST /emby/Playlists 写入 ParentId 与鉴权校验', async () => {
+    const { demoFetch } = await import('../mockServer')
+
+    // 1. 未认证调用 ActiveEncodings 与 Playlists 必须 401
+    clearAuth()
+    await expect(
+      demoFetch('/emby/Videos/ActiveEncodings?DeviceId=dev-1', { method: 'DELETE' }, false),
+    ).rejects.toMatchObject({ status: 401 })
+    await expect(
+      demoFetch('/emby/Playlists', { method: 'POST', body: JSON.stringify({ Name: 'Anon' }) }, false),
+    ).rejects.toMatchObject({ status: 401 })
+
+    // 2. 登录管理员后 ActiveEncodings 返回 undefined；为 guest 设置密码后通过 ForgotPassword + Pin 重置
+    const adminAuth = await loginAsDemo('admin')
+    await expect(
+      api.stopActiveEncodings({ deviceId: 'dev-demo-1', playSessionId: 'ps-demo-1' }),
+    ).resolves.toBeUndefined()
+
+    await api.updateUserPassword('user-demo-guest', { NewPw: 'GuestSecret88!' })
+    const guestBeforeReset = await api.getUser('user-demo-guest')
+    expect(guestBeforeReset.HasPassword).toBe(true)
+
+    clearAuth()
+    await expect(api.authenticateByName('guest', '')).rejects.toMatchObject({ status: 401 })
+
+    await api.forgotPassword('guest')
+    const pinResetRes = await api.forgotPasswordPin('A1B2C3')
+    expect(pinResetRes.Success).toBe(true)
+    expect(pinResetRes.UsersReset).toEqual(['guest'])
+
+    // 重置后 guest 密码已清空，可无密码直接登录且 HasPassword 为 false
+    const guestAuth = await loginAsDemo('guest')
+    expect(guestAuth.User.HasPassword).toBe(false)
+
+    // 3. guest 冒充 adminId 创建播放列表被 403 拦截；创建自身播放列表自动写入 ParentId = guestId
+    await expect(
+      api.createPlaylist('越权片单', adminAuth.User.Id, ['item-dune-2'], 'Video'),
+    ).rejects.toMatchObject({ status: 403 })
+
+    const guestPl = await api.createPlaylist('访客片单', guestAuth.User.Id, ['item-dune-2'], 'Video')
+    const guestPlDto = await api.getItem(guestAuth.User.Id, guestPl.Id)
+    expect(guestPlDto.ParentId).toBe(guestAuth.User.Id)
+  })
 })

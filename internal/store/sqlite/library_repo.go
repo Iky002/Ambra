@@ -531,12 +531,17 @@ func appendBlockUnratedSQL(alias string, rawTypes []string) ([]string, []any) {
 	if !blockAll && !blockSeriesDesc && !blockTrailers && len(exactTypes) == 0 {
 		return nil, nil
 	}
+	extraRatedParentExpr := fmt.Sprintf(
+		`(COALESCE(TRIM(%s.extra_type), '') != '' AND COALESCE(TRIM(%s.parent_id), '') != '' AND %s.parent_id != %s.library_id AND EXISTS (SELECT 1 FROM items pe WHERE pe.id = %s.parent_id AND COALESCE(TRIM(pe.official_rating), '') != ''))`,
+		alias, alias, alias, alias, alias,
+	)
 	if blockAll {
-		// An item is considered rated if it has a non-empty official_rating, or if it is an Episode/Season
-		// inheriting a non-empty official_rating from its parent Series.
+		// An item is considered rated if it has a non-empty official_rating, if it is an Episode/Season
+		// inheriting a non-empty official_rating from its parent Series, or if it is a child extra
+		// inheriting a non-empty official_rating from its parent item.
 		return []string{fmt.Sprintf(
-			`(COALESCE(TRIM(%s.official_rating), '') != '' OR (LOWER(%s.type) IN ('episode', 'season') AND COALESCE(%s.series_id, '') != '' AND EXISTS (SELECT 1 FROM items ps WHERE ps.id = %s.series_id AND COALESCE(TRIM(ps.official_rating), '') != '')))`,
-			alias, alias, alias, alias,
+			`(COALESCE(TRIM(%s.official_rating), '') != '' OR (LOWER(%s.type) IN ('episode', 'season') AND COALESCE(%s.series_id, '') != '' AND EXISTS (SELECT 1 FROM items ps WHERE ps.id = %s.series_id AND COALESCE(TRIM(ps.official_rating), '') != '')) OR %s)`,
+			alias, alias, alias, alias, extraRatedParentExpr,
 		)}, nil
 	}
 
@@ -549,14 +554,14 @@ func appendBlockUnratedSQL(alias string, rawTypes []string) ([]string, []any) {
 			args = append(args, t)
 		}
 		clauses = append(clauses, fmt.Sprintf(
-			`(LOWER(%s.type) NOT IN (%s) OR COALESCE(TRIM(%s.official_rating), '') != '')`,
-			alias, strings.Join(ph, ","), alias,
+			`(LOWER(%s.type) NOT IN (%s) OR COALESCE(TRIM(%s.official_rating), '') != '' OR %s)`,
+			alias, strings.Join(ph, ","), alias, extraRatedParentExpr,
 		))
 	}
 	if blockTrailers {
 		clauses = append(clauses, fmt.Sprintf(
-			`(LOWER(COALESCE(%s.extra_type, '')) != 'trailer' OR COALESCE(TRIM(%s.official_rating), '') != '')`,
-			alias, alias,
+			`(LOWER(COALESCE(%s.extra_type, '')) != 'trailer' OR COALESCE(TRIM(%s.official_rating), '') != '' OR %s)`,
+			alias, alias, extraRatedParentExpr,
 		))
 	}
 	if blockSeriesDesc {
@@ -653,31 +658,36 @@ func buildBoxSetVisibleChildExistsSQL(containerAlias string, allowedLibraryIDs [
 }
 
 // buildLibraryAndPolicyWhere constructs SQL WHERE predicates for AllowedLibraryIDs and
-// parental controls, allowing BoxSets (library_id = 'collections') to participate as
-// candidates while enforcing that restricted users only see BoxSets containing >= 1
-// child item permitted by both AllowedLibraryIDs and the full parental policy.
+// parental controls, allowing BoxSets (library_id = 'collections') and Playlists
+// (library_id = 'playlists') to participate as candidates while enforcing that restricted
+// users only see BoxSets containing >= 1 permitted child item.
 func buildLibraryAndPolicyWhere(alias string, allowedLibraryIDs []string, p parentalPolicy) ([]string, []any) {
+	hasLibsSlice := allowedLibraryIDs != nil
 	hasLibs := len(allowedLibraryIDs) > 0
 	hasParental := p.hasRestriction()
-	if !hasLibs && !hasParental {
+	if !hasLibsSlice && !hasParental {
 		return nil, nil
 	}
 
 	var where []string
 	var args []any
 
-	if hasLibs {
-		ph := make([]string, len(allowedLibraryIDs))
-		for idx, lid := range allowedLibraryIDs {
-			ph[idx] = "?"
-			args = append(args, guid.Normalize(lid))
+	if hasLibsSlice {
+		if !hasLibs {
+			where = append(where, fmt.Sprintf(`%s.library_id = 'playlists'`, alias))
+		} else {
+			ph := make([]string, len(allowedLibraryIDs))
+			for idx, lid := range allowedLibraryIDs {
+				ph[idx] = "?"
+				args = append(args, guid.Normalize(lid))
+			}
+			visSQL, visArgs := buildBoxSetVisibleChildExistsSQL(alias, allowedLibraryIDs, p)
+			where = append(where, fmt.Sprintf(
+				`(%s.library_id IN (%s) OR (%s.library_id = 'collections' AND %s) OR %s.library_id = 'playlists')`,
+				alias, strings.Join(ph, ","), alias, visSQL, alias,
+			))
+			args = append(args, visArgs...)
 		}
-		visSQL, visArgs := buildBoxSetVisibleChildExistsSQL(alias, allowedLibraryIDs, p)
-		where = append(where, fmt.Sprintf(
-			`(%s.library_id IN (%s) OR (%s.library_id = 'collections' AND %s))`,
-			alias, strings.Join(ph, ","), alias, visSQL,
-		))
-		args = append(args, visArgs...)
 	}
 
 	if hasParental {
@@ -2361,13 +2371,23 @@ func appendVideoRangesSQL(itemAlias string, rawRanges []string) (string, []any) 
 	if len(rawRanges) == 0 {
 		return "", nil
 	}
+	const maxVideoRangeClauses = 32
 	var orParts []string
 	var args []any
-	seen := make(map[string]struct{}, len(rawRanges))
+	seen := make(map[string]struct{}, min(len(rawRanges), maxVideoRangeClauses))
 	for _, raw := range rawRanges {
+		if len(orParts) >= maxVideoRangeClauses {
+			break
+		}
 		tk := strings.ToUpper(strings.TrimSpace(raw))
 		if tk == "" {
 			continue
+		}
+		switch tk {
+		case "DOLBYVISION":
+			tk = "DOVI"
+		case "HDR10PLUS":
+			tk = "HDR10+"
 		}
 		if _, dup := seen[tk]; dup {
 			continue
@@ -2378,9 +2398,9 @@ func appendVideoRangesSQL(itemAlias string, rawRanges []string) (string, []any) 
 			orParts = append(orParts, `(COALESCE(TRIM(ms.video_range), '') = '' OR UPPER(TRIM(ms.video_range)) = 'SDR')`)
 		case "HDR":
 			orParts = append(orParts, sqlIsHDRStreamExpr("ms"))
-		case "DOVI", "DOLBYVISION":
+		case "DOVI":
 			orParts = append(orParts, `(UPPER(COALESCE(ms.video_range, '')) LIKE '%DOVI%' OR UPPER(COALESCE(ms.video_range, '')) LIKE '%DOLBY%')`)
-		case "HDR10PLUS", "HDR10+":
+		case "HDR10+":
 			orParts = append(orParts, `(UPPER(COALESCE(ms.video_range, '')) LIKE '%HDR10+%' OR UPPER(COALESCE(ms.video_range, '')) LIKE '%HDR10PLUS%')`)
 		default:
 			escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(tk)
@@ -2476,7 +2496,8 @@ func queryItemsCountCacheKey(f ItemFilter) (string, bool) {
 		strings.TrimSpace(f.NameStartsWith) != "" ||
 		strings.TrimSpace(f.NameStartsWithOrGreater) != "" ||
 		strings.TrimSpace(f.NameLessThan) != "" ||
-		(!f.PlaylistViewerIsAdmin && (strings.TrimSpace(f.PlaylistViewerUserID) != "" || f.PlaylistPublicOnly)) ||
+		(!f.PlaylistViewerIsAdmin && (strings.TrimSpace(f.PlaylistViewerUserID) != "" || f.PlaylistPublicOnly || strings.TrimSpace(f.UserID) != "")) ||
+		(f.AllowedLibraryIDs != nil && len(f.AllowedLibraryIDs) == 0) ||
 		f.GroupItemsIntoCollections ||
 		f.MaxParentalRating != nil ||
 		len(f.BlockUnratedItems) > 0 ||
@@ -2551,16 +2572,37 @@ func queryItemsCountCacheKey(f ItemFilter) (string, bool) {
 	return b.String(), true
 }
 
-func (r *LibraryRepo) QueryItems(ctx context.Context, f ItemFilter) ([]dto.BaseItemDto, int, error) {
-	if f.AllowedLibraryIDs != nil && len(f.AllowedLibraryIDs) == 0 {
-		return []dto.BaseItemDto{}, 0, nil
-	}
+func hasCollectionGroupingNarrowingFilter(f ItemFilter) bool {
+	return strings.TrimSpace(f.SearchTerm) != "" ||
+		f.IsFavorite != nil ||
+		f.IsPlayed != nil ||
+		f.IsUnplayed != nil ||
+		f.IsResumable != nil ||
+		f.IsLiked != nil ||
+		len(f.PersonIDs) > 0 ||
+		len(f.Persons) > 0 ||
+		len(f.Years) > 0 ||
+		len(f.VideoCodecs) > 0 ||
+		len(f.AudioCodecs) > 0 ||
+		len(f.SubtitleCodecs) > 0 ||
+		len(f.VideoRanges) > 0 ||
+		f.IsHD != nil ||
+		f.Is4K != nil ||
+		f.IsHDR != nil ||
+		f.HasSubtitles != nil ||
+		strings.TrimSpace(f.SeriesID) != "" ||
+		strings.TrimSpace(f.SeasonID) != "" ||
+		len(f.IDs) > 0
+}
 
+func (r *LibraryRepo) QueryItems(ctx context.Context, f ItemFilter) ([]dto.BaseItemDto, int, error) {
 	var (
 		joins []string
 		where []string
 		args  []any
 	)
+
+	groupIntoCollections := f.GroupItemsIntoCollections && !hasCollectionGroupingNarrowingFilter(f)
 
 	// Exclude local extras (trailers, special features, theme songs/videos) from normal library/poster-wall queries.
 	where = append(where, `i.extra_type = ''`)
@@ -2571,7 +2613,28 @@ func (r *LibraryRepo) QueryItems(ctx context.Context, f ItemFilter) ([]dto.BaseI
 		args = append(args, userID)
 	}
 
-	if plClause, plArgs := appendPlaylistVisibilitySQL("i", f.PlaylistViewerUserID, f.PlaylistViewerIsAdmin, f.PlaylistPublicOnly); plClause != "" {
+	plViewerID := f.PlaylistViewerUserID
+	plViewerIsAdmin := f.PlaylistViewerIsAdmin
+	if !plViewerIsAdmin && guid.Normalize(plViewerID) == "" && !f.PlaylistPublicOnly && userID != "" {
+		var isAdmin int
+		var polRaw string
+		err := r.store.Reader.QueryRowContext(ctx,
+			`SELECT is_admin, COALESCE(policy_json, '{}') FROM users WHERE id = ? OR id = ? LIMIT 1`,
+			userID, strings.TrimSpace(f.UserID),
+		).Scan(&isAdmin, &polRaw)
+		if err == nil {
+			var p dto.UserPolicy
+			_ = json.Unmarshal([]byte(polRaw), &p)
+			if isAdmin == 1 || p.IsAdministrator {
+				plViewerIsAdmin = true
+			} else {
+				plViewerID = userID
+			}
+		} else if errors.Is(err, sql.ErrNoRows) {
+			plViewerID = userID
+		}
+	}
+	if plClause, plArgs := appendPlaylistVisibilitySQL("i", plViewerID, plViewerIsAdmin, f.PlaylistPublicOnly); plClause != "" {
 		where = append(where, plClause)
 		args = append(args, plArgs...)
 	}
@@ -2616,14 +2679,16 @@ func (r *LibraryRepo) QueryItems(ctx context.Context, f ItemFilter) ([]dto.BaseI
 	pFilter := policyFromFilter(f)
 	if f.LibraryID != "" {
 		lid := guid.Normalize(f.LibraryID)
-		if f.GroupItemsIntoCollections {
+		if groupIntoCollections {
 			childConds := []string{
 				"ic_lib.container_id = i.id",
 				"ch_lib.extra_type = ''",
 				"ch_lib.library_id = ?",
 			}
 			childArgs := []any{lid}
-			if len(f.AllowedLibraryIDs) > 0 {
+			if f.AllowedLibraryIDs != nil && len(f.AllowedLibraryIDs) == 0 {
+				childConds = append(childConds, "1=0")
+			} else if len(f.AllowedLibraryIDs) > 0 {
 				if alClause, alArgs := appendSafeIDSetSQL("ch_lib.library_id", f.AllowedLibraryIDs, false); alClause != "" {
 					childConds = append(childConds, alClause)
 					childArgs = append(childArgs, alArgs...)
@@ -2659,13 +2724,15 @@ func (r *LibraryRepo) QueryItems(ctx context.Context, f ItemFilter) ([]dto.BaseI
 	}
 	if f.ParentID != "" {
 		pid := guid.Normalize(f.ParentID)
-		if f.GroupItemsIntoCollections {
+		if groupIntoCollections {
 			childConds := []string{
 				"ic_p.container_id = i.id",
 				"ch_p.extra_type = ''",
 			}
 			var childArgs []any
-			if len(f.AllowedLibraryIDs) > 0 {
+			if f.AllowedLibraryIDs != nil && len(f.AllowedLibraryIDs) == 0 {
+				childConds = append(childConds, "1=0")
+			} else if len(f.AllowedLibraryIDs) > 0 {
 				if alClause, alArgs := appendSafeIDSetSQL("ch_p.library_id", f.AllowedLibraryIDs, false); alClause != "" {
 					childConds = append(childConds, alClause)
 					childArgs = append(childArgs, alArgs...)
@@ -2715,7 +2782,7 @@ func (r *LibraryRepo) QueryItems(ctx context.Context, f ItemFilter) ([]dto.BaseI
 	}
 
 	includeTypes := f.IncludeItemTypes
-	if f.GroupItemsIntoCollections && len(includeTypes) > 0 {
+	if groupIntoCollections && len(includeTypes) > 0 {
 		hasBoxSet := false
 		for _, t := range includeTypes {
 			if strings.EqualFold(strings.TrimSpace(t), "BoxSet") {
@@ -2736,7 +2803,7 @@ func (r *LibraryRepo) QueryItems(ctx context.Context, f ItemFilter) ([]dto.BaseI
 		where = append(where, excClause)
 		args = append(args, excArgs...)
 	}
-	if f.GroupItemsIntoCollections {
+	if groupIntoCollections {
 		boxSelfPolicy := parentalPolicy{
 			MaxParentalRating: pFilter.MaxParentalRating,
 			BlockedTags:       pFilter.BlockedTags,
@@ -2764,7 +2831,9 @@ func (r *LibraryRepo) QueryItems(ctx context.Context, f ItemFilter) ([]dto.BaseI
 		// Ensure BoxSets returned via GroupItemsIntoCollections contain >= 1 visible child (matching original IncludeItemTypes if specified).
 		visChildConds := []string{"ic_gvis.container_id = i.id", "ch_gvis.extra_type = ''"}
 		var visChildArgs []any
-		if alClause, alArgs := appendSafeIDSetSQL("ch_gvis.library_id", f.AllowedLibraryIDs, false); alClause != "" {
+		if f.AllowedLibraryIDs != nil && len(f.AllowedLibraryIDs) == 0 {
+			visChildConds = append(visChildConds, "1=0")
+		} else if alClause, alArgs := appendSafeIDSetSQL("ch_gvis.library_id", f.AllowedLibraryIDs, false); alClause != "" {
 			visChildConds = append(visChildConds, alClause)
 			visChildArgs = append(visChildArgs, alArgs...)
 		}
@@ -3353,9 +3422,6 @@ func (r *LibraryRepo) GetResumeItemsWithPolicy(ctx context.Context, serverID, us
 
 func (r *LibraryRepo) GetResumeItemsWithUserPolicy(ctx context.Context, serverID, userID, parentID string, includeTypes []string, startIndex, limit int, fields []string, allowedLibraryIDs []string, policy dto.UserPolicy) ([]dto.BaseItemDto, int, error) {
 	allowedLibraryIDs = r.excludeLiveTvFromAllowedLibraries(ctx, allowedLibraryIDs, policy)
-	if allowedLibraryIDs != nil && len(allowedLibraryIDs) == 0 {
-		return []dto.BaseItemDto{}, 0, nil
-	}
 	if limit <= 0 {
 		limit = 20
 	}
@@ -3643,6 +3709,7 @@ func (r *LibraryRepo) ListTaxonomiesWithAllowedLibraries(ctx context.Context, se
 // ListTaxonomiesWithPolicy lists Genres, Studios, Persons, or Years scoped to allowedLibraryIDs and parental policy.
 func (r *LibraryRepo) ListTaxonomiesWithPolicy(ctx context.Context, serverID, kind, parentID string, startIndex, limit int, allowedLibraryIDs []string, maxParentalRating *int, blockedTags []string) ([]dto.BaseItemDto, int, error) {
 	return r.ListTaxonomiesWithUserPolicy(ctx, serverID, kind, parentID, startIndex, limit, allowedLibraryIDs, dto.UserPolicy{
+		IsAdministrator:    allowedLibraryIDs == nil && maxParentalRating == nil && len(blockedTags) == 0,
 		EnableAllFolders:   allowedLibraryIDs == nil,
 		EnabledFolders:     allowedLibraryIDs,
 		EnableLiveTvAccess: true,
@@ -3653,7 +3720,7 @@ func (r *LibraryRepo) ListTaxonomiesWithPolicy(ctx context.Context, serverID, ki
 
 // ListTaxonomiesWithUserPolicy lists Genres, Studios, Persons, or Years scoped to allowedLibraryIDs and the full user policy.
 func (r *LibraryRepo) ListTaxonomiesWithUserPolicy(ctx context.Context, serverID, kind, parentID string, startIndex, limit int, allowedLibraryIDs []string, policy dto.UserPolicy) ([]dto.BaseItemDto, int, error) {
-	return r.ListTaxonomiesForUser(ctx, serverID, kind, parentID, startIndex, limit, allowedLibraryIDs, policy, "", true)
+	return r.ListTaxonomiesForUser(ctx, serverID, kind, parentID, startIndex, limit, allowedLibraryIDs, policy, "", policy.IsAdministrator)
 }
 
 // ListTaxonomiesForUser lists Genres, Studios, Persons, or Years scoped to allowedLibraryIDs,
@@ -3682,7 +3749,7 @@ func (r *LibraryRepo) ListTaxonomiesForUser(ctx context.Context, serverID, kind,
 			ph[i] = "?"
 			vals[i] = guid.Normalize(id)
 		}
-		return col + " IN (" + strings.Join(ph, ",") + ")", vals
+		return "(" + col + " IN (" + strings.Join(ph, ",") + ") OR " + col + " = 'playlists')", vals
 	}
 
 	switch strings.ToLower(kind) {
@@ -3886,6 +3953,7 @@ func (r *LibraryRepo) GetItemCountsWithAllowedLibraries(ctx context.Context, all
 // allowedLibraryIDs and maxParentalRating.
 func (r *LibraryRepo) GetItemCountsFiltered(ctx context.Context, allowedLibraryIDs []string, maxParentalRating *int) (*ItemCounts, error) {
 	return r.GetItemCountsWithPolicy(ctx, allowedLibraryIDs, dto.UserPolicy{
+		IsAdministrator:    allowedLibraryIDs == nil && maxParentalRating == nil,
 		EnableAllFolders:   allowedLibraryIDs == nil,
 		EnableLiveTvAccess: true,
 		MaxParentalRating:  maxParentalRating,
@@ -3896,7 +3964,7 @@ func (r *LibraryRepo) GetItemCountsFiltered(ctx context.Context, allowedLibraryI
 // allowedLibraryIDs and the full user parental policy (EnableLiveTvAccess, MaxParentalRating,
 // BlockUnratedItems, BlockedTags, AllowedTags, and BoxSet child visibility).
 func (r *LibraryRepo) GetItemCountsWithPolicy(ctx context.Context, allowedLibraryIDs []string, policy dto.UserPolicy) (*ItemCounts, error) {
-	return r.GetItemCountsForUser(ctx, "", true, allowedLibraryIDs, policy)
+	return r.GetItemCountsForUser(ctx, "", policy.IsAdministrator, allowedLibraryIDs, policy)
 }
 
 // GetItemCountsForUser counts items grouped by type and trailers while enforcing
@@ -4135,6 +4203,9 @@ func (r *LibraryRepo) filterCascadeIDsByPolicy(ctx context.Context, targetIDs []
 		}
 		if err != nil {
 			return nil, err
+		}
+		if !r.CanUserAccessLibrary(ctx, policy, rec.LibraryID) {
+			continue
 		}
 		blocked, err := r.IsItemBlockedByPolicy(ctx, rec, policy)
 		if err != nil {
@@ -4637,7 +4708,89 @@ func (r *LibraryRepo) loadExtrasCountsBatch(ctx context.Context, parentIDs []str
 				ec = &extraCounts{}
 				out[pid] = ec
 			}
-			switch et {
+			switch strings.ToLower(strings.TrimSpace(et)) {
+			case "trailer":
+				ec.trailers += cnt
+			case "themesong", "themevideo":
+				// Theme media are counted separately from trailers/special features.
+			default:
+				ec.specials += cnt
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+func (r *LibraryRepo) loadExtrasCountsBatchWithPolicy(
+	ctx context.Context,
+	parentIDs []string,
+	p parentalPolicy,
+	allowedLibraryIDs []string,
+) (map[string]*extraCounts, error) {
+	if allowedLibraryIDs == nil && !p.hasRestriction() {
+		return r.loadExtrasCountsBatch(ctx, parentIDs)
+	}
+	out := make(map[string]*extraCounts)
+	if len(parentIDs) == 0 || (allowedLibraryIDs != nil && len(allowedLibraryIDs) == 0) {
+		return out, nil
+	}
+
+	childClauses, childArgs := buildLibraryAndPolicyWhere("i", allowedLibraryIDs, p)
+	parentClauses, parentArgs := buildLibraryAndPolicyWhere("p", allowedLibraryIDs, p)
+
+	var conds []string
+	var policyArgs []any
+	if len(childClauses) > 0 {
+		conds = append(conds, childClauses...)
+		policyArgs = append(policyArgs, childArgs...)
+	}
+	if len(parentClauses) > 0 {
+		conds = append(conds, `(p.id IS NOT NULL AND `+strings.Join(parentClauses, " AND ")+`)`)
+		policyArgs = append(policyArgs, parentArgs...)
+	}
+	extraSuffix := ""
+	if len(conds) > 0 {
+		extraSuffix = " AND " + strings.Join(conds, " AND ")
+	}
+
+	for _, chunk := range chunkStrings(parentIDs, sqliteInChunkSize) {
+		ph := make([]string, len(chunk))
+		args := make([]any, 0, len(chunk)+len(policyArgs))
+		for i, id := range chunk {
+			ph[i] = "?"
+			args = append(args, id)
+		}
+		args = append(args, policyArgs...)
+		rows, err := r.store.Reader.QueryContext(ctx, `
+			SELECT i.parent_id, i.extra_type, COUNT(*)
+			FROM items i
+			LEFT JOIN items p ON p.id = i.parent_id
+			WHERE i.parent_id IN (`+strings.Join(ph, ",")+`)
+			  AND i.extra_type != ''`+extraSuffix+`
+			GROUP BY i.parent_id, i.extra_type`,
+			args...,
+		)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var pid, et string
+			var cnt int
+			if err := rows.Scan(&pid, &et, &cnt); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			ec := out[pid]
+			if ec == nil {
+				ec = &extraCounts{}
+				out[pid] = ec
+			}
+			switch strings.ToLower(strings.TrimSpace(et)) {
 			case "trailer":
 				ec.trailers += cnt
 			case "themesong", "themevideo":
@@ -4913,7 +5066,7 @@ func (r *LibraryRepo) hydrateDTOsWithPolicy(
 
 	var extrasMap map[string]*extraCounts
 	if fullDetail {
-		extrasMap, err = r.loadExtrasCountsBatch(ctx, ids)
+		extrasMap, err = r.loadExtrasCountsBatchWithPolicy(ctx, ids, p, allowedLibraryIDs)
 		if err != nil {
 			return nil, err
 		}
@@ -5396,39 +5549,60 @@ func buildOrderBy(sortBy []string, sortOrder string, ftsActive, hasUser bool) st
 		}
 		return `ORDER BY i.sort_key ` + dir
 	}
+	const maxOrderByTerms = 16
 	var parts []string
+	seen := make(map[string]struct{}, min(len(sortBy)*2, maxOrderByTerms))
+	addTerm := func(term string) bool {
+		if len(parts) >= maxOrderByTerms {
+			return false
+		}
+		if _, dup := seen[term]; !dup {
+			seen[term] = struct{}{}
+			parts = append(parts, term)
+		}
+		return len(parts) < maxOrderByTerms
+	}
 	for _, s := range sortBy {
+		if len(parts) >= maxOrderByTerms {
+			break
+		}
 		switch strings.ToLower(strings.TrimSpace(s)) {
 		case "sortname", "name":
-			parts = append(parts, "i.sort_key "+dir)
+			addTerm("i.sort_key " + dir)
 		case "datecreated":
-			parts = append(parts, "i.date_created "+dir)
+			addTerm("i.date_created " + dir)
 		case "premieredate", "productionyear":
-			parts = append(parts, "COALESCE(i.premiere_date, 0) "+dir+", COALESCE(i.production_year, 0) "+dir)
+			if addTerm("COALESCE(i.premiere_date, 0) " + dir) {
+				addTerm("COALESCE(i.production_year, 0) " + dir)
+			}
 		case "communityrating":
-			parts = append(parts, "COALESCE(i.community_rating, 0) "+dir)
+			addTerm("COALESCE(i.community_rating, 0) " + dir)
 		case "criticrating":
-			parts = append(parts, "COALESCE(i.critic_rating, 0) "+dir)
+			addTerm("COALESCE(i.critic_rating, 0) " + dir)
 		case "officialrating":
-			parts = append(parts, "i.parental_rating_value "+dir+", lower(COALESCE(i.official_rating, '')) "+dir)
+			if addTerm("i.parental_rating_value " + dir) {
+				addTerm("lower(COALESCE(i.official_rating, '')) " + dir)
+			}
 		case "playcount":
 			if hasUser {
-				parts = append(parts, "COALESCE(u.play_count, 0) "+dir)
+				addTerm("COALESCE(u.play_count, 0) " + dir)
 			} else {
-				parts = append(parts, "i.sort_key "+dir)
+				addTerm("i.sort_key " + dir)
 			}
 		case "runtime":
-			parts = append(parts, "COALESCE(i.runtime_ticks, 0) "+dir)
+			addTerm("COALESCE(i.runtime_ticks, 0) " + dir)
 		case "indexnumber":
-			parts = append(parts, "COALESCE(i.parent_index_number, 0) "+dir+", COALESCE(i.index_number, 0) "+dir)
+			if addTerm("COALESCE(i.parent_index_number, 0) " + dir) {
+				addTerm("COALESCE(i.index_number, 0) " + dir)
+			}
 		case "dateplayed":
 			if hasUser {
-				parts = append(parts, "COALESCE(u.last_played_date, 0) "+dir)
+				addTerm("COALESCE(u.last_played_date, 0) " + dir)
 			} else {
-				parts = append(parts, "i.date_modified "+dir)
+				addTerm("i.date_modified " + dir)
 			}
 		case "random":
-			parts = append(parts, "RANDOM()")
+			addTerm("RANDOM()")
 		}
 	}
 	if len(parts) == 0 {

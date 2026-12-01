@@ -1206,6 +1206,9 @@ func (h *Handler) deleteUser(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "failed to delete user")
 		return
 	}
+	if h.libRepo != nil {
+		h.libRepo.InvalidateCountCache()
+	}
 	h.revokeAndDisconnectUser(r.Context(), uid)
 	h.removeUserDiskArtifacts(uid)
 	h.mu.RLock()
@@ -1722,6 +1725,14 @@ func (h *Handler) preferredGenresForUser(ctx context.Context, uid string, allowe
 	if h.libRepo == nil || uid == "" {
 		return nil
 	}
+	normUID := guid.Normalize(uid)
+	viewerIsAdmin := pol.IsAdministrator
+	if !viewerIsAdmin && h.userRepo != nil && normUID != "" {
+		if u, err := h.userRepo.GetUserByID(ctx, normUID); err == nil && u != nil && (u.IsAdmin || u.Policy.IsAdministrator) {
+			viewerIsAdmin = true
+		}
+	}
+	publicOnly := !viewerIsAdmin && normUID == ""
 	trueVal := true
 	counts := map[string]int{}
 	addGenres := func(items []dto.BaseItemDto, weight int) {
@@ -1735,34 +1746,40 @@ func (h *Handler) preferredGenresForUser(ctx context.Context, uid string, allowe
 		}
 	}
 	if favs, _, err := h.libRepo.QueryItems(ctx, sqlite.ItemFilter{
-		ServerID:          h.serverID(),
-		UserID:            uid,
-		Recursive:         true,
-		AllowedLibraryIDs: allowedLibs,
-		MaxParentalRating: pol.MaxParentalRating,
-		BlockedTags:       pol.BlockedTags,
-		BlockUnratedItems: pol.BlockUnratedItems,
-		AllowedTags:       pol.AllowedTags,
-		IsFavorite:        &trueVal,
-		Fields:            []string{"Genres"},
-		Limit:             20,
+		ServerID:              h.serverID(),
+		UserID:                uid,
+		PlaylistViewerUserID:  normUID,
+		PlaylistViewerIsAdmin: viewerIsAdmin,
+		PlaylistPublicOnly:    publicOnly,
+		Recursive:             true,
+		AllowedLibraryIDs:     allowedLibs,
+		MaxParentalRating:     pol.MaxParentalRating,
+		BlockedTags:           pol.BlockedTags,
+		BlockUnratedItems:     pol.BlockUnratedItems,
+		AllowedTags:           pol.AllowedTags,
+		IsFavorite:            &trueVal,
+		Fields:                []string{"Genres"},
+		Limit:                 20,
 	}); err == nil {
 		addGenres(favs, 2)
 	}
 	if played, _, err := h.libRepo.QueryItems(ctx, sqlite.ItemFilter{
-		ServerID:          h.serverID(),
-		UserID:            uid,
-		Recursive:         true,
-		AllowedLibraryIDs: allowedLibs,
-		MaxParentalRating: pol.MaxParentalRating,
-		BlockedTags:       pol.BlockedTags,
-		BlockUnratedItems: pol.BlockUnratedItems,
-		AllowedTags:       pol.AllowedTags,
-		IsPlayed:          &trueVal,
-		SortBy:            []string{"DatePlayed"},
-		SortOrder:         "Descending",
-		Fields:            []string{"Genres"},
-		Limit:             20,
+		ServerID:              h.serverID(),
+		UserID:                uid,
+		PlaylistViewerUserID:  normUID,
+		PlaylistViewerIsAdmin: viewerIsAdmin,
+		PlaylistPublicOnly:    publicOnly,
+		Recursive:             true,
+		AllowedLibraryIDs:     allowedLibs,
+		MaxParentalRating:     pol.MaxParentalRating,
+		BlockedTags:           pol.BlockedTags,
+		BlockUnratedItems:     pol.BlockUnratedItems,
+		AllowedTags:           pol.AllowedTags,
+		IsPlayed:              &trueVal,
+		SortBy:                []string{"DatePlayed"},
+		SortOrder:             "Descending",
+		Fields:                []string{"Genres"},
+		Limit:                 20,
 	}); err == nil {
 		addGenres(played, 1)
 	}
@@ -2604,10 +2621,11 @@ func (h *Handler) postUserItemUserData(w http.ResponseWriter, r *http.Request) {
 	if h.libRepo != nil && uid != "" && itemID != "" {
 		if body.Played != nil {
 			playedHandled = true
+			_, targetPol := h.fullUserPolicyForUser(r, uid)
 			if *body.Played {
-				_, _ = h.libRepo.MarkPlayed(r.Context(), uid, itemID)
+				_, _ = h.libRepo.MarkPlayedWithPolicy(r.Context(), uid, itemID, targetPol)
 			} else {
-				_, _ = h.libRepo.MarkUnplayed(r.Context(), uid, itemID)
+				_, _ = h.libRepo.MarkUnplayedWithPolicy(r.Context(), uid, itemID, targetPol)
 			}
 		}
 		if body.IsFavorite != nil {
@@ -2641,7 +2659,8 @@ func (h *Handler) deleteUserPlayedItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.libRepo != nil && uid != "" && itemID != "" {
-		if ud, err := h.libRepo.MarkUnplayed(r.Context(), uid, itemID); err == nil && ud != nil {
+		_, targetPol := h.fullUserPolicyForUser(r, uid)
+		if ud, err := h.libRepo.MarkUnplayedWithPolicy(r.Context(), uid, itemID, targetPol); err == nil && ud != nil {
 			httpx.JSON(w, http.StatusOK, ud)
 			return
 		}

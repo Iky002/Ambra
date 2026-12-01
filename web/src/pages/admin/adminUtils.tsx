@@ -15,13 +15,13 @@ export function adminLabel(
   if (translated && translated !== key) {
     return translated
   }
-  let tpl = locale.toLowerCase().startsWith('zh') ? zhFallback : enFallback
-  if (vars) {
-    for (const [k, v] of Object.entries(vars)) {
-      tpl = tpl.replace(new RegExp(`\\{\\{\\s*${k}\\s*\\}\\}`, 'g'), String(v))
-    }
+  const tpl = locale.toLowerCase().startsWith('zh') ? zhFallback : enFallback
+  if (!vars) {
+    return tpl
   }
-  return tpl
+  return tpl.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (m, k: string) =>
+    vars[k] !== undefined ? String(vars[k]) : m,
+  )
 }
 
 function isZeroDate(d: Date): boolean {

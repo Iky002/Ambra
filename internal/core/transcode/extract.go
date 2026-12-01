@@ -570,6 +570,10 @@ func listFontFiles(dir string) ([]string, error) {
 		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
+		info, iErr := e.Info()
+		if iErr != nil || !info.Mode().IsRegular() {
+			continue
+		}
 		ext := strings.ToLower(filepath.Ext(e.Name()))
 		switch ext {
 		case ".ttf", ".otf", ".ttc", ".woff", ".woff2":
