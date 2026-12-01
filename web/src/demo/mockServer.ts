@@ -1385,6 +1385,12 @@ export function canDemoUserAccessItem(
 
   // BoxSet / Playlist 容器按子项可见性及自身标签判定
   if (item.Type === 'BoxSet' || item.Type === 'Playlist') {
+    if (item.Type === 'Playlist') {
+      const ownerId = demoPlaylistOwners.get(item.Id)
+      if (ownerId && !policy.IsAdministrator && user?.Id !== ownerId) {
+        return false
+      }
+    }
     if (visitedContainer.has(item.Id)) return true
     visitedContainer.add(item.Id)
     const childIds = store.libraryItems.get(item.Id) || []
@@ -2851,6 +2857,10 @@ export async function demoFetch<T>(
       throw new ApiError(404, '合集或播放列表不存在')
     }
     if (method === 'GET') {
+      if (containerKind === 'Playlists') {
+        const ownerUserId = demoPlaylistOwners.get(containerId)
+        if (ownerUserId) requireSelfOrAdmin(caller, ownerUserId)
+      }
       const qUserId = qs.get('UserId') || caller.userId
       if (qs.get('UserId')) requireSelfOrAdmin(caller, qUserId)
       const targetUser = resolveUserDto(qUserId, caller)
@@ -6022,6 +6032,10 @@ export async function demoFetch<T>(
       : singleItemDeletePostMatch![1]
     const itemId = decodeURIComponent(rawId)
     const item = store.items.get(itemId)
+    if (item?.Type === 'Playlist') {
+      const ownerUserId = demoPlaylistOwners.get(itemId)
+      if (ownerUserId) requireSelfOrAdmin(caller, ownerUserId)
+    }
     if (!caller.isAdmin) {
       const canUserDelete =
         Boolean(caller.user?.Policy?.EnableContentDeletion) &&
@@ -6033,6 +6047,7 @@ export async function demoFetch<T>(
     if (item) {
       store.items.delete(itemId)
       store.artById.delete(itemId)
+      demoPlaylistOwners.delete(itemId)
       const seasons = store.seasonsBySeries.get(itemId) || []
       for (const s of seasons) {
         const eps = store.episodesBySeason.get(s.Id) || []

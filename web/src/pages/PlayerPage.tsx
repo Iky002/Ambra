@@ -588,8 +588,9 @@ export function PlayerPage() {
 
   // 同步计算生效音轨（避免首帧 audioIndex=undefined 与初始化回填触发两次流挂载）
   const effectiveAudioIndex = useMemo(() => {
+    if (episodeIdSynced !== id) return undefined
     if (audioIndex !== undefined) return audioIndex
-    if (!activeSource || episodeIdSynced !== id) return undefined
+    if (!activeSource) return undefined
     const prefs = loadPlaybackPrefs(userId)
     return pickPreferredAudioIndex(
       audioStreams,
@@ -765,7 +766,7 @@ export function PlayerPage() {
   //    - 否则 / 超时 / 超阈值 / 出错 -> 自动无感回退服务端 HLS (master.m3u8)
   // 4) 字幕始终走客户端 JASSUB / PGS Canvas / WebVTT，绝不因字幕触发转码
   const streamPlan = useMemo(() => {
-    if (!activeSource || !id || infoIsPlaceholder) return null
+    if (!activeSource || !id || infoIsPlaceholder || episodeIdSynced !== id) return null
 
     const staticParams = new URLSearchParams({
       Static: 'true',
@@ -985,6 +986,7 @@ export function PlayerPage() {
     activeSource,
     id,
     infoIsPlaceholder,
+    episodeIdSynced,
     effectiveAudioIndex,
     playbackInfo?.PlaySessionId,
     videoStream?.Codec,
@@ -1767,7 +1769,7 @@ export function PlayerPage() {
     [id],
   )
 
-  const hasPlaybackInfo = Boolean(playbackInfo)
+  const hasPlaybackInfo = Boolean(playbackInfo) && episodeIdSynced === id
 
   useEffect(() => {
     if (!hasPlaybackInfo || !id) return
