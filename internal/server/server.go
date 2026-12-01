@@ -68,6 +68,7 @@ import (
 	"github.com/ambra-media/ambra/internal/plugins/ext"
 	"github.com/ambra-media/ambra/internal/plugins/nfo"
 	"github.com/ambra-media/ambra/internal/plugins/strm"
+	"github.com/ambra-media/ambra/internal/plugins/subtitles"
 	"github.com/ambra-media/ambra/internal/plugins/tmdb"
 	"github.com/ambra-media/ambra/internal/plugins/trakt"
 	"github.com/ambra-media/ambra/internal/plugins/tvdb"
@@ -138,6 +139,10 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	registry.Register(strm.New(snap.EnableSTRM302))
 	traktPlugin := trakt.New()
 	registry.Register(traktPlugin)
+	registry.Register(subtitles.NewOpenSubtitles())
+	registry.Register(subtitles.NewAssrt())
+	registry.Register(subtitles.NewZimuku())
+	registry.Register(subtitles.NewSubHD())
 
 	// Discover external HTTP & WASM (wazero) plugins in data/plugins/*
 	pluginsDir := filepath.Join(snap.DataDir, "plugins")
