@@ -102,14 +102,21 @@ type liveTVListingProvider struct {
 	Country  string `json:"Country,omitempty"`
 }
 
+type liveTVProviderChannel struct {
+	Id           string   `json:"Id"`
+	Name         string   `json:"Name"`
+	DisplayNames []string `json:"DisplayNames,omitempty"`
+}
+
 type sharedLiveTVState struct {
-	Channels         []liveTVChannel         `json:"channels"`
-	Programs         []liveTVProgram         `json:"programs"`
-	Recordings       []liveTVRecording       `json:"recordings"`
-	Timers           []json.RawMessage       `json:"timers"`
-	SeriesTimers     []json.RawMessage       `json:"series_timers"`
-	TunerHosts       []liveTVTunerHost       `json:"tuner_hosts"`
-	ListingProviders []liveTVListingProvider `json:"listing_providers"`
+	Channels         []liveTVChannel                    `json:"channels"`
+	Programs         []liveTVProgram                    `json:"programs"`
+	Recordings       []liveTVRecording                  `json:"recordings"`
+	Timers           []json.RawMessage                  `json:"timers"`
+	SeriesTimers     []json.RawMessage                  `json:"series_timers"`
+	TunerHosts       []liveTVTunerHost                  `json:"tuner_hosts"`
+	ListingProviders []liveTVListingProvider            `json:"listing_providers"`
+	ProviderChannels map[string][]liveTVProviderChannel `json:"provider_channels,omitempty"`
 }
 
 // ChannelManagementInfo is returned by GET /LiveTv/Manage/Channels.
@@ -1489,35 +1496,131 @@ func (h *Handler) handleListingProviderLineups(w http.ResponseWriter, r *http.Re
 	httpx.JSON(w, http.StatusOK, []NameIdPair{})
 }
 
+func (h *Handler) snapshotLiveTVProviderChannels(ctx context.Context, providerID string) []liveTVProviderChannel {
+	h.mu.RLock()
+	lt := h.liveTV
+	h.mu.RUnlock()
+	if lt != nil {
+		src := lt.SnapshotProviderChannels(providerID)
+		if len(src) == 0 {
+			return nil
+		}
+		out := make([]liveTVProviderChannel, len(src))
+		for i, pc := range src {
+			out[i] = liveTVProviderChannel{
+				Id:           pc.Id,
+				Name:         pc.Name,
+				DisplayNames: append([]string(nil), pc.DisplayNames...),
+			}
+		}
+		return out
+	}
+	var st sharedLiveTVState
+	_ = h.readConfigJSON(ctx, liveTVConfigKey, &st)
+	if len(st.ProviderChannels) == 0 {
+		return nil
+	}
+	pid := strings.TrimSpace(providerID)
+	if pid != "" {
+		return st.ProviderChannels[pid]
+	}
+	seen := make(map[string]struct{})
+	var merged []liveTVProviderChannel
+	for _, list := range st.ProviderChannels {
+		for _, pc := range list {
+			key := strings.ToLower(strings.TrimSpace(pc.Id))
+			if key == "" {
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			merged = append(merged, pc)
+		}
+	}
+	return merged
+}
+
 func (h *Handler) handleChannelMappingOptions(w http.ResponseWriter, r *http.Request) {
 	if !h.hasLiveTvManagement(r) {
 		httpx.Error(w, http.StatusForbidden, "Live TV management privileges required")
 		return
 	}
 	q := httpx.ParseQuery(r)
-	providerID := q.Get("ProviderId")
+	providerID := strings.TrimSpace(q.Get("ProviderId"))
 
 	channels := h.snapshotLiveTVChannels(r.Context())
-	programs := h.snapshotLiveTVPrograms(r.Context())
-
 	tunerChannels := make([]map[string]any, 0, len(channels))
-	providerSeen := make(map[string]struct{})
-	providerChannels := make([]NameIdPair, 0, len(channels))
 	for _, ch := range channels {
 		tunerChannels = append(tunerChannels, map[string]any{
 			"Id":     ch.Id,
 			"Name":   ch.Name,
 			"Number": ch.Number,
 		})
-		epgID := strings.TrimSpace(ch.TvgId)
-		if epgID == "" {
-			epgID = strings.TrimSpace(ch.Id)
+	}
+
+	// Prefer real XMLTV EPG channels persisted for the requested provider (or all providers when omitted).
+	realEPGChannels := h.snapshotLiveTVProviderChannels(r.Context(), providerID)
+	if len(realEPGChannels) == 0 && providerID != "" {
+		// Fall back to merged XMLTV channels across all providers if the requested ID had none cached yet.
+		realEPGChannels = h.snapshotLiveTVProviderChannels(r.Context(), "")
+	}
+
+	providerSeen := make(map[string]struct{})
+	providerChannels := make([]NameIdPair, 0, max(len(realEPGChannels), len(channels)))
+	if len(realEPGChannels) > 0 {
+		for _, pc := range realEPGChannels {
+			epgID := strings.TrimSpace(pc.Id)
+			if epgID == "" {
+				continue
+			}
+			key := strings.ToLower(epgID)
+			if _, ok := providerSeen[key]; ok {
+				continue
+			}
+			providerSeen[key] = struct{}{}
+			name := strings.TrimSpace(pc.Name)
+			if name == "" {
+				name = epgID
+			}
+			providerChannels = append(providerChannels, NameIdPair{
+				Name: name,
+				Id:   epgID,
+			})
 		}
-		if epgID != "" {
+	} else {
+		// Backward-compatible fallback when no XMLTV provider channels have been imported yet.
+		programs := h.snapshotLiveTVPrograms(r.Context())
+		for _, ch := range channels {
+			epgID := strings.TrimSpace(ch.TvgId)
+			if epgID == "" {
+				epgID = strings.TrimSpace(ch.Id)
+			}
+			if epgID != "" {
+				key := strings.ToLower(epgID)
+				if _, ok := providerSeen[key]; !ok {
+					providerSeen[key] = struct{}{}
+					name := strings.TrimSpace(ch.Name)
+					if name == "" {
+						name = epgID
+					}
+					providerChannels = append(providerChannels, NameIdPair{
+						Name: name,
+						Id:   epgID,
+					})
+				}
+			}
+		}
+		for _, prog := range programs {
+			epgID := strings.TrimSpace(prog.ChannelId)
+			if epgID == "" {
+				continue
+			}
 			key := strings.ToLower(epgID)
 			if _, ok := providerSeen[key]; !ok {
 				providerSeen[key] = struct{}{}
-				name := strings.TrimSpace(ch.Name)
+				name := strings.TrimSpace(prog.ChannelName)
 				if name == "" {
 					name = epgID
 				}
@@ -1526,24 +1629,6 @@ func (h *Handler) handleChannelMappingOptions(w http.ResponseWriter, r *http.Req
 					Id:   epgID,
 				})
 			}
-		}
-	}
-	for _, prog := range programs {
-		epgID := strings.TrimSpace(prog.ChannelId)
-		if epgID == "" {
-			continue
-		}
-		key := strings.ToLower(epgID)
-		if _, ok := providerSeen[key]; !ok {
-			providerSeen[key] = struct{}{}
-			name := strings.TrimSpace(prog.ChannelName)
-			if name == "" {
-				name = epgID
-			}
-			providerChannels = append(providerChannels, NameIdPair{
-				Name: name,
-				Id:   epgID,
-			})
 		}
 	}
 	sort.SliceStable(providerChannels, func(i, j int) bool {
