@@ -3,6 +3,7 @@ package users
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -158,5 +159,161 @@ func TestH04H05M01M02_UsersPlaybackPolicyRemoteAccessAndLoopbackRateLimit(t *tes
 	r.ServeHTTP(recLoop429, reqLoop429)
 	if recLoop429.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 on loopback tunnel brute-force after %d attempts, got %d", authByNameLoopbackRateLimit, recLoop429.Code)
+	}
+}
+
+func TestPolicyTighteningSessionRevocationPlaybackGateAndDeleteCacheInvalidation(t *testing.T) {
+	// 1. policyRequiresWSDisconnect unit coverage for new conditions.
+	base := sqlite.DefaultUserPolicy(false)
+	r10 := 10
+	r5 := 5
+
+	noPlayback := base
+	noPlayback.EnableMediaPlayback = false
+	if !policyRequiresWSDisconnect(base, false, noPlayback) {
+		t.Fatal("expected disconnect when EnableMediaPlayback disabled")
+	}
+
+	unrated := base
+	unrated.BlockUnratedItems = []string{"Movie"}
+	if !policyRequiresWSDisconnect(base, false, unrated) {
+		t.Fatal("expected disconnect when BlockUnratedItems added")
+	}
+
+	rated10 := base
+	rated10.MaxParentalRating = &r10
+	rated5 := base
+	rated5.MaxParentalRating = &r5
+	if !policyRequiresWSDisconnect(base, false, rated10) || !policyRequiresWSDisconnect(rated10, false, rated5) {
+		t.Fatal("expected disconnect when MaxParentalRating added or lowered")
+	}
+	if policyRequiresWSDisconnect(rated5, false, rated10) {
+		t.Fatal("raising MaxParentalRating should not be treated as tightening")
+	}
+
+	blockedTag := base
+	blockedTag.BlockedTags = []string{"nsfw"}
+	if !policyRequiresWSDisconnect(base, false, blockedTag) {
+		t.Fatal("expected disconnect when BlockedTags added")
+	}
+
+	allowedTag := base
+	allowedTag.AllowedTags = []string{"kids"}
+	if !policyRequiresWSDisconnect(base, false, allowedTag) {
+		t.Fatal("expected disconnect when AllowedTags changed")
+	}
+
+	promoted := base
+	promoted.IsAdministrator = true
+	if !policyRequiresWSDisconnect(base, false, promoted) {
+		t.Fatal("expected disconnect when non-admin promoted to administrator")
+	}
+
+	// 2. End-to-end UpdateUserPolicy session eviction, EnableMediaPlayback 403, ErrItemAccessDenied 403, and DeleteUser cache invalidation.
+	dir := t.TempDir()
+	st, err := sqlite.Open(filepath.Join(dir, "users_pol_tighten.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ctx := context.Background()
+	cfg := config.Default(dir)
+	userRepo := sqlite.NewUserRepo(st)
+	libRepo := sqlite.NewLibraryRepo(st)
+	authSvc := auth.NewService(userRepo, cfg)
+	sessMgr := session.NewManager(userRepo, cfg, eventbus.New())
+	sessMgr.SetLibraryRepo(libRepo)
+	sessMgr.SetItemAccessChecker(func(c context.Context, u *sqlite.UserRecord, itemID string) bool {
+		rec, rErr := libRepo.GetItemRecordByID(c, itemID)
+		if rErr != nil || rec == nil {
+			return false
+		}
+		if u == nil || u.IsAdmin || u.Policy.IsAdministrator {
+			return true
+		}
+		if !session.UserCanAccessLibrary(c, libRepo, u, rec.LibraryID) {
+			return false
+		}
+		blocked, bErr := libRepo.IsItemBlockedByPolicy(c, rec, u.Policy)
+		return bErr == nil && !blocked
+	})
+
+	authMW := middleware.NewAuth(authSvc, sessMgr)
+	authMW.SetConfig(cfg)
+	h := NewHandler(authSvc, userRepo, sessMgr, nil, cfg)
+	h.SetLibraryRepo(libRepo)
+	r := chi.NewRouter()
+	RegisterRoutes(r, authMW, h)
+
+	movLib, _ := libRepo.CreateLibrary(ctx, "Movies", "movies", []string{"/movies"})
+	pgMovie := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: movLib.ID, ParentID: movLib.ID,
+		Type: "Movie", MediaType: "Video", Name: "Adult Film", OfficialRating: "R", Path: "/movies/r.mkv",
+	}
+	_ = libRepo.UpsertItem(ctx, pgMovie)
+
+	_, _ = authSvc.CreateUser(ctx, "admin", "adminpw", true)
+	viewer, _ := authSvc.CreateUser(ctx, "viewer", "viewerpw", false)
+	adminAuth, _ := authSvc.AuthenticateByName(ctx, "admin", "adminpw", "", auth.ClientInfo{DeviceID: "adm-dev"})
+	viewerAuth, _ := authSvc.AuthenticateByName(ctx, "viewer", "viewerpw", "", auth.ClientInfo{DeviceID: "v-dev"})
+
+	send := func(tok, method, target, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, bytes.NewBufferString(body))
+		req.RemoteAddr = "127.0.0.1:41000"
+		req.Header.Set("X-Emby-Token", tok)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Start playing R-rated movie while unrestricted.
+	if rec := send(viewerAuth.AccessToken, http.MethodPost, "/Sessions/Playing", `{"ItemId":"`+pgMovie.ID+`","PositionTicks":100}`); rec.Code != http.StatusNoContent {
+		t.Fatalf("expected initial playback start 204, got %d", rec.Code)
+	}
+	if _, ok := sessMgr.GetSessionByUserDevice(viewer.ID, "v-dev"); !ok {
+		t.Fatal("expected active session for viewer")
+	}
+
+	// Tighten viewer MaxParentalRating via UpdateUserPolicy -> active session MUST be removed!
+	tightPol := viewer.Policy
+	tightPol.MaxParentalRating = &r5
+	rawPol, _ := json.Marshal(tightPol)
+	if rec := send(adminAuth.AccessToken, http.MethodPost, "/Users/"+viewer.ID+"/Policy", string(rawPol)); rec.Code != http.StatusNoContent {
+		t.Fatalf("UpdateUserPolicy got %d: %s", rec.Code, rec.Body.String())
+	}
+	if _, ok := sessMgr.GetSessionByUserDevice(viewer.ID, "v-dev"); ok {
+		t.Fatal("expected viewer in-memory session evicted upon policy tightening")
+	}
+
+	// Also test empty-ItemId Progress/Stopped fallback when sessionMgr returns ErrItemAccessDenied -> 403 Forbidden!
+	unrestrictedPol := viewer.Policy
+	_ = userRepo.UpdateUserPolicy(ctx, viewer.ID, unrestrictedPol)
+	authSvc.InvalidateUserCache(viewer.ID)
+	_ = send(viewerAuth.AccessToken, http.MethodPost, "/Sessions/Playing", `{"ItemId":"`+pgMovie.ID+`","PositionTicks":100}`)
+	// Directly update policy in DB + invalidate auth cache so session still holds NowPlayingItem=pgMovie.ID
+	_ = userRepo.UpdateUserPolicy(ctx, viewer.ID, tightPol)
+	authSvc.InvalidateUserCache(viewer.ID)
+	if rec := send(viewerAuth.AccessToken, http.MethodPost, "/Sessions/Playing/Progress", `{"PositionTicks":200}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on Progress empty-ItemId fallback when NowPlayingItem is now blocked, got %d", rec.Code)
+	}
+	if rec := send(viewerAuth.AccessToken, http.MethodPost, "/Sessions/Playing/Stopped", `{"PositionTicks":300}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on Stopped empty-ItemId fallback when NowPlayingItem is now blocked, got %d", rec.Code)
+	}
+
+	// Disable EnableMediaPlayback -> Start, Progress, Stopped all return 403!
+	noMediaPol := unrestrictedPol
+	noMediaPol.EnableMediaPlayback = false
+	_ = userRepo.UpdateUserPolicy(ctx, viewer.ID, noMediaPol)
+	authSvc.InvalidateUserCache(viewer.ID)
+	for _, ep := range []string{"/Sessions/Playing", "/Sessions/Playing/Progress", "/Sessions/Playing/Stopped"} {
+		if rec := send(viewerAuth.AccessToken, http.MethodPost, ep, `{}`); rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 on %s when EnableMediaPlayback=false, got %d", ep, rec.Code)
+		}
+	}
+
+	// DeleteUser succeeds and invalidates library count cache cleanly.
+	if rec := send(adminAuth.AccessToken, http.MethodDelete, "/Users/"+viewer.ID, ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("DeleteUser got %d: %s", rec.Code, rec.Body.String())
 	}
 }

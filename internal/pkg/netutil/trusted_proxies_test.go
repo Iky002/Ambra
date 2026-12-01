@@ -114,3 +114,55 @@ func TestM01_UntrustedProxyForwardingHeadersDenyLocalOrLAN(t *testing.T) {
 		t.Fatal("expected unparseable Forwarded header from trusted proxy to fail closed as non-LAN")
 	}
 }
+
+func TestRightmostRealIPCFConnectingIPAndCrossHeaderWANRejection(t *testing.T) {
+	SetTrustedProxies([]string{"127.0.0.1"})
+	SetLocalNetworkSubnets(nil)
+	t.Cleanup(func() {
+		SetTrustedProxies(nil)
+		SetLocalNetworkSubnets(nil)
+	})
+
+	// 1. Multi-header & comma-separated X-Real-IP and CF-Connecting-IP use rightmost valid IP.
+	reqXRI := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqXRI.RemoteAddr = "127.0.0.1:8080"
+	reqXRI.Header.Add("X-Real-IP", "192.168.1.50")
+	reqXRI.Header.Add("X-Real-IP", "198.51.100.10, 203.0.113.77")
+	if got := ClientIP(reqXRI); got != "203.0.113.77" {
+		t.Fatalf("ClientIP multi X-Real-IP = %q, want 203.0.113.77", got)
+	}
+	if IsLocalOrLANRequest(reqXRI) {
+		t.Fatal("expected WAN rightmost X-Real-IP to be rejected by IsLocalOrLANRequest")
+	}
+
+	reqCF := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqCF.RemoteAddr = "127.0.0.1:8080"
+	reqCF.Header.Add("CF-Connecting-IP", "10.0.0.8")
+	reqCF.Header.Add("CF-Connecting-IP", "203.0.113.88")
+	if got := ClientIP(reqCF); got != "203.0.113.88" {
+		t.Fatalf("ClientIP multi CF-Connecting-IP = %q, want 203.0.113.88", got)
+	}
+	if IsLocalOrLANRequest(reqCF) {
+		t.Fatal("expected WAN rightmost CF-Connecting-IP to be rejected by IsLocalOrLANRequest")
+	}
+
+	// 2. Cross-header LAN bypass: unstripped client X-Forwarded-For with LAN IP MUST NOT bypass
+	// a public WAN peer reported in X-Real-IP, CF-Connecting-IP, or Forwarded.
+	for _, tc := range []struct {
+		name string
+		hdr  string
+		val  string
+	}{
+		{"x-real-ip", "X-Real-IP", "203.0.113.21"},
+		{"cf-connecting-ip", "CF-Connecting-IP", "203.0.113.22"},
+		{"forwarded", "Forwarded", "for=192.168.1.5;proto=https, for=203.0.113.23;proto=https"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "127.0.0.1:8080"
+		req.Header.Set("X-Forwarded-For", "192.168.1.99")
+		req.Header.Set(tc.hdr, tc.val)
+		if IsLocalOrLANRequest(req) {
+			t.Fatalf("%s: expected IsLocalOrLANRequest=false when %s reports WAN peer alongside LAN XFF", tc.name, tc.hdr)
+		}
+	}
+}

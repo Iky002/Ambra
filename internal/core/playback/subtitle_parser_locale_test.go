@@ -3,7 +3,9 @@ package playback
 import (
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/ambra-media/ambra/internal/api/dto"
 )
@@ -117,3 +119,54 @@ func TestAuditV0109_L24_SubtitleParserEdgeCases(t *testing.T) {
 		t.Fatalf("parseASSTimeMs(.005) = %d, want 1005", got)
 	}
 }
+
+func TestServeSubtitleRejectsNonRegularAndInvalidPGSTarget(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Non-PGS source (.srt / .vtt / .ass) requested as sup or pgssub must return an error.
+	for _, ext := range []string{".srt", ".vtt", ".ass"} {
+		p := filepath.Join(tmp, "sample"+ext)
+		if err := os.WriteFile(p, []byte("1\n00:00:01,000 --> 00:00:02,000\nHello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, dst := range []string{"sup", "pgssub"} {
+			if _, data, err := ServeSubtitleWithVTTTimeMap(p, dst, 0, false); err == nil || len(data) != 0 {
+				t.Fatalf("expected error converting %s to %s, got data=%q err=%v", ext, dst, string(data), err)
+			}
+		}
+	}
+
+	// 2. Real binary PGS (.sup / .pgssub) source still serves verbatim as application/octet-stream.
+	supPath := filepath.Join(tmp, "bitmap.sup")
+	supBytes := []byte{'P', 'G', 0x00, 0x01, 0x02, 0x03}
+	if err := os.WriteFile(supPath, supBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ct, gotSup, err := ServeSubtitleWithVTTTimeMap(supPath, "sup", 0, false)
+	if err != nil || ct != "application/octet-stream" || string(gotSup) != string(supBytes) {
+		t.Fatalf("expected verbatim .sup passthrough, got ct=%q data=%x err=%v", ct, gotSup, err)
+	}
+
+	// 3. Directory and FIFO (non-regular) subtitle paths are rejected before open/read without blocking.
+	if _, _, err := ServeSubtitleWithVTTTimeMap(tmp, "vtt", 0, false); err == nil {
+		t.Fatal("expected error when subtitle path is a directory")
+	}
+	fifoSub := filepath.Join(tmp, "pipe.srt")
+	if err := syscall.Mkfifo(fifoSub, 0o600); err == nil {
+		done := make(chan error, 1)
+		go func() {
+			_, _, e := ServeSubtitleWithVTTTimeMap(fifoSub, "vtt", 0, false)
+			done <- e
+		}()
+		select {
+		case e := <-done:
+			if e == nil {
+				t.Fatal("expected error when subtitle path is a FIFO")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ServeSubtitleWithVTTTimeMap blocked on FIFO")
+		}
+	}
+}
+
+

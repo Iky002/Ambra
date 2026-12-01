@@ -177,7 +177,10 @@ func isDefaultTMDBBaseURL(raw string) bool {
 	if err != nil || u.User != nil {
 		return false
 	}
-	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+	if !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	if p := u.Port(); p != "" && p != "443" {
 		return false
 	}
 	return strings.EqualFold(u.Hostname(), "api.themoviedb.org")

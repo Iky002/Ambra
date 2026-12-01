@@ -458,6 +458,24 @@ func (h *Handler) processQueuedSyncItem(ctx context.Context, work *queuedSyncWor
 		defer pool.Release(1)
 	}
 
+	if userRepo := h.getUserRepo(); userRepo != nil && strings.TrimSpace(work.job.UserId) != "" {
+		u, uErr := userRepo.GetUserByID(ctx, guid.Normalize(work.job.UserId))
+		if uErr != nil || u == nil || u.IsDisabled || u.Policy.IsDisabled {
+			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, "sync user missing or disabled")
+			return
+		}
+		if !u.IsAdmin && !u.Policy.IsAdministrator {
+			if !u.Policy.EnableContentDownloading {
+				h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, "content downloading disabled for user")
+				return
+			}
+			if !canUserTranscodeSyncMedia(u, work.mediaType) {
+				h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, "sync transcoding disabled for user")
+				return
+			}
+		}
+	}
+
 	ffmpegBin := h.resolveFFmpegBinary()
 	if ffmpegBin == "" {
 		if strings.EqualFold(filepath.Ext(strings.TrimSpace(work.srcPath)), ".strm") || isSyncHTTPURL(work.srcPath) {
@@ -645,6 +663,7 @@ func (h *Handler) markSyncItemFailed(ctx context.Context, jobID, jobItemID, reas
 	for i := range h.state.JobItems {
 		if h.state.JobItems[i].Id == jobItemID {
 			h.state.JobItems[i].Status = "Failed"
+			h.state.JobItems[i].OutputPath = ""
 			h.state.JobItems[i].Progress = 0
 			h.recomputeJobLocked(jobID)
 			_ = h.saveStateLocked(ctx)

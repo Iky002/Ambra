@@ -24,6 +24,14 @@ const (
 //   - MP3 ID3v2.2/v2.3/v2.4 (USLT, SYLT, TXXX:LYRICS)
 //   - MP4/M4A ISO BMFF (moov -> udta -> meta -> ilst -> ©lyr -> data)
 func ExtractEmbeddedLyrics(filePath string) (string, error) {
+	fi, err := os.Stat(filePath)
+	if err != nil {
+		return "", err
+	}
+	if fi.IsDir() || !fi.Mode().IsRegular() || fi.Size() < 8 {
+		return "", nil
+	}
+
 	f, err := os.Open(filePath)
 	if err != nil {
 		return "", err
@@ -31,7 +39,7 @@ func ExtractEmbeddedLyrics(filePath string) (string, error) {
 	defer f.Close()
 
 	st, err := f.Stat()
-	if err != nil || st.IsDir() || st.Size() < 8 {
+	if err != nil || st.IsDir() || !st.Mode().IsRegular() || st.Size() < 8 {
 		return "", nil
 	}
 

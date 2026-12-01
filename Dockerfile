@@ -19,7 +19,7 @@ FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS go-builder
 
 ARG TARGETOS
 ARG TARGETARCH
-ARG AMBRA_VERSION=v0.12.7
+ARG AMBRA_VERSION=v0.12.8
 
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -53,12 +53,13 @@ RUN apk add --no-cache ca-certificates curl setpriv tzdata \
 WORKDIR /app
 COPY --from=go-builder /out/ambra /usr/local/bin/ambra
 COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY --chmod=755 docker/healthcheck.sh /usr/local/bin/docker-healthcheck.sh
 
 EXPOSE 8096/tcp 1900/udp
 VOLUME ["/data"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD port="${AMBRA_HTTP_ADDR##*:}"; case "$port" in ''|*[!0-9]*) port=8096 ;; esac; curl -fsS "http://127.0.0.1:${port}/System/Ping" || exit 1
+    CMD ["/usr/local/bin/docker-healthcheck.sh"]
 
 # docker-entrypoint.sh drops privileges via setpriv to PUID:PGID (1000:1000 ambra by default)
 # and also supports --user 1000:1000 / Kubernetes runAsNonRoot: true (runAsUser: 1000) directly.
@@ -88,12 +89,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY --from=go-builder /out/ambra /usr/local/bin/ambra
 COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY --chmod=755 docker/healthcheck.sh /usr/local/bin/docker-healthcheck.sh
 
 EXPOSE 8096/tcp 1900/udp
 VOLUME ["/data"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD port="${AMBRA_HTTP_ADDR##*:}"; case "$port" in ''|*[!0-9]*) port=8096 ;; esac; curl -fsS "http://127.0.0.1:${port}/System/Ping" || exit 1
+    CMD ["/usr/local/bin/docker-healthcheck.sh"]
 
 # docker-entrypoint.sh drops privileges via setpriv to PUID:PGID (1000:1000 ambra by default)
 # and also supports --user 1000:1000 / Kubernetes runAsNonRoot: true (runAsUser: 1000) directly.

@@ -11,6 +11,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/ambra-media/ambra/internal/api/dto"
 	"github.com/ambra-media/ambra/internal/config"
 	"github.com/ambra-media/ambra/internal/core/auth"
 	"github.com/ambra-media/ambra/internal/core/session"
@@ -338,6 +339,231 @@ func TestDisconnectRemoteClientsMultiHopTrustedProxyChain(t *testing.T) {
 		t.Fatalf("expected multi-hop client disconnected and 1 single-hop LAN client remaining, got %d", got)
 	}
 }
+
+func TestCloneBoundedProxyHeadersRetainsRightmostAndFreshUserPolicyDisconnect(t *testing.T) {
+	// 1. cloneBoundedProxyHeaders keeps trailing maxProxyHeaderValues for X-Real-IP and CF-Connecting-IP.
+	inHdr := http.Header{}
+	for i := 0; i < maxProxyHeaderValues+4; i++ {
+		inHdr.Add("X-Real-IP", "192.168.1.5")
+		inHdr.Add("CF-Connecting-IP", "10.0.0.5")
+	}
+	inHdr.Add("X-Real-IP", "203.0.113.91")
+	inHdr.Add("CF-Connecting-IP", "203.0.113.92")
+
+	cloned := cloneBoundedProxyHeaders(inHdr)
+	xriVals := cloned.Values("X-Real-Ip")
+	cfVals := cloned.Values("Cf-Connecting-Ip")
+	if len(xriVals) != maxProxyHeaderValues || xriVals[len(xriVals)-1] != "203.0.113.91" {
+		t.Fatalf("expected trailing X-Real-IP 203.0.113.91 retained, got %v", xriVals)
+	}
+	if len(cfVals) != maxProxyHeaderValues || cfVals[len(cfVals)-1] != "203.0.113.92" {
+		t.Fatalf("expected trailing CF-Connecting-IP 203.0.113.92 retained, got %v", cfVals)
+	}
+
+	// 2. DisconnectRemoteClients resolves fresh user EnableRemoteAccess from DB rather than stale connect-time c.user.
+	dir := t.TempDir()
+	store, err := sqlite.Open(filepath.Join(dir, "ws_fresh_pol.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	cfg := config.Default(dir)
+	userRepo := sqlite.NewUserRepo(store)
+	authSvc := auth.NewService(userRepo, cfg)
+	bus := eventbus.New()
+	sessMgr := session.NewManager(userRepo, cfg, bus)
+	hub := NewHub(authSvc, sessMgr, bus)
+	hub.SetConfig(cfg)
+	hub.SetUserLookup(userRepo.GetUserByID)
+	t.Cleanup(hub.Close)
+
+	netutil.SetTrustedProxies([]string{"127.0.0.1/32"})
+	t.Cleanup(func() { netutil.SetTrustedProxies(nil) })
+
+	ctx := context.Background()
+	u, err := authSvc.CreateUser(ctx, "freshuser", "pass1234", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authRes, err := authSvc.AuthenticateByName(ctx, "freshuser", "pass1234", "", auth.ClientInfo{DeviceID: "dev-fresh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(hub.ServeHTTP))
+	t.Cleanup(ts.Close)
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	// Connect over WAN while EnableRemoteAccess=true (global remote access remains true!).
+	wanHdr := http.Header{"X-Forwarded-For": []string{"203.0.113.55"}}
+	conn, _, err := websocket.Dial(ctx, wsBase+"?api_key="+authRes.AccessToken, &websocket.DialOptions{HTTPHeader: wanHdr})
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer conn.CloseNow()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for hub.ClientCount() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if hub.ClientCount() != 1 {
+		t.Fatalf("expected 1 connected WS client, got %d", hub.ClientCount())
+	}
+
+	// Update per-user EnableRemoteAccess=false in DB (while global remote access stays enabled).
+	pol := u.Policy
+	pol.EnableRemoteAccess = false
+	if err := userRepo.UpdateUserPolicy(ctx, u.ID, pol); err != nil {
+		t.Fatal(err)
+	}
+
+	hub.DisconnectRemoteClients()
+
+	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	for {
+		if _, _, rErr := conn.Read(readCtx); rErr != nil {
+			break
+		}
+	}
+	if got := hub.ClientCount(); got != 0 {
+		t.Fatalf("expected remote client disconnected via fresh user policy lookup, got %d", got)
+	}
+}
+
+func TestWSHelperBranchesAndCurrentUserResolution(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. truncateProxyHeaderValue & cloneBoundedProxyHeaders edge branches
+	short := "192.168.1.10"
+	if got := truncateProxyHeaderValue(short, true); got != short {
+		t.Fatalf("expected short header preserved, got %q", got)
+	}
+	longNoComma := strings.Repeat("a", maxProxyHeaderValueBytes+32)
+	if got := truncateProxyHeaderValue(longNoComma, false); len(got) != maxProxyHeaderValueBytes {
+		t.Fatalf("expected leftmost truncation to %d bytes, got %d", maxProxyHeaderValueBytes, len(got))
+	}
+	if got := truncateProxyHeaderValue(longNoComma, true); got != "invalid" {
+		t.Fatalf("expected rightmost truncation without comma to return invalid, got %q", got)
+	}
+	longWithComma := strings.Repeat("10.0.0.1,", 80) + "203.0.113.77"
+	if got := truncateProxyHeaderValue(longWithComma, true); !strings.HasSuffix(got, "203.0.113.77") {
+		t.Fatalf("expected rightmost truncation to keep trailing IP, got %q", got)
+	}
+	if cloneBoundedProxyHeaders(nil) != nil {
+		t.Fatal("expected nil header clone on empty map")
+	}
+	many := http.Header{}
+	for _, ip := range []string{"1.1.1.1", "2.2.2.2", "3.3.3.3", "4.4.4.4", "5.5.5.5", "6.6.6.6", "7.7.7.7", "8.8.8.8", "9.9.9.9", "10.10.10.10"} {
+		many.Add("X-Real-IP", ip)
+	}
+	clonedHdr := cloneBoundedProxyHeaders(many)
+	if got := clonedHdr.Values("X-Real-IP"); len(got) != maxProxyHeaderValues || got[len(got)-1] != "10.10.10.10" {
+		t.Fatalf("expected trailing %d X-Real-IP values ending with 10.10.10.10, got %v", maxProxyHeaderValues, got)
+	}
+
+	// 2. cloneSessionForUser pointer/slice fields
+	audIdx := 2
+	subIdx := 4
+	origSess := dto.SessionInfo{
+		Id:                 "sess-clone-1",
+		PlayableMediaTypes: []string{"Video", "Audio"},
+		SupportedCommands:  []string{"Pause", "Seek"},
+		AdditionalUsers:    []dto.SessionUserInfo{{UserId: "u2", UserName: "bob"}},
+		PlayState: dto.PlayerStateInfo{
+			AudioStreamIndex:    &audIdx,
+			SubtitleStreamIndex: &subIdx,
+		},
+		NowPlayingItem: &dto.BaseItemDto{
+			Id:           "item-1",
+			Path:         "/secret/movie.mkv",
+			MediaSources: []dto.MediaSourceInfo{{Id: "ms-1", Path: "/secret/movie.mkv"}},
+			MediaStreams: []dto.MediaStream{{Index: 0, Type: "Video"}},
+		},
+	}
+	clonedSess := cloneSessionForUser(origSess)
+	*origSess.PlayState.AudioStreamIndex = 99
+	*origSess.PlayState.SubtitleStreamIndex = 88
+	origSess.PlayableMediaTypes[0] = "Mutated"
+	if *clonedSess.PlayState.AudioStreamIndex != 2 || *clonedSess.PlayState.SubtitleStreamIndex != 4 {
+		t.Fatal("expected deep-copied PlayState stream index pointers")
+	}
+	if clonedSess.PlayableMediaTypes[0] != "Video" || clonedSess.NowPlayingItem.Path != "" {
+		t.Fatalf("expected independent slice & sanitized path, got %+v", clonedSess)
+	}
+
+	// 3. resolveCurrentClientUser fallback chain (lookupFn -> sessionMgr -> authSvc -> c.user)
+	dir := t.TempDir()
+	store, err := sqlite.Open(filepath.Join(dir, "ws_resolve_user.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	cfg := config.Default(dir)
+	userRepo := sqlite.NewUserRepo(store)
+	authSvc := auth.NewService(userRepo, cfg)
+	bus := eventbus.New()
+	sessMgr := session.NewManager(userRepo, cfg, bus)
+
+	u, err := authSvc.CreateUser(ctx, "chainuser", "pass1234", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authRes, err := authSvc.AuthenticateByName(ctx, "chainuser", "pass1234", "", auth.ClientInfo{DeviceID: "dev-chain"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hub := NewHub(authSvc, sessMgr, bus)
+	t.Cleanup(hub.Close)
+
+	if gotU, ok := hub.resolveCurrentClientUser(ctx, nil, nil); gotU != nil || ok {
+		t.Fatal("expected nil,false on nil clientConn")
+	}
+
+	// lookupFn ErrNotFound
+	c := &clientConn{userID: u.ID, token: authRes.AccessToken, user: u}
+	if _, ok := hub.resolveCurrentClientUser(ctx, c, func(context.Context, string) (*sqlite.UserRecord, error) {
+		return nil, sqlite.ErrNotFound
+	}); ok {
+		t.Fatal("expected false when lookupFn returns ErrNotFound")
+	}
+
+	// sessionMgr hit & ErrNotFound
+	if gotU, ok := hub.resolveCurrentClientUser(ctx, c, nil); !ok || gotU == nil || gotU.ID != u.ID {
+		t.Fatalf("expected sessionMgr lookup hit, got u=%v ok=%v", gotU, ok)
+	}
+	missingConn := &clientConn{userID: "non-existent-uid", user: u}
+	if _, ok := hub.resolveCurrentClientUser(ctx, missingConn, nil); ok {
+		t.Fatal("expected false when sessionMgr returns ErrNotFound")
+	}
+
+	// authSvc fallback (no sessionMgr)
+	hubAuthOnly := NewHub(authSvc, nil, bus)
+	t.Cleanup(hubAuthOnly.Close)
+	tokenConn := &clientConn{token: authRes.AccessToken, user: u}
+	if gotU, ok := hubAuthOnly.resolveCurrentClientUser(ctx, tokenConn, nil); !ok || gotU == nil || gotU.ID != u.ID {
+		t.Fatalf("expected authSvc ValidateToken hit, got u=%v ok=%v", gotU, ok)
+	}
+	badTokenConn := &clientConn{token: "invalid-token", user: u}
+	if _, ok := hubAuthOnly.resolveCurrentClientUser(ctx, badTokenConn, nil); ok {
+		t.Fatal("expected false on unauthorized token")
+	}
+
+	// Static c.user fallback (no lookupFn, no sessionMgr, no authSvc)
+	hubBare := NewHub(nil, nil, bus)
+	t.Cleanup(hubBare.Close)
+	disabledUser := *u
+	disabledUser.IsDisabled = true
+	if _, ok := hubBare.resolveCurrentClientUser(ctx, &clientConn{user: &disabledUser}, nil); ok {
+		t.Fatal("expected false on disabled static c.user")
+	}
+	if gotU, ok := hubBare.resolveCurrentClientUser(ctx, &clientConn{user: u}, nil); !ok || gotU != u {
+		t.Fatal("expected true on enabled static c.user")
+	}
+}
+
 
 
 

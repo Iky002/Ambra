@@ -491,4 +491,49 @@ describe('api/client - 管理控制台全部 API 方法', () => {
     expect(lastUrl).toContain('MinEndDate=2026-11-27T00%3A00%3A00.000Z')
     expect(lastUrl).toContain('MaxStartDate=2026-11-28T00%3A00%3A00.000Z')
   })
+
+  it('stopActiveEncodings 仅拼接非空参数，且 reportStopped 显式 accessToken 覆写不会在 401 时清空当前新账号会话', async () => {
+    saveAuth(TEST_AUTH)
+    const onUnauthorized = vi.fn()
+    window.addEventListener('ambra:unauthorized', onUnauthorized)
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input)
+      if (url === '/emby/Sessions/Playing/Stopped') {
+        return mockJsonResponse('Expired previous token', 401)
+      }
+      return {
+        ok: true,
+        status: 204,
+        headers: new Headers(),
+        json: async () => undefined,
+        text: async () => '',
+      } as Response
+    })
+
+    try {
+      await api.stopActiveEncodings({ deviceId: 'dev-001', playSessionId: 'ps-hls-1' })
+      await api.stopActiveEncodings({ deviceId: 'dev-001' })
+      await api.stopActiveEncodings({})
+
+      expect(fetchSpy.mock.calls.slice(0, 3).map(([u, init]) => `${init?.method} ${u}`)).toEqual([
+        'DELETE /emby/Videos/ActiveEncodings?DeviceId=dev-001&PlaySessionId=ps-hls-1',
+        'DELETE /emby/Videos/ActiveEncodings?DeviceId=dev-001',
+        'DELETE /emby/Videos/ActiveEncodings',
+      ])
+
+      await api.reportPlaybackStopped(
+        { ItemId: 'm-prev', PlaySessionId: 'ps-prev', PositionTicks: 100_000_000 },
+        { accessToken: 'old-user-a-token' },
+      )
+
+      const stopCall = fetchSpy.mock.calls[3]
+      const stopHeaders = stopCall?.[1]?.headers as Headers
+      expect(stopHeaders.get('Authorization')).toContain('Token="old-user-a-token"')
+      expect(getStoredAuth()?.accessToken).toBe(TEST_AUTH.accessToken)
+      expect(onUnauthorized).not.toHaveBeenCalled()
+    } finally {
+      window.removeEventListener('ambra:unauthorized', onUnauthorized)
+    }
+  })
 })

@@ -410,13 +410,14 @@ func purgeUserScopedStateTx(ctx context.Context, tx *sql.Tx, norm, rawID string)
 		for _, k := range exactKeys {
 			_, _ = tx.ExecContext(ctx, `DELETE FROM server_config WHERE key = ?`, k)
 		}
+		escapedUID := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(uid)
 		likePrefixes := []string{
-			"user_typed_settings:" + uid + ":%",
-			"user_rating:" + uid + ":%",
-			"user_hide_resume:" + uid + ":%",
+			"user_typed_settings:" + escapedUID + ":%",
+			"user_rating:" + escapedUID + ":%",
+			"user_hide_resume:" + escapedUID + ":%",
 		}
 		for _, p := range likePrefixes {
-			_, _ = tx.ExecContext(ctx, `DELETE FROM server_config WHERE key LIKE ?`, p)
+			_, _ = tx.ExecContext(ctx, `DELETE FROM server_config WHERE key LIKE ? ESCAPE '\'`, p)
 		}
 	}
 }

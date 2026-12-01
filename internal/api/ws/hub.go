@@ -3,6 +3,7 @@ package ws
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/url"
@@ -122,6 +123,7 @@ type Hub struct {
 	allowedOrigins      map[string]struct{}
 	allowWildcardOrigin bool
 	libraryChangeFilter LibraryChangeFilterFunc
+	userLookup          func(ctx context.Context, userID string) (*sqlite.UserRecord, error)
 }
 
 func NewHub(authSvc *auth.Service, sessionMgr *session.Manager, bus *eventbus.Bus) *Hub {
@@ -196,6 +198,16 @@ func (h *Hub) SetAllowedOrigins(origins []string) {
 func (h *Hub) SetLibraryChangeFilter(fn func(ctx context.Context, userID string, payload any) (any, bool)) {
 	h.mu.Lock()
 	h.libraryChangeFilter = fn
+	h.mu.Unlock()
+}
+
+// SetUserLookup installs an optional callback to fetch fresh user records when re-evaluating remote access policies.
+func (h *Hub) SetUserLookup(fn func(ctx context.Context, userID string) (*sqlite.UserRecord, error)) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.userLookup = fn
 	h.mu.Unlock()
 }
 
@@ -439,6 +451,53 @@ func (h *Hub) subscribeEvents() {
 	})
 }
 
+func cloneSanitizedNowPlayingItem(in *dto.BaseItemDto) *dto.BaseItemDto {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	if in.MediaSources != nil {
+		cp.MediaSources = make([]dto.MediaSourceInfo, len(in.MediaSources))
+		for i, ms := range in.MediaSources {
+			msCopy := ms
+			if ms.MediaStreams != nil {
+				msCopy.MediaStreams = append([]dto.MediaStream(nil), ms.MediaStreams...)
+			}
+			cp.MediaSources[i] = msCopy
+		}
+	}
+	if in.MediaStreams != nil {
+		cp.MediaStreams = append([]dto.MediaStream(nil), in.MediaStreams...)
+	}
+	dto.SanitizeItemPaths(&cp)
+	return &cp
+}
+
+func cloneSessionForUser(s dto.SessionInfo) dto.SessionInfo {
+	out := s
+	if s.PlayState.AudioStreamIndex != nil {
+		v := *s.PlayState.AudioStreamIndex
+		out.PlayState.AudioStreamIndex = &v
+	}
+	if s.PlayState.SubtitleStreamIndex != nil {
+		v := *s.PlayState.SubtitleStreamIndex
+		out.PlayState.SubtitleStreamIndex = &v
+	}
+	if s.PlayableMediaTypes != nil {
+		out.PlayableMediaTypes = append([]string(nil), s.PlayableMediaTypes...)
+	}
+	if s.SupportedCommands != nil {
+		out.SupportedCommands = append([]string(nil), s.SupportedCommands...)
+	}
+	if s.AdditionalUsers != nil {
+		out.AdditionalUsers = append([]dto.SessionUserInfo(nil), s.AdditionalUsers...)
+	}
+	if s.NowPlayingItem != nil {
+		out.NowPlayingItem = cloneSanitizedNowPlayingItem(s.NowPlayingItem)
+	}
+	return out
+}
+
 func (h *Hub) sendSessionsSnapshotToClient(c *clientConn, allSessions []dto.SessionInfo) {
 	if c == nil {
 		return
@@ -450,9 +509,19 @@ func (h *Hub) sendSessionsSnapshotToClient(c *clientConn, allSessions []dto.Sess
 		})
 		return
 	}
+	matched := filterSessionsForUser(allSessions, c.userID)
+	filtered := make([]dto.SessionInfo, 0, len(matched))
+	for _, rawSess := range matched {
+		s := cloneSessionForUser(rawSess)
+		if s.NowPlayingItem != nil && h.sessionMgr != nil && !h.sessionMgr.CanUserIDAccessItem(context.Background(), c.userID, s.NowPlayingItem.Id) {
+			s.NowPlayingItem = nil
+			s.PlayState.MediaSourceId = ""
+		}
+		filtered = append(filtered, s)
+	}
 	c.trySend(Message{
 		MessageType: "Sessions",
-		Data:        filterSessionsForUser(allSessions, c.userID),
+		Data:        filtered,
 	})
 }
 
@@ -604,17 +673,12 @@ func cloneBoundedProxyHeaders(h http.Header) http.Header {
 		if len(vals) == 0 {
 			continue
 		}
-		rightmost := name == "X-Forwarded-For" || name == "Forwarded"
 		if len(vals) > maxProxyHeaderValues {
-			if rightmost {
-				vals = vals[len(vals)-maxProxyHeaderValues:]
-			} else {
-				vals = vals[:maxProxyHeaderValues]
-			}
+			vals = vals[len(vals)-maxProxyHeaderValues:]
 		}
 		copied := make([]string, len(vals))
 		for i, v := range vals {
-			copied[i] = truncateProxyHeaderValue(v, rightmost)
+			copied[i] = truncateProxyHeaderValue(v, true)
 		}
 		out[http.CanonicalHeaderKey(name)] = copied
 	}
@@ -1073,6 +1137,43 @@ func (h *Hub) DisconnectToken(token string) {
 	}
 }
 
+func (h *Hub) resolveCurrentClientUser(ctx context.Context, c *clientConn, lookupFn func(context.Context, string) (*sqlite.UserRecord, error)) (*sqlite.UserRecord, bool) {
+	if c == nil {
+		return nil, false
+	}
+	if lookupFn != nil && c.userID != "" {
+		u, err := lookupFn(ctx, c.userID)
+		if err == nil && u != nil {
+			return u, !u.IsDisabled && !u.Policy.IsDisabled
+		}
+		if errors.Is(err, sqlite.ErrNotFound) {
+			return nil, false
+		}
+	}
+	if h.sessionMgr != nil && h.sessionMgr.HasUserRepo() && c.userID != "" {
+		u, err := h.sessionMgr.GetUserByID(ctx, c.userID)
+		if err == nil && u != nil {
+			return u, !u.IsDisabled && !u.Policy.IsDisabled
+		}
+		if errors.Is(err, sqlite.ErrNotFound) {
+			return nil, false
+		}
+	}
+	if h.authSvc != nil && c.token != "" {
+		id, err := h.authSvc.ValidateToken(ctx, c.token)
+		if err == nil && id != nil && id.User != nil {
+			return id.User, !id.User.IsDisabled && !id.User.Policy.IsDisabled
+		}
+		if errors.Is(err, auth.ErrUserDisabled) || errors.Is(err, auth.ErrUnauthorized) {
+			return nil, false
+		}
+	}
+	if c.user != nil && (c.user.IsDisabled || c.user.Policy.IsDisabled) {
+		return c.user, false
+	}
+	return c.user, true
+}
+
 // DisconnectRemoteClients closes active non-API-key WebSocket connections that are no longer
 // permitted under current global remote access, per-user remote access, or local subnet policy.
 func (h *Hub) DisconnectRemoteClients() {
@@ -1081,12 +1182,23 @@ func (h *Hub) DisconnectRemoteClients() {
 	}
 	globalRemoteEnabled := h.isGlobalRemoteAccessEnabled()
 
-	h.mu.Lock()
-	var targets []*clientConn
-	for id, c := range h.clients {
-		if c.isAPIKey {
-			continue
+	h.mu.RLock()
+	lookupFn := h.userLookup
+	candidates := make([]*clientConn, 0, len(h.clients))
+	for _, c := range h.clients {
+		if !c.isAPIKey {
+			candidates = append(candidates, c)
 		}
+	}
+	h.mu.RUnlock()
+
+	if len(candidates) == 0 {
+		return
+	}
+
+	ctx := context.Background()
+	dropIDs := make(map[string]struct{})
+	for _, c := range candidates {
 		rawAddr := c.rawRemoteAddr
 		if rawAddr == "" {
 			rawAddr = c.remotePeerIP
@@ -1102,7 +1214,23 @@ func (h *Hub) DisconnectRemoteClients() {
 		if !isRemote {
 			continue
 		}
-		if !globalRemoteEnabled || (c.user != nil && !c.user.Policy.EnableRemoteAccess) {
+		if !globalRemoteEnabled {
+			dropIDs[c.id] = struct{}{}
+			continue
+		}
+		curUser, active := h.resolveCurrentClientUser(ctx, c, lookupFn)
+		if !active || (curUser != nil && !curUser.Policy.EnableRemoteAccess) {
+			dropIDs[c.id] = struct{}{}
+		}
+	}
+	if len(dropIDs) == 0 {
+		return
+	}
+
+	h.mu.Lock()
+	var targets []*clientConn
+	for id := range dropIDs {
+		if c, ok := h.clients[id]; ok {
 			targets = append(targets, c)
 			delete(h.clients, id)
 		}

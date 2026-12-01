@@ -313,3 +313,86 @@ func TestMigrationCovV0112_MigratorUserMergeFolderMapAndHelpers(t *testing.T) {
 		t.Fatalf("unexpected mapEnabledFolders result: mapped=%v unmapped=%d", mapped, unmapped)
 	}
 }
+
+func TestSelfListenTrailingDotSubdomainLocalhostAndSelfDialProtection(t *testing.T) {
+	t.Cleanup(func() { SetSelfServerIdentity("", "") })
+
+	mustURL := func(raw string) *url.URL {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+
+	// 1. Trailing dot & *.localhost in isSelfListenTarget
+	for _, selfURL := range []string{
+		"http://localhost.:8096",
+		"http://sub.localhost:8096",
+		"http://a.b.localhost.:8096",
+	} {
+		if !isSelfListenTarget(mustURL(selfURL), ":8096") {
+			t.Fatalf("expected %q to match wildcard self listener :8096", selfURL)
+		}
+		if !isSelfListenTarget(mustURL(selfURL), "127.0.0.1:8096") {
+			t.Fatalf("expected %q to match loopback self listener 127.0.0.1:8096", selfURL)
+		}
+	}
+	if !isSelfListenTarget(mustURL("http://ambra.lan.:8096"), "ambra.lan:8096") {
+		t.Fatal("expected trailing-dot hostname to match self listener hostname")
+	}
+
+	// 2. DNS / rebind self-dial protection in wrapSourceHTTPClient (never transmits HTTP request to self listener!)
+	var hitSelf atomic.Bool
+	selfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hitSelf.Store(true)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"Id":"self","ServerName":"Self"}`))
+	}))
+	defer selfSrv.Close()
+
+	selfParsed := mustURL(selfSrv.URL)
+	selfAddr := selfParsed.Host // 127.0.0.1:<port>
+	_, selfPortStr, _ := net.SplitHostPort(selfAddr)
+
+	// Simulate a DNS name ("rebind.example.test:<selfPort>") whose dialer resolves to selfSrv's 127.0.0.1:<selfPort>.
+	rebindDialer := &net.Dialer{Timeout: 5 * time.Second}
+	customHTTP := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return rebindDialer.DialContext(ctx, network, selfAddr)
+			},
+		},
+	}
+
+	sc, err := NewSourceClient(
+		"http://rebind.example.test:"+selfPortStr,
+		"secret-emby-api-key",
+		WithHTTPClient(customHTTP),
+		WithSelfListenAddr(selfAddr),
+		WithMaxRetries(0),
+	)
+	if err != nil {
+		t.Fatalf("NewSourceClient for external hostname failed: %v", err)
+	}
+	if _, err := sc.TestConnection(context.Background()); !errors.Is(err, ErrSelfSourceServer) {
+		t.Fatalf("expected ErrSelfSourceServer on rebind dial to selfAddr, got %v", err)
+	}
+	if hitSelf.Load() {
+		t.Fatal("HTTP request reached self server despite self-dial protection (API key would have leaked)")
+	}
+
+	// 3. Default NewSourceClient preserves netutil.NewSafeHTTPClient SSRF protection (e.g. cloud metadata 169.254.169.254 blocked).
+	scSafe, err := NewSourceClient(
+		"http://169.254.169.254:80",
+		"secret-key",
+		WithSelfListenAddr("127.0.0.1:18096"),
+		WithMaxRetries(0),
+	)
+	if err != nil {
+		t.Fatalf("NewSourceClient: %v", err)
+	}
+	if _, err := scSafe.TestConnection(context.Background()); err == nil || !strings.Contains(err.Error(), "link-local") {
+		t.Fatalf("expected netutil SSRF link-local block preserved, got %v", err)
+	}
+}

@@ -229,3 +229,29 @@ func TestSetupAdminRateLimitFastPathIPv6AndCap(t *testing.T) {
 		t.Fatalf("expected setupRates to remain capped at %d, got %d", maxSetupRateBuckets, capLen)
 	}
 }
+
+func TestIsDefaultTMDBBaseURLHTTPSAndPortEnforcement(t *testing.T) {
+	for _, valid := range []string{
+		"",
+		"   ",
+		"https://api.themoviedb.org/3",
+		"HTTPS://API.THEMOVIEDB.ORG:443/3",
+	} {
+		if !isDefaultTMDBBaseURL(valid) {
+			t.Fatalf("expected isDefaultTMDBBaseURL(%q) = true", valid)
+		}
+	}
+	for _, invalid := range []string{
+		"http://api.themoviedb.org/3",
+		"http://api.themoviedb.org:80/3",
+		"https://api.themoviedb.org:8443/3",
+		"https://api.themoviedb.org:80/3",
+		"https://user:pass@api.themoviedb.org/3",
+		"https://mirror.themoviedb.org/3",
+		"://bad-url",
+	} {
+		if isDefaultTMDBBaseURL(invalid) {
+			t.Fatalf("expected isDefaultTMDBBaseURL(%q) = false", invalid)
+		}
+	}
+}

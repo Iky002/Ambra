@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -600,3 +601,72 @@ exec sleep 10
 		}
 	}
 }
+
+func TestBurnInStagingAndFontListingRejectNonRegularFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("FIFO not supported on windows")
+	}
+	tmp := t.TempDir()
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fifoSub := filepath.Join(tmp, "pipe.srt")
+	if err := syscall.Mkfifo(fifoSub, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+
+	// 1. copyFileAtomic rejects FIFO without blocking.
+	copyDone := make(chan error, 1)
+	go func() {
+		copyDone <- copyFileAtomic(fifoSub, filepath.Join(workDir, "out.srt"))
+	}()
+	select {
+	case err := <-copyDone:
+		if err == nil {
+			t.Fatal("expected copyFileAtomic to reject FIFO source")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("copyFileAtomic blocked on FIFO source")
+	}
+
+	// 2. stageBurnInFilesWithDeps rejects FIFO SubtitlePath and clears SubtitlePath & SubtitleMethod.
+	stageDone := make(chan SessionParams, 1)
+	go func() {
+		stageDone <- stageBurnInFilesWithDeps(SessionParams{
+			InputPath:      "/media/movie.mkv",
+			SubtitleMethod: "Encode",
+			SubtitlePath:   fifoSub,
+			SubtitleCodec:  "srt",
+		}, workDir, "ffmpeg", nil)
+	}()
+	select {
+	case staged := <-stageDone:
+		if staged.SubtitlePath != "" || staged.SubtitleMethod != "" {
+			t.Fatalf("expected FIFO burn-in subtitle to clear SubtitlePath and SubtitleMethod, got %+v", staged)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stageBurnInFilesWithDeps blocked on FIFO subtitle")
+	}
+
+	// 3. listFontFiles skips FIFO .ttf entries while keeping regular font files.
+	fontDir := filepath.Join(tmp, "fonts")
+	if err := os.MkdirAll(fontDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	regFont := filepath.Join(fontDir, "Regular.ttf")
+	_ = os.WriteFile(regFont, []byte("TTF-BYTES"), 0o600)
+	if err := syscall.Mkfifo(filepath.Join(fontDir, "PipeFont.ttf"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fonts, err := listFontFiles(fontDir)
+	if err != nil {
+		t.Fatalf("listFontFiles: %v", err)
+	}
+	if len(fonts) != 1 || fonts[0] != regFont {
+		t.Fatalf("expected only regular font returned, got %v", fonts)
+	}
+}
+
+

@@ -117,9 +117,9 @@ describe('Stream 4 (v0.9.3): QuickConnect Login, Profile Device Authorization & 
       </Routes>,
     )
 
-    // 验证回退版本号更新为 v0.12.7，且默认隐藏公开用户列表时不渲染快捷选号区
+    // 验证回退版本号更新为 v0.12.8，且默认隐藏公开用户列表时不渲染快捷选号区
     await waitFor(() => {
-      expect(screen.getByText(/v0\.12\.7/)).toBeInTheDocument()
+      expect(screen.getByText(/v0\.12\.8/)).toBeInTheDocument()
     })
     expect(screen.queryByText('选择账号快速登录')).not.toBeInTheDocument()
 
@@ -365,5 +365,50 @@ describe('Stream 4 (v0.9.3): QuickConnect Login, Profile Device Authorization & 
     const qcAuth = await api.authenticateWithQuickConnect(initiated.Secret)
     expect(qcAuth.AccessToken).toBeTruthy()
     expect(qcAuth.User.Policy?.IsAdministrator).toBe(true)
+
+    // 5. 未登录调用 QuickConnect/Authorize 必须返回 401（禁止匿名回退 user-demo-admin）
+    const unauthInit = await api.quickConnectInitiate()
+    localStorage.clear()
+    await expect(
+      (await import('../../demo/mockServer')).demoFetch(
+        `/emby/QuickConnect/Authorize?code=${encodeURIComponent(unauthInit.Code)}`,
+        { method: 'POST' },
+        false,
+      ),
+    ).rejects.toMatchObject({ status: 401 })
+
+    // 6. 默认无密码时匿名 ?demoApprove=1 允许体验；一旦默认管理员设置了密码，匿名 ?demoApprove=1 绝不能绕过密码自动批准
+    const passwordlessApprove = await (
+      await import('../../demo/mockServer')
+    ).demoFetch<{ Authenticated: boolean }>(
+      `/emby/QuickConnect/Connect?secret=${encodeURIComponent(unauthInit.Secret)}&demoApprove=1`,
+      {},
+      false,
+    )
+    expect(passwordlessApprove.Authenticated).toBe(true)
+
+    saveAuth({
+      accessToken: qcAuth.AccessToken,
+      userId: qcAuth.User.Id,
+      serverId: qcAuth.ServerId,
+      userName: qcAuth.User.Name,
+      isAdmin: true,
+      deviceId: 'dev-demo-test',
+    })
+    await api.updateUserPassword(uid, { NewPw: 'StrongAdminPw!99' })
+
+    localStorage.clear()
+    const protectedInit = await api.quickConnectInitiate()
+    const blockedApprove = await (
+      await import('../../demo/mockServer')
+    ).demoFetch<{ Authenticated: boolean }>(
+      `/emby/QuickConnect/Connect?secret=${encodeURIComponent(protectedInit.Secret)}&demoApprove=1`,
+      {},
+      false,
+    )
+    expect(blockedApprove.Authenticated).toBe(false)
+    await expect(api.authenticateWithQuickConnect(protectedInit.Secret)).rejects.toMatchObject({
+      status: 401,
+    })
   })
 })

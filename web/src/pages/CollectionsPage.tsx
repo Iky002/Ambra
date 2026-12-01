@@ -26,6 +26,19 @@ import { AdminModal, FeedbackBanner } from './admin/adminUtils'
 type CollectionTab = 'BoxSet' | 'Playlist'
 const COLLECTIONS_PAGE_SIZE = 48
 
+function canEditPlaylist(
+  pl: BaseItemDto | null | undefined,
+  userId: string,
+  isAdmin: boolean,
+): boolean {
+  if (!pl || pl.Type !== 'Playlist') return false
+  return (
+    isAdmin ||
+    !pl.ParentId ||
+    pl.ParentId.replace(/-/g, '').toLowerCase() === userId.replace(/-/g, '').toLowerCase()
+  )
+}
+
 export function CollectionsPage() {
   const { id: selectedId } = useParams<{ id: string }>()
   const { auth, isAdmin } = useAuth()
@@ -249,6 +262,9 @@ export function CollectionsPage() {
     }
 
     const members = memberData?.Items || []
+    const canEditSelectedContainer = isSelectedPlaylist
+      ? canEditPlaylist(selectedContainer, userId, isAdmin)
+      : isAdmin
     return (
       <div className="space-y-6 px-4 pt-6 lg:px-8">
         <div className="flex flex-col gap-4 border-b border-white/8 pb-5 sm:flex-row sm:items-center sm:justify-between">
@@ -312,7 +328,7 @@ export function CollectionsPage() {
                   <span>{t('collections.playAll')}</span>
                 </button>
               )}
-              {(isSelectedPlaylist || isAdmin) && (
+              {canEditSelectedContainer && (
                 <button
                   type="button"
                   onClick={() => setDeleteTarget(selectedContainer)}
@@ -370,7 +386,7 @@ export function CollectionsPage() {
               return (
                 <div key={memberKey} className="group/member relative">
                   <MediaCard item={member} />
-                  {isSelectedPlaylist && members.length > 1 && (
+                  {isSelectedPlaylist && canEditSelectedContainer && members.length > 1 && (
                     <div className="absolute left-2 top-2 z-20 flex items-center gap-1 opacity-100 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/member:opacity-100 [@media(hover:hover)]:focus-within:opacity-100">
                       <button
                         type="button"
@@ -402,7 +418,7 @@ export function CollectionsPage() {
                       </button>
                     </div>
                   )}
-                  {(isSelectedPlaylist || isAdmin) && (
+                  {canEditSelectedContainer && (
                     <button
                       type="button"
                       disabled={removeMemberMutation.isPending}
@@ -607,7 +623,7 @@ export function CollectionsPage() {
                     {t('collectionsUi.itemsCountBadge', { count: col.ChildCount })}
                   </div>
                 )}
-                {(col.Type === 'Playlist' || isAdmin) && (
+                {(col.Type === 'Playlist' ? canEditPlaylist(col, userId, isAdmin) : isAdmin) && (
                   <button
                     type="button"
                     onClick={(e) => {

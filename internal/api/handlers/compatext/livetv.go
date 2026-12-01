@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 
@@ -1687,15 +1688,36 @@ func (h *Handler) handleSetChannelMapping(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	const (
+		maxChannelMappingFieldRunes = 256
+		maxChannelMappingProviders  = 64
+		maxChannelMappingsPerProv   = 10000
+	)
+	providerID := strings.TrimSpace(req.ProviderId)
+	tunerChannelID := strings.TrimSpace(req.TunerChannelId)
+	providerChannelID := strings.TrimSpace(req.ProviderChannelId)
+	if providerID == "" {
+		httpx.Error(w, http.StatusBadRequest, "ProviderId is required")
+		return
+	}
+	if utf8.RuneCountInString(providerID) > maxChannelMappingFieldRunes ||
+		utf8.RuneCountInString(tunerChannelID) > maxChannelMappingFieldRunes ||
+		utf8.RuneCountInString(providerChannelID) > maxChannelMappingFieldRunes {
+		httpx.Error(w, http.StatusBadRequest, "channel mapping field exceeds maximum length")
+		return
+	}
+
 	mapping := ChannelMapping{
-		Name:  strings.TrimSpace(req.TunerChannelId),
-		Value: strings.TrimSpace(req.ProviderChannelId),
+		Name:  tunerChannelID,
+		Value: providerChannelID,
 	}
 
 	h.mu.Lock()
 	h.ensureMapsLocked()
 	snapshot := cloneCompatExtState(h.state)
-	list := append([]ChannelMapping(nil), h.state.ChannelMappings[req.ProviderId]...)
+	existingList, hasProvider := h.state.ChannelMappings[providerID]
+	list := append([]ChannelMapping(nil), existingList...)
+	changed := false
 	if mapping.Value == "" {
 		// Unmap: remove existing mapping entry rather than persisting an empty Value.
 		kept := list[:0]
@@ -1704,28 +1726,53 @@ func (h *Handler) handleSetChannelMapping(w http.ResponseWriter, r *http.Request
 				kept = append(kept, m)
 			}
 		}
+		if len(kept) != len(existingList) {
+			changed = true
+		}
 		if len(kept) == 0 {
-			delete(h.state.ChannelMappings, req.ProviderId)
-		} else {
-			h.state.ChannelMappings[req.ProviderId] = kept
+			if hasProvider {
+				delete(h.state.ChannelMappings, providerID)
+				changed = true
+			}
+		} else if changed {
+			h.state.ChannelMappings[providerID] = kept
 		}
 	} else {
 		updated := false
 		for i := range list {
 			if list[i].Name == mapping.Name {
-				list[i].Value = mapping.Value
+				if list[i].Value != mapping.Value {
+					list[i].Value = mapping.Value
+					changed = true
+				}
 				updated = true
 				break
 			}
 		}
 		if !updated && mapping.Name != "" {
+			if !hasProvider && len(h.state.ChannelMappings) >= maxChannelMappingProviders {
+				h.mu.Unlock()
+				httpx.Error(w, http.StatusBadRequest, "maximum channel mapping providers reached")
+				return
+			}
+			if len(list) >= maxChannelMappingsPerProv {
+				h.mu.Unlock()
+				httpx.Error(w, http.StatusBadRequest, "maximum channel mappings per provider reached")
+				return
+			}
 			list = append(list, mapping)
+			changed = true
 		}
-		h.state.ChannelMappings[req.ProviderId] = list
+		if changed {
+			h.state.ChannelMappings[providerID] = list
+		}
 	}
-	err := h.saveStateLocked(r.Context())
-	if err != nil {
-		h.state = snapshot
+	var err error
+	if changed {
+		err = h.saveStateLocked(r.Context())
+		if err != nil {
+			h.state = snapshot
+		}
 	}
 	lt := h.liveTV
 	h.mu.Unlock()
@@ -1733,7 +1780,7 @@ func (h *Handler) handleSetChannelMapping(w http.ResponseWriter, r *http.Request
 		httpx.Error(w, http.StatusInternalServerError, "failed to persist channel mapping")
 		return
 	}
-	if lt != nil {
+	if changed && lt != nil {
 		_ = lt.RefreshAllGuides(r.Context())
 	}
 

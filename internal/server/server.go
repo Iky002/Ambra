@@ -180,6 +180,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	wsHub.SetConfig(cfg)
 	wsHub.SetAllowedOrigins(snap.AllowedOrigins)
 	wsHub.SetLibraryChangeFilter(buildWSLibraryChangeFilter(userRepo, libRepo))
+	wsHub.SetUserLookup(userRepo.GetUserByID)
 
 	bgBudget := budget.Global()
 	sc := scanner.New(libRepo, registry, bus, cfg)
@@ -219,6 +220,18 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	})
 
 	taskMgr := scheduler.New(bus)
+	taskMgr.SetDataDir(snap.DataDir)
+	taskMgr.SetLibraryPathsFn(func(c context.Context) ([]string, error) {
+		libs, err := libRepo.ListLibraries(c)
+		if err != nil {
+			return nil, err
+		}
+		var paths []string
+		for _, l := range libs {
+			paths = append(paths, l.Paths...)
+		}
+		return paths, nil
+	})
 	taskMgr.SetActiveTranscodeDirsFn(transcodeMgr.ActiveWorkDirs)
 	taskMgr.SetTranscodeTempDirFn(transcodeMgr.CurrentTempDir)
 	taskMgr.RegisterBuiltinTasks(
@@ -1271,7 +1284,10 @@ func isDefaultTMDBBaseURL(raw string) bool {
 	if err != nil || u.User != nil {
 		return false
 	}
-	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+	if !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	if p := u.Port(); p != "" && p != "443" {
 		return false
 	}
 	return strings.EqualFold(u.Hostname(), "api.themoviedb.org")

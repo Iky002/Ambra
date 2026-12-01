@@ -190,3 +190,229 @@ func TestAuditWave1_H04_H05_M11_SyncPolicyPurgeTimeoutAndClamps(t *testing.T) {
 		t.Fatalf("M-11: expected Bob's job to remain intact (200), got %d", code)
 	}
 }
+
+func TestSyncUpdateJobPolicyEnableFailClosedAndWorkerUserRecheck(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	store, err := sqlite.Open(filepath.Join(tmp, "sync_m03.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	libRepo := sqlite.NewLibraryRepo(store)
+	userRepo := sqlite.NewUserRepo(store)
+	cfg := config.Default(dataDir)
+
+	markerFile := filepath.Join(tmp, "ffmpeg-ran.marker")
+	fakeFF := filepath.Join(tmp, "fake-sync-ffmpeg.sh")
+	ffScript := "#!/bin/sh\nprintf 'ran' > '" + markerFile + "'\nfor last; do :; done\nprintf 'TRANSCODED' > \"$last\"\n"
+	if err := os.WriteFile(fakeFF, []byte(ffScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.FFmpegPath = fakeFF
+
+	moviesLib, _ := libRepo.CreateLibrary(ctx, "Movies", "movies", []string{tmp})
+	musicLib, _ := libRepo.CreateLibrary(ctx, "Music", "music", []string{tmp})
+
+	vidFile := filepath.Join(tmp, "movie.mp4")
+	_ = os.WriteFile(vidFile, []byte("MP4"), 0o644)
+	audFile := filepath.Join(tmp, "song.mp3")
+	_ = os.WriteFile(audFile, []byte("MP3"), 0o644)
+	strmFile := filepath.Join(tmp, "remote.strm")
+	_ = os.WriteFile(strmFile, []byte("https://93.184.216.34/video.mp4\n"), 0o644)
+
+	movieItem := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: moviesLib.ID, ParentID: moviesLib.ID,
+		Type: "Movie", MediaType: "Video", Name: "Movie", Path: vidFile,
+	}
+	audioItem := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: musicLib.ID, ParentID: musicLib.ID,
+		Type: "Audio", MediaType: "Audio", Name: "Song", Path: audFile,
+	}
+	strmItem := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: moviesLib.ID, ParentID: moviesLib.ID,
+		Type: "Movie", MediaType: "Video", Name: "Remote STRM", Path: strmFile,
+	}
+	for _, it := range []*sqlite.ItemRecord{movieItem, audioItem, strmItem} {
+		if err := libRepo.UpsertItem(ctx, it); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// User allowed to download and transcode Audio, but NOT Video!
+	pol := sqlite.DefaultUserPolicy(false)
+	pol.EnableContentDownloading = true
+	pol.EnableVideoPlaybackTranscoding = false
+	pol.EnableAudioPlaybackTranscoding = true
+	user := &sqlite.UserRecord{ID: guid.New(), Name: "carol", Policy: pol, Config: sqlite.DefaultUserConfig()}
+	_ = userRepo.CreateUser(ctx, user)
+
+	h := New(store, cfg)
+	h.SetLibraryRepo(libRepo)
+	h.SetUserRepo(userRepo)
+
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, AuthFuncs{})
+
+	doJSON := func(u *sqlite.UserRecord, method, target string, payload any) *httptest.ResponseRecorder {
+		var body []byte
+		if payload != nil {
+			body, _ = json.Marshal(payload)
+		}
+		req := httptest.NewRequest(method, target, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req = req.WithContext(middleware.WithAuthContext(req.Context(), &middleware.AuthContext{User: u}))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Create original-quality job on Video item -> succeeds (200).
+	createOrig := doJSON(user, http.MethodPost, "/Sync/Jobs", map[string]any{
+		"TargetId": "dev-c",
+		"Quality":  "original",
+		"ItemIds":  []string{movieItem.ID},
+	})
+	if createOrig.Code != http.StatusOK {
+		t.Fatalf("expected 200 creating original-quality video sync job, got %d: %s", createOrig.Code, createOrig.Body.String())
+	}
+	var created SyncJobCreationResult
+	_ = json.Unmarshal(createOrig.Body.Bytes(), &created)
+
+	// Upgrading that Video job via handleUpdateJob to transcode (Quality=high or Bitrate>0) must return 403!
+	if rec := doJSON(user, http.MethodPost, "/Sync/Jobs/"+created.Job.Id, map[string]any{
+		"Quality": "high",
+		"Bitrate": 4_000_000,
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when handleUpdateJob enables video transcoding without EnableVideoPlaybackTranscoding, got %d", rec.Code)
+	}
+
+	// 2. handleEnableJobItem fails closed (409 Conflict, Status=Failed, OutputPath="") for .strm / http(s):// when !wantTC or !transcodeConfigured!
+	userAllPol := pol
+	userAllPol.EnableVideoPlaybackTranscoding = true
+	_ = userRepo.UpdateUserPolicy(ctx, user.ID, userAllPol)
+	userAll, _ := userRepo.GetUserByID(ctx, user.ID)
+
+	h.SetFFmpegPath(filepath.Join(tmp, "nonexistent-ffmpeg-bin"))
+	strmJobID := guid.New()
+	strmJIID := guid.New()
+	httpJIID := guid.New()
+	h.mu.Lock()
+	h.state.Jobs = append(h.state.Jobs, SyncJob{
+		Id:       strmJobID,
+		UserId:   guid.Normalize(userAll.ID),
+		TargetId: "dev-strm",
+		Quality:  "original",
+		Status:   "Failed",
+	})
+	h.state.JobItems = append(h.state.JobItems,
+		SyncJobItem{
+			Id:         strmJIID,
+			JobId:      strmJobID,
+			ItemId:     strmItem.ID,
+			MediaType:  "Video",
+			SourcePath: strmFile,
+			OutputPath: "",
+			Status:     "Failed",
+		},
+		SyncJobItem{
+			Id:         httpJIID,
+			JobId:      strmJobID,
+			ItemId:     movieItem.ID,
+			MediaType:  "Video",
+			SourcePath: "https://93.184.216.34/remote-movie.mp4",
+			OutputPath: "",
+			Status:     "Failed",
+		},
+	)
+	h.mu.Unlock()
+
+	// Calling /Sync/JobItems/{Id}/Enable when !wantTC (Quality=original) on .strm and https:// must fail closed with 409 Conflict!
+	for _, badJIID := range []string{strmJIID, httpJIID} {
+		recEnableNoTC := doJSON(userAll, http.MethodPost, "/Sync/JobItems/"+badJIID+"/Enable", nil)
+		if recEnableNoTC.Code != http.StatusConflict {
+			t.Fatalf("expected 409 Conflict enabling remote/strm job item %s without transcoding, got %d: %s", badJIID, recEnableNoTC.Code, recEnableNoTC.Body.String())
+		}
+		jiAfter, found, _ := h.GetJobItemForCaller(badJIID, guid.Normalize(userAll.ID), true)
+		if !found || jiAfter.Status != "Failed" || jiAfter.OutputPath != "" {
+			t.Fatalf("expected Status=Failed and OutputPath=\"\" after rejected Enable, got %+v", jiAfter)
+		}
+	}
+
+	// Also test Quality=high when FFmpeg is unconfigured (!transcodeConfigured) -> 409 Conflict!
+	h.mu.Lock()
+	for i := range h.state.Jobs {
+		if h.state.Jobs[i].Id == strmJobID {
+			h.state.Jobs[i].Quality = "high"
+			h.state.Jobs[i].Bitrate = 2_000_000
+		}
+	}
+	h.mu.Unlock()
+	if recEnableNoFF := doJSON(userAll, http.MethodPost, "/Sync/JobItems/"+strmJIID+"/Enable", nil); recEnableNoFF.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict enabling .strm job item when transcode unconfigured, got %d", recEnableNoFF.Code)
+	}
+
+	// 3. processQueuedSyncItem re-verifies user exists, not disabled, EnableContentDownloading, and canUserTranscodeSyncMedia before running FFmpeg!
+	h.SetFFmpegPath(fakeFF)
+	cfg.FFmpegPath = fakeFF
+	createAudioTC := doJSON(userAll, http.MethodPost, "/Sync/Jobs", map[string]any{
+		"TargetId": "dev-aud",
+		"Quality":  "high",
+		"Bitrate":  192_000,
+		"ItemIds":  []string{audioItem.ID},
+	})
+	if createAudioTC.Code != http.StatusOK {
+		t.Fatalf("create audio transcode job: %d %s", createAudioTC.Code, createAudioTC.Body.String())
+	}
+	var audCreated SyncJobCreationResult
+	_ = json.Unmarshal(createAudioTC.Body.Bytes(), &audCreated)
+	audJI := audCreated.JobItems[0]
+
+	// Revoke audio transcoding before worker runs -> processQueuedSyncItem must mark Failed WITHOUT invoking FFmpeg!
+	revokedPol := userAllPol
+	revokedPol.EnableAudioPlaybackTranscoding = false
+	_ = userRepo.UpdateUserPolicy(ctx, user.ID, revokedPol)
+	_ = os.Remove(markerFile)
+
+	h.processQueuedSyncItem(ctx, &queuedSyncWork{
+		job:       audCreated.Job,
+		jobItem:   audJI,
+		srcPath:   audFile,
+		mediaType: "Audio",
+	})
+	if _, statErr := os.Stat(markerFile); !os.IsNotExist(statErr) {
+		t.Fatal("FFmpeg should NOT have been executed after user lost EnableAudioPlaybackTranscoding")
+	}
+	jiRevoked, _, _ := h.GetJobItemForCaller(audJI.Id, guid.Normalize(user.ID), true)
+	if jiRevoked.Status != "Failed" || jiRevoked.OutputPath != "" {
+		t.Fatalf("expected item marked Failed with empty OutputPath after policy revocation, got %+v", jiRevoked)
+	}
+
+	// Disable user completely -> also fails closed before FFmpeg!
+	disabledPol := userAllPol
+	disabledPol.IsDisabled = true
+	_ = userRepo.UpdateUserPolicy(ctx, user.ID, disabledPol)
+	h.mu.Lock()
+	for i := range h.state.JobItems {
+		if h.state.JobItems[i].Id == audJI.Id {
+			h.state.JobItems[i].Status = "Queued"
+		}
+	}
+	h.mu.Unlock()
+	h.processQueuedSyncItem(ctx, &queuedSyncWork{
+		job:       audCreated.Job,
+		jobItem:   audJI,
+		srcPath:   audFile,
+		mediaType: "Audio",
+	})
+	if _, statErr := os.Stat(markerFile); !os.IsNotExist(statErr) {
+		t.Fatal("FFmpeg should NOT have been executed for disabled user")
+	}
+	jiDisabled, _, _ := h.GetJobItemForCaller(audJI.Id, guid.Normalize(user.ID), true)
+	if jiDisabled.Status != "Failed" {
+		t.Fatalf("expected item marked Failed for disabled user, got %+v", jiDisabled)
+	}
+}
+

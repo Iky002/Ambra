@@ -798,6 +798,7 @@ describe('LiveTV Playback Hardening & Tuner Host Refresh UI', () => {
     await screen.findByTestId('livetv-video')
     fireEvent.click(screen.getByRole('tab', { name: /已录节目/ }))
     const recPanel = await screen.findByTestId('livetv-recordings-panel')
+    const stopEncodingsSpy = vi.spyOn(api, 'stopActiveEncodings').mockResolvedValue(undefined)
     fireEvent.click(await within(recPanel).findByRole('button', { name: '播放' }))
 
     const hlsVideo = await screen.findByTestId('dvr-recording-video')
@@ -808,11 +809,14 @@ describe('LiveTV Playback Hardening & Tuner Host Refresh UI', () => {
     fireEvent.error(hlsVideo)
     expect(within(recPanel).queryByRole('alert')).toBeNull()
 
-    // 2) HLS fatal 错误触发降级直出流，不显示错误横幅
+    // 2) HLS fatal 错误触发降级直出流并调用 stopActiveEncodings 清理服务端孤立 FFmpeg 进程，不显示错误横幅
     act(() => {
       recHls.emit('hlsError', { fatal: true, type: 'mediaError', details: 'manifestIncompatibleCodecsError' })
     })
     expect(recHls.destroy).toHaveBeenCalledTimes(1)
+    expect(stopEncodingsSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ deviceId: expect.any(String) }),
+    )
 
     const directVideo = await screen.findByTestId('dvr-recording-video')
     expect(directVideo.getAttribute('src')).toContain('/emby/LiveTv/LiveRecordings/rec-dvr-1/stream')

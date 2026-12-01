@@ -6,9 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ambra-media/ambra/internal/pkg/eventbus"
 )
@@ -451,3 +453,46 @@ func TestCancelRecordingGracefulQuitAndTimeoutKill(t *testing.T) {
 		t.Fatalf("expected graceful wait before SIGKILL, elapsed=%v", elapsed)
 	}
 }
+
+func TestBuildOutputFilenameUTF8ByteCapAndRuneBoundaries(t *testing.T) {
+	now := time.Date(2026, 5, 10, 20, 30, 45, 0, time.UTC)
+
+	// 3-byte CJK runes + 4-byte emoji runes exceeding maxDVRChannelNameBytes (48), maxDVRProgramNameBytes (120), maxDVRTimerIDBytes (48).
+	longCh := strings.Repeat("中央电视台🎬", 10)   // 19 bytes * 10 = 190 bytes
+	longProg := strings.Repeat("春节联欢晚会🎉", 20) // 22 bytes * 20 = 440 bytes
+	longTimer := strings.Repeat("timer-📺-", 10)
+
+	name := buildOutputFilename(RecordingJob{
+		TimerID:     longTimer,
+		ChannelName: longCh,
+		ProgramName: longProg,
+	}, now)
+
+	if !utf8.ValidString(name) {
+		t.Fatalf("expected valid UTF-8 filename after rune-boundary truncation, got invalid UTF-8: %x", []byte(name))
+	}
+	if len(name) >= 255 {
+		t.Fatalf("expected filename byte length strictly < 255 (NAME_MAX), got %d (%q)", len(name), name)
+	}
+	if !strings.HasSuffix(name, ".mkv") {
+		t.Fatalf("expected .mkv suffix, got %q", name)
+	}
+
+	// Verify individual part helper respects exact UTF-8 byte cap without splitting multi-byte runes.
+	gotCh := truncateUTF8FilenamePart(sanitizeFilenamePart(longCh), maxDVRChannelNameBytes)
+	if len(gotCh) > maxDVRChannelNameBytes || !utf8.ValidString(gotCh) {
+		t.Fatalf("channel part exceeded %d bytes or invalid UTF-8: len=%d val=%q", maxDVRChannelNameBytes, len(gotCh), gotCh)
+	}
+	gotProg := truncateUTF8FilenamePart(sanitizeFilenamePart(longProg), maxDVRProgramNameBytes)
+	if len(gotProg) > maxDVRProgramNameBytes || !utf8.ValidString(gotProg) {
+		t.Fatalf("program part exceeded %d bytes or invalid UTF-8: len=%d val=%q", maxDVRProgramNameBytes, len(gotProg), gotProg)
+	}
+
+	// Verify real filesystem creation succeeds in TempDir.
+	outPath := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(outPath, []byte("mkv"), 0o600); err != nil {
+		t.Fatalf("os.WriteFile failed for truncated DVR filename (%d bytes): %v", len(name), err)
+	}
+}
+
+

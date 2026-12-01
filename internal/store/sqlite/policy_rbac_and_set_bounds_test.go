@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/ambra-media/ambra/internal/api/dto"
@@ -954,3 +955,417 @@ func TestGetResumeItemsWithUserPolicyIsolatesPrivatePlaylists(t *testing.T) {
 		t.Fatalf("expected DB admin to see private playlist in resume items, got total=%d items=%+v", adminTotal, adminItems)
 	}
 }
+
+func TestPlaylistVisibilityAndVirtualPlaylistsExemptionAcrossQueries(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := NewLibraryRepo(st)
+	userRepo := NewUserRepo(st)
+
+	libA, err := repo.CreateLibrary(ctx, "LibA", "movies", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	libB, err := repo.CreateLibrary(ctx, "LibB", "movies", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	alicePol := DefaultUserPolicy(false)
+	alicePol.EnableAllFolders = false
+	alicePol.EnabledFolders = []string{libA.ID}
+	alice := &UserRecord{ID: guid.New(), Name: "alice_pl", Policy: alicePol}
+
+	bobPol := DefaultUserPolicy(false)
+	bobPol.EnableAllFolders = false
+	bobPol.EnabledFolders = []string{libA.ID}
+	bob := &UserRecord{ID: guid.New(), Name: "bob_pl", Policy: bobPol}
+
+	zeroPol := DefaultUserPolicy(false)
+	zeroPol.EnableAllFolders = false
+	zeroPol.EnabledFolders = []string{}
+	zeroUser := &UserRecord{ID: guid.New(), Name: "zero_pl", Policy: zeroPol}
+
+	admin := &UserRecord{ID: guid.New(), Name: "admin_pl", IsAdmin: true, Policy: DefaultUserPolicy(true)}
+	for _, u := range []*UserRecord{alice, bob, zeroUser, admin} {
+		if err := userRepo.CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	movA := &ItemRecord{ID: guid.New(), LibraryID: libA.ID, ParentID: libA.ID, Type: "Movie", Name: "Movie A", OfficialRating: "G"}
+	movB := &ItemRecord{ID: guid.New(), LibraryID: libB.ID, ParentID: libB.ID, Type: "Movie", Name: "Movie B", OfficialRating: "G"}
+	for _, m := range []*ItemRecord{movA, movB} {
+		if err := repo.UpsertItem(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	alicePriv, err := repo.CreatePlaylist(ctx, "Alice Private", "Video", alice.ID, []string{movA.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alicePub, err := repo.CreatePlaylist(ctx, "Alice Public", "Video", alice.ID, []string{movA.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zeroPriv, err := repo.CreatePlaylist(ctx, "Zero Own Playlist", "Video", zeroUser.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zeroPriv.RuntimeTicks = int64Ptr(100_000_000)
+	_ = repo.UpsertItem(ctx, zeroPriv)
+	if err := userRepo.SetServerConfig(ctx, "item_visibility_"+guid.Normalize(alicePub.ID), `{"IsPublic":true}`); err != nil {
+		t.Fatal(err)
+	}
+	_ = repo.ReplaceItemTaxonomies(ctx, alicePriv.ID, "genre", []string{"SecretPrivGenre"})
+	_ = repo.ReplaceItemTaxonomies(ctx, alicePriv.ID, "tag", []string{"secret-priv-tag"})
+	_ = repo.ReplaceItemTaxonomies(ctx, alicePub.ID, "genre", []string{"SharedPubGenre"})
+	_ = repo.ReplaceItemTaxonomies(ctx, alicePub.ID, "tag", []string{"shared-pub-tag"})
+
+	// 1. QueryItems with non-admin UserID (and empty PlaylistViewerUserID) auto-enforces horizontal playlist RBAC,
+	// while permitting virtual 'playlists' library when AllowedLibraryIDs is non-empty!
+	bobPlaylists, bobTotal, err := repo.QueryItems(ctx, ItemFilter{
+		ServerID:          "srv",
+		UserID:            bob.ID,
+		AllowedLibraryIDs: []string{libA.ID},
+		IncludeItemTypes:  []string{"Playlist"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bobTotal != 1 || len(bobPlaylists) != 1 || guid.Normalize(bobPlaylists[0].Id) != guid.Normalize(alicePub.ID) {
+		t.Fatalf("expected Bob to see only AlicePublic via QueryItems(UserID=bob), got total=%d items=%+v", bobTotal, bobPlaylists)
+	}
+
+	alicePlaylists, aliceTotal, err := repo.QueryItems(ctx, ItemFilter{
+		ServerID:          "srv",
+		UserID:            alice.ID,
+		AllowedLibraryIDs: []string{libA.ID},
+		IncludeItemTypes:  []string{"Playlist"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aliceTotal != 2 || len(alicePlaylists) != 2 {
+		t.Fatalf("expected Alice to see both her private & public playlists, got total=%d items=%+v", aliceTotal, alicePlaylists)
+	}
+
+	// Internal raw QueryItems (UserID == "") remains unfiltered, and DB admin sees all playlists.
+	rawPl, rawTot, err := repo.QueryItems(ctx, ItemFilter{ServerID: "srv", IncludeItemTypes: []string{"Playlist"}})
+	if err != nil || rawTot != 3 || len(rawPl) != 3 {
+		t.Fatalf("expected raw internal QueryItems(UserID='') to return 3 playlists, got tot=%d err=%v", rawTot, err)
+	}
+	admPl, admTot, err := repo.QueryItems(ctx, ItemFilter{ServerID: "srv", UserID: admin.ID, IncludeItemTypes: []string{"Playlist"}})
+	if err != nil || admTot != 3 || len(admPl) != 3 {
+		t.Fatalf("expected admin QueryItems(UserID=admin) to return 3 playlists, got tot=%d err=%v", admTot, err)
+	}
+
+	// 2. *WithUserPolicy (IsAdministrator=false) excludes private playlists, while folder-scoped calls include public playlists.
+	taxNonAdmin, _, err := repo.ListTaxonomiesWithUserPolicy(ctx, "srv", "genre", "", 0, 50, []string{libA.ID}, bobPol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(taxNonAdmin) != 1 || taxNonAdmin[0].Name != "SharedPubGenre" {
+		t.Fatalf("expected ListTaxonomiesWithUserPolicy to include SharedPubGenre and exclude SecretPrivGenre, got %+v", taxNonAdmin)
+	}
+
+	fvNonAdmin, _, err := repo.ListFilterValuesWithUserPolicy(ctx, "srv", "Tag", "", nil, 0, 50, []string{libA.ID}, bobPol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fvNonAdmin) != 1 || fvNonAdmin[0].Name != "shared-pub-tag" {
+		t.Fatalf("expected ListFilterValuesWithUserPolicy to include shared-pub-tag and exclude secret-priv-tag, got %+v", fvNonAdmin)
+	}
+
+	qfBob, err := repo.GetQueryFilters(ctx, QueryFiltersFilter{
+		AllowedLibraryIDs:    []string{libA.ID},
+		PlaylistViewerUserID: bob.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(qfBob.Tags) != 1 || qfBob.Tags[0] != "shared-pub-tag" {
+		t.Fatalf("expected GetQueryFilters with AllowedLibraryIDs to include public playlist tag only, got %+v", qfBob.Tags)
+	}
+
+	cntNonAdmin, err := repo.GetItemCountsWithPolicy(ctx, []string{libA.ID}, bobPol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// movA (1) + alicePub (1) = 2 items (movB, alicePriv, zeroPriv excluded!)
+	if cntNonAdmin.ItemCount != 2 {
+		t.Fatalf("expected GetItemCountsWithPolicy non-admin ItemCount=2 (movA + alicePub), got %+v", cntNonAdmin)
+	}
+	cntAll, err := repo.GetItemCounts(ctx)
+	if err != nil || cntAll.ItemCount != 5 {
+		t.Fatalf("expected unfiltered GetItemCounts() ItemCount=5, got %+v err=%v", cntAll, err)
+	}
+
+	// 3. Zero-library user (AllowedLibraryIDs = []string{}) sees own & public playlists in QueryItems and Resume without leaking movies!
+	_, _ = userRepo.UpsertPlaybackProgress(ctx, zeroUser.ID, zeroPriv.ID, 20_000_000, false, nil, nil)
+	_, _ = userRepo.UpsertPlaybackProgress(ctx, zeroUser.ID, movA.ID, 20_000_000, false, nil, nil)
+	zeroItems, zeroTot, err := repo.QueryItems(ctx, ItemFilter{
+		ServerID:          "srv",
+		UserID:            zeroUser.ID,
+		AllowedLibraryIDs: []string{},
+		Recursive:         true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if zeroTot != 2 || len(zeroItems) != 2 {
+		t.Fatalf("expected zero-folder user to see only alicePub + zeroPriv (2 playlists, 0 movies), got tot=%d items=%+v", zeroTot, zeroItems)
+	}
+	zeroResume, zeroResTot, err := repo.GetResumeItemsWithUserPolicy(ctx, "srv", zeroUser.ID, "", nil, 0, 20, nil, []string{}, zeroPol)
+	if err != nil || zeroResTot != 1 || len(zeroResume) != 1 || guid.Normalize(zeroResume[0].Id) != guid.Normalize(zeroPriv.ID) {
+		t.Fatalf("expected zero-folder user resume to include only zeroPriv (not movA), got tot=%d items=%+v err=%v", zeroResTot, zeroResume, err)
+	}
+}
+
+func TestCascadeLibraryRBACSqlBoundsExtrasCollectionNarrowingAndCleanup(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := NewLibraryRepo(st)
+	userRepo := NewUserRepo(st)
+
+	libA, _ := repo.CreateLibrary(ctx, "AllowedMovies", "movies", nil)
+	libB, _ := repo.CreateLibrary(ctx, "SecretMovies", "movies", nil)
+
+	scopedPol := DefaultUserPolicy(false)
+	scopedPol.EnableAllFolders = false
+	scopedPol.EnabledFolders = []string{libA.ID}
+	scopedPol.BlockUnratedItems = []string{"all"}
+	scopedPol.BlockedTags = []string{"blocked-extra"}
+	scopedUser := &UserRecord{ID: guid.New(), Name: "scoped_u", Policy: scopedPol}
+	_ = userRepo.CreateUser(ctx, scopedUser)
+
+	movAllowed := &ItemRecord{
+		ID: guid.New(), LibraryID: libA.ID, ParentID: libA.ID,
+		Type: "Movie", MediaType: "Video", Name: "Inception", SortName: "inception",
+		OfficialRating: "PG-13", ProductionYear: intPtr(2010),
+	}
+	movSecret := &ItemRecord{
+		ID: guid.New(), LibraryID: libB.ID, ParentID: libB.ID,
+		Type: "Movie", MediaType: "Video", Name: "Secret Entry", SortName: "secret entry",
+		OfficialRating: "PG",
+	}
+	movUnratedParent := &ItemRecord{
+		ID: guid.New(), LibraryID: libA.ID, ParentID: libA.ID,
+		Type: "Movie", MediaType: "Video", Name: "Unrated Parent", SortName: "unrated parent",
+	}
+	for _, it := range []*ItemRecord{movAllowed, movSecret, movUnratedParent} {
+		if err := repo.UpsertItem(ctx, it); err != nil {
+			t.Fatal(err)
+		}
+		_ = repo.ReplaceItemAncestors(ctx, it.ID, []AncestorLink{{AncestorID: it.ID, Depth: 0}, {AncestorID: it.LibraryID, Depth: 1}})
+		_ = repo.UpsertSearchFTS(ctx, it.ID, it.Name, "", "", "", "")
+	}
+	_ = repo.UpsertMediaSourceAndStreams(ctx, movAllowed.ID, MediaSourceRecord{
+		ID: guid.New(), ItemID: movAllowed.ID, Name: "4K", Path: "/a/inc.mkv", Container: "mkv",
+		Streams: []MediaStreamRecord{
+			{StreamIndex: 0, StreamType: "Video", Codec: "hevc", Width: 3840, Height: 2160, VideoRange: "HDR10"},
+		},
+	})
+	_ = repo.ReplaceItemPeople(ctx, movAllowed.ID, []PersonInput{{Name: "Leonardo DiCaprio", Type: "Actor"}})
+
+	// Extras on movAllowed (rated PG-13):
+	// 1. unratedChildTrailer -> inherits PG-13 from movAllowed -> ALLOWED!
+	// 2. blockedTagSpecial -> has "blocked-extra" tag -> BLOCKED!
+	// 3. secretLibSpecial -> in libB -> BLOCKED!
+	// And on movUnratedParent: unratedOrphanTrailer -> parent unrated -> BLOCKED!
+	unratedChildTrailer := &ItemRecord{
+		ID: guid.New(), LibraryID: libA.ID, ParentID: movAllowed.ID,
+		Type: "Video", MediaType: "Video", Name: "Main Trailer",
+		Extra: ItemExtra{ExtraType: "trailer"},
+	}
+	blockedTagSpecial := &ItemRecord{
+		ID: guid.New(), LibraryID: libA.ID, ParentID: movAllowed.ID,
+		Type: "Video", MediaType: "Video", Name: "Blocked Featurette", OfficialRating: "G",
+		Extra: ItemExtra{ExtraType: "featurette"},
+	}
+	secretLibSpecial := &ItemRecord{
+		ID: guid.New(), LibraryID: libB.ID, ParentID: movAllowed.ID,
+		Type: "Video", MediaType: "Video", Name: "Secret Featurette", OfficialRating: "G",
+		Extra: ItemExtra{ExtraType: "behindthescenes"},
+	}
+	unratedParentTrailer := &ItemRecord{
+		ID: guid.New(), LibraryID: libA.ID, ParentID: movUnratedParent.ID,
+		Type: "Video", MediaType: "Video", Name: "Unrated Parent Trailer",
+		Extra: ItemExtra{ExtraType: "trailer"},
+	}
+	for _, ex := range []*ItemRecord{unratedChildTrailer, blockedTagSpecial, secretLibSpecial, unratedParentTrailer} {
+		if err := repo.UpsertItem(ctx, ex); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = repo.ReplaceItemTaxonomies(ctx, blockedTagSpecial.ID, "tag", []string{"blocked-extra"})
+
+	// [M-12] Policy-filtered LocalTrailerCount / SpecialFeatureCount & GetItemCountsForUser unrated child trailer inheritance!
+	adminDTO, err := repo.GetItemByID(ctx, "srv", "", movAllowed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adminDTO.LocalTrailerCount != 1 || adminDTO.SpecialFeatureCount != 2 {
+		t.Fatalf("expected unrestricted LocalTrailerCount=1 SpecialFeatureCount=2, got %d / %d", adminDTO.LocalTrailerCount, adminDTO.SpecialFeatureCount)
+	}
+	scopedDTO, err := repo.GetItemByID(ctx, "srv", scopedUser.ID, movAllowed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scopedDTO.LocalTrailerCount != 1 || scopedDTO.SpecialFeatureCount != 0 {
+		t.Fatalf("expected scoped LocalTrailerCount=1 SpecialFeatureCount=0, got %d / %d", scopedDTO.LocalTrailerCount, scopedDTO.SpecialFeatureCount)
+	}
+	scopedCounts, err := repo.GetItemCountsForUser(ctx, scopedUser.ID, false, []string{libA.ID}, scopedPol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scopedCounts.TrailerCount != 1 {
+		t.Fatalf("expected TrailerCount=1 (unratedChildTrailer under PG-13 parent allowed, unratedParentTrailer blocked), got %d", scopedCounts.TrailerCount)
+	}
+
+	// [H-06] Cascade MarkPlayedWithPolicy / MarkUnplayedWithPolicy on BoxSet enforces CanUserAccessLibrary!
+	box, err := repo.CreateCollection(ctx, "Mixed Saga", "", []string{movAllowed.ID, movSecret.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	box.OfficialRating = "G"
+	_ = repo.UpsertItem(ctx, box)
+
+	if _, err := repo.MarkPlayedWithPolicy(ctx, scopedUser.ID, box.ID, scopedPol); err != nil {
+		t.Fatalf("MarkPlayedWithPolicy box: %v", err)
+	}
+	udAllowed, _ := repo.GetUserItemData(ctx, scopedUser.ID, movAllowed.ID)
+	udSecret, _ := repo.GetUserItemData(ctx, scopedUser.ID, movSecret.ID)
+	if !udAllowed.Played || udSecret.Played {
+		t.Fatalf("expected movAllowed played=true and movSecret (libB) played=false, got allowed=%v secret=%v", udAllowed.Played, udSecret.Played)
+	}
+	// Mark movSecret played as admin, then verify MarkUnplayedWithPolicy as scopedUser does NOT touch movSecret!
+	_, _ = repo.MarkPlayed(ctx, scopedUser.ID, movSecret.ID)
+	if _, err := repo.MarkUnplayedWithPolicy(ctx, scopedUser.ID, box.ID, scopedPol); err != nil {
+		t.Fatalf("MarkUnplayedWithPolicy box: %v", err)
+	}
+	udAllowed, _ = repo.GetUserItemData(ctx, scopedUser.ID, movAllowed.ID)
+	udSecret, _ = repo.GetUserItemData(ctx, scopedUser.ID, movSecret.ID)
+	if udAllowed.Played || !udSecret.Played {
+		t.Fatalf("expected movAllowed unplayed and movSecret untouched (still played), got allowed=%v secret=%v", udAllowed.Played, udSecret.Played)
+	}
+
+	// [M-13] GroupItemsIntoCollections=true collapses on poster-wall queries, but bypasses collapsing on narrowing filters!
+	_, _ = repo.MarkFavorite(ctx, scopedUser.ID, movAllowed.ID)
+	groupedWall, _, err := repo.QueryItems(ctx, ItemFilter{
+		ServerID:                  "srv",
+		UserID:                    scopedUser.ID,
+		ParentID:                  libA.ID,
+		Recursive:                 true,
+		IncludeItemTypes:          []string{"Movie"},
+		GroupItemsIntoCollections: true,
+		AllowedLibraryIDs:         []string{libA.ID},
+		BlockUnratedItems:         scopedPol.BlockUnratedItems,
+	})
+	if err != nil || len(groupedWall) != 1 || guid.Normalize(groupedWall[0].Id) != guid.Normalize(box.ID) {
+		t.Fatalf("expected poster-wall GroupItemsIntoCollections to collapse movAllowed into box, got %+v err=%v", groupedWall, err)
+	}
+
+	tVal := true
+	for _, nf := range []struct {
+		name   string
+		filter ItemFilter
+	}{
+		{"IsFavorite", ItemFilter{UserID: scopedUser.ID, IsFavorite: &tVal}},
+		{"SearchTerm", ItemFilter{SearchTerm: "Inception"}},
+		{"Years", ItemFilter{Years: []int{2010}}},
+		{"Persons", ItemFilter{Persons: []string{"Leonardo DiCaprio"}}},
+		{"VideoCodecs", ItemFilter{VideoCodecs: []string{"hevc"}}},
+		{"VideoRanges", ItemFilter{VideoRanges: []string{"HDR"}}},
+		{"Is4K", ItemFilter{Is4K: &tVal}},
+		{"IDs", ItemFilter{IDs: []string{movAllowed.ID}}},
+	} {
+		f := nf.filter
+		f.ServerID = "srv"
+		f.ParentID = libA.ID
+		f.Recursive = true
+		f.IncludeItemTypes = []string{"Movie"}
+		f.GroupItemsIntoCollections = true
+		got, _, qErr := repo.QueryItems(ctx, f)
+		if qErr != nil || len(got) != 1 || guid.Normalize(got[0].Id) != guid.Normalize(movAllowed.ID) {
+			t.Fatalf("narrowing filter %s with GroupItemsIntoCollections=true expected movAllowed directly, got %+v err=%v", nf.name, got, qErr)
+		}
+	}
+
+	// [M-10] appendVideoRangesSQL caps at 32 clauses and deduplicates aliases; buildOrderBy deduplicates and caps at 16 terms!
+	var manyRanges []string
+	manyRanges = append(manyRanges, "DOVI", "DOLBYVISION", "HDR10+", "HDR10PLUS")
+	for i := 0; i < 60; i++ {
+		manyRanges = append(manyRanges, fmt.Sprintf("CUSTOM_RANGE_%d", i))
+	}
+	vrSQL, vrArgs := appendVideoRangesSQL("i", manyRanges)
+	if len(vrArgs) != 30 { // 2 built-in non-arg clauses (DOVI, HDR10+) + 30 custom = 32 total clauses!
+		t.Fatalf("expected appendVideoRangesSQL capped at 32 total clauses (30 custom args), got %d args in %q", len(vrArgs), vrSQL)
+	}
+	dupOrder := buildOrderBy([]string{"SortName", "Name", "SortName", "PremiereDate", "ProductionYear"}, "ASC", false, false)
+	if strings.Count(dupOrder, "i.sort_key") != 1 || strings.Count(dupOrder, "i.premiere_date") != 1 {
+		t.Fatalf("expected buildOrderBy to deduplicate identical order terms, got %q", dupOrder)
+	}
+	var hugeSort []string
+	for i := 0; i < 50; i++ {
+		hugeSort = append(hugeSort, "SortName", "DateCreated", "PremiereDate", "CommunityRating", "CriticRating", "OfficialRating", "PlayCount", "Runtime", "IndexNumber", "DatePlayed", "Random")
+	}
+	cappedOrder := buildOrderBy(hugeSort, "DESC", false, true)
+	topLevelTerms := 1
+	parenDepth := 0
+	for _, ch := range strings.TrimPrefix(cappedOrder, "ORDER BY ") {
+		switch ch {
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case ',':
+			if parenDepth == 0 {
+				topLevelTerms++
+			}
+		}
+	}
+	if topLevelTerms > 16 || strings.Count(cappedOrder, "RANDOM()") != 1 {
+		t.Fatalf("expected buildOrderBy deduplicated and capped at <=16 terms, got %d in %q", topLevelTerms, cappedOrder)
+	}
+
+	// [L-04] deleteItemIDsTx cleans up server_config item_visibility_<id>, and purgeUserScopedStateTx escapes LIKE wildcards!
+	delMov := &ItemRecord{ID: guid.New(), LibraryID: libA.ID, ParentID: libA.ID, Type: "Movie", Name: "TempVis"}
+	_ = repo.UpsertItem(ctx, delMov)
+	visKey := "item_visibility_" + guid.Normalize(delMov.ID)
+	_ = userRepo.SetServerConfig(ctx, visKey, `{"IsPublic":true}`)
+	if err := repo.DeleteItem(ctx, delMov.ID); err != nil {
+		t.Fatalf("DeleteItem: %v", err)
+	}
+	if rawVis, _ := userRepo.GetServerConfig(ctx, visKey); rawVis != "" {
+		t.Fatalf("expected %s purged on DeleteItem, still got %q", visKey, rawVis)
+	}
+
+	adminKeep := &UserRecord{ID: "adminkeep", Name: "adminkeep", IsAdmin: true, Policy: DefaultUserPolicy(true)}
+	wildUser := &UserRecord{ID: "user_1", Name: "wild_user", Policy: DefaultUserPolicy(false)}
+	neighborUser := &UserRecord{ID: "userX1", Name: "neighbor_user", Policy: DefaultUserPolicy(false)}
+	for _, u := range []*UserRecord{adminKeep, wildUser, neighborUser} {
+		if err := userRepo.CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = userRepo.SetServerConfig(ctx, "user_rating:user_1:itemA", "1")
+	_ = userRepo.SetServerConfig(ctx, "user_rating:userX1:itemA", "1")
+	_ = userRepo.SetServerConfig(ctx, "user_hide_resume:userX1:itemA", "1")
+	if err := userRepo.DeleteUserSafe(ctx, wildUser.ID); err != nil {
+		t.Fatalf("DeleteUserSafe wildUser: %v", err)
+	}
+	if got, _ := userRepo.GetServerConfig(ctx, "user_rating:user_1:itemA"); got != "" {
+		t.Fatalf("expected deleted user_1 rating key purged, got %q", got)
+	}
+	if got, _ := userRepo.GetServerConfig(ctx, "user_rating:userX1:itemA"); got != "1" {
+		t.Fatalf("LIKE wildcard '_' in user_1 wiped neighbor userX1 rating key! got=%q", got)
+	}
+	if got, _ := userRepo.GetServerConfig(ctx, "user_hide_resume:userX1:itemA"); got != "1" {
+		t.Fatalf("LIKE wildcard '_' in user_1 wiped neighbor userX1 hide_resume key! got=%q", got)
+	}
+}
+

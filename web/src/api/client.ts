@@ -119,7 +119,7 @@ export function buildEmbyAuthHeader(token?: string): string {
     'Client="Ambra Web"',
     'Device="Web Browser"',
     `DeviceId="${deviceId}"`,
-    'Version="0.12.7"',
+    'Version="0.12.8"',
   ]
   if (token) {
     parts.push(`Token="${token}"`)
@@ -149,6 +149,7 @@ export async function embyFetch<T>(
 
   const auth = getStoredAuth()
   const headers = new Headers(options.headers || {})
+  const hadExplicitAuth = headers.has('Authorization')
 
   if (!headers.has('Content-Type') && options.body && typeof options.body === 'string') {
     headers.set('Content-Type', 'application/json')
@@ -161,10 +162,10 @@ export async function embyFetch<T>(
   }
 
   const token = auth?.accessToken
-  if (!token && requireAuth) {
+  if (!token && !hadExplicitAuth && requireAuth) {
     throw new ApiError(401, translateForLocale(getActiveLocale(), 'api.error.notAuthenticated'))
   }
-  if (!headers.has('Authorization')) {
+  if (!hadExplicitAuth) {
     headers.set('Authorization', buildEmbyAuthHeader(token))
   }
 
@@ -173,7 +174,7 @@ export async function embyFetch<T>(
     headers,
   })
 
-  if (res.status === 401 && requireAuth) {
+  if (res.status === 401 && requireAuth && !hadExplicitAuth) {
     const latestToken = getStoredAuth()?.accessToken
     if (!token || !latestToken || latestToken === token) {
       clearAuth()
@@ -818,16 +819,32 @@ export const api = {
       body: JSON.stringify(payload),
     }).catch(() => undefined),
 
-  reportStopped: (payload: {
-    ItemId: string
-    MediaSourceId?: string
-    PlaySessionId?: string
-    PositionTicks: number
-    AudioStreamIndex?: number
-    SubtitleStreamIndex?: number
-  }) =>
+  stopActiveEncodings: (params: { playSessionId?: string; deviceId?: string } = {}) => {
+    const q = new URLSearchParams()
+    if (params.deviceId) q.set('DeviceId', params.deviceId)
+    if (params.playSessionId) q.set('PlaySessionId', params.playSessionId)
+    const qs = q.toString()
+    return embyFetch<void>(`/emby/Videos/ActiveEncodings${qs ? `?${qs}` : ''}`, {
+      method: 'DELETE',
+    })
+  },
+
+  reportStopped: (
+    payload: {
+      ItemId: string
+      MediaSourceId?: string
+      PlaySessionId?: string
+      PositionTicks: number
+      AudioStreamIndex?: number
+      SubtitleStreamIndex?: number
+    },
+    options?: { accessToken?: string },
+  ) =>
     embyFetch<void>('/emby/Sessions/Playing/Stopped', {
       method: 'POST',
+      headers: options?.accessToken
+        ? { Authorization: buildEmbyAuthHeader(options.accessToken) }
+        : undefined,
       body: JSON.stringify(payload),
     }).catch(() => undefined),
 
@@ -858,14 +875,17 @@ export const api = {
     EventName?: string
   }) => api.reportProgress(payload),
 
-  reportPlaybackStopped: (payload: {
-    ItemId: string
-    MediaSourceId?: string
-    PlaySessionId?: string
-    PositionTicks: number
-    AudioStreamIndex?: number
-    SubtitleStreamIndex?: number
-  }) => api.reportStopped(payload),
+  reportPlaybackStopped: (
+    payload: {
+      ItemId: string
+      MediaSourceId?: string
+      PlaySessionId?: string
+      PositionTicks: number
+      AudioStreamIndex?: number
+      SubtitleStreamIndex?: number
+    },
+    options?: { accessToken?: string },
+  ) => (options ? api.reportStopped(payload, options) : api.reportStopped(payload)),
 
   refreshLibrary: (parentId?: string) => {
     const q = parentId ? `?ParentId=${encodeURIComponent(parentId)}` : ''

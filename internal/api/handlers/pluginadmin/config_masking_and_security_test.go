@@ -497,3 +497,56 @@ func TestPluginAdminDefaultURLBaselinePreservesSecretsUntilHostChanges(t *testin
 	}
 }
 
+func TestPluginAdminImageBaseURLChangePreservesAPIKey(t *testing.T) {
+	if isURLOrHostConfigKey("image_base_url") || isURLOrHostConfigKey("imageBaseUrl") || isURLOrHostConfigKey("custom_image_base_url") {
+		t.Fatal("image_base_url variants must be excluded from isURLOrHostConfigKey")
+	}
+
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "pluginadmin_imgurl.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	reg := plugins.NewRegistry()
+	tp := tmdb.New("tmdb-keep-secret", "zh-CN")
+	reg.Register(tp)
+	h := New(reg, store)
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, AuthFuncs{})
+
+	initBody, _ := json.Marshal(map[string]any{
+		"base_url":       "https://api.themoviedb.org/3",
+		"image_base_url": "https://image.tmdb.org/t/p/original",
+		"api_key":        "tmdb-keep-secret",
+	})
+	recInit := httptest.NewRecorder()
+	mux.ServeHTTP(recInit, httptest.NewRequest(http.MethodPost, "/Plugins/ambra.builtin.tmdb/Configuration", bytes.NewReader(initBody)))
+	if recInit.Code != http.StatusOK {
+		t.Fatalf("initial POST failed: %d %s", recInit.Code, recInit.Body.String())
+	}
+
+	updBody, _ := json.Marshal(map[string]any{
+		"base_url":       "https://api.themoviedb.org/3",
+		"image_base_url": "https://tmdb-img-cdn.example.com/t/p/original",
+		"api_key":        maskedSecret,
+	})
+	recUpd := httptest.NewRecorder()
+	mux.ServeHTTP(recUpd, httptest.NewRequest(http.MethodPost, "/Plugins/ambra.builtin.tmdb/Configuration", bytes.NewReader(updBody)))
+	if recUpd.Code != http.StatusOK {
+		t.Fatalf("update image_base_url failed: %d %s", recUpd.Code, recUpd.Body.String())
+	}
+
+	saved, err := h.loadSavedConfig(ctx, "ambra.builtin.tmdb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved["api_key"] != "tmdb-keep-secret" {
+		t.Fatalf("expected api_key preserved when changing image_base_url, got %+v", saved)
+	}
+	if tp.DefaultConfig()["api_key"] != "tmdb-keep-secret" {
+		t.Fatalf("expected live TMDB plugin api_key preserved when changing image_base_url, got %+v", tp.DefaultConfig())
+	}
+}
+

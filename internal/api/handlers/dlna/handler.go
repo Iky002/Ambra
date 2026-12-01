@@ -50,6 +50,7 @@ const (
 	maxSubTimeout             = 86400
 	maxDLNASubscriptions      = 256
 	maxDLNASubscriptionsPerIP = 16
+	maxDLNACallbacksPerSub    = 4
 	maxDLNACallbackLen        = 1024
 	maxDLNASOAPPerIPPerMin    = 120
 	dlnaSOAPRateWindow        = time.Minute
@@ -159,7 +160,6 @@ func New(cfg *config.Config, libRepo *sqlite.LibraryRepo, store *sqlite.Store) *
 		store:         store,
 		streamSecret:  secretSum[:],
 		proxyClient:   netutil.NewSafeHTTPClient(0, true),
-		notifyClient:  newDLNALANCallbackClient(3 * time.Second),
 		soapRates:     make(map[string]*dlnaRateWindow),
 		profiles:      make(map[string]DlnaProfile),
 		subscriptions: make(map[string]eventSubscription),
@@ -167,6 +167,7 @@ func New(cfg *config.Config, libRepo *sqlite.LibraryRepo, store *sqlite.Store) *
 		notifySem:     make(chan struct{}, 8),
 		transcodeSem:  make(chan struct{}, maxDLNATranscodes),
 	}
+	h.notifyClient = h.newCallbackClient(3 * time.Second)
 	def := DefaultProfile()
 	h.profiles[def.Id] = def
 	h.loadPersistedProfiles(context.Background())
@@ -795,7 +796,7 @@ func (h *Handler) handleDLNAStream(w http.ResponseWriter, r *http.Request) {
 
 	if wantTranscode {
 		fi, stErr := os.Stat(realPath)
-		if stErr != nil || fi.IsDir() {
+		if stErr != nil || fi.IsDir() || !fi.Mode().IsRegular() {
 			httpx.Error(w, http.StatusNotFound, "media file not found")
 			return
 		}
@@ -1072,7 +1073,7 @@ func (h *Handler) streamDLNATranscode(w http.ResponseWriter, r *http.Request, it
 	if strings.HasPrefix(strings.ToLower(ffInput), "http://") || strings.HasPrefix(strings.ToLower(ffInput), "https://") {
 		args = append(args, "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "http,https,tcp,tls,crypto", "-max_redirects", "0", "-rw_timeout", "15000000", "-i", ffInput)
 	} else {
-		args = append(args, "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,crypto,data", "-i", ffInput)
+		args = append(args, "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe", "-i", ffInput)
 	}
 	if isAudio {
 		args = append(args, "-vn", "-c:a", "libmp3lame", "-b:a", "192000", "-f", "mp3", "pipe:1")
@@ -1517,10 +1518,57 @@ func normalizeDLNARateIP(raw string) string {
 	return addr.String()
 }
 
-func parseCallbackURLs(raw string) ([]string, bool) {
+func matchesDLNALocalSubnets(addr netip.Addr, subnets []string) bool {
+	addr = addr.WithZone("").Unmap()
+	nonEmpty := 0
+	for _, raw := range subnets {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		nonEmpty++
+		switch strings.ToLower(s) {
+		case "none", "off", "false":
+			return false
+		}
+		if p, err := netip.ParsePrefix(s); err == nil {
+			if p.Masked().Contains(addr) {
+				return true
+			}
+			continue
+		}
+		if a, err := netip.ParseAddr(s); err == nil {
+			if a.WithZone("").Unmap() == addr {
+				return true
+			}
+		}
+	}
+	return nonEmpty == 0
+}
+
+func (h *Handler) validateCallbackAddr(addr netip.Addr) error {
+	if err := validateDLNALANCallbackAddr(addr); err != nil {
+		return err
+	}
+	if h != nil && h.cfg != nil {
+		subnets := h.cfg.Snapshot().LocalNetworkSubnets
+		if len(subnets) > 0 {
+			clean := addr.WithZone("").Unmap()
+			if !netutil.IsLANIP(clean) || !matchesDLNALocalSubnets(clean, subnets) {
+				return errors.New("dlna callback address is outside configured local network subnets")
+			}
+		}
+	}
+	return nil
+}
+
+func parseCallbackURLsWithValidator(raw string, addrValidator func(netip.Addr) error) ([]string, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" || len(s) > maxDLNACallbackLen {
 		return nil, false
+	}
+	if addrValidator == nil {
+		addrValidator = validateDLNALANCallbackAddr
 	}
 	var urls []string
 	for len(s) > 0 {
@@ -1530,6 +1578,9 @@ func parseCallbackURLs(raw string) ([]string, bool) {
 		}
 		end := strings.IndexByte(s, '>')
 		if end <= 1 {
+			return nil, false
+		}
+		if len(urls) >= maxDLNACallbacksPerSub {
 			return nil, false
 		}
 		rawURL := strings.TrimSpace(s[1:end])
@@ -1546,7 +1597,7 @@ func parseCallbackURLs(raw string) ([]string, bool) {
 			return nil, false
 		}
 		if addr, addrErr := netip.ParseAddr(host); addrErr == nil {
-			if err := validateDLNALANCallbackAddr(addr); err != nil {
+			if err := addrValidator(addr); err != nil {
 				return nil, false
 			}
 		}
@@ -1556,19 +1607,31 @@ func parseCallbackURLs(raw string) ([]string, bool) {
 	return urls, len(urls) > 0
 }
 
+func parseCallbackURLs(raw string) ([]string, bool) {
+	return parseCallbackURLsWithValidator(raw, validateDLNALANCallbackAddr)
+}
+
+func (h *Handler) parseCallbackURLsForHandler(raw string) ([]string, bool) {
+	return parseCallbackURLsWithValidator(raw, h.validateCallbackAddr)
+}
+
 func isValidDLNACallback(raw string) bool {
 	_, ok := parseCallbackURLs(raw)
 	return ok
 }
 
 // validateDLNALANCallbackAddr enforces LAN-only UPnP GENA callbacks:
-// strictly requires private RFC1918 / IPv6 ULA addresses, blocking loopback, link-local metadata, multicast, and public IPs.
+// strictly requires private RFC1918 / IPv6 ULA addresses while rejecting loopback, link-local metadata,
+// cloud IMDS (including fd00:ec2::254), multicast, reserved ranges, and public IPs.
 func validateDLNALANCallbackAddr(addr netip.Addr) error {
 	addr = addr.WithZone("").Unmap()
 	if !addr.IsValid() || addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() {
 		return errors.New("dlna callback address cannot be loopback, unspecified, or multicast")
 	}
-	// Block cloud metadata 169.254.169.254 explicitly; allow only RFC1918 / RFC4193 private LAN addresses.
+	if err := netutil.ValidateIP(net.IP(addr.AsSlice()), true); err != nil {
+		return err
+	}
+	// Block non-private addresses explicitly; allow only RFC1918 / RFC4193 private LAN addresses.
 	if !addr.IsPrivate() {
 		return errors.New("dlna callback address must be a private LAN IP")
 	}
@@ -1576,6 +1639,11 @@ func validateDLNALANCallbackAddr(addr netip.Addr) error {
 }
 
 func newDLNALANCallbackClient(timeout time.Duration) *http.Client {
+	var nilHandler *Handler
+	return nilHandler.newCallbackClient(timeout)
+}
+
+func (h *Handler) newCallbackClient(timeout time.Duration) *http.Client {
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}
@@ -1591,7 +1659,7 @@ func newDLNALANCallbackClient(timeout time.Duration) *http.Client {
 				return nil, fmt.Errorf("resolve callback host: %w", err)
 			}
 			for _, ip := range ips {
-				if vErr := validateDLNALANCallbackAddr(ip); vErr != nil {
+				if vErr := h.validateCallbackAddr(ip); vErr != nil {
 					return nil, vErr
 				}
 			}
@@ -1663,7 +1731,7 @@ func (h *Handler) handleEventSubscribe(service string) http.HandlerFunc {
 		if sid != "" {
 			// Renewal request
 			sub, ok := h.subscriptions[sid]
-			if !ok || sub.Service != service {
+			if !ok || sub.Service != service || !(sub.ClientIP == "" || clientIP == "" || sub.ClientIP == clientIP) {
 				http.Error(w, "subscription not found", http.StatusPreconditionFailed)
 				return
 			}
@@ -1672,7 +1740,7 @@ func (h *Handler) handleEventSubscribe(service string) http.HandlerFunc {
 		} else {
 			// Initial subscription
 			callback := strings.TrimSpace(r.Header.Get("CALLBACK"))
-			if !isValidDLNACallback(callback) {
+			if _, ok := h.parseCallbackURLsForHandler(callback); !ok {
 				http.Error(w, "invalid or missing CALLBACK header", http.StatusPreconditionFailed)
 				return
 			}
@@ -1718,9 +1786,10 @@ func (h *Handler) handleEventUnsubscribe(service string) http.HandlerFunc {
 			http.Error(w, "missing SID header", http.StatusPreconditionFailed)
 			return
 		}
+		clientIP := normalizeDLNARateIP(netutil.ClientIP(r))
 		h.mu.Lock()
 		sub, ok := h.subscriptions[sid]
-		if !ok || sub.Service != service {
+		if !ok || sub.Service != service || !(sub.ClientIP == "" || clientIP == "" || sub.ClientIP == clientIP) {
 			h.mu.Unlock()
 			http.Error(w, "subscription not found", http.StatusPreconditionFailed)
 			return
@@ -1765,14 +1834,14 @@ func (h *Handler) BumpSystemUpdate() uint32 {
 
 	if len(targets) > 0 {
 		if client == nil {
-			client = newDLNALANCallbackClient(3 * time.Second)
+			client = h.newCallbackClient(3 * time.Second)
 		}
 		payload := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>`+"\n"+
 			`<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0">`+"\n"+
 			`  <e:property><SystemUpdateID>%d</SystemUpdateID></e:property>`+"\n"+
 			`</e:propertyset>`, newID)
 		for _, sub := range targets {
-			cbURLs, ok := parseCallbackURLs(sub.Callback)
+			cbURLs, ok := h.parseCallbackURLsForHandler(sub.Callback)
 			if !ok || len(cbURLs) == 0 {
 				continue
 			}
