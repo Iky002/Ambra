@@ -334,7 +334,11 @@ func (h *Handler) handleUpdateConfiguration(w http.ResponseWriter, r *http.Reque
 		prev = map[string]any{}
 	}
 	prevForMerge := prev
-	hostChanged := configURLHostChanged(prev, incoming)
+	baselinePrev := prev
+	if exporter, hasDefaults := p.(plugins.DefaultConfigExporter); hasDefaults {
+		baselinePrev = seedDefaultURLHostKeys(exporter.DefaultConfig(), prev)
+	}
+	hostChanged := configURLHostChanged(baselinePrev, incoming)
 	var clearedSensitiveKeys []string
 	if hostChanged {
 		prevForMerge, clearedSensitiveKeys = stripSensitiveKeys(prev)
@@ -758,6 +762,47 @@ func extractURLHostLower(v any) string {
 		return strings.ToLower(trimmed)
 	}
 	return ""
+}
+
+func seedDefaultURLHostKeys(defaults, prev map[string]any) map[string]any {
+	if len(defaults) == 0 {
+		return prev
+	}
+	out := make(map[string]any, len(defaults)+len(prev))
+	normToDefKey := make(map[string]string, len(defaults))
+	for k, v := range defaults {
+		if subDef, ok := v.(map[string]any); ok {
+			seededSub := seedDefaultURLHostKeys(subDef, nil)
+			if len(seededSub) > 0 {
+				out[k] = seededSub
+				normToDefKey[normalizeConfigKeyLookup(k)] = k
+			}
+			continue
+		}
+		if isURLOrHostConfigKey(k) {
+			out[k] = cloneValue(v)
+			normToDefKey[normalizeConfigKeyLookup(k)] = k
+		}
+	}
+	for k, v := range prev {
+		norm := normalizeConfigKeyLookup(k)
+		if subPrev, ok := v.(map[string]any); ok {
+			var subDef map[string]any
+			if defKey, hasDef := normToDefKey[norm]; hasDef {
+				subDef, _ = out[defKey].(map[string]any)
+				if defKey != k {
+					delete(out, defKey)
+				}
+			}
+			out[k] = seedDefaultURLHostKeys(subDef, subPrev)
+			continue
+		}
+		if defKey, hasDef := normToDefKey[norm]; hasDef && defKey != k {
+			delete(out, defKey)
+		}
+		out[k] = cloneValue(v)
+	}
+	return out
 }
 
 func configURLHostChanged(prev, incoming map[string]any) bool {

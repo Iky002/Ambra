@@ -185,3 +185,56 @@ func TestRegistryV0110Coverage(t *testing.T) {
 		t.Fatalf("Notify failed: %v", err)
 	}
 }
+
+type stubAllInterfacesPlugin struct {
+	manifest Manifest
+}
+
+func (s *stubAllInterfacesPlugin) Manifest() Manifest               { return s.manifest }
+func (s *stubAllInterfacesPlugin) Configure(_ map[string]any) error { return nil }
+func (s *stubAllInterfacesPlugin) FetchMetadata(_ context.Context, _ MediaQuery) (*MetadataResult, error) {
+	return &MetadataResult{Name: s.manifest.Name}, nil
+}
+func (s *stubAllInterfacesPlugin) ResolveStream(_ context.Context, rawPath string) (*StreamResolveResult, error) {
+	return &StreamResolveResult{URL: rawPath}, nil
+}
+func (s *stubAllInterfacesPlugin) SearchSubtitles(_ context.Context, _ SubtitleSearchQuery) ([]RemoteSubtitleInfo, error) {
+	return nil, nil
+}
+func (s *stubAllInterfacesPlugin) DownloadSubtitle(_ context.Context, _ string) (*SubtitleDownloadResult, error) {
+	return nil, nil
+}
+func (s *stubAllInterfacesPlugin) FetchImages(_ context.Context, _ MediaQuery) ([]RemoteImageHit, error) {
+	return nil, nil
+}
+func (s *stubAllInterfacesPlugin) Notify(_ context.Context, _ NotificationPayload) error {
+	return nil
+}
+
+func TestRegistryEnforcesManifestKinds(t *testing.T) {
+	reg := NewRegistry()
+	metaOnly := &stubAllInterfacesPlugin{manifest: Manifest{
+		ID: "ext.meta.only", Name: "Meta Only", Enabled: true, Priority: 10, Kinds: []Kind{KindMetadata},
+	}}
+	unspecifiedKinds := &stubAllInterfacesPlugin{manifest: Manifest{
+		ID: "ext.legacy.all", Name: "Legacy All", Enabled: true, Priority: 20,
+	}}
+	reg.Register(metaOnly)
+	reg.Register(unspecifiedKinds)
+
+	if got := reg.MetadataProviders(); len(got) != 2 {
+		t.Fatalf("expected 2 MetadataProviders, got %d", len(got))
+	}
+	if got := reg.StreamResolvers(); len(got) != 1 || got[0].Manifest().ID != "ext.legacy.all" {
+		t.Fatalf("expected metadata-only plugin excluded from StreamResolvers, got %+v", got)
+	}
+	if got := reg.SubtitleProviders(); len(got) != 1 || got[0].Manifest().ID != "ext.legacy.all" {
+		t.Fatalf("expected metadata-only plugin excluded from SubtitleProviders, got %+v", got)
+	}
+	if got := reg.ImageProviders(); len(got) != 1 || got[0].Manifest().ID != "ext.legacy.all" {
+		t.Fatalf("expected metadata-only plugin excluded from ImageProviders, got %+v", got)
+	}
+	if got := reg.Notifiers(); len(got) != 1 || got[0].Manifest().ID != "ext.legacy.all" {
+		t.Fatalf("expected metadata-only plugin excluded from Notifiers, got %+v", got)
+	}
+}

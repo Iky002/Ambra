@@ -10,7 +10,7 @@ import {
   saveAuth,
 } from '../../api/client'
 import { isDemoMode, setDemoModeOverride } from '../demoMode'
-import { resetDemoStore } from '../mockServer'
+import { canDemoUserAccessItem, resetDemoStore } from '../mockServer'
 
 describe('Demo Mock 引擎 - Serverless 完整闭环测试', () => {
   beforeEach(() => {
@@ -1297,5 +1297,280 @@ describe('Demo Mock 引擎 - Serverless 完整闭环测试', () => {
     await expect(
       embyFetch(`/emby/Items/${encodeURIComponent(adminPl.Id)}`, { method: 'DELETE' }),
     ).resolves.toBeUndefined()
+  })
+
+  it('用户删除彻底吊销会话 Token/清理在线会话与私有片单，QuickConnect 拦截已禁用账号，且 SyncJobs 默认归属 user-demo-admin', async () => {
+    await loginAsDemo('admin')
+
+    // 1. SyncJobs 初始默认归属 user-demo-admin
+    const syncJobs = await embyFetch<{ Items: Array<{ Id: string; UserId?: string }> }>(
+      '/emby/Sync/Jobs',
+    )
+    expect(syncJobs.Items.length).toBeGreaterThanOrEqual(2)
+    expect(syncJobs.Items.every((j) => j.UserId === 'user-demo-admin')).toBe(true)
+
+    // 2. QuickConnect 对已禁用账号返回 403
+    const guestLogin = await loginAsDemo('guest')
+    const guestId = guestLogin.User.Id
+    const guestToken = guestLogin.AccessToken
+    const guestPlaylist = await api.createPlaylist('待清理访客片单', guestId, ['item-dune-2'], 'Video')
+    await api.reportPlaying({
+      ItemId: 'item-dune-2',
+      PositionTicks: 60 * 10_000_000,
+      IsPaused: false,
+      PlayMethod: 'DirectPlay',
+    })
+
+    const qcInit = await embyFetch<{ Code: string; Secret: string }>(
+      '/emby/QuickConnect/Initiate',
+      { method: 'POST' },
+      false,
+    )
+    await embyFetch(
+      `/emby/QuickConnect/Authorize?code=${encodeURIComponent(qcInit.Code)}`,
+      { method: 'POST' },
+    )
+
+    await loginAsDemo('admin')
+    const guestBeforeDisable = await api.getUser(guestId)
+    await api.updateUserPolicy(guestId, {
+      ...guestBeforeDisable.Policy,
+      IsDisabled: true,
+    })
+    await expect(
+      api.authenticateWithQuickConnect(qcInit.Secret),
+    ).rejects.toMatchObject({
+      status: 403,
+    })
+
+    // 3. 删除用户后：其 Token 进入吊销表返回 401、在线会话清空、私有播放列表同步移除
+    const sessionsBefore = await api.getSessions()
+    expect(sessionsBefore.some((s) => s.UserId === guestId)).toBe(true)
+
+    await api.deleteUser(guestId)
+
+    const sessionsAfter = await api.getSessions()
+    expect(sessionsAfter.some((s) => s.UserId === guestId)).toBe(false)
+    await expect(api.getItem('user-demo-admin', guestPlaylist.Id)).rejects.toMatchObject({
+      status: 404,
+    })
+
+    saveAuth({
+      accessToken: guestToken,
+      userId: guestId,
+      serverId: guestLogin.ServerId,
+      userName: 'guest',
+      isAdmin: false,
+      deviceId: 'test-dev',
+    })
+    await expect(api.getSystemInfo()).rejects.toMatchObject({ status: 401 })
+  })
+
+  it('canDemoUserAccessItem 对未传入 user 的私有片单默认拒绝，且子项受限后不锁定片单所有者；全子资源路由与片单成员过滤生效', async () => {
+    const guestAuth = await loginAsDemo('guest')
+    const guestId = guestAuth.User.Id
+
+    // 1. 先创建包含沙丘 2 与肖申克的救赎的私有片单
+    const pl = await api.createPlaylist(
+      '访客测试片单',
+      guestId,
+      ['item-dune-2', 'item-shawshank-redemption'],
+      'Video',
+    )
+    const plDto = await api.getItem(guestId, pl.Id)
+    expect(canDemoUserAccessItem(undefined, plDto)).toBe(false)
+
+    // 2. 管理员将 guest 限制为最高 PG-13 (7) 且禁止媒体播放时：
+    await loginAsDemo('admin')
+    const adminCol = await api.createCollection('测试合集容器', ['item-dune-2'])
+    await api.updateUserPolicy(guestId, {
+      IsAdministrator: false,
+      EnableAllFolders: true,
+      EnabledFolders: [],
+      MaxParentalRating: 7,
+      EnableMediaPlayback: false,
+    })
+
+    // TV-14 剧集 (score=8) 在 MaxParentalRating=7 下被拦截，在 MaxParentalRating=8 下放行
+    await loginAsDemo('guest')
+    const restrictedTv7 = await api.getItems(guestId, { includeItemTypes: 'Series', limit: 50 })
+    expect(restrictedTv7.Items.some((s) => s.OfficialRating === 'TV-14')).toBe(false)
+
+    // 即使片单内子项被设为全部 R 级，片单所有者仍可访问自己的片单本身
+    const stillAccessiblePl = await api.getItem(guestId, pl.Id)
+    expect(stillAccessiblePl.Id).toBe(pl.Id)
+
+    // 片单创建与追加自动剔除无权访问的 R 级条目 (item-shawshank-redemption) 与 BoxSet/Playlist 容器
+    const filteredPl = await api.createPlaylist(
+      '受限过滤片单',
+      guestId,
+      ['item-inception', 'item-shawshank-redemption', adminCol.Id, pl.Id],
+      'Video',
+    )
+    await embyFetch(
+      `/emby/Playlists/${encodeURIComponent(filteredPl.Id)}/Items?Ids=${encodeURIComponent(`item-shawshank-redemption,${adminCol.Id}`)}`,
+      { method: 'POST' },
+    )
+    const filteredPlItems = await api.getPlaylistItems(filteredPl.Id, guestId)
+    expect(filteredPlItems.Items.map((i) => i.Id)).toEqual(['item-inception'])
+
+    // 3. EnableMediaPlayback=false 时拦截 /Sessions/Playing*
+    await expect(
+      embyFetch('/emby/Sessions/Playing', {
+        method: 'POST',
+        body: JSON.stringify({
+          ItemId: 'item-inception',
+          PositionTicks: 10_000_000,
+          IsPaused: false,
+          PlayMethod: 'DirectPlay',
+        }),
+      }),
+    ).rejects.toMatchObject({ status: 403 })
+
+    // 恢复播放权限但保持 MaxParentalRating=8（放行 TV-14，继续拦截 R / TV-MA）
+    await loginAsDemo('admin')
+    const allLibs = await api.getVirtualFolders()
+    const tvLibId = allLibs.find((l) => l.CollectionType === 'tvshows')?.ItemId || 'lib-tv'
+    const adminAudioRes = await api.getItems('user-demo-admin', {
+      includeItemTypes: 'Audio',
+      recursive: true,
+      limit: 1,
+    })
+    const realAudioId = adminAudioRes.Items[0].Id
+    await api.updateUserPolicy(guestId, {
+      IsAdministrator: false,
+      EnableAllFolders: false,
+      EnabledFolders: ['lib-movies', tvLibId],
+      MaxParentalRating: 8,
+      EnableMediaPlayback: true,
+    })
+
+    await loginAsDemo('guest')
+    const allowedTv8 = await api.getItems(guestId, { includeItemTypes: 'Series', limit: 50 })
+    expect(allowedTv8.Items.some((s) => s.OfficialRating === 'TV-14')).toBe(true)
+    expect(allowedTv8.Items.some((s) => s.OfficialRating === 'TV-MA')).toBe(false)
+
+    // 4. R 级电影与未授权音乐库条目在全部子资源端点均返回 403
+    const restrictedMovie = 'item-shawshank-redemption'
+    await expect(
+      embyFetch('/emby/Sessions/Playing', {
+        method: 'POST',
+        body: JSON.stringify({
+          ItemId: restrictedMovie,
+          PositionTicks: 10_000_000,
+          IsPaused: false,
+          PlayMethod: 'DirectPlay',
+        }),
+      }),
+    ).rejects.toMatchObject({ status: 403 })
+    await expect(
+      embyFetch('/emby/Sessions/Playing/Progress', {
+        method: 'POST',
+        body: JSON.stringify({
+          ItemId: restrictedMovie,
+          PositionTicks: 10_000_000,
+          IsPaused: false,
+          PlayMethod: 'DirectPlay',
+        }),
+      }),
+    ).rejects.toMatchObject({ status: 403 })
+    await expect(
+      embyFetch('/emby/Sessions/Playing/Stopped', {
+        method: 'POST',
+        body: JSON.stringify({
+          ItemId: restrictedMovie,
+          PositionTicks: 10_000_000,
+        }),
+      }),
+    ).rejects.toMatchObject({ status: 403 })
+    await expect(api.searchRemoteSubtitles(restrictedMovie, 'chi')).rejects.toMatchObject({
+      status: 403,
+    })
+    await expect(api.getItemImages(restrictedMovie)).rejects.toMatchObject({ status: 403 })
+    await expect(api.hideFromResume(guestId, restrictedMovie)).rejects.toMatchObject({
+      status: 403,
+    })
+    await expect(
+      embyFetch(`/emby/Users/${guestId}/Items/${restrictedMovie}/Rating?Likes=true`, {
+        method: 'POST',
+      }),
+    ).rejects.toMatchObject({ status: 403 })
+    await expect(api.toggleFavorite(guestId, restrictedMovie, false)).rejects.toMatchObject({
+      status: 403,
+    })
+    await expect(api.togglePlayed(guestId, restrictedMovie, false)).rejects.toMatchObject({
+      status: 403,
+    })
+    await expect(api.getLocalTrailers(guestId, restrictedMovie)).rejects.toMatchObject({
+      status: 403,
+    })
+    await expect(api.getSpecialFeatures(guestId, restrictedMovie)).rejects.toMatchObject({
+      status: 403,
+    })
+    await expect(api.getAudioLyrics(realAudioId)).rejects.toMatchObject({ status: 403 })
+    await expect(
+      embyFetch(`/emby/Videos/${restrictedMovie}/ms-1/Attachments`),
+    ).rejects.toMatchObject({
+      status: 403,
+    })
+    await expect(embyFetch(`/emby/Videos/${restrictedMovie}/index.bif`)).rejects.toMatchObject({
+      status: 403,
+    })
+    await expect(api.getThumbnailSet(restrictedMovie)).rejects.toMatchObject({ status: 403 })
+  })
+
+  it('DeleteInfo 与单条目删除严格校验虚拟非磁盘类型、剧集后代权限，并同步清理 libraryItems 与孤立项引用', async () => {
+    await loginAsDemo('admin')
+    const boxSet = await api.createCollection('待测虚拟合集', ['item-dune-2'])
+
+    // 1. 管理员查看虚拟容器 DeleteInfo 返回空物理路径数组
+    const boxSetDeleteInfo = await api.getItemDeleteInfo(boxSet.Id)
+    expect(boxSetDeleteInfo.Paths).toEqual([])
+
+    // 2. 找出一部包含分集的剧集并将其中一集打上受限标签，验证非管理员无法整部级联删除
+    const adminSeriesList = await api.getItems('user-demo-admin', {
+      includeItemTypes: 'Series',
+      limit: 10,
+    })
+    const targetSeries = adminSeriesList.Items[0]
+    expect(targetSeries).toBeDefined()
+    const seriesEps = await api.getEpisodes(targetSeries.Id, 'user-demo-admin')
+    expect(seriesEps.Items.length).toBeGreaterThan(0)
+    await api.updateItemMetadata(seriesEps.Items[0].Id, {
+      Tags: ['restricted-ep-tag'],
+    })
+
+    const guestUser = await api.getUser('user-demo-guest')
+    await api.updateUserPolicy(guestUser.Id, {
+      IsAdministrator: false,
+      EnableAllFolders: true,
+      EnabledFolders: [],
+      EnableContentDeletion: true,
+      BlockedTags: ['restricted-ep-tag'],
+    })
+
+    // 3. 切换为具备 EnableContentDeletion 的普通用户：禁止删除虚拟 BoxSet 及含受限分集的整部 Series
+    await loginAsDemo('guest')
+    await expect(api.getItemDeleteInfo(boxSet.Id)).rejects.toMatchObject({ status: 403 })
+    await expect(api.deleteItem(boxSet.Id)).rejects.toMatchObject({ status: 403 })
+    await expect(api.getItemDeleteInfo(targetSeries.Id)).rejects.toMatchObject({ status: 403 })
+    await expect(api.deleteItem(targetSeries.Id)).rejects.toMatchObject({ status: 403 })
+
+    // 4. 管理员删除 BoxSet 与清理孤立记录时同步清理 libraryItems
+    await loginAsDemo('admin')
+    await api.deleteItem(boxSet.Id)
+    const collectionsAfter = await embyFetch<{ Items: Array<{ Id: string }> }>(
+      '/emby/Collections?UserId=user-demo-admin',
+    )
+    expect(collectionsAfter.Items.some((c) => c.Id === boxSet.Id)).toBe(false)
+
+    const colWithOrphan = await api.createCollection('含孤立项合集', ['item-inception'])
+    const cleanRes = await embyFetch<{ Deleted: number }>('/api/admin/governance/orphans/cleanup', {
+      method: 'POST',
+      body: JSON.stringify({ ItemIds: ['item-inception'] }),
+    })
+    expect(cleanRes.Deleted).toBe(1)
+    const colItemsAfterOrphan = await api.getCollectionItems(colWithOrphan.Id, 'user-demo-admin')
+    expect(colItemsAfterOrphan.Items.some((i) => i.Id === 'item-inception')).toBe(false)
   })
 })

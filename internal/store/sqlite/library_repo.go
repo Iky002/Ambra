@@ -3360,25 +3360,37 @@ func (r *LibraryRepo) GetResumeItemsWithUserPolicy(ctx context.Context, serverID
 		limit = 20
 	}
 	pPol := policyFromUserPolicy(policy)
+	normViewer := guid.Normalize(userID)
+	viewerIsAdmin := policy.IsAdministrator
+	if !viewerIsAdmin && normViewer != "" {
+		var isAdmin int
+		if err := r.store.Reader.QueryRowContext(ctx, `SELECT is_admin FROM users WHERE id = ? OR id = ?`, normViewer, strings.TrimSpace(userID)).Scan(&isAdmin); err == nil && isAdmin == 1 {
+			viewerIsAdmin = true
+		}
+	}
+	playlistPublicOnly := !viewerIsAdmin && normViewer == ""
 	isResumable := true
 	return r.QueryItems(ctx, ItemFilter{
-		ServerID:            serverID,
-		UserID:              userID,
-		ParentID:            parentID,
-		AllowedLibraryIDs:   allowedLibraryIDs,
-		MaxParentalRating:   pPol.MaxParentalRating,
-		BlockUnratedItems:   pPol.BlockUnratedItems,
-		BlockedTags:         pPol.BlockedTags,
-		AllowedTags:         pPol.AllowedTags,
-		Recursive:           parentID != "",
-		IncludeItemTypes:    includeTypes,
-		IsResumable:         &isResumable,
-		ExcludeHiddenResume: true,
-		SortBy:              []string{"DatePlayed"},
-		SortOrder:           "Descending",
-		StartIndex:          startIndex,
-		Limit:               limit,
-		Fields:              fields,
+		ServerID:              serverID,
+		UserID:                userID,
+		PlaylistViewerUserID:  normViewer,
+		PlaylistViewerIsAdmin: viewerIsAdmin,
+		PlaylistPublicOnly:    playlistPublicOnly,
+		ParentID:              parentID,
+		AllowedLibraryIDs:     allowedLibraryIDs,
+		MaxParentalRating:     pPol.MaxParentalRating,
+		BlockUnratedItems:     pPol.BlockUnratedItems,
+		BlockedTags:           pPol.BlockedTags,
+		AllowedTags:           pPol.AllowedTags,
+		Recursive:             parentID != "",
+		IncludeItemTypes:      includeTypes,
+		IsResumable:           &isResumable,
+		ExcludeHiddenResume:   true,
+		SortBy:                []string{"DatePlayed"},
+		SortOrder:             "Descending",
+		StartIndex:            startIndex,
+		Limit:                 limit,
+		Fields:                fields,
 	})
 }
 

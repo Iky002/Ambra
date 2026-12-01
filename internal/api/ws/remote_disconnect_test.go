@@ -261,4 +261,83 @@ func TestDisconnectRemoteClientsMultiValueProxyHeader(t *testing.T) {
 	}
 }
 
+func TestDisconnectRemoteClientsMultiHopTrustedProxyChain(t *testing.T) {
+	dir := t.TempDir()
+	store, err := sqlite.Open(filepath.Join(dir, "ws_multihop_proxy.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	cfg := config.Default(dir)
+	userRepo := sqlite.NewUserRepo(store)
+	authSvc := auth.NewService(userRepo, cfg)
+	bus := eventbus.New()
+	sessMgr := session.NewManager(userRepo, cfg, bus)
+	hub := NewHub(authSvc, sessMgr, bus)
+	hub.SetConfig(cfg)
+	t.Cleanup(hub.Close)
+
+	// Initially trust both loopback (127.0.0.1) and upstream edge proxy (203.0.113.10).
+	netutil.SetTrustedProxies([]string{"127.0.0.1/32", "203.0.113.10/32"})
+	t.Cleanup(func() { netutil.SetTrustedProxies(nil) })
+
+	ctx := context.Background()
+	if _, err := authSvc.CreateUser(ctx, "multihopuser", "pass1234", false); err != nil {
+		t.Fatal(err)
+	}
+	authRes, err := authSvc.AuthenticateByName(ctx, "multihopuser", "pass1234", "", auth.ClientInfo{DeviceID: "dev-mh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(hub.ServeHTTP))
+	t.Cleanup(ts.Close)
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	// Multi-hop XFF: client claims 192.168.1.50 via upstream proxy 203.0.113.10 -> 127.0.0.1.
+	multiHopHdr := http.Header{"X-Forwarded-For": []string{"192.168.1.50, 203.0.113.10"}}
+	multiHopConn, _, err := websocket.Dial(ctx, wsBase+"?api_key="+authRes.AccessToken, &websocket.DialOptions{HTTPHeader: multiHopHdr})
+	if err != nil {
+		t.Fatalf("dial multi-hop ws: %v", err)
+	}
+	defer multiHopConn.CloseNow()
+
+	// Single-hop LAN XFF via 127.0.0.1 (stays trusted when only 203.0.113.10 is removed).
+	lanHopHdr := http.Header{"X-Forwarded-For": []string{"192.168.1.60"}}
+	lanHopConn, _, err := websocket.Dial(ctx, wsBase+"?api_key="+authRes.AccessToken, &websocket.DialOptions{HTTPHeader: lanHopHdr})
+	if err != nil {
+		t.Fatalf("dial lan-hop ws: %v", err)
+	}
+	defer lanHopConn.CloseNow()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for hub.ClientCount() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if hub.ClientCount() != 2 {
+		t.Fatalf("expected 2 connected WS clients, got %d", hub.ClientCount())
+	}
+
+	// Remove 203.0.113.10 from TrustedProxies while keeping 127.0.0.1 trusted, and disable remote access.
+	netutil.SetTrustedProxies([]string{"127.0.0.1/32"})
+	cfg.Update(func(c *config.Config) {
+		f := false
+		c.EnableRemoteAccessGlobal = &f
+	})
+	hub.DisconnectRemoteClients()
+
+	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	for {
+		if _, _, rErr := multiHopConn.Read(readCtx); rErr != nil {
+			break
+		}
+	}
+	if got := hub.ClientCount(); got != 1 {
+		t.Fatalf("expected multi-hop client disconnected and 1 single-hop LAN client remaining, got %d", got)
+	}
+}
+
+
 

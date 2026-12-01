@@ -1797,11 +1797,13 @@ func (h *Handler) proxyChannelStreamWithSessionAndUser(w http.ResponseWriter, r 
 	}
 	trimmed := strings.TrimSpace(streamURL)
 	if err := h.validateStreamURL(trimmed, allowPrivateLAN); err != nil {
-		httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("unsafe channel stream url: %v", err))
+		slog.Warn("livetv: unsafe channel stream url", "channel_id", channelID, "host", redactStreamURLHost(trimmed))
+		httpx.Error(w, http.StatusBadRequest, "unsafe channel stream url")
 		return
 	}
 	if _, err := http.NewRequestWithContext(r.Context(), http.MethodGet, trimmed, nil); err != nil {
-		httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("invalid channel stream url: %v", err))
+		slog.Warn("livetv: invalid channel stream url", "channel_id", channelID, "host", redactStreamURLHost(trimmed))
+		httpx.Error(w, http.StatusBadRequest, "invalid channel stream url")
 		return
 	}
 	if r != nil && r.Context().Err() != nil {
@@ -1847,19 +1849,22 @@ func (h *Handler) proxyChannelStreamWithSessionAndUser(w http.ResponseWriter, r 
 
 	req, err := http.NewRequestWithContext(upCtx, http.MethodGet, trimmed, nil)
 	if err != nil {
-		httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("invalid channel stream url: %v", err))
+		slog.Warn("livetv: invalid channel stream url", "channel_id", channelID, "host", redactStreamURLHost(trimmed))
+		httpx.Error(w, http.StatusBadRequest, "invalid channel stream url")
 		return
 	}
 	if ua != "" {
 		req.Header.Set("User-Agent", ua)
 	}
 
+	originURL, _ := url.Parse(trimmed)
 	resp, err := client.Do(req)
 	if err != nil {
 		if r.Context().Err() != nil && !watchdog.TimedOut() {
 			return
 		}
-		httpx.Error(w, http.StatusBadGateway, fmt.Sprintf("upstream stream error: %v", err))
+		slog.Warn("livetv: upstream stream error", "channel_id", channelID, "host", redactStreamURLHost(trimmed))
+		httpx.Error(w, http.StatusBadGateway, "upstream stream error")
 		return
 	}
 	defer resp.Body.Close()
@@ -1883,7 +1888,8 @@ func (h *Handler) proxyChannelStreamWithSessionAndUser(w http.ResponseWriter, r 
 			if r.Context().Err() != nil && !watchdog.TimedOut() {
 				return
 			}
-			httpx.Error(w, http.StatusBadGateway, fmt.Sprintf("upstream playlist read error: %v", err))
+			slog.Warn("livetv: upstream playlist read error", "channel_id", channelID, "host", redactStreamURLHost(trimmed))
+			httpx.Error(w, http.StatusBadGateway, "upstream playlist read error")
 			return
 		}
 		if len(raw) > maxHLSPlaylistBytes {
@@ -1892,7 +1898,7 @@ func (h *Handler) proxyChannelStreamWithSessionAndUser(w http.ResponseWriter, r 
 		}
 
 		proxyBase := computeHLSProxyBase(r, channelID)
-		rewritten := h.rewriteHLSPlaylistWithSessionAndUser(string(raw), baseURL, channelID, proxyBase, "", allowPrivateLAN, sessionIAT, maxExp, streamUID)
+		rewritten := h.rewriteHLSPlaylistWithSessionAndUser(string(raw), originURL, baseURL, channelID, proxyBase, "", allowPrivateLAN, sessionIAT, maxExp, streamUID)
 		safeCT := sanitizeLiveTVProxyContentType(ct, "application/vnd.apple.mpegurl")
 		w.Header().Set("Content-Type", safeCT)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -1918,6 +1924,14 @@ func (h *Handler) proxyChannelStreamWithSessionAndUser(w http.ResponseWriter, r 
 	_, _ = io.Copy(dst, bodyReader)
 }
 
+func redactStreamURLHost(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil || strings.TrimSpace(u.Host) == "" {
+		return "(redacted)"
+	}
+	return u.Host
+}
+
 func isHLSStreamURLForHub(rawURL string) bool {
 	isHLS, _ := detectStreamFormat(rawURL)
 	return isHLS
@@ -1935,7 +1949,8 @@ func (h *Handler) serveMultiplexedStream(
 	key := streamKeyForChannel(channelID, streamURL, allowPrivateLAN)
 	b, sub, err := h.streamHub.acquireOrCreate(key, streamURL, userAgent, client)
 	if err != nil {
-		httpx.Error(w, http.StatusBadGateway, fmt.Sprintf("live stream hub error: %v", err))
+		slog.Warn("livetv: live stream hub error", "channel_id", channelID, "host", redactStreamURLHost(streamURL))
+		httpx.Error(w, http.StatusBadGateway, "upstream stream error")
 		return
 	}
 	defer b.removeSubscriber(sub)
@@ -1950,7 +1965,8 @@ func (h *Handler) serveMultiplexedStream(
 		if r.Context().Err() != nil {
 			return
 		}
-		httpx.Error(w, http.StatusBadGateway, fmt.Sprintf("upstream stream error: %v", b.initErr))
+		slog.Warn("livetv: upstream stream error", "channel_id", channelID, "host", redactStreamURLHost(streamURL))
+		httpx.Error(w, http.StatusBadGateway, "upstream stream error")
 		return
 	}
 
@@ -1960,8 +1976,9 @@ func (h *Handler) serveMultiplexedStream(
 			return
 		}
 		if channelID != "" {
+			originURL, _ := url.Parse(strings.TrimSpace(streamURL))
 			proxyBase := computeHLSProxyBase(r, channelID)
-			rewritten := h.rewriteHLSPlaylistWithSessionAndUser(string(b.hlsRaw), b.baseURL, channelID, proxyBase, "", allowPrivateLAN, sessionIAT, maxExp, streamUID)
+			rewritten := h.rewriteHLSPlaylistWithSessionAndUser(string(b.hlsRaw), originURL, b.baseURL, channelID, proxyBase, "", allowPrivateLAN, sessionIAT, maxExp, streamUID)
 			safeCT := sanitizeLiveTVProxyContentType(b.contentType, "application/vnd.apple.mpegurl")
 			w.Header().Set("Content-Type", safeCT)
 			w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -2094,10 +2111,13 @@ func (h *Handler) rewriteHLSPlaylistWithPolicyAndExp(playlist string, baseURL *u
 }
 
 func (h *Handler) rewriteHLSPlaylistWithSession(playlist string, baseURL *url.URL, channelID, proxyBase, token string, allowPrivateLAN bool, sessionIAT, maxExp int64) string {
-	return h.rewriteHLSPlaylistWithSessionAndUser(playlist, baseURL, channelID, proxyBase, token, allowPrivateLAN, sessionIAT, maxExp, "")
+	return h.rewriteHLSPlaylistWithSessionAndUser(playlist, nil, baseURL, channelID, proxyBase, token, allowPrivateLAN, sessionIAT, maxExp, "")
 }
 
-func (h *Handler) rewriteHLSPlaylistWithSessionAndUser(playlist string, baseURL *url.URL, channelID, proxyBase, token string, allowPrivateLAN bool, sessionIAT, maxExp int64, uid string) string {
+func (h *Handler) rewriteHLSPlaylistWithSessionAndUser(playlist string, originURL, baseURL *url.URL, channelID, proxyBase, token string, allowPrivateLAN bool, sessionIAT, maxExp int64, uid string) string {
+	if originURL == nil {
+		originURL = baseURL
+	}
 	if proxyBase == "" {
 		proxyBase = "Stream"
 	}
@@ -2111,10 +2131,6 @@ func (h *Handler) rewriteHLSPlaylistWithSessionAndUser(playlist string, baseURL 
 	}
 	if maxExp > 0 && exp > maxExp {
 		exp = maxExp
-	}
-	lanFlag := "0"
-	if allowPrivateLAN {
-		lanFlag = "1"
 	}
 	normUID := guid.Normalize(uid)
 	rewriteURI := func(rawURI string) (string, bool) {
@@ -2134,20 +2150,25 @@ func (h *Handler) rewriteHLSPlaylistWithSessionAndUser(playlist string, baseURL 
 		if scheme != "http" && scheme != "https" {
 			return "", false
 		}
+		subAllowLAN := allowPrivateLAN && sameHTTPOrigin(resolved, originURL) && sameHTTPOrigin(resolved, baseURL)
 		resolvedStr := resolved.String()
-		if err := h.validateStreamURL(resolvedStr, allowPrivateLAN); err != nil {
+		if err := h.validateStreamURL(resolvedStr, subAllowLAN); err != nil {
 			return "", false
+		}
+		lanFlag := "0"
+		if subAllowLAN {
+			lanFlag = "1"
 		}
 		var proxied string
 		if sessionIAT > 0 {
-			sig := h.signProxyTargetWithIATAndUser(channelID, resolvedStr, allowPrivateLAN, sessionIAT, exp, normUID)
+			sig := h.signProxyTargetWithIATAndUser(channelID, resolvedStr, subAllowLAN, sessionIAT, exp, normUID)
 			proxied = proxyBase + "?target=" + url.QueryEscape(resolvedStr) + "&exp=" + strconv.FormatInt(exp, 10) + "&iat=" + strconv.FormatInt(sessionIAT, 10) + "&lan=" + lanFlag
 			if normUID != "" {
 				proxied += "&uid=" + url.QueryEscape(normUID)
 			}
 			proxied += "&sig=" + sig
 		} else {
-			sig := h.signProxyTargetWithUser(channelID, resolvedStr, allowPrivateLAN, exp, normUID)
+			sig := h.signProxyTargetWithUser(channelID, resolvedStr, subAllowLAN, exp, normUID)
 			proxied = proxyBase + "?target=" + url.QueryEscape(resolvedStr) + "&exp=" + strconv.FormatInt(exp, 10) + "&lan=" + lanFlag
 			if normUID != "" {
 				proxied += "&uid=" + url.QueryEscape(normUID)

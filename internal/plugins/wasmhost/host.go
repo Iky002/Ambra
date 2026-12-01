@@ -880,10 +880,7 @@ func (p *WasmPlugin) DownloadSubtitle(ctx context.Context, subtitleID string) (*
 // function when present (forwarding the JSON notification envelope via WASI stdin and/or linear memory).
 // Modules that do not export "ambra_notify" (or disabled plugins) return nil cleanly.
 func (p *WasmPlugin) Notify(ctx context.Context, event plugins.NotificationPayload) error {
-	p.mu.RLock()
-	enabled := p.enabled
-	p.mu.RUnlock()
-	if !enabled || p.compiled == nil {
+	if !p.supports(plugins.KindNotifier) || p.compiled == nil {
 		return nil
 	}
 

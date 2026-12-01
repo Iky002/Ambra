@@ -1780,12 +1780,56 @@ func resolvePathForContainment(p string) string {
 	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
 		return filepath.Clean(resolved)
 	}
-	// If the target file does not exist yet, resolve its parent directory.
-	dir := filepath.Dir(clean)
-	if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil {
-		return filepath.Join(filepath.Clean(resolvedDir), filepath.Base(clean))
+	// If the target or intermediate directory does not exist yet, walk up to the nearest existing ancestor.
+	cur := clean
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		base := filepath.Base(cur)
+		if parent == cur {
+			break
+		}
+		tail = append(tail, base)
+		if resolvedDir, err := filepath.EvalSymlinks(parent); err == nil {
+			out := filepath.Clean(resolvedDir)
+			for i := len(tail) - 1; i >= 0; i-- {
+				out = filepath.Join(out, tail[i])
+			}
+			return out
+		}
+		cur = parent
 	}
 	return clean
+}
+
+func (h *Handler) isPathWithinItemSubtitleCache(itemID, targetPath string) bool {
+	itemID = guid.Normalize(itemID)
+	if itemID == "" {
+		return false
+	}
+	cleanTarget := filepath.Clean(strings.TrimSpace(targetPath))
+	if cleanTarget == "" || cleanTarget == "." {
+		return false
+	}
+	if lfi, err := os.Lstat(cleanTarget); err == nil && lfi.Mode()&os.ModeSymlink != 0 {
+		if _, sErr := filepath.EvalSymlinks(cleanTarget); sErr != nil {
+			return false
+		}
+	}
+	cacheDir := filepath.Join(os.TempDir(), "ambra-subtitles", itemID)
+	if h.cfg != nil && strings.TrimSpace(h.cfg.SubtitleCacheDir()) != "" {
+		cacheDir = filepath.Join(h.cfg.SubtitleCacheDir(), "downloaded", itemID)
+	}
+	root := resolvePathForContainment(cacheDir)
+	target := resolvePathForContainment(cleanTarget)
+	if root == "" || target == "" {
+		return false
+	}
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
 func (h *Handler) isPathWithinLibraryRoots(ctx context.Context, targetPath string) bool {
@@ -2075,7 +2119,7 @@ func (h *Handler) handleDeleteSubtitle(w http.ResponseWriter, r *http.Request) {
 
 	cleanPath := strings.TrimSpace(subPath.String)
 	if cleanPath != "" {
-		if !h.isPathWithinLibraryRoots(r.Context(), cleanPath) {
+		if !h.isPathWithinLibraryRoots(r.Context(), cleanPath) && !h.isPathWithinItemSubtitleCache(itemID, cleanPath) {
 			httpx.Error(w, http.StatusForbidden, "subtitle path outside configured library roots")
 			return
 		}

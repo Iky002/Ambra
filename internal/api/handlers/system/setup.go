@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/ambra-media/ambra/internal/config"
 	"github.com/ambra-media/ambra/internal/core/auth"
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
+	"github.com/ambra-media/ambra/internal/plugins"
 )
 
 const (
@@ -166,6 +168,56 @@ func (h *Handler) persistBuiltinPluginConfig(pluginID string, updates map[string
 	}
 }
 
+func isDefaultTMDBBaseURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return true
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.User != nil {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	return strings.EqualFold(u.Hostname(), "api.themoviedb.org")
+}
+
+func extractTMDBBaseURL(cfgMap map[string]any) string {
+	for k, v := range cfgMap {
+		nk := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(k), "_", ""))
+		if nk == "baseurl" {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
+
+func (h *Handler) effectiveTMDBBaseURL() string {
+	if h.userRepo != nil {
+		if raw, err := h.userRepo.GetServerConfig(context.Background(), "plugin:"+tmdbPluginID); err == nil && strings.TrimSpace(raw) != "" {
+			var saved map[string]any
+			if json.Unmarshal([]byte(raw), &saved) == nil {
+				if bu := extractTMDBBaseURL(saved); bu != "" {
+					return bu
+				}
+			}
+		}
+	}
+	if h.registry != nil {
+		if p, ok := h.registry.Get(tmdbPluginID); ok {
+			if exporter, ok := p.(plugins.DefaultConfigExporter); ok {
+				if bu := extractTMDBBaseURL(exporter.DefaultConfig()); bu != "" {
+					return bu
+				}
+			}
+		}
+	}
+	return "https://api.themoviedb.org/3"
+}
+
 func (h *Handler) syncTMDBPlugin() {
 	if h.cfg == nil {
 		return
@@ -173,18 +225,23 @@ func (h *Handler) syncTMDBPlugin() {
 	snap := h.cfg.Snapshot()
 	apiKey := snap.TMDBApiKey
 	lang := snap.TMDBLanguage
+	envOverridden := h.cfg.IsTMDBKeyEnvOverridden()
+	effBaseURL := h.effectiveTMDBBaseURL()
 	if h.registry != nil {
 		if p, ok := h.registry.Get(tmdbPluginID); ok {
-			_ = p.Configure(map[string]any{
-				"api_key":  apiKey,
+			cfgMap := map[string]any{
 				"language": lang,
-			})
+			}
+			if !envOverridden || isDefaultTMDBBaseURL(effBaseURL) {
+				cfgMap["api_key"] = apiKey
+			}
+			_ = p.Configure(cfgMap)
 		}
 	}
 	updates := map[string]any{
 		"language": lang,
 	}
-	if !h.cfg.IsTMDBKeyEnvOverridden() {
+	if !envOverridden {
 		updates["api_key"] = apiKey
 	}
 	h.persistBuiltinPluginConfig(tmdbPluginID, updates)

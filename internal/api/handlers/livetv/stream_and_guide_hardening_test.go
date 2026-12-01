@@ -2,6 +2,8 @@ package livetv
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -24,7 +26,7 @@ func TestLiveTVHLSRewriterNewlinesWhitespaceAndFailClosed(t *testing.T) {
 	baseURL, _ := url.Parse("https://93.184.216.34/live/index.m3u8")
 
 	raw := "#EXTM3U\r#EXT-X-KEY:METHOD=AES-128,URI = \"https://93.184.216.34/k.key\"\r\n#EXT-X-MAP:URI = \"unclosed\rseg0.ts\r"
-	out := h.rewriteHLSPlaylistWithSessionAndUser(raw, baseURL, "ch-1", "Stream", "", false, 1000, 0, "user-123")
+	out := h.rewriteHLSPlaylistWithSessionAndUser(raw, baseURL, baseURL, "ch-1", "Stream", "", false, 1000, 0, "user-123")
 	if strings.Contains(out, "\r") {
 		t.Fatalf("expected CR normalized out, got %q", out)
 	}
@@ -342,5 +344,125 @@ func TestPruneOrphanedChannelMappingsUsesCallback(t *testing.T) {
 	if _, ok := gotChannels["ch-live"]; !ok {
 		t.Fatalf("expected ch-live in activeChannels, got %+v", gotChannels)
 	}
+}
+
+func TestLiveTVHLSRewriterSameOriginLANScoping(t *testing.T) {
+	h := New(nil, config.Default(t.TempDir()))
+	defer h.Close()
+
+	h.mu.Lock()
+	h.state.TunerHosts = []TunerHostInfo{{Id: "th-lan", Type: "m3u", AllowPrivateNetwork: true}}
+	h.state.Channels = []ChannelInfo{{
+		Id:          "ch-lan",
+		Name:        "LAN Tuner",
+		StreamUrl:   "http://192.168.1.50/live/index.m3u8",
+		TunerHostId: "th-lan",
+	}}
+	h.mu.Unlock()
+
+	lanOrigin, _ := url.Parse("http://192.168.1.50/live/index.m3u8")
+	playlist := strings.Join([]string{
+		"#EXTM3U",
+		`#EXT-X-KEY:METHOD=AES-128,URI="http://192.168.1.99:8080/secret.key"`,
+		"#EXTINF:4.0,",
+		"seg1.ts",
+		"#EXTINF:4.0,",
+		"http://192.168.1.99:8080/secret",
+		"#EXTINF:4.0,",
+		"https://93.184.216.34/cdn/seg2.ts",
+	}, "\n")
+
+	rewritten := h.rewriteHLSPlaylist(playlist, lanOrigin, "ch-lan", "Stream", "")
+	if strings.Contains(rewritten, "192.168.1.99") {
+		t.Fatalf("expected cross-host LAN segment/key to be dropped, got:\n%s", rewritten)
+	}
+	if !strings.Contains(rewritten, url.QueryEscape("http://192.168.1.50/live/seg1.ts")) || !strings.Contains(rewritten, "&lan=1&sig=") {
+		t.Fatalf("expected same-origin LAN segment signed with lan=1, got:\n%s", rewritten)
+	}
+	if !strings.Contains(rewritten, url.QueryEscape("https://93.184.216.34/cdn/seg2.ts")) || !strings.Contains(rewritten, "&lan=0&sig=") {
+		t.Fatalf("expected cross-origin public segment signed with lan=0, got:\n%s", rewritten)
+	}
+
+	// Post-redirect cross-origin playlist must NOT sign lan=1 or allow original LAN host.
+	pubRedirectBase, _ := url.Parse("https://93.184.216.34/live/index.m3u8")
+	redirectPlaylist := "#EXTM3U\n#EXTINF:4.0,\nseg_redir.ts\n#EXTINF:4.0,\nhttp://192.168.1.50/live/admin.ts\n"
+	rewrittenRedir := h.rewriteHLSPlaylistWithSessionAndUser(redirectPlaylist, lanOrigin, pubRedirectBase, "ch-lan", "Stream", "", true, 1000, 0, "u1")
+	if strings.Contains(rewrittenRedir, "192.168.1.50") || strings.Contains(rewrittenRedir, "&lan=1") {
+		t.Fatalf("expected post-redirect cross-origin playlist to block LAN and never sign lan=1, got:\n%s", rewrittenRedir)
+	}
+	if !strings.Contains(rewrittenRedir, url.QueryEscape("https://93.184.216.34/live/seg_redir.ts")) || !strings.Contains(rewrittenRedir, "&lan=0") {
+		t.Fatalf("expected post-redirect public segment signed with lan=0, got:\n%s", rewrittenRedir)
+	}
+}
+
+func TestLiveTVStreamErrorRedactsUpstreamCredentials(t *testing.T) {
+	h := New(nil, config.Default(t.TempDir()))
+	defer h.Close()
+
+	var failPlaylistRead bool
+	errTransport := rtFunc(func(req *http.Request) (*http.Response, error) {
+		if failPlaylistRead {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/vnd.apple.mpegurl"}},
+				Body:       io.NopCloser(errReaderLiveTV{}),
+			}, nil
+		}
+		return nil, &url.Error{
+			Op:  "Get",
+			URL: req.URL.String(),
+			Err: errors.New("connection refused"),
+		}
+	})
+	h.publicStreamClient = &http.Client{Transport: errTransport}
+	h.streamClient = &http.Client{Transport: errTransport}
+
+	assertRedacted := func(body string) {
+		t.Helper()
+		for _, secret := range []string{"iptvuser", "s3cr3tPass", "secretToken99", "93.184.216.34", "101.ts", "101.m3u8"} {
+			if strings.Contains(body, secret) {
+				t.Fatalf("error response leaked upstream secret %q in body: %s", secret, body)
+			}
+		}
+	}
+
+	// 1. Unsafe loopback URL with credentials -> 400 static message without URL
+	recUnsafe := httptest.NewRecorder()
+	h.ProxyChannelStream(recUnsafe, httptest.NewRequest(http.MethodGet, "/stream", nil), "ch-u", "http://iptvuser:s3cr3tPass@127.0.0.1:8080/live/secretToken99/101.ts")
+	if recUnsafe.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d", recUnsafe.Code)
+	}
+	assertRedacted(recUnsafe.Body.String())
+
+	// 2. Direct HLS upstream connection error -> 502 static message without URL
+	recHLS := httptest.NewRecorder()
+	h.ProxyChannelStream(recHLS, httptest.NewRequest(http.MethodGet, "/stream", nil), "ch-hls", "http://iptvuser:s3cr3tPass@93.184.216.34:8080/live/secretToken99/101.m3u8")
+	if recHLS.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d", recHLS.Code)
+	}
+	assertRedacted(recHLS.Body.String())
+
+	// 3. Multiplexed TS upstream connection error (b.initErr) -> 502 static message without URL
+	recMux := httptest.NewRecorder()
+	h.ProxyChannelStream(recMux, httptest.NewRequest(http.MethodGet, "/stream", nil), "ch-mux", "http://iptvuser:s3cr3tPass@93.184.216.34:8080/live/secretToken99/101.ts")
+	if recMux.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d", recMux.Code)
+	}
+	assertRedacted(recMux.Body.String())
+
+	// 4. HLS playlist body read error -> 502 static message without URL
+	failPlaylistRead = true
+	recReadErr := httptest.NewRecorder()
+	h.ProxyChannelStream(recReadErr, httptest.NewRequest(http.MethodGet, "/stream", nil), "ch-read", "http://iptvuser:s3cr3tPass@93.184.216.34:8080/live/secretToken99/101.m3u8")
+	if recReadErr.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d", recReadErr.Code)
+	}
+	assertRedacted(recReadErr.Body.String())
+}
+
+type errReaderLiveTV struct{}
+
+func (errReaderLiveTV) Read(_ []byte) (int, error) {
+	return 0, errors.New("broken stream read")
 }
 

@@ -89,12 +89,16 @@ func TestLoaderLoadFromDir(t *testing.T) {
 	if got := reg.MetadataProviders(); len(got) != 1 || got[0].Manifest().ID != "ext.alpha" {
 		t.Fatalf("unexpected MetadataProviders: %+v", got)
 	}
-	// ext.beta is disabled; ext.alpha is enabled and implements StreamResolver but skips non-stream kind
+	// ext.beta is disabled; ext.alpha is metadata-only and excluded from StreamResolvers
 	resolvers := reg.StreamResolvers()
-	if len(resolvers) != 1 || resolvers[0].Manifest().ID != "ext.alpha" {
+	if len(resolvers) != 0 {
 		t.Fatalf("unexpected StreamResolvers: %+v", resolvers)
 	}
-	if sr, err := resolvers[0].ResolveStream(context.Background(), "/a.strm"); err != nil || sr != nil {
+	alphaPlug, ok := reg.Get("ext.alpha")
+	if !ok {
+		t.Fatal("expected ext.alpha in registry")
+	}
+	if sr, err := alphaPlug.(plugins.StreamResolver).ResolveStream(context.Background(), "/a.strm"); err != nil || sr != nil {
 		t.Fatalf("metadata-only plugin should skip ResolveStream, got (%+v, %v)", sr, err)
 	}
 }

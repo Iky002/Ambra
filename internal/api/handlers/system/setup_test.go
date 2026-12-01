@@ -512,3 +512,41 @@ func TestSyncTMDBPluginPreservesSQLiteKeyWhenEnvOverridden(t *testing.T) {
 	}
 }
 
+func TestSyncTMDBPluginSuppressesEnvKeyForCustomBaseURL(t *testing.T) {
+	t.Setenv("AMBRA_TMDB_API_KEY", "env-tmdb-secret-do-not-leak")
+	dir := t.TempDir()
+	cfg, err := config.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := sqlite.Open(filepath.Join(dir, "tmdb_custom_host.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	userRepo := sqlite.NewUserRepo(store)
+
+	if err := userRepo.SetServerConfig(context.Background(), "plugin:"+tmdbPluginID, `{"base_url":"https://93.184.216.34/3","language":"en-US"}`); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := plugins.NewRegistry()
+	spy := &spyTMDBPlugin{}
+	reg.Register(spy)
+
+	h := NewHandler(cfg, userRepo, reg)
+	cfg.Update(func(c *config.Config) {
+		c.TMDBLanguage = "ja-JP"
+	})
+	h.syncTMDBPlugin()
+
+	calls, liveKey, liveLang := spy.snapshot()
+	if calls != 1 || liveLang != "ja-JP" {
+		t.Fatalf("expected syncTMDBPlugin to update language to ja-JP, got calls=%d lang=%q", calls, liveLang)
+	}
+	if liveKey != "" {
+		t.Fatalf("expected env-overridden TMDB API key suppressed for custom base_url host, got %q", liveKey)
+	}
+}
+
+

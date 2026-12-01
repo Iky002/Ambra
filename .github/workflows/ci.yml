@@ -87,6 +87,16 @@ jobs:
             }
           }'
 
+      - name: Run CLI entrypoint security and restore tests
+        run: |
+          set -o pipefail
+          if ! go test -count=1 -race ./cmd/... 2>&1 | tee /tmp/go-cmd.log; then
+            grep -E '(--- FAIL:|^FAIL[[:space:]]|WARNING: DATA RACE|^panic:)' /tmp/go-cmd.log | head -n 20 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit 1
+          fi
+
       - name: Run full compatibility and contract test suite
         run: |
           set -o pipefail

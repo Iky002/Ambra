@@ -125,4 +125,55 @@ func TestConfiguredNotificationsSSRFOriginStripAndPurgeUser(t *testing.T) {
 	if remaining != 1 {
 		t.Fatalf("expected only admin service persisted after PurgeUser, got %d", remaining)
 	}
+
+	// 5. Admin omitting UserId creates a global service (UserId == ""), NOT owned by admin.ID.
+	h.mu.RLock()
+	var admSvc NotificationServiceConfig
+	for _, s := range h.state.NotificationServices {
+		if s.Id == "svc-adm-lan" {
+			admSvc = s
+		}
+	}
+	h.mu.RUnlock()
+	if admSvc.UserId != "" {
+		t.Fatalf("expected admin-created service with omitted UserId to remain global (UserId=\"\"), got %q", admSvc.UserId)
+	}
+
+	// 6. Admin creating a user-owned service (explicit UserId) must enforce public-only URL validation,
+	// and subsequent admin updates omitting UserId must preserve the existing UserId.
+	if rec := callAs(admin, http.MethodPost, "/Notifications/Services/Configured", `{
+		"Id":"svc-alice-lan-by-adm","UserId":"`+alice.ID+`","Name":"Bad LAN","Enabled":true,"Options":{"Url":"http://192.168.1.25:8080/hook"}
+	}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when admin saves private LAN URL for user-owned service, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := callAs(admin, http.MethodPost, "/Notifications/Services/Configured", `{
+		"Id":"svc-alice-pub","UserId":"`+alice.ID+`","Name":"Alice Public","Enabled":true,"Options":{"Url":"https://93.184.216.34/hook"}
+	}`); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 when admin saves public URL for user-owned service, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := callAs(admin, http.MethodPost, "/Notifications/Services/Configured", `{
+		"Id":"svc-alice-pub","Name":"Alice Public Renamed","Enabled":true,"Options":{"Url":"https://93.184.216.34/hook"}
+	}`); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 updating existing user-owned service as admin, got %d %s", rec.Code, rec.Body.String())
+	}
+	h.mu.RLock()
+	var updatedAliceSvc NotificationServiceConfig
+	for _, s := range h.state.NotificationServices {
+		if s.Id == "svc-alice-pub" {
+			updatedAliceSvc = s
+		}
+	}
+	h.mu.RUnlock()
+	if updatedAliceSvc.UserId != alice.ID {
+		t.Fatalf("expected omitted UserId on admin update to preserve %q, got %q", alice.ID, updatedAliceSvc.UserId)
+	}
+
+	// 7. Testing a non-existent notification service ID returns 404 Not Found for both admin and non-admin.
+	if rec := callAs(admin, http.MethodPost, "/Notifications/Services/Test?Id=does-not-exist", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for admin testing unknown service ID, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := callAs(alice, http.MethodPost, "/Notifications/Services/Test?Id=does-not-exist", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for non-admin testing unknown service ID, got %d %s", rec.Code, rec.Body.String())
+	}
 }
+

@@ -244,9 +244,14 @@ describe('Stream 4 (v0.9.2): Webhooks Admin Tab, UsersTab Parental Controls & De
     const ratings = await api.getParentalRatings()
     expect(ratings).toEqual([
       { Name: 'G', Value: 1 },
+      { Name: 'TV-Y', Value: 1 },
+      { Name: 'TV-G', Value: 1 },
       { Name: 'PG', Value: 5 },
+      { Name: 'TV-PG', Value: 5 },
       { Name: 'PG-13', Value: 7 },
+      { Name: 'TV-14', Value: 8 },
       { Name: 'R', Value: 9 },
+      { Name: 'TV-MA', Value: 9 },
       { Name: 'NC-17', Value: 10 },
     ])
 

@@ -1304,7 +1304,7 @@ func notificationOriginChanged(prev, incoming map[string]string) bool {
 	return false
 }
 
-func validateNotificationServiceURLs(opts map[string]string, isAdmin bool) error {
+func validateNotificationServiceURLs(opts map[string]string, allowPrivateLAN bool) error {
 	for k, v := range opts {
 		if !isNotificationURLOptionKey(k) {
 			continue
@@ -1313,7 +1313,7 @@ func validateNotificationServiceURLs(opts map[string]string, isAdmin bool) error
 		if u == "" {
 			continue
 		}
-		if isAdmin {
+		if allowPrivateLAN {
 			if err := netutil.ValidateRemoteURLNoLoopback(u, true); err != nil {
 				return err
 			}
@@ -1404,10 +1404,25 @@ func (h *Handler) handleSaveConfiguredNotification(w http.ResponseWriter, r *htt
 		return
 	}
 	var svc NotificationServiceConfig
+	hasExplicitUserID := false
 	if r.Body != nil {
-		if err := httpx.DecodeJSONLimit(r, &svc, maxNotificationBodyBytes); err != nil {
+		var raw json.RawMessage
+		if err := httpx.DecodeJSONLimit(r, &raw, maxNotificationBodyBytes); err != nil {
 			httpx.Error(w, http.StatusBadRequest, "invalid notification service config")
 			return
+		}
+		if err := json.Unmarshal(raw, &svc); err != nil {
+			httpx.Error(w, http.StatusBadRequest, "invalid notification service config")
+			return
+		}
+		var rawFields map[string]json.RawMessage
+		if json.Unmarshal(raw, &rawFields) == nil {
+			for k := range rawFields {
+				if strings.EqualFold(strings.TrimSpace(k), "UserId") {
+					hasExplicitUserID = true
+					break
+				}
+			}
 		}
 	}
 
@@ -1418,8 +1433,8 @@ func (h *Handler) handleSaveConfiguredNotification(w http.ResponseWriter, r *htt
 			return
 		}
 		svc.UserId = callerID
-	} else if strings.TrimSpace(svc.UserId) == "" && callerID != "" {
-		svc.UserId = callerID
+	} else {
+		svc.UserId = strings.TrimSpace(svc.UserId)
 	}
 
 	if strings.TrimSpace(svc.Id) == "" {
@@ -1444,8 +1459,12 @@ func (h *Handler) handleSaveConfiguredNotification(w http.ResponseWriter, r *htt
 			break
 		}
 	}
+	if isAdmin && existingIdx >= 0 && !hasExplicitUserID {
+		svc.UserId = strings.TrimSpace(h.state.NotificationServices[existingIdx].UserId)
+	}
 	mergedOpts := mergeNotificationOptions(prevOpts, svc.Options)
-	if err := validateNotificationServiceURLs(mergedOpts, isAdmin); err != nil {
+	allowPrivateLAN := isAdmin && strings.TrimSpace(svc.UserId) == ""
+	if err := validateNotificationServiceURLs(mergedOpts, allowPrivateLAN); err != nil {
 		h.mu.Unlock()
 		httpx.Error(w, http.StatusBadRequest, "invalid notification service URL: "+err.Error())
 		return
@@ -1546,29 +1565,29 @@ func (h *Handler) handleTestNotificationService(w http.ResponseWriter, r *http.R
 			httpx.Error(w, http.StatusForbidden, "admin access required to test global notification services")
 			return
 		}
-		if callerID != "" {
-			if targetUserID != "" && guid.Normalize(targetUserID) != callerID {
-				h.mu.Unlock()
-				httpx.Error(w, http.StatusForbidden, "access denied")
-				return
-			}
-			found := false
-			for _, svc := range h.state.NotificationServices {
-				if svc.Id == targetID {
-					found = true
-					if guid.Normalize(svc.UserId) != callerID {
-						h.mu.Unlock()
-						httpx.Error(w, http.StatusForbidden, "access denied")
-						return
-					}
-					break
+		if callerID != "" && targetUserID != "" && guid.Normalize(targetUserID) != callerID {
+			h.mu.Unlock()
+			httpx.Error(w, http.StatusForbidden, "access denied")
+			return
+		}
+	}
+	if targetID != "" {
+		found := false
+		for _, svc := range h.state.NotificationServices {
+			if svc.Id == targetID {
+				found = true
+				if !isAdmin && callerID != "" && guid.Normalize(svc.UserId) != callerID {
+					h.mu.Unlock()
+					httpx.Error(w, http.StatusForbidden, "access denied")
+					return
 				}
+				break
 			}
-			if !found {
-				h.mu.Unlock()
-				httpx.Error(w, http.StatusNotFound, "notification service not found")
-				return
-			}
+		}
+		if !found {
+			h.mu.Unlock()
+			httpx.Error(w, http.StatusNotFound, "notification service not found")
+			return
 		}
 	}
 	// Record last test timestamp in memory without unconditional SQLite write on every test call.

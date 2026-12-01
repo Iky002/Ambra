@@ -872,3 +872,85 @@ func TestPrivatePlaylistMetadataNoLeakInFiltersAndTaxonomies(t *testing.T) {
 		t.Fatalf("expected Alice to see 2 genres in ListTaxonomiesForUser, got total=%d items=%+v", aliceGenreTotal, aliceGenres)
 	}
 }
+
+func TestGetResumeItemsWithUserPolicyIsolatesPrivatePlaylists(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := NewLibraryRepo(st)
+	userRepo := NewUserRepo(st)
+
+	alice := &UserRecord{ID: guid.New(), Name: "alice_res_pl", Policy: DefaultUserPolicy(false), Config: DefaultUserConfig()}
+	bob := &UserRecord{ID: guid.New(), Name: "bob_res_pl", Policy: DefaultUserPolicy(false), Config: DefaultUserConfig()}
+	admin := &UserRecord{ID: guid.New(), Name: "admin_res_pl", IsAdmin: true, Policy: DefaultUserPolicy(true), Config: DefaultUserConfig()}
+	for _, u := range []*UserRecord{alice, bob, admin} {
+		if err := userRepo.CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	privPl, err := repo.CreatePlaylist(ctx, "Alice Private Resume Playlist", "Video", alice.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privPl.RuntimeTicks = int64Ptr(100_000_000)
+	if err := repo.UpsertItem(ctx, privPl); err != nil {
+		t.Fatal(err)
+	}
+
+	pubPl, err := repo.CreatePlaylist(ctx, "Alice Public Resume Playlist", "Video", alice.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubPl.RuntimeTicks = int64Ptr(100_000_000)
+	if err := repo.UpsertItem(ctx, pubPl); err != nil {
+		t.Fatal(err)
+	}
+	if err := userRepo.SetServerConfig(ctx, "item_visibility_"+guid.Normalize(pubPl.ID), `{"IsPublic":true}`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bob recorded resume position ticks on both Alice's private playlist and Alice's public playlist.
+	if _, err := userRepo.UpsertPlaybackProgress(ctx, bob.ID, privPl.ID, 25_000_000, false, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := userRepo.UpsertPlaybackProgress(ctx, bob.ID, pubPl.ID, 30_000_000, false, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	bobItems, bobTotal, err := repo.GetResumeItemsWithUserPolicy(ctx, "srv1", bob.ID, "", []string{"Playlist"}, 0, 20, nil, nil, DefaultUserPolicy(false))
+	if err != nil {
+		t.Fatalf("GetResumeItemsWithUserPolicy bob: %v", err)
+	}
+	for _, it := range bobItems {
+		if guid.Normalize(it.Id) == guid.Normalize(privPl.ID) {
+			t.Fatalf("GetResumeItemsWithUserPolicy leaked Alice's private playlist to Bob: %+v", bobItems)
+		}
+	}
+	if bobTotal != 1 || len(bobItems) != 1 || guid.Normalize(bobItems[0].Id) != guid.Normalize(pubPl.ID) {
+		t.Fatalf("expected Bob to see only public playlist in resume items, got total=%d items=%+v", bobTotal, bobItems)
+	}
+
+	// Alice (owner) sees her own private playlist when she has resume progress on it.
+	if _, err := userRepo.UpsertPlaybackProgress(ctx, alice.ID, privPl.ID, 40_000_000, false, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	aliceItems, aliceTotal, err := repo.GetResumeItemsWithUserPolicy(ctx, "srv1", alice.ID, "", []string{"Playlist"}, 0, 20, nil, nil, DefaultUserPolicy(false))
+	if err != nil {
+		t.Fatalf("GetResumeItemsWithUserPolicy alice: %v", err)
+	}
+	if aliceTotal != 1 || len(aliceItems) != 1 || guid.Normalize(aliceItems[0].Id) != guid.Normalize(privPl.ID) {
+		t.Fatalf("expected Alice to see her own private playlist in resume items, got total=%d items=%+v", aliceTotal, aliceItems)
+	}
+
+	// Admin sees private playlists when admin has resume progress.
+	if _, err := userRepo.UpsertPlaybackProgress(ctx, admin.ID, privPl.ID, 50_000_000, false, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	adminItems, adminTotal, err := repo.GetResumeItemsWithUserPolicy(ctx, "srv1", admin.ID, "", []string{"Playlist"}, 0, 20, nil, nil, DefaultUserPolicy(false))
+	if err != nil {
+		t.Fatalf("GetResumeItemsWithUserPolicy admin: %v", err)
+	}
+	if adminTotal != 1 || len(adminItems) != 1 || guid.Normalize(adminItems[0].Id) != guid.Normalize(privPl.ID) {
+		t.Fatalf("expected DB admin to see private playlist in resume items, got total=%d items=%+v", adminTotal, adminItems)
+	}
+}
