@@ -5,6 +5,8 @@ import {
   AlertCircle,
   CalendarClock,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   CircleDot,
   Download,
   Film,
@@ -33,6 +35,10 @@ import {
   isSameOriginUrl,
 } from '../api/client'
 import type { LiveTvRecordingInfo, LiveTvSeriesTimerInfo } from '../api/types'
+import {
+  EpgChannelCombobox,
+  type EpgProviderChannelOption,
+} from '../components/EpgChannelCombobox'
 import { QueryErrorState } from '../components/QueryErrorState'
 import { useAudioPlayer } from '../context/AudioPlayerContext'
 import { useAuth } from '../context/AuthContext'
@@ -41,6 +47,8 @@ import { isDemoMode } from '../demo/demoMode'
 import { getActiveLocale, translateForLocale, useI18n } from '../i18n/I18nContext'
 
 type LiveTvSubTab = 'channels' | 'timers' | 'seriesTimers' | 'recordings' | 'mappings'
+type MappingStatusFilter = 'all' | 'mapped' | 'unmapped'
+const MAPPING_PAGE_SIZE = 25
 
 function attachEmbyHlsAuth(xhr: XMLHttpRequest, requestUrl: string): void {
   if (!isSameOriginUrl(requestUrl)) return
@@ -137,6 +145,9 @@ export function LiveTvPage() {
   const [selectedMappingProviderId, setSelectedMappingProviderId] = useState('')
   const [draftMappings, setDraftMappings] = useState<Record<string, string>>({})
   const [savingMappingChannelId, setSavingMappingChannelId] = useState<string | null>(null)
+  const [mappingSearchQuery, setMappingSearchQuery] = useState('')
+  const [mappingStatusFilter, setMappingStatusFilter] = useState<MappingStatusFilter>('all')
+  const [mappingPage, setMappingPage] = useState(1)
   const [playingRecording, setPlayingRecording] = useState<LiveTvRecordingInfo | null>(null)
   const [recordingFallbackDirect, setRecordingFallbackDirect] = useState(false)
   const [recordingPlaybackError, setRecordingPlaybackError] = useState<string | null>(null)
@@ -250,7 +261,7 @@ export function LiveTvPage() {
     [seriesTimers],
   )
 
-  const { data: listingProvidersData } = useQuery({
+  const { data: listingProvidersData, isLoading: listingProvidersLoading } = useQuery({
     queryKey: ['liveTv', 'listingProviders'],
     queryFn: () => api.getListingProviders(),
     enabled: activeSubTab === 'mappings' && canManageLiveTv,
@@ -258,28 +269,109 @@ export function LiveTvPage() {
 
   const listingProviders = useMemo(() => listingProvidersData || [], [listingProvidersData])
 
-  useEffect(() => {
+  const activeMappingProviderId = useMemo(() => {
     if (
-      activeSubTab === 'mappings' &&
-      !selectedMappingProviderId &&
-      listingProviders.length > 0 &&
-      listingProviders[0].Id
+      selectedMappingProviderId &&
+      listingProviders.some((prov) => prov.Id === selectedMappingProviderId)
     ) {
-      setSelectedMappingProviderId(listingProviders[0].Id)
+      return selectedMappingProviderId
     }
-  }, [activeSubTab, selectedMappingProviderId, listingProviders])
+    return listingProviders[0]?.Id || ''
+  }, [listingProviders, selectedMappingProviderId])
 
   const {
     data: channelMappingsData,
-    isLoading: mappingsLoading,
+    isLoading: mappingsQueryLoading,
     isError: mappingsError,
     error: mappingsErr,
     refetch: refetchMappings,
   } = useQuery({
-    queryKey: ['liveTv', 'channelMappings', selectedMappingProviderId],
-    queryFn: () => api.getChannelMappings(selectedMappingProviderId),
-    enabled: activeSubTab === 'mappings' && canManageLiveTv,
+    queryKey: ['liveTv', 'channelMappings', activeMappingProviderId],
+    queryFn: () => api.getChannelMappings(activeMappingProviderId),
+    enabled: activeSubTab === 'mappings' && canManageLiveTv && !listingProvidersLoading,
   })
+  const mappingsLoading = listingProvidersLoading || mappingsQueryLoading
+
+  const mappingTunerChannels = useMemo(
+    () =>
+      channelMappingsData?.TunerChannels && channelMappingsData.TunerChannels.length > 0
+        ? channelMappingsData.TunerChannels
+        : channels.map((c) => ({ Id: c.Id, Name: c.Name, Number: c.Number })),
+    [channelMappingsData, channels],
+  )
+
+  const mappingProviderChannels = useMemo(
+    () => channelMappingsData?.ProviderChannels ?? [],
+    [channelMappingsData],
+  )
+
+  const mappingProviderChannelMap = useMemo(() => {
+    const map = new Map<string, EpgProviderChannelOption>()
+    for (const pc of mappingProviderChannels) {
+      if (pc.Id) {
+        map.set(pc.Id, pc)
+      }
+    }
+    return map
+  }, [mappingProviderChannels])
+
+  const existingMappingsByTunerId = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const tc of mappingTunerChannels) {
+      if ('ProviderChannelId' in tc && tc.ProviderChannelId) {
+        map.set(tc.Id, tc.ProviderChannelId)
+      }
+    }
+    for (const m of channelMappingsData?.Mappings || []) {
+      if (m.TunerChannelId) {
+        map.set(m.TunerChannelId, m.ProviderChannelId ?? '')
+      }
+    }
+    return map
+  }, [channelMappingsData, mappingTunerChannels])
+
+  const mappingStatusCounts = useMemo(() => {
+    let mapped = 0
+    for (const tc of mappingTunerChannels) {
+      if (existingMappingsByTunerId.get(tc.Id)?.trim()) {
+        mapped += 1
+      }
+    }
+    return {
+      all: mappingTunerChannels.length,
+      mapped,
+      unmapped: mappingTunerChannels.length - mapped,
+    }
+  }, [existingMappingsByTunerId, mappingTunerChannels])
+
+  const filteredMappingTunerChannels = useMemo(() => {
+    const q = mappingSearchQuery.trim().toLowerCase()
+    if (!q && mappingStatusFilter === 'all') {
+      return mappingTunerChannels
+    }
+    return mappingTunerChannels.filter((tc) => {
+      const isMapped = Boolean(existingMappingsByTunerId.get(tc.Id)?.trim())
+      if (mappingStatusFilter === 'mapped' && !isMapped) return false
+      if (mappingStatusFilter === 'unmapped' && isMapped) return false
+      if (!q) return true
+      return (
+        tc.Name.toLowerCase().includes(q) ||
+        Boolean(tc.Number && tc.Number.toLowerCase().includes(q)) ||
+        tc.Id.toLowerCase().includes(q)
+      )
+    })
+  }, [existingMappingsByTunerId, mappingSearchQuery, mappingStatusFilter, mappingTunerChannels])
+
+  const totalMappingPages = Math.max(
+    1,
+    Math.ceil(filteredMappingTunerChannels.length / MAPPING_PAGE_SIZE),
+  )
+  const safeMappingPage = Math.min(Math.max(1, mappingPage), totalMappingPages)
+
+  const pagedMappingTunerChannels = useMemo(() => {
+    const start = (safeMappingPage - 1) * MAPPING_PAGE_SIZE
+    return filteredMappingTunerChannels.slice(start, start + MAPPING_PAGE_SIZE)
+  }, [filteredMappingTunerChannels, safeMappingPage])
 
   const createSeriesTimerMutation = useMutation({
     mutationFn: (payload: LiveTvSeriesTimerInfo) => api.createSeriesTimer(payload),
@@ -1665,8 +1757,12 @@ export function LiveTvPage() {
               {listingProviders.length > 0 && (
                 <select
                   aria-label={t('liveTvUi.selectListingProviderAria')}
-                  value={selectedMappingProviderId}
-                  onChange={(e) => setSelectedMappingProviderId(e.target.value)}
+                  value={activeMappingProviderId}
+                  onChange={(e) => {
+                    setSelectedMappingProviderId(e.target.value)
+                    setDraftMappings({})
+                    setMappingPage(1)
+                  }}
                   className="rounded-xl border border-white/10 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400/50"
                 >
                   {listingProviders.map((prov, idx) => (
@@ -1678,7 +1774,10 @@ export function LiveTvPage() {
               )}
               <button
                 type="button"
-                onClick={() => void refetchMappings()}
+                onClick={() => {
+                  setDraftMappings({})
+                  void refetchMappings()
+                }}
                 className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-xs text-zinc-300 hover:border-amber-400/40 hover:text-amber-300"
               >
                 <RefreshCw className="h-3 w-3" />
@@ -1697,120 +1796,235 @@ export function LiveTvPage() {
               error={mappingsErr}
               onRetry={() => void refetchMappings()}
             />
+          ) : mappingTunerChannels.length === 0 ? (
+            <div className="py-12 text-center text-xs text-zinc-500">
+              {t('liveTvUi.emptyTunerChannelsForMapping')}
+            </div>
           ) : (
-            (() => {
-              const tunerList =
-                channelMappingsData?.TunerChannels && channelMappingsData.TunerChannels.length > 0
-                  ? channelMappingsData.TunerChannels
-                  : channels.map((c) => ({ Id: c.Id, Name: c.Name, Number: c.Number }))
-              const providerChannelOptions = channelMappingsData?.ProviderChannels || []
-              const existingMap = new Map(
-                (channelMappingsData?.Mappings || []).map((m) => [
-                  m.TunerChannelId,
-                  m.ProviderChannelId,
-                ]),
-              )
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-white/8 bg-black/25 p-2.5">
+                <div className="relative min-w-[220px] flex-1">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+                  <input
+                    type="text"
+                    data-testid="livetv-mapping-search-input"
+                    aria-label={t('liveTvMapping.searchPlaceholder')}
+                    value={mappingSearchQuery}
+                    onChange={(e) => {
+                      setMappingSearchQuery(e.target.value)
+                      setMappingPage(1)
+                    }}
+                    placeholder={t('liveTvMapping.searchPlaceholder')}
+                    className="w-full rounded-lg border border-white/10 bg-zinc-900 py-1.5 pl-8 pr-7 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/50"
+                  />
+                  {mappingSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMappingSearchQuery('')
+                        setMappingPage(1)
+                      }}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-zinc-400 hover:text-zinc-100"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
 
-              if (tunerList.length === 0) {
-                return (
-                  <div className="py-12 text-center text-xs text-zinc-500">
-                    {t('liveTvUi.emptyTunerChannelsForMapping')}
-                  </div>
-                )
-              }
-
-              return (
-                <div className="divide-y divide-white/6 rounded-xl border border-white/8 bg-black/20">
-                  {tunerList.map((tunerCh) => {
-                    const initialMapped =
-                      existingMap.get(tunerCh.Id) ??
-                      ('ProviderChannelId' in tunerCh && tunerCh.ProviderChannelId
-                        ? tunerCh.ProviderChannelId
-                        : '')
-                    const hasDraft = Object.prototype.hasOwnProperty.call(draftMappings, tunerCh.Id)
-                    const currentMapped = hasDraft ? draftMappings[tunerCh.Id] : initialMapped
-                    const isMappingDirty = currentMapped !== initialMapped
-                    const isSaving = savingMappingChannelId === tunerCh.Id
+                <div
+                  role="group"
+                  className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-zinc-900 p-0.5"
+                >
+                  {(
+                    [
+                      {
+                        key: 'all' as const,
+                        label: t('liveTvMapping.filterAll', {
+                          count: mappingStatusCounts.all,
+                        }),
+                      },
+                      {
+                        key: 'mapped' as const,
+                        label: t('liveTvMapping.filterMapped', {
+                          count: mappingStatusCounts.mapped,
+                        }),
+                      },
+                      {
+                        key: 'unmapped' as const,
+                        label: t('liveTvMapping.filterUnmapped', {
+                          count: mappingStatusCounts.unmapped,
+                        }),
+                      },
+                    ] as const
+                  ).map((tab) => {
+                    const active = mappingStatusFilter === tab.key
                     return (
-                      <div
-                        key={tunerCh.Id}
-                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
+                      <button
+                        key={tab.key}
+                        type="button"
+                        data-testid={`livetv-mapping-filter-${tab.key}`}
+                        aria-pressed={active}
+                        onClick={() => {
+                          setMappingStatusFilter(tab.key)
+                          setMappingPage(1)
+                        }}
+                        className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                          active
+                            ? 'bg-amber-500/20 text-amber-300'
+                            : 'text-zinc-400 hover:text-zinc-200'
+                        }`}
                       >
-                        <div className="min-w-[180px] flex-1">
-                          <span className="font-semibold text-zinc-100">{tunerCh.Name}</span>
-                          {tunerCh.Number && (
-                            <span className="ml-2 font-mono text-[11px] text-amber-300">
-                              #{tunerCh.Number}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2">
-                          {providerChannelOptions.length > 0 ? (
-                            <select
-                              aria-label={t('liveTvUi.channelEpgMappingAria', {
-                                name: tunerCh.Name,
-                              })}
-                              value={currentMapped}
-                              onChange={(e) =>
-                                setDraftMappings((prev) => ({
-                                  ...prev,
-                                  [tunerCh.Id]: e.target.value,
-                                }))
-                              }
-                              className="min-w-[200px] rounded-xl border border-white/10 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400/50"
-                            >
-                              <option value="">{t('liveTvUi.unassignedEpgOption')}</option>
-                              {providerChannelOptions.map((opt) => (
-                                <option key={opt.Id} value={opt.Id}>
-                                  {opt.Name} ({opt.Id})
-                                </option>
-                              ))}
-                            </select>
-                          ) : (
-                            <input
-                              type="text"
-                              aria-label={t('liveTvUi.channelEpgMappingAria', {
-                                name: tunerCh.Name,
-                              })}
-                              value={currentMapped}
-                              onChange={(e) =>
-                                setDraftMappings((prev) => ({
-                                  ...prev,
-                                  [tunerCh.Id]: e.target.value,
-                                }))
-                              }
-                              placeholder={t('liveTvUi.xmltvChannelIdPlaceholder')}
-                              className="min-w-[200px] rounded-xl border border-white/10 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/50"
-                            />
-                          )}
-
-                          <button
-                            type="button"
-                            disabled={!isMappingDirty || isSaving}
-                            onClick={() =>
-                              setChannelMappingMutation.mutate({
-                                providerId: selectedMappingProviderId,
-                                tunerChannelId: tunerCh.Id,
-                                providerChannelId: currentMapped,
-                              })
-                            }
-                            className="inline-flex items-center gap-1 rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-400 disabled:opacity-50"
-                          >
-                            {isSaving ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <Save className="h-3.5 w-3.5" />
-                            )}
-                            <span>{t('liveTvUi.saveMappingBtn')}</span>
-                          </button>
-                        </div>
-                      </div>
+                        {tab.label}
+                      </button>
                     )
                   })}
                 </div>
-              )
-            })()
+              </div>
+
+              {filteredMappingTunerChannels.length === 0 ? (
+                <div className="rounded-xl border border-white/8 bg-black/20 py-10 text-center text-xs text-zinc-500">
+                  {t('liveTvMapping.noFilteredChannels')}
+                </div>
+              ) : (
+                <>
+                  <div className="divide-y divide-white/6 rounded-xl border border-white/8 bg-black/20">
+                    {pagedMappingTunerChannels.map((tunerCh) => {
+                      const initialMapped = existingMappingsByTunerId.get(tunerCh.Id) ?? ''
+                      const hasDraft = Object.prototype.hasOwnProperty.call(
+                        draftMappings,
+                        tunerCh.Id,
+                      )
+                      const currentMapped = hasDraft ? draftMappings[tunerCh.Id] : initialMapped
+                      const isMappingDirty = currentMapped !== initialMapped
+                      const isSaving = savingMappingChannelId === tunerCh.Id
+                      return (
+                        <div
+                          key={tunerCh.Id}
+                          data-testid={`livetv-mapping-row-${tunerCh.Id}`}
+                          className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
+                        >
+                          <div className="min-w-[180px] flex-1">
+                            <span className="font-semibold text-zinc-100">{tunerCh.Name}</span>
+                            {tunerCh.Number && (
+                              <span className="ml-2 font-mono text-[11px] text-amber-300">
+                                #{tunerCh.Number}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 sm:min-w-[340px]">
+                            <div className="min-w-[220px] flex-1">
+                              <EpgChannelCombobox
+                                value={currentMapped}
+                                onChange={(nextVal) =>
+                                  setDraftMappings((prev) => ({
+                                    ...prev,
+                                    [tunerCh.Id]: nextVal,
+                                  }))
+                                }
+                                providerChannels={mappingProviderChannels}
+                                providerChannelMap={mappingProviderChannelMap}
+                                ariaLabel={t('liveTvUi.channelEpgMappingAria', {
+                                  name: tunerCh.Name,
+                                })}
+                                placeholder={
+                                  mappingProviderChannels.length > 0
+                                    ? t('liveTvMapping.comboboxPlaceholder')
+                                    : t('liveTvUi.xmltvChannelIdPlaceholder')
+                                }
+                                autoOptionLabel={t('liveTvUi.unassignedEpgOption')}
+                                clearAriaLabel={t('liveTvMapping.clearMappingAria', {
+                                  name: tunerCh.Name,
+                                })}
+                                toggleAriaLabel={t('liveTvMapping.toggleCandidatesAria', {
+                                  name: tunerCh.Name,
+                                })}
+                                noMatchingLabel={(val) =>
+                                  t('liveTvMapping.noMatchingEpg', { value: val })
+                                }
+                                noCandidatesLabel={t('liveTvMapping.noEpgCandidates')}
+                                moreMatchesHintLabel={(shown, total) =>
+                                  t('liveTvMapping.moreMatchesHint', { shown, total })
+                                }
+                                customBadgeLabel={t('liveTvMapping.customIdBadge')}
+                                inputTestId={`livetv-mapping-select-${tunerCh.Id}`}
+                                clearTestId={`livetv-clear-mapping-${tunerCh.Id}`}
+                                toggleTestId={`livetv-toggle-candidates-${tunerCh.Id}`}
+                                dropdownTestId={`livetv-mapping-dropdown-${tunerCh.Id}`}
+                              />
+                            </div>
+
+                            <button
+                              type="button"
+                              data-testid={`livetv-save-mapping-${tunerCh.Id}`}
+                              disabled={!isMappingDirty || isSaving}
+                              onClick={() =>
+                                setChannelMappingMutation.mutate({
+                                  providerId: activeMappingProviderId,
+                                  tunerChannelId: tunerCh.Id,
+                                  providerChannelId: currentMapped.trim(),
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-400 disabled:opacity-50"
+                            >
+                              {isSaving ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Save className="h-3.5 w-3.5" />
+                              )}
+                              <span>{t('liveTvUi.saveMappingBtn')}</span>
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+
+                  <div
+                    data-testid="livetv-mapping-pagination"
+                    className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-zinc-400"
+                  >
+                    <span>
+                      {t('liveTvMapping.paginationSummary', {
+                        start: (safeMappingPage - 1) * MAPPING_PAGE_SIZE + 1,
+                        end: Math.min(
+                          safeMappingPage * MAPPING_PAGE_SIZE,
+                          filteredMappingTunerChannels.length,
+                        ),
+                        total: filteredMappingTunerChannels.length,
+                        page: safeMappingPage,
+                        totalPages: totalMappingPages,
+                      })}
+                    </span>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="livetv-mapping-prev-page"
+                        disabled={safeMappingPage <= 1}
+                        onClick={() => setMappingPage(Math.max(1, safeMappingPage - 1))}
+                        className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-xs text-zinc-200 transition-colors hover:border-amber-400/40 hover:text-amber-300 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                        <span>{t('liveTvMapping.prevPage')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="livetv-mapping-next-page"
+                        disabled={safeMappingPage >= totalMappingPages}
+                        onClick={() =>
+                          setMappingPage(Math.min(totalMappingPages, safeMappingPage + 1))
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-xs text-zinc-200 transition-colors hover:border-amber-400/40 hover:text-amber-300 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <span>{t('liveTvMapping.nextPage')}</span>
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
           )}
         </section>
       )}

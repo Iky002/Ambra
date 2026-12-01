@@ -2043,5 +2043,20 @@
   "trending.doubanTvDesc": "Aktuelle beliebte und hoch bewertete Serien von Douban",
   "trending.tmdbFullDesc": "Vollständige Trefferliste der globalen TMDB-Trends (bis zu 60 Einträge)",
   "trending.doubanMovieFullDesc": "Vollständige Trefferliste beliebter Douban-Filme (bis zu 60 Einträge)",
-  "trending.doubanTvFullDesc": "Vollständige Trefferliste beliebter Douban-Serien (bis zu 60 Einträge)"
+  "trending.doubanTvFullDesc": "Vollständige Trefferliste beliebter Douban-Serien (bis zu 60 Einträge)",
+  "liveTvMapping.searchPlaceholder": "Kanalname oder Kanalnummer suchen...",
+  "liveTvMapping.filterAll": "Alle ({{count}})",
+  "liveTvMapping.filterMapped": "Zugeordnet ({{count}})",
+  "liveTvMapping.filterUnmapped": "Nicht zugeordnet ({{count}})",
+  "liveTvMapping.paginationSummary": "{{start}}–{{end}} von {{total}} Kanälen (Seite {{page}} / {{totalPages}})",
+  "liveTvMapping.prevPage": "Zurück",
+  "liveTvMapping.nextPage": "Weiter",
+  "liveTvMapping.comboboxPlaceholder": "EPG-Kanal suchen oder eigene XMLTV-ID eingeben...",
+  "liveTvMapping.clearMappingAria": "EPG-Zuordnung für {{name}} löschen",
+  "liveTvMapping.toggleCandidatesAria": "EPG-Vorschläge für {{name}} ein-/ausblenden",
+  "liveTvMapping.noMatchingEpg": "Keine passenden EPG-Kanäle (Speichern übernimmt \"{{value}}\" als eigene ID)",
+  "liveTvMapping.noEpgCandidates": "Keine EPG-Kanalliste verfügbar; eigene XMLTV-ID direkt eingeben",
+  "liveTvMapping.moreMatchesHint": "Erste {{shown}} von {{total}} Treffern angezeigt — Suche eingrenzen",
+  "liveTvMapping.customIdBadge": "Eigene ID",
+  "liveTvMapping.noFilteredChannels": "Keine Kanäle entsprechen der aktuellen Suche oder Filterung"
 }

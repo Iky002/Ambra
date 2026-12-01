@@ -1572,6 +1572,14 @@ export const api = {
 
     const tunerChannels = raw?.TunerChannels || []
     const providerChannels = raw?.ProviderChannels || []
+    const tunerNameById = new Map<string, string | undefined>()
+    for (const c of tunerChannels) {
+      if (c.Id) tunerNameById.set(c.Id, c.Name)
+    }
+    const providerNameById = new Map<string, string | undefined>()
+    for (const c of providerChannels) {
+      if (c.Id) providerNameById.set(c.Id, c.Name)
+    }
     const normalizedMappings: LiveTvChannelMapping[] = (raw?.Mappings || []).map((m) => {
       const tunerId =
         ('TunerChannelId' in m && m.TunerChannelId) ||
@@ -1585,8 +1593,8 @@ export const api = {
         ProviderId: providerId || raw?.ProviderName,
         TunerChannelId: tunerId,
         ProviderChannelId: provId,
-        TunerChannelName: tunerChannels.find((c) => c.Id === tunerId)?.Name,
-        ProviderChannelName: providerChannels.find((c) => c.Id === provId)?.Name,
+        TunerChannelName: tunerNameById.get(tunerId),
+        ProviderChannelName: providerNameById.get(provId),
       }
     })
     return {

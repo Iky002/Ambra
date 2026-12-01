@@ -2043,5 +2043,20 @@
   "trending.doubanTvDesc": "Series populares y mejor valoradas sincronizadas desde Douban",
   "trending.tmdbFullDesc": "Lista completa de coincidencias de tendencias globales TMDB (hasta 60 títulos)",
   "trending.doubanMovieFullDesc": "Lista completa de coincidencias de películas populares de Douban (hasta 60 títulos)",
-  "trending.doubanTvFullDesc": "Lista completa de coincidencias de series populares de Douban (hasta 60 títulos)"
+  "trending.doubanTvFullDesc": "Lista completa de coincidencias de series populares de Douban (hasta 60 títulos)",
+  "liveTvMapping.searchPlaceholder": "Buscar por nombre o número de canal...",
+  "liveTvMapping.filterAll": "Todos ({{count}})",
+  "liveTvMapping.filterMapped": "Asignados ({{count}})",
+  "liveTvMapping.filterUnmapped": "Sin asignar ({{count}})",
+  "liveTvMapping.paginationSummary": "Mostrando {{start}}–{{end}} de {{total}} canales (Página {{page}} / {{totalPages}})",
+  "liveTvMapping.prevPage": "Anterior",
+  "liveTvMapping.nextPage": "Siguiente",
+  "liveTvMapping.comboboxPlaceholder": "Buscar canal EPG o escribir ID XMLTV personalizado...",
+  "liveTvMapping.clearMappingAria": "Borrar asignación EPG de {{name}}",
+  "liveTvMapping.toggleCandidatesAria": "Mostrar candidatos EPG para {{name}}",
+  "liveTvMapping.noMatchingEpg": "Sin canales EPG coincidentes (guarda para usar \"{{value}}\" como ID personalizado)",
+  "liveTvMapping.noEpgCandidates": "No hay lista de canales EPG; introduce directamente un ID XMLTV personalizado",
+  "liveTvMapping.moreMatchesHint": "Mostrando los primeros {{shown}} de {{total}} resultados — afina la búsqueda",
+  "liveTvMapping.customIdBadge": "ID personalizado",
+  "liveTvMapping.noFilteredChannels": "Ningún canal coincide con la búsqueda o el filtro actual"
 }
