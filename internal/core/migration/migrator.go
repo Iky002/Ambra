@@ -647,6 +647,9 @@ func isPolicyTightened(prev, next dto.UserPolicy) bool {
 	if prev.EnableRemoteAccess && !next.EnableRemoteAccess {
 		return true
 	}
+	if prev.EnableLiveTvAccess && !next.EnableLiveTvAccess {
+		return true
+	}
 	if prev.EnableAllFolders && !next.EnableAllFolders {
 		return true
 	}

@@ -426,3 +426,74 @@ func TestPluginAdminV0109AuditH03M18M27L19(t *testing.T) {
 		t.Fatalf("L-19: expected h.tracked synchronized with latest registry instance")
 	}
 }
+
+func TestPluginAdminDefaultURLBaselinePreservesSecretsUntilHostChanges(t *testing.T) {
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "pluginadmin_baseline.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Seed SQLite with Setup Wizard / SettingsTab style config lacking base_url.
+	userRepo := sqlite.NewUserRepo(store)
+	if err := userRepo.SetServerConfig(ctx, "plugin:ambra.builtin.tmdb", `{"api_key":"wizard-tmdb-secret","language":"zh-CN"}`); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := plugins.NewRegistry()
+	tp := tmdb.New("wizard-tmdb-secret", "zh-CN")
+	reg.Register(tp)
+	h := New(reg, store)
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, AuthFuncs{})
+
+	// Submitting default base_url with masked api_key (as PluginsTab does) must preserve wizard-tmdb-secret.
+	bodyDefault, _ := json.Marshal(map[string]any{
+		"base_url":       "https://api.themoviedb.org/3",
+		"image_base_url": "https://image.tmdb.org/t/p/original",
+		"language":       "en-US",
+		"api_key":        maskedSecret,
+	})
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/Plugins/ambra.builtin.tmdb/Configuration", bytes.NewReader(bodyDefault)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 saving default base_url, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	saved, err := h.loadSavedConfig(ctx, "ambra.builtin.tmdb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved["api_key"] != "wizard-tmdb-secret" {
+		t.Fatalf("expected api_key preserved when submitting default base_url, got %+v", saved)
+	}
+	if tp.DefaultConfig()["api_key"] != "wizard-tmdb-secret" {
+		t.Fatalf("expected live TMDB plugin api_key preserved, got %+v", tp.DefaultConfig())
+	}
+
+	// Submitting a custom third-party host from the unseeded baseline still strips secrets.
+	if err := userRepo.SetServerConfig(ctx, "plugin:ambra.builtin.tmdb", `{"api_key":"wizard-tmdb-secret","language":"zh-CN"}`); err != nil {
+		t.Fatal(err)
+	}
+	bodyCustom, _ := json.Marshal(map[string]any{
+		"base_url": "https://93.184.216.34/3",
+		"api_key":  maskedSecret,
+	})
+	recCustom := httptest.NewRecorder()
+	mux.ServeHTTP(recCustom, httptest.NewRequest(http.MethodPost, "/Plugins/ambra.builtin.tmdb/Configuration", bytes.NewReader(bodyCustom)))
+	if recCustom.Code != http.StatusOK {
+		t.Fatalf("expected 200 saving custom base_url, got %d %s", recCustom.Code, recCustom.Body.String())
+	}
+	savedCustom, err := h.loadSavedConfig(ctx, "ambra.builtin.tmdb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := savedCustom["api_key"].(string); v != "" {
+		t.Fatalf("expected api_key stripped when changing default host to custom host, got %q", v)
+	}
+	if v, _ := tp.DefaultConfig()["api_key"].(string); v != "" {
+		t.Fatalf("expected live TMDB plugin api_key cleared on custom host, got %q", v)
+	}
+}
+

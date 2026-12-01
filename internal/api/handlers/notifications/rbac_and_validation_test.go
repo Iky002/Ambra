@@ -275,3 +275,86 @@ func TestSendTestNotificationForServiceSkipsGlobalAndOtherServices(t *testing.T)
 	}
 }
 
+func TestSendTestNotificationWithScopeBypassesEventsAndScopesGlobalVsTargeted(t *testing.T) {
+	h, _, st := setupNotifTest(t)
+	defer h.Close()
+
+	hitCh := make(chan string, 8)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitCh <- r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer receiver.Close()
+	h.SetHTTPClient(receiver.Client())
+
+	cfgPayload, err := json.Marshal(map[string]any{
+		"notification_services": []map[string]any{
+			{
+				"Id":      "svc-global-default-events",
+				"Name":    "Global Default Events",
+				"UserId":  "",
+				"Enabled": true,
+				"Events":  []string{"LibraryChanged", "PlaybackStart", "PlaybackStop", "TaskFailed"},
+				"Options": map[string]string{"Url": receiver.URL + "/global-default"},
+			},
+			{
+				"Id":      "svc-alice-default-events",
+				"Name":    "Alice Default Events",
+				"UserId":  "user-alice",
+				"Enabled": true,
+				"Events":  []string{"LibraryChanged", "TaskFailed"},
+				"Options": map[string]string{"Url": receiver.URL + "/alice-default"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.Writer.ExecContext(context.Background(),
+		`INSERT INTO server_config (key, value_json, updated_at) VALUES (?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+		compatExtStateConfigKey, string(cfgPayload), time.Now().UTC().Unix(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Logged-in admin (callerID="admin-user", callerIsAdmin=true) with targetID="" dispatches ONLY to global services,
+	// bypassing the explicit Events filter that lacks "NotificationTest".
+	if err := h.SendTestNotificationWithScope(context.Background(), "admin-user", "", true, "Admin Test", "Global"); err != nil {
+		t.Fatalf("SendTestNotificationWithScope admin global: %v", err)
+	}
+	select {
+	case got := <-hitCh:
+		if got != "/global-default" {
+			t.Fatalf("expected /global-default for admin global test, got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for global service test webhook")
+	}
+	select {
+	case extra := <-hitCh:
+		t.Fatalf("unexpected extra webhook during admin global test: %q", extra)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// 2. Admin targeting a specific user-owned service ID delivers ONLY to that service (bypassing Events filter).
+	if err := h.SendTestNotificationWithScope(context.Background(), "admin-user", "svc-alice-default-events", true, "Admin Targeted", "Alice"); err != nil {
+		t.Fatalf("SendTestNotificationWithScope admin targeted: %v", err)
+	}
+	select {
+	case got := <-hitCh:
+		if got != "/alice-default" {
+			t.Fatalf("expected /alice-default for admin targeted test, got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for admin-targeted user service test webhook")
+	}
+	select {
+	case extra := <-hitCh:
+		t.Fatalf("unexpected extra webhook during admin targeted test: %q", extra)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+
