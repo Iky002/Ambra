@@ -43,12 +43,13 @@ type Handler struct {
 	store    *sqlite.Store
 	auth     AuthFuncs
 
-	cfgMu         sync.RWMutex
-	mu            sync.RWMutex
-	pluginsDir    string
-	tracked       map[string]plugins.Plugin
-	configs       map[string]map[string]any
-	onConfigSaved func(pluginID string, saved map[string]any)
+	cfgMu                     sync.RWMutex
+	mu                        sync.RWMutex
+	pluginsDir                string
+	tracked                   map[string]plugins.Plugin
+	configs                   map[string]map[string]any
+	onConfigSaved             func(pluginID string, saved map[string]any)
+	onConfigSavedWithIncoming func(pluginID string, saved, incoming map[string]any)
 }
 
 // New constructs a plugin administration handler.
@@ -92,12 +93,24 @@ func (h *Handler) SetOnConfigSaved(fn func(pluginID string, saved map[string]any
 	h.mu.Unlock()
 }
 
-func (h *Handler) notifyConfigSaved(pluginID string, saved map[string]any) {
+// SetOnConfigSavedWithIncoming registers an optional callback invoked after plugin configuration
+// is persisted, receiving both the merged saved config and the incoming update delta map.
+func (h *Handler) SetOnConfigSavedWithIncoming(fn func(pluginID string, saved, incoming map[string]any)) {
+	h.mu.Lock()
+	h.onConfigSavedWithIncoming = fn
+	h.mu.Unlock()
+}
+
+func (h *Handler) notifyConfigSaved(pluginID string, saved, incoming map[string]any) {
 	h.mu.RLock()
 	fn := h.onConfigSaved
+	fnWithIncoming := h.onConfigSavedWithIncoming
 	h.mu.RUnlock()
 	if fn != nil {
 		fn(pluginID, cloneMap(saved))
+	}
+	if fnWithIncoming != nil {
+		fnWithIncoming(pluginID, cloneMap(saved), cloneMap(incoming))
 	}
 }
 
@@ -357,7 +370,7 @@ func (h *Handler) handleUpdateConfiguration(w http.ResponseWriter, r *http.Reque
 	}
 	h.cfgMu.Unlock()
 
-	h.notifyConfigSaved(canonicalID, merged)
+	h.notifyConfigSaved(canonicalID, merged, incoming)
 	httpx.JSON(w, http.StatusOK, maskSensitiveMap(merged))
 }
 
@@ -412,7 +425,7 @@ func (h *Handler) handleEnablePlugin(w http.ResponseWriter, r *http.Request) {
 	enabledNow := p.Manifest().Enabled
 	h.cfgMu.Unlock()
 
-	h.notifyConfigSaved(canonicalID, merged)
+	h.notifyConfigSaved(canonicalID, merged, map[string]any{"enabled": enabled})
 	httpx.JSON(w, http.StatusOK, map[string]any{
 		"Id":      canonicalID,
 		"Enabled": enabledNow,
@@ -533,7 +546,7 @@ func (h *Handler) UninstallPlugin(ctx context.Context, rawID string) error {
 	}
 	h.cfgMu.Unlock()
 
-	h.notifyConfigSaved(canonicalID, merged)
+	h.notifyConfigSaved(canonicalID, merged, map[string]any{"enabled": false})
 	return nil
 }
 

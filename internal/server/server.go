@@ -307,7 +307,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 
 	pluginAdminH := pluginadmin.New(registry, store)
 	pluginAdminH.SetPluginsDir(pluginsDir)
-	pluginAdminH.SetOnConfigSaved(func(pluginID string, saved map[string]any) {
+	pluginAdminH.SetOnConfigSavedWithIncoming(func(pluginID string, saved, incoming map[string]any) {
 		normSaved := make(map[string]any, len(saved))
 		for k, v := range saved {
 			nk := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(k), "_", ""))
@@ -317,15 +317,41 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		}
 		switch pluginID {
 		case "ambra.builtin.tmdb":
+			explicitAPIKey := false
+			baseURLChanged := false
+			for k, v := range incoming {
+				nk := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(k), "_", ""))
+				if nk == "apikey" {
+					if s, ok := v.(string); ok && strings.TrimSpace(s) != "********" {
+						explicitAPIKey = true
+					}
+				}
+				if nk == "baseurl" {
+					if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+						baseURLChanged = true
+					}
+				}
+			}
+			preserveEnvKey := cfg.IsTMDBKeyEnvOverridden() && !explicitAPIKey
 			cfg.Update(func(c *config.Config) {
-				if v, ok := normSaved["apikey"].(string); ok {
-					c.TMDBApiKey = strings.TrimSpace(v)
+				if !preserveEnvKey {
+					if v, ok := normSaved["apikey"].(string); ok {
+						c.TMDBApiKey = strings.TrimSpace(v)
+					}
 				}
 				if v, ok := normSaved["language"].(string); ok && strings.TrimSpace(v) != "" {
 					c.TMDBLanguage = strings.TrimSpace(v)
 				}
 			})
 			_ = cfg.Save()
+			if preserveEnvKey && !baseURLChanged {
+				if p, ok := registry.Get("ambra.builtin.tmdb"); ok {
+					curSnap := cfg.Snapshot()
+					_ = p.Configure(map[string]any{
+						"api_key": curSnap.TMDBApiKey,
+					})
+				}
+			}
 		case "ambra.builtin.strm":
 			cfg.Update(func(c *config.Config) {
 				if v, ok := normSaved["enable302"].(bool); ok {
@@ -684,7 +710,8 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 				}
 			}
 		}
-		return notifH.SendTestNotification(c, callerID, title, description)
+		targetID := compatext.NotificationTestTargetIDFromContext(c)
+		return notifH.SendTestNotificationForService(c, callerID, targetID, title, description)
 	})
 	compatExtH := compatExtSvc.BuildRouter(compatext.AuthFuncs{
 		RequireAuth:   authMW.RequireAuth,
