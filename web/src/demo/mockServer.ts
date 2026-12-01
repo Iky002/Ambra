@@ -605,6 +605,7 @@ function isSensitivePluginConfigKey(key: string): boolean {
     lower === 'apikey' ||
     lower === 'tmdb_api_key' ||
     lower === 'tvdb_api_key' ||
+    lower === 'opensubtitles_api_key' ||
     lower === 'pin' ||
     lower === 'tvdb_pin' ||
     lower === 'secret' ||
@@ -612,15 +613,80 @@ function isSensitivePluginConfigKey(key: string): boolean {
     lower === 'access_token' ||
     lower === 'accesstoken' ||
     lower === 'password' ||
+    lower === 'cookie' ||
+    lower === 'credential' ||
+    lower === 'authorization' ||
     lower === 'bot_token' ||
     lower.endsWith('_secret') ||
     lower.endsWith('_token') ||
     lower.endsWith('_key') ||
+    lower.endsWith('_cookie') ||
     lower.endsWith('secret') ||
     lower.endsWith('token') ||
     lower.endsWith('apikey') ||
-    lower.endsWith('password')
+    lower.endsWith('password') ||
+    lower.endsWith('cookie')
   )
+}
+
+function normalizePluginConfigKeyLookup(key: string): string {
+  return key.trim().toLowerCase().replace(/_/g, '')
+}
+
+function isPluginUrlOrHostConfigKey(key: string): boolean {
+  const norm = normalizePluginConfigKeyLookup(key)
+  if (!norm || norm === 'imagebaseurl' || norm.endsWith('imagebaseurl')) {
+    return false
+  }
+  if (
+    norm === 'baseurl' ||
+    norm === 'endpoint' ||
+    norm === 'apiurl' ||
+    norm === 'serverurl' ||
+    norm === 'url' ||
+    norm === 'host' ||
+    norm === 'apihost' ||
+    norm === 'basehost' ||
+    norm === 'endpointurl'
+  ) {
+    return true
+  }
+  return norm.endsWith('url') || norm.endsWith('endpoint') || norm.endsWith('host')
+}
+
+function extractPluginUrlHostLower(val: unknown): string {
+  if (typeof val !== 'string') return ''
+  const trimmed = val.trim()
+  if (!trimmed) return ''
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.host) return parsed.host.toLowerCase()
+  } catch {
+    if (!trimmed.includes('://') && !/[\s/]/.test(trimmed)) {
+      return trimmed.toLowerCase()
+    }
+  }
+  return ''
+}
+
+function pluginConfigUrlHostChanged(
+  prev: Record<string, unknown>,
+  incoming: Record<string, unknown>,
+): boolean {
+  const prevByNorm = new Map<string, unknown>()
+  for (const [k, v] of Object.entries(prev)) {
+    prevByNorm.set(normalizePluginConfigKeyLookup(k), v)
+  }
+  for (const [k, v] of Object.entries(incoming)) {
+    if (!isPluginUrlOrHostConfigKey(k)) continue
+    const norm = normalizePluginConfigKeyLookup(k)
+    const oldHost = prevByNorm.has(norm) ? extractPluginUrlHostLower(prevByNorm.get(norm)) : ''
+    const newHost = extractPluginUrlHostLower(v)
+    if (newHost !== oldHost) {
+      return true
+    }
+  }
+  return false
 }
 
 function maskPluginConfigForResponse(cfg: Record<string, unknown>): Record<string, unknown> {
@@ -639,21 +705,31 @@ function mergePluginConfigForSave(
   prev: Record<string, unknown>,
   incoming: Record<string, unknown>,
 ): Record<string, unknown> {
-  const prevLowerMap = new Map<string, string>()
+  const hostChanged = pluginConfigUrlHostChanged(prev, incoming)
+  const effectivePrev: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(prev)) {
+    if (hostChanged && isSensitivePluginConfigKey(k)) continue
+    effectivePrev[k] = v
+  }
+
+  const prevLowerMap = new Map<string, string>()
+  for (const [k, v] of Object.entries(effectivePrev)) {
     if (typeof v === 'string' && v.trim() !== '') {
       prevLowerMap.set(k.toLowerCase(), v)
     }
   }
+
   const merged: Record<string, unknown> = {}
+  const incomingNormKeys = new Set<string>()
   for (const [key, val] of Object.entries(incoming)) {
+    incomingNormKeys.add(normalizePluginConfigKeyLookup(key))
     if (isSensitivePluginConfigKey(key) && typeof val === 'string') {
       const trimmed = val.trim()
       if (trimmed === DEMO_MASKED_SECRET) {
         const lower = key.toLowerCase()
         const existing =
-          (typeof prev[key] === 'string' && (prev[key] as string).trim() !== ''
-            ? (prev[key] as string)
+          (typeof effectivePrev[key] === 'string' && (effectivePrev[key] as string).trim() !== ''
+            ? (effectivePrev[key] as string)
             : prevLowerMap.get(lower)) ||
           (lower.includes('key')
             ? prevLowerMap.get('apikey') || prevLowerMap.get('api_key')
@@ -671,7 +747,13 @@ function mergePluginConfigForSave(
       merged[key] = val
     }
   }
-  for (const [key, val] of Object.entries(prev)) {
+
+  for (const [key, val] of Object.entries(effectivePrev)) {
+    const norm = normalizePluginConfigKeyLookup(key)
+    if (!(key in merged) && isPluginUrlOrHostConfigKey(key) && !incomingNormKeys.has(norm)) {
+      merged[key] = val
+      continue
+    }
     if (
       !(key in merged) &&
       isSensitivePluginConfigKey(key) &&
@@ -5621,31 +5703,92 @@ export async function demoFetch<T>(
 
     if (method === 'GET') {
       const lang = param || 'chi'
-      const results: RemoteSubtitleInfo[] = [
+      const lookupPlugin = (id: string, fallbackPriority: number) => {
+        const found = store.plugins.find((p) => p.Id === id)
+        return {
+          enabled: found?.Enabled === true,
+          priority: found?.Priority ?? fallbackPriority,
+          name: found?.Name,
+        }
+      }
+      const osMeta = lookupPlugin('ambra.builtin.opensubtitles', 25)
+      const assrtMeta = lookupPlugin('ambra.builtin.assrt', 28)
+      const zimukuMeta = lookupPlugin('ambra.builtin.zimuku', 32)
+      const subhdMeta = lookupPlugin('ambra.builtin.subhd', 35)
+
+      const candidates: Array<{
+        enabled: boolean
+        priority: number
+        info: RemoteSubtitleInfo
+      }> = [
         {
-          Id: `sub-remote-${itemId}-${lang}-1`,
-          Name: `${item.Name}.${lang}.简体中英双语.srt`,
-          ProviderName: 'OpenSubtitles (Demo)',
-          Language: lang,
-          ThreeLetterISOLanguageName: lang,
-          Format: 'srt',
-          CommunityRating: 9.4,
-          DownloadCount: 1280,
-          IsHashMatch: true,
+          enabled: osMeta.enabled,
+          priority: osMeta.priority,
+          info: {
+            Id: `sub-remote-${itemId}-${lang}-opensubtitles`,
+            Name: `${item.Name}.${lang}.简体中英双语.srt`,
+            ProviderName: osMeta.name || 'OpenSubtitles',
+            Language: lang,
+            ThreeLetterISOLanguageName: lang,
+            Format: 'srt',
+            CommunityRating: 9.4,
+            DownloadCount: 1280,
+            IsHashMatch: true,
+          },
         },
         {
-          Id: `sub-remote-${itemId}-${lang}-2`,
-          Name: `${item.Name}.${lang}.特效字幕.ass`,
-          ProviderName: 'Assrt (Demo)',
-          Language: lang,
-          ThreeLetterISOLanguageName: lang,
-          Format: 'ass',
-          CommunityRating: 9.1,
-          DownloadCount: 640,
-          IsHashMatch: false,
+          enabled: assrtMeta.enabled,
+          priority: assrtMeta.priority,
+          info: {
+            Id: `sub-remote-${itemId}-${lang}-assrt`,
+            Name: `${item.Name}.${lang}.特效字幕.ass`,
+            ProviderName: assrtMeta.name || 'Assrt 射手网(伪)',
+            Language: lang,
+            ThreeLetterISOLanguageName: lang,
+            Format: 'ass',
+            CommunityRating: 9.3,
+            DownloadCount: 960,
+            IsHashMatch: false,
+          },
+        },
+        {
+          enabled: zimukuMeta.enabled,
+          priority: zimukuMeta.priority,
+          info: {
+            Id: `sub-remote-${itemId}-${lang}-zimuku`,
+            Name: `${item.Name}.${lang}.蓝光原盘简繁双语.ass`,
+            ProviderName: zimukuMeta.name || 'Zimuku 字幕库',
+            Language: lang,
+            ThreeLetterISOLanguageName: lang,
+            Format: 'ass',
+            CommunityRating: 9.2,
+            DownloadCount: 820,
+            IsHashMatch: false,
+          },
+        },
+        {
+          enabled: subhdMeta.enabled,
+          priority: subhdMeta.priority,
+          info: {
+            Id: `sub-remote-${itemId}-${lang}-subhd`,
+            Name: `${item.Name}.${lang}.官方精校中字.srt`,
+            ProviderName: subhdMeta.name || 'SubHD 字幕站',
+            Language: lang,
+            ThreeLetterISOLanguageName: lang,
+            Format: 'srt',
+            CommunityRating: 9.0,
+            DownloadCount: 640,
+            IsHashMatch: false,
+          },
         },
       ]
-      return results as T
+
+      candidates.sort((a, b) => {
+        if (a.enabled !== b.enabled) return a.enabled ? -1 : 1
+        return a.priority - b.priority
+      })
+
+      return candidates.map((c) => c.info) as T
     }
     if (method === 'POST') {
       requireDemoAdmin(caller)
