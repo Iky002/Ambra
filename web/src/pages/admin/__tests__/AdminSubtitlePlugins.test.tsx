@@ -1,0 +1,460 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { api, saveAuth } from '../../../api/client'
+import type { PluginInfo } from '../../../api/types'
+import { setDemoModeOverride } from '../../../demo/demoMode'
+import { resetDemoStore } from '../../../demo/mockServer'
+import { MASKED_PLUGIN_SECRET, PluginsTab } from '../PluginsTab'
+
+function renderWithQueryClient(ui: React.ReactElement) {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: {
+        retry: false,
+      },
+    },
+  })
+  return {
+    queryClient,
+    ...render(<QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>),
+  }
+}
+
+async function loginDemoAdmin() {
+  setDemoModeOverride(true)
+  const auth = await api.authenticateByName('admin', 'admin123')
+  saveAuth({
+    accessToken: auth.AccessToken,
+    userId: auth.User.Id,
+    serverId: auth.ServerId,
+    userName: auth.User.Name,
+    isAdmin: Boolean(auth.User.Policy?.IsAdministrator),
+    deviceId: 'dev-subtitle-test',
+  })
+  return auth
+}
+
+const SUBTITLE_PLUGINS: PluginInfo[] = [
+  {
+    Id: 'ambra.builtin.opensubtitles',
+    Name: 'OpenSubtitles',
+    Version: '1.0.0',
+    Description: 'OpenSubtitles REST API v1 在线字幕源',
+    Author: 'Ambra Team',
+    BuiltIn: true,
+    Enabled: false,
+    Priority: 25,
+    Kinds: ['subtitle'],
+    Status: 'Disabled',
+  },
+  {
+    Id: 'ambra.builtin.assrt',
+    Name: 'Assrt 射手网(伪)',
+    Version: '1.0.0',
+    Description: '射手网(伪) 在线中文字幕源',
+    Author: 'Ambra Team',
+    BuiltIn: true,
+    Enabled: false,
+    Priority: 28,
+    Kinds: ['subtitle'],
+    Status: 'Disabled',
+  },
+  {
+    Id: 'ambra.builtin.zimuku',
+    Name: 'Zimuku 字幕库',
+    Version: '1.0.0',
+    Description: '字幕库镜像在线双语字幕源',
+    Author: 'Ambra Team',
+    BuiltIn: true,
+    Enabled: false,
+    Priority: 32,
+    Kinds: ['subtitle'],
+    Status: 'Disabled',
+  },
+  {
+    Id: 'ambra.builtin.subhd',
+    Name: 'SubHD 字幕站',
+    Version: '1.0.0',
+    Description: 'SubHD 镜像在线中文字幕源',
+    Author: 'Ambra Team',
+    BuiltIn: true,
+    Enabled: false,
+    Priority: 35,
+    Kinds: ['subtitle'],
+    Status: 'Disabled',
+  },
+]
+
+describe('Built-in Online Subtitle Provider Plugins', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    sessionStorage.clear()
+    resetDemoStore()
+    setDemoModeOverride(false)
+    saveAuth({
+      accessToken: 'test-admin-token',
+      userId: 'user-admin',
+      serverId: 'srv-1',
+      userName: 'admin',
+      isAdmin: true,
+      deviceId: 'dev-test',
+    })
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    setDemoModeOverride(null)
+    localStorage.clear()
+    sessionStorage.clear()
+  })
+
+  it('Demo 模式暴露全部 4 个内置在线字幕插件并在 PluginsTab 中正确渲染为内置停用状态', async () => {
+    await loginDemoAdmin()
+    const demoPlugins = await api.getPlugins()
+
+    const expected = [
+      { Id: 'ambra.builtin.opensubtitles', Name: 'OpenSubtitles', Priority: 25 },
+      { Id: 'ambra.builtin.assrt', Name: 'Assrt 射手网(伪)', Priority: 28 },
+      { Id: 'ambra.builtin.zimuku', Name: 'Zimuku 字幕库', Priority: 32 },
+      { Id: 'ambra.builtin.subhd', Name: 'SubHD 字幕站', Priority: 35 },
+    ]
+
+    for (const item of expected) {
+      const found = demoPlugins.find((p) => p.Id === item.Id)
+      expect(found).toMatchObject({
+        Id: item.Id,
+        Name: item.Name,
+        Priority: item.Priority,
+        BuiltIn: true,
+        Enabled: false,
+        Kinds: ['subtitle'],
+        Status: 'Disabled',
+      })
+    }
+
+    renderWithQueryClient(<PluginsTab />)
+
+    for (const item of expected) {
+      const heading = await screen.findByText(item.Name)
+      const card = heading.closest('div.rounded-2xl') as HTMLElement
+      expect(within(card).getByText(item.Id)).toBeInTheDocument()
+      expect(within(card).getByText('已停用')).toBeInTheDocument()
+      expect(within(card).getByText('内置')).toBeInTheDocument()
+      expect(within(card).getByText('字幕扩展')).toBeInTheDocument()
+      expect(within(card).queryByRole('button', { name: '卸载插件' })).not.toBeInTheDocument()
+    }
+  })
+
+  it('OpenSubtitles 配置表单支持填写凭据、******** 脱敏保留、清除密钥与撤销清除，并保持 extraJson 干净', async () => {
+    vi.spyOn(api, 'getPlugins').mockResolvedValue(SUBTITLE_PLUGINS)
+    const getCfgSpy = vi.spyOn(api, 'getPluginConfiguration').mockResolvedValueOnce({
+      enabled: false,
+      priority: 25,
+      api_key: '',
+      username: '',
+      password: '',
+      base_url: 'https://api.opensubtitles.com/api/v1',
+    })
+    const updateSpy = vi.spyOn(api, 'updatePluginConfiguration').mockResolvedValue(undefined)
+
+    renderWithQueryClient(<PluginsTab />)
+
+    const osHeading = await screen.findByText('OpenSubtitles')
+    const osCard = osHeading.closest('div.rounded-2xl') as HTMLElement
+    fireEvent.click(within(osCard).getByRole('button', { name: '编辑配置' }))
+
+    const apiKeyInput = (await screen.findByLabelText('API Key')) as HTMLInputElement
+    const usernameInput = screen.getByLabelText('用户名（可选）') as HTMLInputElement
+    const passwordInput = screen.getByLabelText('密码（可选）') as HTMLInputElement
+    const baseUrlInput = screen.getByLabelText('API Base URL') as HTMLInputElement
+    const extraTextarea = document.querySelector('textarea') as HTMLTextAreaElement
+
+    expect(apiKeyInput.id).toBe('opensubtitles-api-key')
+    expect(apiKeyInput.type).toBe('password')
+    expect(usernameInput.id).toBe('opensubtitles-username')
+    expect(passwordInput.id).toBe('opensubtitles-password')
+    expect(passwordInput.type).toBe('password')
+    expect(baseUrlInput.id).toBe('opensubtitles-base-url')
+    expect(baseUrlInput.value).toBe('https://api.opensubtitles.com/api/v1')
+    expect(extraTextarea.value).toBe('{}')
+
+    fireEvent.click(screen.getByRole('switch', { name: /启用插件/ }))
+    fireEvent.change(apiKeyInput, { target: { value: 'os-live-api-key-123' } })
+    fireEvent.change(usernameInput, { target: { value: 'vip_user' } })
+    fireEvent.change(passwordInput, { target: { value: 'vip_secret_pw' } })
+    // 留空 base_url 验证自动回退默认地址
+    fireEvent.change(baseUrlInput, { target: { value: '   ' } })
+
+    fireEvent.click(screen.getByRole('button', { name: '保存配置' }))
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith('ambra.builtin.opensubtitles', {
+        enabled: true,
+        Enabled: true,
+        priority: 25,
+        Priority: 25,
+        api_key: 'os-live-api-key-123',
+        username: 'vip_user',
+        password: 'vip_secret_pw',
+        base_url: 'https://api.opensubtitles.com/api/v1',
+      })
+    })
+
+    // 第二次打开：后端返回脱敏 ********，未修改保存保留 ********
+    updateSpy.mockClear()
+    getCfgSpy.mockResolvedValueOnce({
+      enabled: true,
+      priority: 25,
+      api_key: MASKED_PLUGIN_SECRET,
+      username: 'vip_user',
+      password: MASKED_PLUGIN_SECRET,
+      base_url: 'https://api.opensubtitles.com/api/v1',
+    })
+
+    fireEvent.click(within(osCard).getByRole('button', { name: '编辑配置' }))
+    const maskedKeyInput = (await screen.findByLabelText('API Key')) as HTMLInputElement
+    const maskedPwInput = screen.getByLabelText('密码（可选）') as HTMLInputElement
+    expect(maskedKeyInput.value).toBe('')
+    expect(maskedPwInput.value).toBe('')
+    expect(maskedKeyInput.placeholder).toContain('已配置密钥')
+    expect((document.querySelector('textarea') as HTMLTextAreaElement).value).toBe('{}')
+
+    fireEvent.click(screen.getByRole('button', { name: '保存配置' }))
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith(
+        'ambra.builtin.opensubtitles',
+        expect.objectContaining({
+          api_key: MASKED_PLUGIN_SECRET,
+          username: 'vip_user',
+          password: MASKED_PLUGIN_SECRET,
+        }),
+      )
+    })
+
+    // 第三次打开：测试点击清除密钥与撤销清除
+    updateSpy.mockClear()
+    getCfgSpy.mockResolvedValueOnce({
+      enabled: true,
+      priority: 25,
+      api_key: MASKED_PLUGIN_SECRET,
+      username: 'vip_user',
+      password: MASKED_PLUGIN_SECRET,
+      base_url: 'https://api.opensubtitles.com/api/v1',
+    })
+
+    fireEvent.click(within(osCard).getByRole('button', { name: '编辑配置' }))
+    await screen.findByLabelText('API Key')
+
+    // 清除 API Key 并清除密码，随后对密码点击「撤销清除」
+    fireEvent.click(screen.getByTestId('opensubtitles-api-key-clear'))
+    fireEvent.click(screen.getByTestId('opensubtitles-password-clear'))
+    expect(screen.getByTestId('opensubtitles-password-undo-clear')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('opensubtitles-password-undo-clear'))
+
+    fireEvent.click(screen.getByRole('button', { name: '保存配置' }))
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith(
+        'ambra.builtin.opensubtitles',
+        expect.objectContaining({
+          api_key: '',
+          password: MASKED_PLUGIN_SECRET,
+        }),
+      )
+    })
+  })
+
+  it('支持配置 Assrt、Zimuku 与 SubHD 镜像地址及可选 Token / Cookie，并剥离别名字段', async () => {
+    vi.spyOn(api, 'getPlugins').mockResolvedValue(SUBTITLE_PLUGINS)
+    const getCfgSpy = vi.spyOn(api, 'getPluginConfiguration')
+    const updateSpy = vi.spyOn(api, 'updatePluginConfiguration').mockResolvedValue(undefined)
+
+    renderWithQueryClient(<PluginsTab />)
+
+    // 1. Assrt：兼容旧字段 ApiKey 加载，剥离 extraJson 中的 token/ApiKey，保存标准 payload.token
+    getCfgSpy.mockResolvedValueOnce({
+      enabled: false,
+      priority: 28,
+      ApiKey: MASKED_PLUGIN_SECRET,
+      BaseURL: 'https://api.assrt.net/v1',
+    })
+    const assrtCard = (await screen.findByText('Assrt 射手网(伪)')).closest(
+      'div.rounded-2xl',
+    ) as HTMLElement
+    fireEvent.click(within(assrtCard).getByRole('button', { name: '编辑配置' }))
+
+    const assrtTokenInput = (await screen.findByLabelText('API Token')) as HTMLInputElement
+    const assrtUrlInput = screen.getByLabelText('API Base URL') as HTMLInputElement
+    expect(assrtTokenInput.id).toBe('assrt-token')
+    expect(assrtTokenInput.value).toBe('')
+    expect(assrtTokenInput.placeholder).toContain('已配置密钥')
+    expect((document.querySelector('textarea') as HTMLTextAreaElement).value).toBe('{}')
+
+    fireEvent.click(screen.getByRole('switch', { name: /启用插件/ }))
+    fireEvent.change(assrtTokenInput, {
+      target: { value: 'assrt_32_characters_minimum_token_xyz' },
+    })
+    fireEvent.change(assrtUrlInput, {
+      target: { value: 'https://assrt-mirror.example.com/v1' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '保存配置' }))
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith('ambra.builtin.assrt', {
+        enabled: true,
+        Enabled: true,
+        priority: 28,
+        Priority: 28,
+        token: 'assrt_32_characters_minimum_token_xyz',
+        base_url: 'https://assrt-mirror.example.com/v1',
+      })
+    })
+
+    // 2. Zimuku：自定义镜像站 Base URL + 可选 Cookie
+    updateSpy.mockClear()
+    getCfgSpy.mockResolvedValueOnce({
+      enabled: false,
+      priority: 32,
+      base_url: 'https://srtku.com',
+      cookie: '',
+    })
+    const zimukuCard = screen.getByText('Zimuku 字幕库').closest('div.rounded-2xl') as HTMLElement
+    fireEvent.click(within(zimukuCard).getByRole('button', { name: '编辑配置' }))
+
+    const zimukuUrlInput = (await screen.findByLabelText('镜像站 / Base URL')) as HTMLInputElement
+    const zimukuCookieInput = screen.getByLabelText('Cookie（可选）') as HTMLInputElement
+    expect(zimukuUrlInput.id).toBe('zimuku-base-url')
+    expect(zimukuCookieInput.id).toBe('zimuku-cookie')
+    expect((document.querySelector('textarea') as HTMLTextAreaElement).value).toBe('{}')
+
+    fireEvent.click(screen.getByRole('switch', { name: /启用插件/ }))
+    fireEvent.change(zimukuUrlInput, { target: { value: 'https://zimuku.org' } })
+    fireEvent.change(zimukuCookieInput, { target: { value: 'zmk_verify=passed123' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存配置' }))
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith('ambra.builtin.zimuku', {
+        enabled: true,
+        Enabled: true,
+        priority: 32,
+        Priority: 32,
+        base_url: 'https://zimuku.org',
+        cookie: 'zmk_verify=passed123',
+      })
+    })
+
+    // 3. SubHD：自定义镜像站 Base URL + 可选 API Token + 可选 Cookie
+    updateSpy.mockClear()
+    getCfgSpy.mockResolvedValueOnce({
+      enabled: false,
+      priority: 35,
+      base_url: 'https://subhd.tv',
+      token: '',
+      cookie: '',
+    })
+    const subhdCard = screen.getByText('SubHD 字幕站').closest('div.rounded-2xl') as HTMLElement
+    fireEvent.click(within(subhdCard).getByRole('button', { name: '编辑配置' }))
+
+    const subhdUrlInput = (await screen.findByLabelText('镜像站 / Base URL')) as HTMLInputElement
+    const subhdTokenInput = screen.getByLabelText('API Token（可选）') as HTMLInputElement
+    const subhdCookieInput = screen.getByLabelText('Cookie（可选）') as HTMLInputElement
+    expect(subhdUrlInput.id).toBe('subhd-base-url')
+    expect(subhdTokenInput.id).toBe('subhd-token')
+    expect(subhdCookieInput.id).toBe('subhd-cookie')
+
+    fireEvent.click(screen.getByRole('switch', { name: /启用插件/ }))
+    fireEvent.change(subhdUrlInput, { target: { value: 'https://subhdtw.com' } })
+    fireEvent.change(subhdTokenInput, { target: { value: 'subhd-api-tok-01' } })
+    fireEvent.change(subhdCookieInput, { target: { value: 'cf_clearance=subhd_ok' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存配置' }))
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith('ambra.builtin.subhd', {
+        enabled: true,
+        Enabled: true,
+        priority: 35,
+        Priority: 35,
+        base_url: 'https://subhdtw.com',
+        token: 'subhd-api-tok-01',
+        cookie: 'cf_clearance=subhd_ok',
+      })
+    })
+  })
+
+  it('Demo mockServer 完整闭环：字幕插件密钥脱敏、变更 Host 自动清空旧凭据、按优先级排序搜索并下载远端字幕', async () => {
+    const auth = await loginDemoAdmin()
+
+    // 1. 配置 SubHD 密钥与 Cookie，GET 返回 ********
+    await api.updatePluginConfiguration('ambra.builtin.subhd', {
+      enabled: true,
+      Enabled: true,
+      priority: 12,
+      Priority: 12,
+      base_url: 'https://subhd.tv',
+      token: 'subhd-secret-token',
+      cookie: 'subhd-secret-cookie',
+    })
+    const savedSubhd = await api.getPluginConfiguration('ambra.builtin.subhd')
+    expect(savedSubhd.token).toBe(MASKED_PLUGIN_SECRET)
+    expect(savedSubhd.cookie).toBe(MASKED_PLUGIN_SECRET)
+    expect(savedSubhd.base_url).toBe('https://subhd.tv')
+
+    // 2. 同域名提交 ******** 保留原密钥
+    await api.updatePluginConfiguration('ambra.builtin.subhd', {
+      enabled: true,
+      Enabled: true,
+      priority: 12,
+      Priority: 12,
+      base_url: 'https://subhd.tv/custom-path',
+      token: MASKED_PLUGIN_SECRET,
+      cookie: MASKED_PLUGIN_SECRET,
+    })
+    const keptSubhd = await api.getPluginConfiguration('ambra.builtin.subhd')
+    expect(keptSubhd.token).toBe(MASKED_PLUGIN_SECRET)
+    expect(keptSubhd.cookie).toBe(MASKED_PLUGIN_SECRET)
+
+    // 3. 变更 base_url 的 Host 且未提供新密钥时自动清空旧密钥（防止向不可信镜像泄露凭据）
+    await api.updatePluginConfiguration('ambra.builtin.subhd', {
+      enabled: true,
+      Enabled: true,
+      priority: 12,
+      Priority: 12,
+      base_url: 'https://mirror-other.example.org',
+      token: MASKED_PLUGIN_SECRET,
+      cookie: MASKED_PLUGIN_SECRET,
+    })
+    const hostChangedSubhd = await api.getPluginConfiguration('ambra.builtin.subhd')
+    expect(hostChangedSubhd.token).toBe('')
+    expect(hostChangedSubhd.cookie).toBe('')
+
+    // 4. 同时启用 Zimuku（优先级 18），验证远端字幕搜索优先按已启用插件及其优先级排序
+    await api.updatePluginConfiguration('ambra.builtin.zimuku', {
+      enabled: true,
+      Enabled: true,
+      priority: 18,
+      Priority: 18,
+      base_url: 'https://srtku.com',
+      cookie: 'zimuku-session=abc',
+    })
+
+    const subs = await api.searchRemoteSubtitles('item-dune-2', 'chi')
+    expect(subs.length).toBeGreaterThanOrEqual(4)
+    expect(subs[0].ProviderName).toBe('SubHD 字幕站')
+    expect(subs[1].ProviderName).toBe('Zimuku 字幕库')
+
+    // 5. 下载远端字幕并验证外挂字幕轨写入条目 PlaybackInfo
+    const beforePb = await api.getPlaybackInfo('item-dune-2', auth.User.Id)
+    const beforeSubCount = (beforePb.MediaSources[0].MediaStreams || []).filter(
+      (s) => s.Type === 'Subtitle',
+    ).length
+
+    await api.downloadRemoteSubtitle('item-dune-2', subs[0].Id)
+
+    const afterPb = await api.getPlaybackInfo('item-dune-2', auth.User.Id)
+    const afterSubs = (afterPb.MediaSources[0].MediaStreams || []).filter(
+      (s) => s.Type === 'Subtitle',
+    )
+    expect(afterSubs.length).toBe(beforeSubCount + 1)
+    expect(afterSubs[afterSubs.length - 1].Title).toContain(subs[0].Id)
+  })
+})

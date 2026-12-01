@@ -48,6 +48,140 @@ const TMDB_LANGUAGES = [
 
 const TVDB_LANGUAGES = TMDB_LANGUAGES
 
+export const DEFAULT_OPENSUBTITLES_BASE_URL = 'https://api.opensubtitles.com/api/v1'
+export const DEFAULT_ASSRT_BASE_URL = 'https://api.assrt.net/v1'
+export const DEFAULT_ZIMUKU_BASE_URL = 'https://srtku.com'
+export const DEFAULT_SUBHD_BASE_URL = 'https://subhd.tv'
+
+const SUBTITLE_PROVIDER_CONFIG_KEYS = [
+  'api_key',
+  'ApiKey',
+  'opensubtitles_api_key',
+  'username',
+  'Username',
+  'password',
+  'Password',
+  'token',
+  'Token',
+  'cookie',
+  'Cookie',
+  'base_url',
+  'BaseURL',
+  'BaseUrl',
+] as const
+
+function pickNonEmptyString(cfg: Record<string, unknown>, keys: readonly string[]): string {
+  for (const k of keys) {
+    const val = cfg[k]
+    if (typeof val === 'string' && val.length > 0) {
+      return val
+    }
+  }
+  return ''
+}
+
+export function isOpenSubtitlesPlugin(p: PluginInfo | null): boolean {
+  if (!p) return false
+  return (
+    p.Id === 'ambra.builtin.opensubtitles' ||
+    `${p.Id} ${p.Name}`.toLowerCase().includes('opensubtitles')
+  )
+}
+
+export function isAssrtPlugin(p: PluginInfo | null): boolean {
+  if (!p) return false
+  return p.Id === 'ambra.builtin.assrt' || `${p.Id} ${p.Name}`.toLowerCase().includes('assrt')
+}
+
+export function isZimukuPlugin(p: PluginInfo | null): boolean {
+  if (!p) return false
+  return p.Id === 'ambra.builtin.zimuku' || `${p.Id} ${p.Name}`.toLowerCase().includes('zimuku')
+}
+
+export function isSubhdPlugin(p: PluginInfo | null): boolean {
+  if (!p) return false
+  return p.Id === 'ambra.builtin.subhd' || `${p.Id} ${p.Name}`.toLowerCase().includes('subhd')
+}
+
+interface SecretInputFieldProps {
+  id: string
+  label: string
+  value: string
+  configured: boolean
+  cleared: boolean
+  emptyPlaceholder: string
+  configuredPlaceholder: string
+  clearedPlaceholder: string
+  clearLabel: string
+  undoClearLabel: string
+  onChange: (value: string) => void
+  onClear: () => void
+  onUndoClear: () => void
+}
+
+function SecretInputField({
+  id,
+  label,
+  value,
+  configured,
+  cleared,
+  emptyPlaceholder,
+  configuredPlaceholder,
+  clearedPlaceholder,
+  clearLabel,
+  undoClearLabel,
+  onChange,
+  onClear,
+  onUndoClear,
+}: SecretInputFieldProps) {
+  return (
+    <div>
+      <div className="mb-1.5 flex items-center justify-between gap-2">
+        <label htmlFor={id} className="block text-xs font-medium text-zinc-400">
+          {label}
+        </label>
+        {configured && !cleared && !value.trim() && (
+          <button
+            type="button"
+            data-testid={`${id}-clear`}
+            onClick={onClear}
+            className="inline-flex items-center gap-1 rounded-md border border-red-500/30 bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-300 transition-colors hover:bg-red-500/20"
+          >
+            <Trash2 className="h-3 w-3" />
+            <span>{clearLabel}</span>
+          </button>
+        )}
+        {cleared && (
+          <button
+            type="button"
+            data-testid={`${id}-undo-clear`}
+            onClick={onUndoClear}
+            className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-300 transition-colors hover:bg-amber-500/20"
+          >
+            <RotateCcw className="h-3 w-3" />
+            <span>{undoClearLabel}</span>
+          </button>
+        )}
+      </div>
+      <input
+        id={id}
+        type="password"
+        autoComplete="new-password"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={
+          cleared
+            ? clearedPlaceholder
+            : configured
+              ? configuredPlaceholder
+              : emptyPlaceholder
+        }
+        className="w-full rounded-xl border border-white/10 bg-black/40 px-3.5 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+      />
+    </div>
+  )
+}
+
 export function PluginsTab() {
   const queryClient = useQueryClient()
   const { t, locale } = useI18n()
@@ -79,6 +213,29 @@ export function PluginsTab() {
   const [tvdbPinConfigured, setTvdbPinConfigured] = useState(false)
   const [tvdbPinCleared, setTvdbPinCleared] = useState(false)
   const [tvdbLanguage, setTvdbLanguage] = useState('zh-CN')
+  const [osApiKey, setOsApiKey] = useState('')
+  const [osApiKeyConfigured, setOsApiKeyConfigured] = useState(false)
+  const [osApiKeyCleared, setOsApiKeyCleared] = useState(false)
+  const [osUsername, setOsUsername] = useState('')
+  const [osPassword, setOsPassword] = useState('')
+  const [osPasswordConfigured, setOsPasswordConfigured] = useState(false)
+  const [osPasswordCleared, setOsPasswordCleared] = useState(false)
+  const [osBaseUrl, setOsBaseUrl] = useState(DEFAULT_OPENSUBTITLES_BASE_URL)
+  const [assrtToken, setAssrtToken] = useState('')
+  const [assrtTokenConfigured, setAssrtTokenConfigured] = useState(false)
+  const [assrtTokenCleared, setAssrtTokenCleared] = useState(false)
+  const [assrtBaseUrl, setAssrtBaseUrl] = useState(DEFAULT_ASSRT_BASE_URL)
+  const [zimukuBaseUrl, setZimukuBaseUrl] = useState(DEFAULT_ZIMUKU_BASE_URL)
+  const [zimukuCookie, setZimukuCookie] = useState('')
+  const [zimukuCookieConfigured, setZimukuCookieConfigured] = useState(false)
+  const [zimukuCookieCleared, setZimukuCookieCleared] = useState(false)
+  const [subhdBaseUrl, setSubhdBaseUrl] = useState(DEFAULT_SUBHD_BASE_URL)
+  const [subhdToken, setSubhdToken] = useState('')
+  const [subhdTokenConfigured, setSubhdTokenConfigured] = useState(false)
+  const [subhdTokenCleared, setSubhdTokenCleared] = useState(false)
+  const [subhdCookie, setSubhdCookie] = useState('')
+  const [subhdCookieConfigured, setSubhdCookieConfigured] = useState(false)
+  const [subhdCookieCleared, setSubhdCookieCleared] = useState(false)
   const [enable302, setEnable302] = useState(true)
   const [extraJson, setExtraJson] = useState('{}')
 
@@ -132,6 +289,29 @@ export function PluginsTab() {
     setTvdbPinConfigured(false)
     setTvdbPinCleared(false)
     setTvdbLanguage('zh-CN')
+    setOsApiKey('')
+    setOsApiKeyConfigured(false)
+    setOsApiKeyCleared(false)
+    setOsUsername('')
+    setOsPassword('')
+    setOsPasswordConfigured(false)
+    setOsPasswordCleared(false)
+    setOsBaseUrl(DEFAULT_OPENSUBTITLES_BASE_URL)
+    setAssrtToken('')
+    setAssrtTokenConfigured(false)
+    setAssrtTokenCleared(false)
+    setAssrtBaseUrl(DEFAULT_ASSRT_BASE_URL)
+    setZimukuBaseUrl(DEFAULT_ZIMUKU_BASE_URL)
+    setZimukuCookie('')
+    setZimukuCookieConfigured(false)
+    setZimukuCookieCleared(false)
+    setSubhdBaseUrl(DEFAULT_SUBHD_BASE_URL)
+    setSubhdToken('')
+    setSubhdTokenConfigured(false)
+    setSubhdTokenCleared(false)
+    setSubhdCookie('')
+    setSubhdCookieConfigured(false)
+    setSubhdCookieCleared(false)
     setEnable302(true)
     setExtraJson('{}')
     setConfigLoading(true)
@@ -235,6 +415,85 @@ export function PluginsTab() {
           delete rest.TVDBLanguage
         }
 
+        if (isOpenSubtitlesPlugin(plugin)) {
+          const keyVal = pickNonEmptyString(cfg, ['api_key', 'ApiKey', 'opensubtitles_api_key'])
+          if (keyVal === MASKED_PLUGIN_SECRET) {
+            setOsApiKey('')
+            setOsApiKeyConfigured(true)
+          } else if (keyVal) {
+            setOsApiKey(keyVal)
+          }
+
+          const userVal = pickNonEmptyString(cfg, ['username', 'Username'])
+          if (userVal) setOsUsername(userVal)
+
+          const passVal = pickNonEmptyString(cfg, ['password', 'Password'])
+          if (passVal === MASKED_PLUGIN_SECRET) {
+            setOsPassword('')
+            setOsPasswordConfigured(true)
+          } else if (passVal) {
+            setOsPassword(passVal)
+          }
+
+          const baseVal = pickNonEmptyString(cfg, ['base_url', 'BaseURL', 'BaseUrl']).trim()
+          setOsBaseUrl(baseVal || DEFAULT_OPENSUBTITLES_BASE_URL)
+
+          for (const k of SUBTITLE_PROVIDER_CONFIG_KEYS) delete rest[k]
+        }
+
+        if (isAssrtPlugin(plugin)) {
+          const tokenVal = pickNonEmptyString(cfg, ['token', 'Token', 'api_key', 'ApiKey'])
+          if (tokenVal === MASKED_PLUGIN_SECRET) {
+            setAssrtToken('')
+            setAssrtTokenConfigured(true)
+          } else if (tokenVal) {
+            setAssrtToken(tokenVal)
+          }
+
+          const baseVal = pickNonEmptyString(cfg, ['base_url', 'BaseURL', 'BaseUrl']).trim()
+          setAssrtBaseUrl(baseVal || DEFAULT_ASSRT_BASE_URL)
+
+          for (const k of SUBTITLE_PROVIDER_CONFIG_KEYS) delete rest[k]
+        }
+
+        if (isZimukuPlugin(plugin)) {
+          const baseVal = pickNonEmptyString(cfg, ['base_url', 'BaseURL', 'BaseUrl']).trim()
+          setZimukuBaseUrl(baseVal || DEFAULT_ZIMUKU_BASE_URL)
+
+          const cookieVal = pickNonEmptyString(cfg, ['cookie', 'Cookie'])
+          if (cookieVal === MASKED_PLUGIN_SECRET) {
+            setZimukuCookie('')
+            setZimukuCookieConfigured(true)
+          } else if (cookieVal) {
+            setZimukuCookie(cookieVal)
+          }
+
+          for (const k of SUBTITLE_PROVIDER_CONFIG_KEYS) delete rest[k]
+        }
+
+        if (isSubhdPlugin(plugin)) {
+          const baseVal = pickNonEmptyString(cfg, ['base_url', 'BaseURL', 'BaseUrl']).trim()
+          setSubhdBaseUrl(baseVal || DEFAULT_SUBHD_BASE_URL)
+
+          const tokenVal = pickNonEmptyString(cfg, ['token', 'Token', 'api_key', 'ApiKey'])
+          if (tokenVal === MASKED_PLUGIN_SECRET) {
+            setSubhdToken('')
+            setSubhdTokenConfigured(true)
+          } else if (tokenVal) {
+            setSubhdToken(tokenVal)
+          }
+
+          const cookieVal = pickNonEmptyString(cfg, ['cookie', 'Cookie'])
+          if (cookieVal === MASKED_PLUGIN_SECRET) {
+            setSubhdCookie('')
+            setSubhdCookieConfigured(true)
+          } else if (cookieVal) {
+            setSubhdCookie(cookieVal)
+          }
+
+          for (const k of SUBTITLE_PROVIDER_CONFIG_KEYS) delete rest[k]
+        }
+
         if (isStrmPlugin(plugin)) {
           if (typeof cfg.enable_302 === 'boolean') setEnable302(cfg.enable_302)
           else if (typeof cfg.Enable302 === 'boolean') setEnable302(cfg.Enable302)
@@ -330,6 +589,53 @@ export function PluginsTab() {
       payload.pin = nextTvdbPin
       payload.Language = tvdbLanguage
       payload.language = tvdbLanguage
+    }
+
+    if (isOpenSubtitlesPlugin(editingPlugin)) {
+      payload.api_key = resolveSecretForSubmit(
+        osApiKey,
+        osApiKeyConfigured,
+        osApiKeyCleared,
+      )
+      payload.username = osUsername.trim()
+      payload.password = resolveSecretForSubmit(
+        osPassword,
+        osPasswordConfigured,
+        osPasswordCleared,
+      )
+      payload.base_url = osBaseUrl.trim() || DEFAULT_OPENSUBTITLES_BASE_URL
+    }
+
+    if (isAssrtPlugin(editingPlugin)) {
+      payload.token = resolveSecretForSubmit(
+        assrtToken,
+        assrtTokenConfigured,
+        assrtTokenCleared,
+      )
+      payload.base_url = assrtBaseUrl.trim() || DEFAULT_ASSRT_BASE_URL
+    }
+
+    if (isZimukuPlugin(editingPlugin)) {
+      payload.base_url = zimukuBaseUrl.trim() || DEFAULT_ZIMUKU_BASE_URL
+      payload.cookie = resolveSecretForSubmit(
+        zimukuCookie,
+        zimukuCookieConfigured,
+        zimukuCookieCleared,
+      )
+    }
+
+    if (isSubhdPlugin(editingPlugin)) {
+      payload.base_url = subhdBaseUrl.trim() || DEFAULT_SUBHD_BASE_URL
+      payload.token = resolveSecretForSubmit(
+        subhdToken,
+        subhdTokenConfigured,
+        subhdTokenCleared,
+      )
+      payload.cookie = resolveSecretForSubmit(
+        subhdCookie,
+        subhdCookieConfigured,
+        subhdCookieCleared,
+      )
     }
 
     if (isTraktPlugin(editingPlugin)) {
@@ -818,6 +1124,261 @@ export function PluginsTab() {
                         ))}
                       </select>
                     </div>
+                  </div>
+                )}
+
+                {isOpenSubtitlesPlugin(editingPlugin) && (
+                  <div className="space-y-3 rounded-xl border border-cyan-500/20 bg-cyan-500/[0.04] p-4">
+                    <p className="text-xs font-semibold text-cyan-300">
+                      {t('admin.plugins.opensubtitlesSectionTitle')}
+                    </p>
+                    <p className="text-xs leading-relaxed text-zinc-400">
+                      {t('admin.plugins.opensubtitlesHint')}
+                    </p>
+                    <SecretInputField
+                      id="opensubtitles-api-key"
+                      label={t('admin.plugins.opensubtitlesApiKeyLabel')}
+                      value={osApiKey}
+                      configured={osApiKeyConfigured}
+                      cleared={osApiKeyCleared}
+                      emptyPlaceholder={t('admin.plugins.opensubtitlesApiKeyPlaceholder')}
+                      configuredPlaceholder={t('admin.plugins.secretConfiguredPlaceholder')}
+                      clearedPlaceholder={t('admin.plugins.apiKeyClearedPlaceholder')}
+                      clearLabel={t('admin.plugins.clearSecret')}
+                      undoClearLabel={t('admin.plugins.undoClearSecret')}
+                      onChange={(val) => {
+                        setOsApiKey(val)
+                        if (val.trim()) setOsApiKeyCleared(false)
+                      }}
+                      onClear={() => {
+                        setOsApiKey('')
+                        setOsApiKeyCleared(true)
+                      }}
+                      onUndoClear={() => setOsApiKeyCleared(false)}
+                    />
+                    <div>
+                      <label
+                        htmlFor="opensubtitles-username"
+                        className="mb-1.5 block text-xs font-medium text-zinc-400"
+                      >
+                        {t('admin.plugins.opensubtitlesUsernameLabel')}
+                      </label>
+                      <input
+                        id="opensubtitles-username"
+                        type="text"
+                        autoComplete="off"
+                        value={osUsername}
+                        onChange={(e) => setOsUsername(e.target.value)}
+                        placeholder={t('admin.plugins.opensubtitlesUsernamePlaceholder')}
+                        className="w-full rounded-xl border border-white/10 bg-black/40 px-3.5 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                      />
+                    </div>
+                    <SecretInputField
+                      id="opensubtitles-password"
+                      label={t('admin.plugins.opensubtitlesPasswordLabel')}
+                      value={osPassword}
+                      configured={osPasswordConfigured}
+                      cleared={osPasswordCleared}
+                      emptyPlaceholder={t('admin.plugins.opensubtitlesPasswordPlaceholder')}
+                      configuredPlaceholder={t('admin.plugins.secretConfiguredPlaceholder')}
+                      clearedPlaceholder={t('admin.plugins.apiKeyClearedPlaceholder')}
+                      clearLabel={t('admin.plugins.clearSecret')}
+                      undoClearLabel={t('admin.plugins.undoClearSecret')}
+                      onChange={(val) => {
+                        setOsPassword(val)
+                        if (val.trim()) setOsPasswordCleared(false)
+                      }}
+                      onClear={() => {
+                        setOsPassword('')
+                        setOsPasswordCleared(true)
+                      }}
+                      onUndoClear={() => setOsPasswordCleared(false)}
+                    />
+                    <div>
+                      <label
+                        htmlFor="opensubtitles-base-url"
+                        className="mb-1.5 block text-xs font-medium text-zinc-400"
+                      >
+                        {t('admin.plugins.apiBaseUrlLabel')}
+                      </label>
+                      <input
+                        id="opensubtitles-base-url"
+                        type="url"
+                        autoComplete="off"
+                        value={osBaseUrl}
+                        onChange={(e) => setOsBaseUrl(e.target.value)}
+                        placeholder={DEFAULT_OPENSUBTITLES_BASE_URL}
+                        className="w-full rounded-xl border border-white/10 bg-black/40 px-3.5 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {isAssrtPlugin(editingPlugin) && (
+                  <div className="space-y-3 rounded-xl border border-amber-500/20 bg-amber-500/[0.04] p-4">
+                    <p className="text-xs font-semibold text-amber-300">
+                      {t('admin.plugins.assrtSectionTitle')}
+                    </p>
+                    <p className="text-xs leading-relaxed text-zinc-400">
+                      {t('admin.plugins.assrtHint')}
+                    </p>
+                    <SecretInputField
+                      id="assrt-token"
+                      label={t('admin.plugins.assrtTokenLabel')}
+                      value={assrtToken}
+                      configured={assrtTokenConfigured}
+                      cleared={assrtTokenCleared}
+                      emptyPlaceholder={t('admin.plugins.assrtTokenPlaceholder')}
+                      configuredPlaceholder={t('admin.plugins.secretConfiguredPlaceholder')}
+                      clearedPlaceholder={t('admin.plugins.apiKeyClearedPlaceholder')}
+                      clearLabel={t('admin.plugins.clearSecret')}
+                      undoClearLabel={t('admin.plugins.undoClearSecret')}
+                      onChange={(val) => {
+                        setAssrtToken(val)
+                        if (val.trim()) setAssrtTokenCleared(false)
+                      }}
+                      onClear={() => {
+                        setAssrtToken('')
+                        setAssrtTokenCleared(true)
+                      }}
+                      onUndoClear={() => setAssrtTokenCleared(false)}
+                    />
+                    <div>
+                      <label
+                        htmlFor="assrt-base-url"
+                        className="mb-1.5 block text-xs font-medium text-zinc-400"
+                      >
+                        {t('admin.plugins.apiBaseUrlLabel')}
+                      </label>
+                      <input
+                        id="assrt-base-url"
+                        type="url"
+                        autoComplete="off"
+                        value={assrtBaseUrl}
+                        onChange={(e) => setAssrtBaseUrl(e.target.value)}
+                        placeholder={DEFAULT_ASSRT_BASE_URL}
+                        className="w-full rounded-xl border border-white/10 bg-black/40 px-3.5 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {isZimukuPlugin(editingPlugin) && (
+                  <div className="space-y-3 rounded-xl border border-emerald-500/20 bg-emerald-500/[0.04] p-4">
+                    <p className="text-xs font-semibold text-emerald-300">
+                      {t('admin.plugins.zimukuSectionTitle')}
+                    </p>
+                    <p className="text-xs leading-relaxed text-zinc-400">
+                      {t('admin.plugins.zimukuHint')}
+                    </p>
+                    <div>
+                      <label
+                        htmlFor="zimuku-base-url"
+                        className="mb-1.5 block text-xs font-medium text-zinc-400"
+                      >
+                        {t('admin.plugins.mirrorBaseUrlLabel')}
+                      </label>
+                      <input
+                        id="zimuku-base-url"
+                        type="url"
+                        autoComplete="off"
+                        value={zimukuBaseUrl}
+                        onChange={(e) => setZimukuBaseUrl(e.target.value)}
+                        placeholder={DEFAULT_ZIMUKU_BASE_URL}
+                        className="w-full rounded-xl border border-white/10 bg-black/40 px-3.5 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                      />
+                    </div>
+                    <SecretInputField
+                      id="zimuku-cookie"
+                      label={t('admin.plugins.cookieOptionalLabel')}
+                      value={zimukuCookie}
+                      configured={zimukuCookieConfigured}
+                      cleared={zimukuCookieCleared}
+                      emptyPlaceholder={t('admin.plugins.cookieOptionalPlaceholder')}
+                      configuredPlaceholder={t('admin.plugins.secretConfiguredPlaceholder')}
+                      clearedPlaceholder={t('admin.plugins.apiKeyClearedPlaceholder')}
+                      clearLabel={t('admin.plugins.clearSecret')}
+                      undoClearLabel={t('admin.plugins.undoClearSecret')}
+                      onChange={(val) => {
+                        setZimukuCookie(val)
+                        if (val.trim()) setZimukuCookieCleared(false)
+                      }}
+                      onClear={() => {
+                        setZimukuCookie('')
+                        setZimukuCookieCleared(true)
+                      }}
+                      onUndoClear={() => setZimukuCookieCleared(false)}
+                    />
+                  </div>
+                )}
+
+                {isSubhdPlugin(editingPlugin) && (
+                  <div className="space-y-3 rounded-xl border border-indigo-500/20 bg-indigo-500/[0.04] p-4">
+                    <p className="text-xs font-semibold text-indigo-300">
+                      {t('admin.plugins.subhdSectionTitle')}
+                    </p>
+                    <p className="text-xs leading-relaxed text-zinc-400">
+                      {t('admin.plugins.subhdHint')}
+                    </p>
+                    <div>
+                      <label
+                        htmlFor="subhd-base-url"
+                        className="mb-1.5 block text-xs font-medium text-zinc-400"
+                      >
+                        {t('admin.plugins.mirrorBaseUrlLabel')}
+                      </label>
+                      <input
+                        id="subhd-base-url"
+                        type="url"
+                        autoComplete="off"
+                        value={subhdBaseUrl}
+                        onChange={(e) => setSubhdBaseUrl(e.target.value)}
+                        placeholder={DEFAULT_SUBHD_BASE_URL}
+                        className="w-full rounded-xl border border-white/10 bg-black/40 px-3.5 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                      />
+                    </div>
+                    <SecretInputField
+                      id="subhd-token"
+                      label={t('admin.plugins.apiTokenOptionalLabel')}
+                      value={subhdToken}
+                      configured={subhdTokenConfigured}
+                      cleared={subhdTokenCleared}
+                      emptyPlaceholder={t('admin.plugins.subhdTokenPlaceholder')}
+                      configuredPlaceholder={t('admin.plugins.secretConfiguredPlaceholder')}
+                      clearedPlaceholder={t('admin.plugins.apiKeyClearedPlaceholder')}
+                      clearLabel={t('admin.plugins.clearSecret')}
+                      undoClearLabel={t('admin.plugins.undoClearSecret')}
+                      onChange={(val) => {
+                        setSubhdToken(val)
+                        if (val.trim()) setSubhdTokenCleared(false)
+                      }}
+                      onClear={() => {
+                        setSubhdToken('')
+                        setSubhdTokenCleared(true)
+                      }}
+                      onUndoClear={() => setSubhdTokenCleared(false)}
+                    />
+                    <SecretInputField
+                      id="subhd-cookie"
+                      label={t('admin.plugins.cookieOptionalLabel')}
+                      value={subhdCookie}
+                      configured={subhdCookieConfigured}
+                      cleared={subhdCookieCleared}
+                      emptyPlaceholder={t('admin.plugins.cookieOptionalPlaceholder')}
+                      configuredPlaceholder={t('admin.plugins.secretConfiguredPlaceholder')}
+                      clearedPlaceholder={t('admin.plugins.apiKeyClearedPlaceholder')}
+                      clearLabel={t('admin.plugins.clearSecret')}
+                      undoClearLabel={t('admin.plugins.undoClearSecret')}
+                      onChange={(val) => {
+                        setSubhdCookie(val)
+                        if (val.trim()) setSubhdCookieCleared(false)
+                      }}
+                      onClear={() => {
+                        setSubhdCookie('')
+                        setSubhdCookieCleared(true)
+                      }}
+                      onUndoClear={() => setSubhdCookieCleared(false)}
+                    />
                   </div>
                 )}
 
