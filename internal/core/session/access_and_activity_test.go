@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ambra-media/ambra/internal/api/dto"
 	"github.com/ambra-media/ambra/internal/core/auth"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
@@ -157,3 +158,118 @@ func TestActivityLogThrottlingAndCap(t *testing.T) {
 		t.Fatalf("activityLogThrottle exceeded cap %d: got %d", maxActivityLogThrottleKeys, throttleLen)
 	}
 }
+
+func TestCanUserIDAccessItemEnforcesPolicyAndDisabledState(t *testing.T) {
+	mgr, _, repo, _, user, itemID := setupSessionTest(t)
+	ctx := context.Background()
+
+	var nilMgr *Manager
+	if nilMgr.CanUserIDAccessItem(ctx, user.ID, itemID) {
+		t.Fatal("nil Manager must return false")
+	}
+	if !mgr.CanUserIDAccessItem(ctx, user.ID, "") {
+		t.Fatal("empty itemID should return true")
+	}
+	if mgr.CanUserIDAccessItem(ctx, "", itemID) || mgr.CanUserIDAccessItem(ctx, guid.New(), itemID) {
+		t.Fatal("empty or missing userID must return false")
+	}
+	if mgr.CanUserIDAccessItem(ctx, user.ID, guid.New()) {
+		t.Fatal("missing itemID must return false")
+	}
+	if !mgr.CanUserIDAccessItem(ctx, user.ID, itemID) {
+		t.Fatal("active permitted user should access itemID")
+	}
+
+	// Restrict user's EnabledFolders so item's library is excluded -> CanUserIDAccessItem returns false even without custom checker.
+	pol := user.Policy
+	pol.EnableAllFolders = false
+	pol.EnabledFolders = []string{guid.New()}
+	if err := repo.UpdateUserPolicy(ctx, user.ID, pol); err != nil {
+		t.Fatal(err)
+	}
+	if mgr.CanUserIDAccessItem(ctx, user.ID, itemID) {
+		t.Fatal("expected CanUserIDAccessItem=false when library is excluded from EnabledFolders")
+	}
+
+	// Restore folders, then disable user -> CanUserIDAccessItem returns false.
+	pol.EnableAllFolders = true
+	pol.IsDisabled = true
+	if err := repo.UpdateUserPolicy(ctx, user.ID, pol); err != nil {
+		t.Fatal(err)
+	}
+	if mgr.CanUserIDAccessItem(ctx, user.ID, itemID) {
+		t.Fatal("expected CanUserIDAccessItem=false for disabled user")
+	}
+}
+
+func TestSessionManagerUserRepoPruningAndAdditionalUserCleanup(t *testing.T) {
+	mgr, _, _, _, user, _ := setupSessionTest(t)
+	ctx := context.Background()
+
+	var nilMgr *Manager
+	if nilMgr.HasUserRepo() {
+		t.Fatal("nil Manager HasUserRepo must be false")
+	}
+	if !mgr.HasUserRepo() {
+		t.Fatal("backed Manager HasUserRepo must be true")
+	}
+	if _, err := nilMgr.GetUserByID(ctx, user.ID); err == nil {
+		t.Fatal("expected error from nil Manager GetUserByID")
+	}
+	// Hyphenated UUID lookup fallback
+	if len(user.ID) == 32 {
+		hyph := user.ID[:8] + "-" + user.ID[8:12] + "-" + user.ID[12:16] + "-" + user.ID[16:20] + "-" + user.ID[20:]
+		if got, err := mgr.GetUserByID(ctx, hyph); err != nil || got == nil || got.ID != user.ID {
+			t.Fatalf("expected hyphenated userID fallback to find %s, got %v err=%v", user.ID, got, err)
+		}
+	}
+
+	// pruneSessionsLocked: stale TTL cleanup & maxSessions oldest eviction
+	now := time.Now().UTC()
+	mgr.mu.Lock()
+	mgr.sessions["stale-1"] = &sessionEntry{
+		info: dto.SessionInfo{Id: "stale-1", UserId: "u-stale", LastActivityDate: now.Add(-sessionStaleTTL - time.Minute)},
+	}
+	for i := 0; i < maxSessions+2; i++ {
+		sid := fmt.Sprintf("active-%d", i)
+		mgr.sessions[sid] = &sessionEntry{
+			info: dto.SessionInfo{Id: sid, UserId: "u-cap", LastActivityDate: now.Add(-time.Duration(i) * time.Second)},
+		}
+	}
+	mgr.pruneSessionsLocked(now)
+	remCount := len(mgr.sessions)
+	_, hasStale := mgr.sessions["stale-1"]
+	mgr.mu.Unlock()
+	if hasStale || remCount >= maxSessions {
+		t.Fatalf("expected stale removed and sessions pruned below %d, hasStale=%v count=%d", maxSessions, hasStale, remCount)
+	}
+
+	// RemoveSessionsByUser: empty no-op, AdditionalUsers partial retention & full nil cleanup
+	mgr.RemoveSessionsByUser("")
+	host := mgr.TouchSession(user, auth.ClientInfo{DeviceID: "dev-host"})
+	co1 := guid.New()
+	co2 := guid.New()
+	mgr.mu.Lock()
+	mgr.sessions[host.Id].info.AdditionalUsers = []dto.SessionUserInfo{
+		{UserId: co1, UserName: "co1"},
+		{UserId: co2, UserName: "co2"},
+	}
+	mgr.mu.Unlock()
+
+	mgr.RemoveSessionsByUser(co1)
+	mgr.mu.RLock()
+	afterOne := append([]dto.SessionUserInfo(nil), mgr.sessions[host.Id].info.AdditionalUsers...)
+	mgr.mu.RUnlock()
+	if len(afterOne) != 1 || afterOne[0].UserId != co2 {
+		t.Fatalf("expected only co2 retained, got %+v", afterOne)
+	}
+
+	mgr.RemoveSessionsByUser(co2)
+	mgr.mu.RLock()
+	afterTwo := mgr.sessions[host.Id].info.AdditionalUsers
+	mgr.mu.RUnlock()
+	if afterTwo != nil {
+		t.Fatalf("expected AdditionalUsers nil after removing last co-user, got %+v", afterTwo)
+	}
+}
+

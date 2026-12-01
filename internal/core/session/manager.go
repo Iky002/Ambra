@@ -227,6 +227,68 @@ func (m *Manager) checkItemAccess(ctx context.Context, user *sqlite.UserRecord, 
 	return nil
 }
 
+// HasUserRepo reports whether the session manager is backed by a SQLite UserRepo.
+func (m *Manager) HasUserRepo() bool {
+	return m != nil && m.repo != nil
+}
+
+// GetUserByID loads the latest user record from the underlying SQLite UserRepo.
+func (m *Manager) GetUserByID(ctx context.Context, userID string) (*sqlite.UserRecord, error) {
+	if m == nil || m.repo == nil {
+		return nil, sqlite.ErrNotFound
+	}
+	norm := guid.Normalize(userID)
+	u, err := m.repo.GetUserByID(ctx, userID)
+	if (err != nil || u == nil) && norm != "" && norm != userID {
+		u, err = m.repo.GetUserByID(ctx, norm)
+	}
+	return u, err
+}
+
+// CanUserIDAccessItem reports whether userID is active and permitted to access itemID.
+func (m *Manager) CanUserIDAccessItem(ctx context.Context, userID, itemID string) bool {
+	if m == nil {
+		return false
+	}
+	normItemID := guid.Normalize(itemID)
+	if normItemID == "" {
+		return true
+	}
+	normUserID := guid.Normalize(userID)
+	if normUserID == "" {
+		return false
+	}
+	var user *sqlite.UserRecord
+	if m.repo != nil {
+		u, err := m.GetUserByID(ctx, userID)
+		if err != nil || u == nil || u.IsDisabled || u.Policy.IsDisabled {
+			return false
+		}
+		user = u
+	}
+	if err := m.checkItemAccess(ctx, user, normItemID); err != nil {
+		return false
+	}
+	m.mu.RLock()
+	checker := m.itemAccessChecker
+	libRepo := m.libRepo
+	m.mu.RUnlock()
+	if checker == nil && libRepo != nil && user != nil && !user.IsAdmin && !user.Policy.IsAdministrator {
+		rec, err := libRepo.GetItemRecordByID(ctx, normItemID)
+		if err != nil || rec == nil {
+			return false
+		}
+		if !UserCanAccessLibrary(ctx, libRepo, user, rec.LibraryID) {
+			return false
+		}
+		blocked, err := libRepo.IsItemBlockedByPolicy(ctx, rec, user.Policy)
+		if err != nil || blocked {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *Manager) shouldRecordActivityLog(userID, itemID, eventType string, now time.Time) bool {
 	key := activityThrottleKey{
 		userID:    guid.Normalize(userID),

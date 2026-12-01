@@ -276,6 +276,12 @@ func TestAPIKeysSessionsDevicesAndDisplayPrefs(t *testing.T) {
 	}
 
 	// Sessions & Playback
+	libRepo := sqlite.NewLibraryRepo(env.store)
+	if lib, lErr := libRepo.CreateLibrary(context.Background(), "Movies", "movies", []string{"/movies"}); lErr == nil {
+		_ = libRepo.UpsertItem(context.Background(), &sqlite.ItemRecord{
+			ID: "item1", LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video", Name: "Item 1", Path: "/movies/item1.mkv",
+		})
+	}
 	if rec := doReq(env.router, http.MethodPost, "/Sessions/Capabilities", env.viewerTok, `{"SupportsRemoteControl":true}`); rec.Code != http.StatusNoContent {
 		t.Fatalf("Capabilities: %d", rec.Code)
 	}

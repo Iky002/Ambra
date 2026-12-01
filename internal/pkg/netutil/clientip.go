@@ -495,11 +495,23 @@ func extractForwardedForAddrs(vals []string) []netip.Addr {
 	return out
 }
 
+func lastHeaderAddr(vals []string) (netip.Addr, bool) {
+	for i := len(vals) - 1; i >= 0; i-- {
+		parts := strings.Split(vals[i], ",")
+		for j := len(parts) - 1; j >= 0; j-- {
+			if addr, ok := parseAddrString(parts[j]); ok {
+				return addr, true
+			}
+		}
+	}
+	return netip.Addr{}, false
+}
+
 // ClientIP returns the effective client IP for rate-limiting and access checks.
 // X-Forwarded-For, X-Real-IP, Forwarded, and CF-Connecting-IP headers are ONLY
 // consulted when r.RemoteAddr is itself a trusted reverse proxy; direct public
-// connections cannot spoof forwarded headers. All X-Forwarded-For and Forwarded
-// header instances are merged and scanned right-to-left to resist multi-header spoofing.
+// connections cannot spoof forwarded headers. All proxy forwarding header
+// instances are scanned right-to-left to resist multi-header spoofing.
 func ClientIP(r *http.Request) string {
 	if r == nil {
 		return ""
@@ -512,16 +524,8 @@ func ClientIP(r *http.Request) string {
 		return remoteAddr.String()
 	}
 
-	var realIPAddr netip.Addr
-	var hasRealIP bool
-	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-		realIPAddr, hasRealIP = parseAddrString(xri)
-	}
-	var cfIPAddr netip.Addr
-	var hasCFIP bool
-	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
-		cfIPAddr, hasCFIP = parseAddrString(cf)
-	}
+	realIPAddr, hasRealIP := lastHeaderAddr(r.Header.Values("X-Real-IP"))
+	cfIPAddr, hasCFIP := lastHeaderAddr(r.Header.Values("CF-Connecting-IP"))
 
 	if xffVals := r.Header.Values("X-Forwarded-For"); len(xffVals) > 0 {
 		merged := strings.Join(xffVals, ",")
@@ -601,6 +605,24 @@ func IsLocalOrLANRequest(r *http.Request) bool {
 			if isDefaultRouteGatewayIP(remoteAddr) || hasProxyForwardingHeaders(r) {
 				return false
 			}
+		} else {
+			if xri, ok := lastHeaderAddr(r.Header.Values("X-Real-IP")); ok && !IsTrustedProxyIP(xri) && !IsLANIP(xri) {
+				return false
+			}
+			if cf, ok := lastHeaderAddr(r.Header.Values("CF-Connecting-IP")); ok && !IsTrustedProxyIP(cf) && !IsLANIP(cf) {
+				return false
+			}
+			if fwdVals := r.Header.Values("Forwarded"); len(fwdVals) > 0 {
+				fwdAddrs := extractForwardedForAddrs(fwdVals)
+				for i := len(fwdAddrs) - 1; i >= 0; i-- {
+					if !IsTrustedProxyIP(fwdAddrs[i]) {
+						if !IsLANIP(fwdAddrs[i]) {
+							return false
+						}
+						break
+					}
+				}
+			}
 		}
 	}
 	resolved := ClientIP(r)
@@ -619,10 +641,10 @@ func IsLocalOrLANRequest(r *http.Request) bool {
 				}
 			}
 		}
-		if _, v := parseAddrString(r.Header.Get("X-Real-IP")); v {
+		if _, v := lastHeaderAddr(r.Header.Values("X-Real-IP")); v {
 			hasAnyValidForwarded = true
 		}
-		if _, v := parseAddrString(r.Header.Get("CF-Connecting-IP")); v {
+		if _, v := lastHeaderAddr(r.Header.Values("CF-Connecting-IP")); v {
 			hasAnyValidForwarded = true
 		}
 		if len(extractForwardedForAddrs(r.Header.Values("Forwarded"))) > 0 {

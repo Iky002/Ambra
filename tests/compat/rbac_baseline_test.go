@@ -36,8 +36,25 @@ func isScopedSelfServiceRoute(method, tmpl string) bool {
 	}
 }
 
+func isHardenedAuthRequiredRoute(method, tmpl string) bool {
+	if tmpl == "/Items/{Id}/File" || tmpl == "/Videos/{Id}/index.bif" {
+		return true
+	}
+	if strings.HasPrefix(tmpl, "/Videos/{Id}/{MediaSourceId}/Subtitles/") ||
+		strings.HasPrefix(tmpl, "/Videos/{Id}/hls1/") {
+		return true
+	}
+	if method == http.MethodPost && tmpl == "/Webhooks/Test" {
+		return true
+	}
+	return false
+}
+
 func isHardenedAdminOnlyRoute(method, tmpl string) bool {
 	if method == http.MethodGet && tmpl == "/Providers/Subtitles/Subtitles/{Id}" {
+		return true
+	}
+	if method == http.MethodPost && tmpl == "/Webhooks/Test" {
 		return true
 	}
 	return false
@@ -60,20 +77,30 @@ func TestRBACBaselineEnforcement(t *testing.T) {
 				continue
 			}
 			path := materializePath(rt.Path, adminID, "nonexistent-item-id", "src-0", cfg.ServerID)
+			if !strings.HasPrefix(path, "/") {
+				path = "/" + path
+			}
+			embyPath := "/emby" + path
 
-			if rt.AuthRequired && !isIntentionalAnonymousReadRoute(method, rt.Path) {
-				w := sendCompatRequest(srv.Handler, method, path, "", nil)
-				if w.Code != http.StatusUnauthorized {
-					t.Errorf("ANON %s %s (roles=%q): expected 401, got %d (%s)", method, rt.Path, rt.Roles, w.Code, strings.TrimSpace(w.Body.String()))
+			requiresAuth := (rt.AuthRequired || isHardenedAuthRequiredRoute(method, rt.Path)) &&
+				!isIntentionalAnonymousReadRoute(method, rt.Path)
+			if requiresAuth {
+				for _, targetPath := range []string{path, embyPath} {
+					w := sendCompatRequest(srv.Handler, method, targetPath, "", nil)
+					if w.Code != http.StatusUnauthorized {
+						t.Errorf("ANON %s %s (tmpl=%s roles=%q): expected 401, got %d (%s)", method, targetPath, rt.Path, rt.Roles, w.Code, strings.TrimSpace(w.Body.String()))
+					}
 				}
 			}
 
 			requiresAdmin := (strings.Contains(strings.ToLower(rt.Roles), "admin") && !isScopedSelfServiceRoute(method, rt.Path)) ||
 				isHardenedAdminOnlyRoute(method, rt.Path)
 			if requiresAdmin {
-				w := sendCompatRequest(srv.Handler, method, path, readerToken, nil)
-				if w.Code != http.StatusForbidden {
-					t.Errorf("NON-ADMIN %s %s (roles=%q): expected 403, got %d (%s)", method, rt.Path, rt.Roles, w.Code, strings.TrimSpace(w.Body.String()))
+				for _, targetPath := range []string{path, embyPath} {
+					w := sendCompatRequest(srv.Handler, method, targetPath, readerToken, nil)
+					if w.Code != http.StatusForbidden {
+						t.Errorf("NON-ADMIN %s %s (tmpl=%s roles=%q): expected 403, got %d (%s)", method, targetPath, rt.Path, rt.Roles, w.Code, strings.TrimSpace(w.Body.String()))
+					}
 				}
 			}
 		}

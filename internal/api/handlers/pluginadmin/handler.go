@@ -739,8 +739,11 @@ func isURLOrHostConfigKey(k string) bool {
 	if norm == "" {
 		return false
 	}
+	if norm == "imagebaseurl" || strings.HasSuffix(norm, "imagebaseurl") {
+		return false
+	}
 	switch norm {
-	case "baseurl", "endpoint", "imagebaseurl", "apiurl", "serverurl", "url", "host", "apihost", "basehost", "endpointurl":
+	case "baseurl", "endpoint", "apiurl", "serverurl", "url", "host", "apihost", "basehost", "endpointurl":
 		return true
 	}
 	return strings.HasSuffix(norm, "url") || strings.HasSuffix(norm, "endpoint") || strings.HasSuffix(norm, "host")

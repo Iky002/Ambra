@@ -796,6 +796,9 @@ func (h *Handler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "failed to delete user")
 		return
 	}
+	if libRepo := h.getLibraryRepo(); libRepo != nil {
+		libRepo.InvalidateCountCache()
+	}
 	if h.authSvc != nil {
 		_ = h.authSvc.RevokeUserTokens(r.Context(), targetID)
 		h.authSvc.InvalidateUserCache(targetID)
@@ -934,11 +937,94 @@ func hasRemovedEnabledFolder(oldFolders, newFolders []string) bool {
 	return false
 }
 
+func normalizePolicyTagSet(tags []string) map[string]struct{} {
+	if len(tags) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(tags))
+	for _, raw := range tags {
+		if norm := strings.ToLower(strings.TrimSpace(raw)); norm != "" {
+			out[norm] = struct{}{}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func hasAddedNormalizedTag(oldTags, newTags []string) bool {
+	newSet := normalizePolicyTagSet(newTags)
+	if len(newSet) == 0 {
+		return false
+	}
+	oldSet := normalizePolicyTagSet(oldTags)
+	for t := range newSet {
+		if _, ok := oldSet[t]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func sameNormalizedTagSet(a, b []string) bool {
+	setA := normalizePolicyTagSet(a)
+	setB := normalizePolicyTagSet(b)
+	if len(setA) != len(setB) {
+		return false
+	}
+	for t := range setA {
+		if _, ok := setB[t]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func expandNormalizedUnratedSet(rawTypes []string) (bool, map[string]struct{}) {
+	rawSet := normalizePolicyTagSet(rawTypes)
+	if len(rawSet) == 0 {
+		return false, nil
+	}
+	out := make(map[string]struct{}, len(rawSet)+4)
+	for u := range rawSet {
+		switch u {
+		case "all", "true", "*":
+			return true, nil
+		case "music":
+			out["music"] = struct{}{}
+			out["audio"] = struct{}{}
+			out["musicalbum"] = struct{}{}
+			out["musicartist"] = struct{}{}
+		default:
+			out[u] = struct{}{}
+		}
+	}
+	return false, out
+}
+
+func hasTightenedBlockUnrated(oldUnrated, newUnrated []string) bool {
+	oldAll, oldSet := expandNormalizedUnratedSet(oldUnrated)
+	if oldAll {
+		return false
+	}
+	newAll, newSet := expandNormalizedUnratedSet(newUnrated)
+	if newAll {
+		return true
+	}
+	for t := range newSet {
+		if _, ok := oldSet[t]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
 func policyRequiresWSDisconnect(oldPol dto.UserPolicy, wasAdmin bool, newPol dto.UserPolicy) bool {
 	if newPol.IsDisabled {
 		return true
 	}
-	if wasAdmin && !newPol.IsAdministrator {
+	if wasAdmin != newPol.IsAdministrator {
 		return true
 	}
 	if oldPol.EnableRemoteAccess && !newPol.EnableRemoteAccess {
@@ -947,10 +1033,25 @@ func policyRequiresWSDisconnect(oldPol dto.UserPolicy, wasAdmin bool, newPol dto
 	if oldPol.EnableLiveTvAccess && !newPol.EnableLiveTvAccess {
 		return true
 	}
+	if oldPol.EnableMediaPlayback && !newPol.EnableMediaPlayback {
+		return true
+	}
 	if oldPol.EnableAllFolders && !newPol.EnableAllFolders {
 		return true
 	}
 	if !oldPol.EnableAllFolders && !newPol.EnableAllFolders && hasRemovedEnabledFolder(oldPol.EnabledFolders, newPol.EnabledFolders) {
+		return true
+	}
+	if newPol.MaxParentalRating != nil && (oldPol.MaxParentalRating == nil || *newPol.MaxParentalRating < *oldPol.MaxParentalRating) {
+		return true
+	}
+	if hasTightenedBlockUnrated(oldPol.BlockUnratedItems, newPol.BlockUnratedItems) {
+		return true
+	}
+	if hasAddedNormalizedTag(oldPol.BlockedTags, newPol.BlockedTags) {
+		return true
+	}
+	if !sameNormalizedTagSet(oldPol.AllowedTags, newPol.AllowedTags) {
 		return true
 	}
 	return false
@@ -993,12 +1094,8 @@ func (h *Handler) UpdateUserPolicy(w http.ResponseWriter, r *http.Request) {
 			_ = h.userRepo.DeleteTokensByUser(r.Context(), targetID)
 		}
 		h.disconnectUserSessions(r.Context(), targetID)
-	} else if demoted {
+	} else if demoted || policyRequiresWSDisconnect(existing.Policy, wasAdmin, policy) {
 		h.disconnectUserSessions(r.Context(), targetID)
-	} else if policyRequiresWSDisconnect(existing.Policy, wasAdmin, policy) {
-		if h.wsHub != nil {
-			h.wsHub.DisconnectUser(targetID)
-		}
 	}
 	if h.authSvc != nil {
 		h.authSvc.InvalidateUserCache(targetID)
@@ -1262,6 +1359,10 @@ func (h *Handler) ReportPlaybackStart(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "invalid playback start payload")
 		return
 	}
+	if h.getLibraryRepo() != nil && !ac.IsAdmin() && ac.User != nil && !ac.User.Policy.EnableMediaPlayback {
+		httpx.Error(w, http.StatusForbidden, "Media playback is disabled for this user")
+		return
+	}
 	itemID := req.ItemId
 	if itemID == "" && req.Item != nil {
 		itemID = req.Item.Id
@@ -1276,7 +1377,10 @@ func (h *Handler) ReportPlaybackStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.sessionMgr != nil && ac.User != nil {
-		_ = h.sessionMgr.ReportPlaybackStart(r.Context(), ac.User, ac.Client, req)
+		if err := h.sessionMgr.ReportPlaybackStart(r.Context(), ac.User, ac.Client, req); errors.Is(err, session.ErrItemAccessDenied) {
+			httpx.Error(w, http.StatusForbidden, "Access denied")
+			return
+		}
 	}
 	httpx.NoContent(w)
 }
@@ -1292,6 +1396,10 @@ func (h *Handler) ReportPlaybackProgress(w http.ResponseWriter, r *http.Request)
 		httpx.Error(w, http.StatusBadRequest, "invalid playback progress payload")
 		return
 	}
+	if h.getLibraryRepo() != nil && !ac.IsAdmin() && ac.User != nil && !ac.User.Policy.EnableMediaPlayback {
+		httpx.Error(w, http.StatusForbidden, "Media playback is disabled for this user")
+		return
+	}
 	allowed, err := h.canAccessItem(r.Context(), ac, req.ItemId)
 	if err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "failed to verify item access")
@@ -1302,7 +1410,10 @@ func (h *Handler) ReportPlaybackProgress(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if h.sessionMgr != nil && ac.User != nil {
-		_ = h.sessionMgr.ReportPlaybackProgress(r.Context(), ac.User, ac.Client, req)
+		if err := h.sessionMgr.ReportPlaybackProgress(r.Context(), ac.User, ac.Client, req); errors.Is(err, session.ErrItemAccessDenied) {
+			httpx.Error(w, http.StatusForbidden, "Access denied")
+			return
+		}
 	}
 	httpx.NoContent(w)
 }
@@ -1318,6 +1429,10 @@ func (h *Handler) ReportPlaybackStopped(w http.ResponseWriter, r *http.Request) 
 		httpx.Error(w, http.StatusBadRequest, "invalid playback stopped payload")
 		return
 	}
+	if h.getLibraryRepo() != nil && !ac.IsAdmin() && ac.User != nil && !ac.User.Policy.EnableMediaPlayback {
+		httpx.Error(w, http.StatusForbidden, "Media playback is disabled for this user")
+		return
+	}
 	allowed, err := h.canAccessItem(r.Context(), ac, req.ItemId)
 	if err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "failed to verify item access")
@@ -1328,7 +1443,10 @@ func (h *Handler) ReportPlaybackStopped(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if h.sessionMgr != nil && ac.User != nil {
-		_ = h.sessionMgr.ReportPlaybackStopped(r.Context(), ac.User, ac.Client, req)
+		if err := h.sessionMgr.ReportPlaybackStopped(r.Context(), ac.User, ac.Client, req); errors.Is(err, session.ErrItemAccessDenied) {
+			httpx.Error(w, http.StatusForbidden, "Access denied")
+			return
+		}
 	}
 	httpx.NoContent(w)
 }

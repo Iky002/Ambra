@@ -232,3 +232,97 @@ func TestServerCovV0112_WiredClosuresTasksTriggersPluginsStreamAndUserPurge(t *t
 	standaloneDLNA.applyDLNAState(true)
 	standaloneDLNA.stopSSDP()
 }
+
+func TestIsDefaultTMDBBaseURLRequiresHTTPSAndDefaultPort(t *testing.T) {
+	for _, valid := range []string{
+		"",
+		"   ",
+		"https://api.themoviedb.org/3",
+		"HTTPS://API.THEMOVIEDB.ORG:443/3",
+	} {
+		if !isDefaultTMDBBaseURL(valid) {
+			t.Fatalf("expected isDefaultTMDBBaseURL(%q) = true", valid)
+		}
+	}
+	for _, invalid := range []string{
+		"http://api.themoviedb.org/3",
+		"http://api.themoviedb.org:80/3",
+		"https://api.themoviedb.org:8443/3",
+		"https://api.themoviedb.org:80/3",
+		"https://user:pass@api.themoviedb.org/3",
+		"https://mirror.themoviedb.org/3",
+	} {
+		if isDefaultTMDBBaseURL(invalid) {
+			t.Fatalf("expected isDefaultTMDBBaseURL(%q) = false", invalid)
+		}
+	}
+}
+
+func TestServerTranscodeCleanupProtectsDataDirAndLibraryRoots(t *testing.T) {
+	t.Setenv("AMBRA_ADMIN_USER", "admin")
+	t.Setenv("AMBRA_ADMIN_PASS", "AdminPass123!")
+
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "data")
+	mediaDir := filepath.Join(root, "media")
+	if err := os.MkdirAll(mediaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentinelMedia := filepath.Join(mediaDir, "movie.mkv")
+	if err := os.WriteFile(sentinelMedia, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	libRepo := sqlite.NewLibraryRepo(srv.Store)
+	if _, err := libRepo.CreateLibrary(context.Background(), "Movies", "movies", []string{mediaDir}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Point TranscodingTempPath at mediaDir via encoding options; CleanTranscodeCache must refuse to delete library files.
+	rawEnc, _ := json.Marshal(map[string]any{"TranscodingTempPath": mediaDir})
+	if err := sqlite.NewUserRepo(srv.Store).SetServerConfig(context.Background(), "encoding", string(rawEnc)); err != nil {
+		t.Fatal(err)
+	}
+	srv.Transcode.ReloadEncodingOptions(context.Background())
+
+	if err := srv.Scheduler.Run("CleanTranscodeCache"); err != nil {
+		t.Fatalf("run CleanTranscodeCache: %v", err)
+	}
+	srv.Scheduler.Wait("CleanTranscodeCache")
+
+	if _, err := os.Stat(sentinelMedia); err != nil {
+		t.Fatalf("expected library file %s preserved when TranscodingTempPath overlaps library root: %v", sentinelMedia, err)
+	}
+
+	// Point TranscodingTempPath at a DataDir subdir outside cache/transcoding-temp; SetDataDir must protect it.
+	protectedSub := filepath.Join(dataDir, "plugins")
+	if err := os.MkdirAll(protectedSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentinelPlugin := filepath.Join(protectedSub, "keep.txt")
+	if err := os.WriteFile(sentinelPlugin, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rawEncData, _ := json.Marshal(map[string]any{"TranscodingTempPath": protectedSub})
+	_ = sqlite.NewUserRepo(srv.Store).SetServerConfig(context.Background(), "encoding", string(rawEncData))
+	srv.Transcode.ReloadEncodingOptions(context.Background())
+
+	if err := srv.Scheduler.Run("CleanTranscodeCache"); err != nil {
+		t.Fatalf("run CleanTranscodeCache on DataDir subdir: %v", err)
+	}
+	srv.Scheduler.Wait("CleanTranscodeCache")
+
+	if _, err := os.Stat(sentinelPlugin); err != nil {
+		t.Fatalf("expected DataDir subdir file %s preserved: %v", sentinelPlugin, err)
+	}
+}
