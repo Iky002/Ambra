@@ -551,6 +551,10 @@ func (h *Handler) handleVideoStream(w http.ResponseWriter, r *http.Request) {
 // scheduled GenerateBifThumbnails task (or placed alongside media as sidecar .bif files).
 func (h *Handler) handleVideoBIF(w http.ResponseWriter, r *http.Request) {
 	itemID := guid.Normalize(r.PathValue("Id"))
+	if !h.canPlayMedia(r) {
+		httpx.Error(w, http.StatusForbidden, "media playback is disabled")
+		return
+	}
 	if !h.canAccessItem(r, itemID) {
 		httpx.Error(w, http.StatusForbidden, "access denied")
 		return
@@ -568,6 +572,19 @@ func (h *Handler) handleVideoBIF(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusNotFound, "bif not found")
 		return
 	}
+	fi, stErr := os.Stat(bifPath)
+	if stErr != nil {
+		if errors.Is(stErr, os.ErrPermission) {
+			logAndWritePermissionDenied(w, bifPath, stErr)
+			return
+		}
+		httpx.Error(w, http.StatusNotFound, "bif not found")
+		return
+	}
+	if fi.IsDir() || !fi.Mode().IsRegular() {
+		httpx.Error(w, http.StatusNotFound, "bif not found")
+		return
+	}
 	f, err := os.Open(bifPath)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
@@ -579,7 +596,7 @@ func (h *Handler) handleVideoBIF(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 	stat, err := f.Stat()
-	if err != nil || stat.IsDir() {
+	if err != nil || stat.IsDir() || !stat.Mode().IsRegular() {
 		httpx.Error(w, http.StatusNotFound, "bif not found")
 		return
 	}
@@ -748,8 +765,96 @@ func (h *Handler) resolveMediaPath(ctx context.Context, itemID, mediaSourceID st
 	return item.Path, nil
 }
 
+func isStreamingPathWithinDir(rootDir, targetFile string) bool {
+	if rootDir == "" || targetFile == "" {
+		return false
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	cleanTarget := filepath.Clean(targetFile)
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func resolveAllowedDir(rawDir string) string {
+	rawDir = strings.TrimSpace(rawDir)
+	if rawDir == "" {
+		return ""
+	}
+	if realDir, err := filepath.EvalSymlinks(rawDir); err == nil {
+		return filepath.Clean(realDir)
+	}
+	if absDir, err := filepath.Abs(rawDir); err == nil {
+		return filepath.Clean(absDir)
+	}
+	return ""
+}
+
+func (h *Handler) isAllowedSubtitlePath(ctx context.Context, realSub, itemMediaPath string) bool {
+	if realSub == "" {
+		return false
+	}
+	realSub = filepath.Clean(realSub)
+
+	// 1. Registered library roots when available.
+	hasRegisteredLibs := false
+	if h.repo != nil {
+		if libs, err := h.repo.ListLibraries(ctx); err == nil && len(libs) > 0 {
+			hasRegisteredLibs = true
+			for _, lib := range libs {
+				for _, rawRoot := range lib.Paths {
+					if dir := resolveAllowedDir(rawRoot); dir != "" && isStreamingPathWithinDir(dir, realSub) {
+						return true
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Server subtitle cache directories (<DataDir>/cache/subtitles, <SubtitleCacheDir>, <os.TempDir()>/ambra-subtitles).
+	var cacheDirs []string
+	cacheDirs = append(cacheDirs, filepath.Join(os.TempDir(), "ambra-subtitles"))
+	if h.engine != nil && h.engine.Config() != nil {
+		cfg := h.engine.Config()
+		cacheDirs = append(cacheDirs, cfg.SubtitleCacheDir())
+		if snap := cfg.Snapshot(); strings.TrimSpace(snap.DataDir) != "" {
+			cacheDirs = append(cacheDirs, filepath.Join(snap.DataDir, "cache", "subtitles"))
+		}
+	}
+	if h.extractor != nil {
+		cacheDirs = append(cacheDirs, filepath.Dir(h.extractor.SubtitleCachePath("probe", "probe", 0, "srt")))
+	}
+	for _, cd := range cacheDirs {
+		if dir := resolveAllowedDir(cd); dir != "" && isStreamingPathWithinDir(dir, realSub) {
+			return true
+		}
+	}
+
+	// 3. Fallback when no libraries are registered at all (e.g. unit tests upserting items directly):
+	// allow sidecar subtitles strictly inside the item's own resolved media directory.
+	if !hasRegisteredLibs && strings.TrimSpace(itemMediaPath) != "" && !isHTTPURL(itemMediaPath) {
+		var mediaDir string
+		if realMedia, err := filepath.EvalSymlinks(itemMediaPath); err == nil {
+			mediaDir = filepath.Clean(filepath.Dir(realMedia))
+		} else if d := resolveAllowedDir(filepath.Dir(itemMediaPath)); d != "" {
+			mediaDir = d
+		}
+		if mediaDir != "" && isStreamingPathWithinDir(mediaDir, realSub) {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (h *Handler) handleSubtitle(w http.ResponseWriter, r *http.Request) {
 	itemID := guid.Normalize(r.PathValue("Id"))
+	if !h.canPlayMedia(r) {
+		httpx.Error(w, http.StatusForbidden, "media playback is disabled")
+		return
+	}
 	if !h.canAccessItem(r, itemID) {
 		httpx.Error(w, http.StatusForbidden, "access denied")
 		return
@@ -801,6 +906,7 @@ func (h *Handler) handleSubtitle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	origSubPath := foundStream.Path
 	subPath := foundStream.Path
 	if !foundStream.IsExternal && subPath == "" {
 		if h.extractor == nil {
@@ -837,9 +943,59 @@ func (h *Handler) handleSubtitle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		subPath = extractedPath
+		origSubPath = extractedPath
 	}
 	if subPath == "" {
 		httpx.Error(w, http.StatusNotFound, "subtitle stream not found")
+		return
+	}
+
+	if strings.EqualFold(filepath.Ext(subPath), ".strm") {
+		httpx.Error(w, http.StatusForbidden, "invalid subtitle path")
+		return
+	}
+	realSub, evalErr := filepath.EvalSymlinks(subPath)
+	if evalErr != nil {
+		if errors.Is(evalErr, os.ErrPermission) {
+			logAndWritePermissionDenied(w, origSubPath, evalErr)
+			return
+		}
+		if os.IsNotExist(evalErr) {
+			httpx.Error(w, http.StatusNotFound, "subtitle file missing")
+			return
+		}
+		httpx.Error(w, http.StatusForbidden, "subtitle path is not accessible")
+		return
+	}
+	realSub = filepath.Clean(realSub)
+	if strings.EqualFold(filepath.Ext(realSub), ".strm") {
+		httpx.Error(w, http.StatusForbidden, "invalid subtitle path")
+		return
+	}
+	itemMediaPath := sourcePath
+	if itemMediaPath == "" {
+		itemMediaPath, _ = h.resolveMediaPath(r.Context(), itemID, sourceID)
+	}
+	if !h.isAllowedSubtitlePath(r.Context(), realSub, itemMediaPath) {
+		httpx.Error(w, http.StatusForbidden, "subtitle path outside allowed directories")
+		return
+	}
+	fi, stErr := os.Stat(realSub)
+	if stErr != nil {
+		if errors.Is(stErr, os.ErrPermission) {
+			logAndWritePermissionDenied(w, origSubPath, stErr)
+			return
+		}
+		if os.IsNotExist(stErr) {
+			httpx.Error(w, http.StatusNotFound, "subtitle file missing")
+			return
+		}
+		slog.Error("failed to stat subtitle", "path", origSubPath, "error", stErr)
+		httpx.Error(w, http.StatusInternalServerError, "failed to serve subtitle")
+		return
+	}
+	if fi.IsDir() || !fi.Mode().IsRegular() {
+		httpx.Error(w, http.StatusForbidden, "subtitle file is not a regular file")
 		return
 	}
 
@@ -849,17 +1005,17 @@ func (h *Handler) handleSubtitle(w http.ResponseWriter, r *http.Request) {
 	if b := q.Bool("addVttTimeMap"); b != nil && *b {
 		addVttTimeMap = true
 	}
-	ct, data, err := playback.ServeSubtitleWithVTTTimeMap(subPath, targetFormat, startTicks, addVttTimeMap)
+	ct, data, err := playback.ServeSubtitleWithVTTTimeMap(realSub, targetFormat, startTicks, addVttTimeMap)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
-			logAndWritePermissionDenied(w, subPath, err)
+			logAndWritePermissionDenied(w, origSubPath, err)
 			return
 		}
 		if os.IsNotExist(err) {
 			httpx.Error(w, http.StatusNotFound, "subtitle file missing")
 			return
 		}
-		slog.Error("failed to serve subtitle", "path", subPath, "error", err)
+		slog.Error("failed to serve subtitle", "path", origSubPath, "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "failed to serve subtitle")
 		return
 	}

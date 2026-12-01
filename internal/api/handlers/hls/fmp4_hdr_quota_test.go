@@ -230,3 +230,81 @@ func TestHLSV0104SecurityFMP4InitHDRQuotaAndScopedStop(t *testing.T) {
 		t.Fatalf("expected admin LiveStreams/Open to retain Path, got %q", adminResp.MediaSource.Path)
 	}
 }
+
+func TestHLSInitSegmentNormalizesFMP4SegmentContainer(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := sqlite.Open(filepath.Join(tmp, "hls_fmp4_norm.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	repo := sqlite.NewLibraryRepo(st)
+	userRepo := sqlite.NewUserRepo(st)
+	cfg := config.Default(tmp)
+	mgr := transcode.NewManager(cfg, transcode.WithCapabilities(transcode.SoftwareOnlyCapabilities()))
+	defer mgr.Close()
+
+	lib, _ := repo.CreateLibrary(ctx, "Movies", "movies", []string{tmp})
+	mkvPath := filepath.Join(tmp, "fmp4_movie.mkv")
+	_ = os.WriteFile(mkvPath, []byte("fake-mkv"), 0o644)
+
+	item := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID,
+		Type: "Movie", MediaType: "Video", Name: "fMP4 Movie", Path: mkvPath,
+	}
+	_ = repo.UpsertItem(ctx, item)
+	_ = repo.ReplaceMediaSourcesAndStreams(ctx, item.ID, []sqlite.MediaSourceRecord{{
+		ID:        "ms-fmp4",
+		ItemID:    item.ID,
+		Name:      "fmp4_movie.mkv",
+		Path:      mkvPath,
+		Container: "mkv",
+		Streams: []sqlite.MediaStreamRecord{
+			{StreamIndex: 0, StreamType: "Video", Codec: "h264", Width: 1920, Height: 1080},
+			{StreamIndex: 1, StreamType: "Audio", Codec: "aac", Channels: 2},
+		},
+	}})
+
+	user := &sqlite.UserRecord{ID: guid.New(), Name: "alice", Policy: sqlite.DefaultUserPolicy(false), Config: sqlite.DefaultUserConfig()}
+	_ = userRepo.CreateUser(ctx, user)
+
+	h := New(repo, mgr, cfg)
+	h.SetUserRepo(userRepo)
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, AuthFuncs{})
+
+	doGet := func(target string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req = req.WithContext(middleware.WithAuthContext(req.Context(), &middleware.AuthContext{User: user}))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Register session via main.m3u8?SegmentContainer=fmp4 (normalizes to "mp4").
+	recMain := doGet("/Videos/" + item.ID + "/main.m3u8?PlaySessionId=ps-fmp4&DeviceId=dev-1&SegmentContainer=fmp4")
+	if recMain.Code != http.StatusOK {
+		t.Fatalf("main.m3u8 status=%d", recMain.Code)
+	}
+	sessions := mgr.ActiveSessions()
+	if len(sessions) != 1 {
+		t.Fatalf("expected 1 session registered by main.m3u8?SegmentContainer=fmp4, got %+v", sessions)
+	}
+	origKey := sessions[0].Key
+	if err := os.WriteFile(filepath.Join(sessions[0].WorkDir, "init.mp4"), []byte("MP4_INIT_SEGMENT"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fetching init.mp4 with SegmentContainer=fmp4 must normalize to "mp4" and serve the existing session's init.mp4.
+	recInit := doGet("/Videos/" + item.ID + "/hls1/main/init.mp4?PlaySessionId=ps-fmp4&DeviceId=dev-1&SegmentContainer=fmp4")
+	if recInit.Code != http.StatusOK || recInit.Body.String() != "MP4_INIT_SEGMENT" {
+		t.Fatalf("init.mp4?SegmentContainer=fmp4 failed: code=%d body=%q", recInit.Code, recInit.Body.String())
+	}
+	sessionsAfter := mgr.ActiveSessions()
+	if len(sessionsAfter) != 1 || sessionsAfter[0].Key != origKey {
+		t.Fatalf("expected session Key %q preserved (not forked into m4s session), got %+v", origKey, sessionsAfter)
+	}
+}
+

@@ -748,7 +748,12 @@ func (h *Handler) handleInitSegment(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	if sc := strings.ToLower(strings.TrimSpace(params.SegmentContainer)); sc != "mp4" && sc != "m4s" {
+	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(params.SegmentContainer), ".")) {
+	case "mp4", "fmp4":
+		params.SegmentContainer = "mp4"
+	case "m4s":
+		params.SegmentContainer = "m4s"
+	default:
 		params.SegmentContainer = "m4s"
 	}
 

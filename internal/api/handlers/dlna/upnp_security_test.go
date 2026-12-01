@@ -8,13 +8,17 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/ambra-media/ambra/internal/pkg/guid"
+	"github.com/ambra-media/ambra/internal/pkg/netutil"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
 
@@ -207,3 +211,157 @@ func TestDLNAV0107AuditSecurityHardening(t *testing.T) {
 		t.Fatalf("expected 404 streaming private playlist, got %d", recPrivStream.Code)
 	}
 }
+
+func TestDLNAGENACallbackHardeningSIDScopingAndTranscodeRegularFile(t *testing.T) {
+	h, mux, libRepo, _ := setupDLNATestEnv(t)
+	ctx := context.Background()
+
+	// 1. [H-10] validateDLNALANCallbackAddr rejects AWS IPv6 IMDS fd00:ec2::254 while allowing RFC1918 LAN IPs.
+	if err := validateDLNALANCallbackAddr(netip.MustParseAddr("fd00:ec2::254")); err == nil {
+		t.Fatal("expected fd00:ec2::254 to be rejected by validateDLNALANCallbackAddr")
+	}
+	if err := validateDLNALANCallbackAddr(netip.MustParseAddr("169.254.169.254")); err == nil {
+		t.Fatal("expected 169.254.169.254 to be rejected by validateDLNALANCallbackAddr")
+	}
+	if err := validateDLNALANCallbackAddr(netip.MustParseAddr("192.168.1.50")); err != nil {
+		t.Fatalf("expected 192.168.1.50 allowed, got %v", err)
+	}
+
+	// 2. [H-10] parseCallbackURLs caps at maxDLNACallbacksPerSub = 4 URLs (5th rejected).
+	fourCB := "<http://192.168.1.10:8080/cb1><http://192.168.1.10:8080/cb2><http://192.168.1.10:8080/cb3><http://192.168.1.10:8080/cb4>"
+	if urls, ok := parseCallbackURLs(fourCB); !ok || len(urls) != 4 {
+		t.Fatalf("expected 4 callback URLs accepted, got ok=%v len=%d", ok, len(urls))
+	}
+	fiveCB := fourCB + "<http://192.168.1.10:8080/cb5>"
+	if _, ok := parseCallbackURLs(fiveCB); ok {
+		t.Fatal("expected 5 callback URLs in CALLBACK header to be rejected")
+	}
+
+	// 3. [H-10] LocalNetworkSubnets restricts GENA callback IPs via netutil.IsLANIP + subnet check.
+	netutil.SetLocalNetworkSubnets([]string{"192.168.50.0/24"})
+	h.cfg.LocalNetworkSubnets = []string{"192.168.50.0/24"}
+	defer func() {
+		netutil.SetLocalNetworkSubnets(nil)
+		h.cfg.LocalNetworkSubnets = nil
+	}()
+
+	reqOutSubnet := httptest.NewRequest("SUBSCRIBE", "/Dlna/srv-1/contentdirectory/events", nil)
+	reqOutSubnet.RemoteAddr = "192.168.50.10:54000"
+	reqOutSubnet.Header.Set("CALLBACK", "<http://10.0.0.25:9000/notify>")
+	reqOutSubnet.Header.Set("NT", "upnp:event")
+	recOutSubnet := httptest.NewRecorder()
+	mux.ServeHTTP(recOutSubnet, reqOutSubnet)
+	if recOutSubnet.Code != http.StatusPreconditionFailed {
+		t.Fatalf("expected 412 for callback IP outside configured LocalNetworkSubnets, got %d", recOutSubnet.Code)
+	}
+
+	// 4. [H-10] ClientIP SID scoping on SUBSCRIBE renewal and UNSUBSCRIBE.
+	reqSubOK := httptest.NewRequest("SUBSCRIBE", "/Dlna/srv-1/contentdirectory/events", nil)
+	reqSubOK.RemoteAddr = "192.168.50.10:54001"
+	reqSubOK.Header.Set("CALLBACK", "<http://192.168.50.10:9000/notify>")
+	reqSubOK.Header.Set("NT", "upnp:event")
+	recSubOK := httptest.NewRecorder()
+	mux.ServeHTTP(recSubOK, reqSubOK)
+	if recSubOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 subscribing from 192.168.50.10, got %d", recSubOK.Code)
+	}
+	sid := recSubOK.Header().Get("SID")
+	if sid == "" {
+		t.Fatal("expected SID header on SUBSCRIBE response")
+	}
+
+	// Renewal from different LAN IP (192.168.50.99) -> 412 Precondition Failed!
+	reqRenewOther := httptest.NewRequest("SUBSCRIBE", "/Dlna/srv-1/contentdirectory/events", nil)
+	reqRenewOther.RemoteAddr = "192.168.50.99:54002"
+	reqRenewOther.Header.Set("SID", sid)
+	recRenewOther := httptest.NewRecorder()
+	mux.ServeHTTP(recRenewOther, reqRenewOther)
+	if recRenewOther.Code != http.StatusPreconditionFailed {
+		t.Fatalf("expected 412 renewing SID from different ClientIP, got %d", recRenewOther.Code)
+	}
+
+	// Unsubscribe from different LAN IP (192.168.50.99) -> 412 Precondition Failed (subscription preserved)!
+	reqUnsubOther := httptest.NewRequest("UNSUBSCRIBE", "/Dlna/srv-1/contentdirectory/events", nil)
+	reqUnsubOther.RemoteAddr = "192.168.50.99:54003"
+	reqUnsubOther.Header.Set("SID", sid)
+	recUnsubOther := httptest.NewRecorder()
+	mux.ServeHTTP(recUnsubOther, reqUnsubOther)
+	if recUnsubOther.Code != http.StatusPreconditionFailed || h.ActiveSubscriptionCount() != 1 {
+		t.Fatalf("expected 412 unsubscribing SID from different ClientIP (keeping sub active), got code=%d count=%d", recUnsubOther.Code, h.ActiveSubscriptionCount())
+	}
+
+	// Renewal and Unsubscribe from original ClientIP (192.168.50.10) succeed (200)!
+	reqRenewSame := httptest.NewRequest("SUBSCRIBE", "/Dlna/srv-1/contentdirectory/events", nil)
+	reqRenewSame.RemoteAddr = "192.168.50.10:54004"
+	reqRenewSame.Header.Set("SID", sid)
+	recRenewSame := httptest.NewRecorder()
+	mux.ServeHTTP(recRenewSame, reqRenewSame)
+	if recRenewSame.Code != http.StatusOK {
+		t.Fatalf("expected 200 renewing SID from matching ClientIP, got %d", recRenewSame.Code)
+	}
+	reqUnsubSame := httptest.NewRequest("UNSUBSCRIBE", "/Dlna/srv-1/contentdirectory/events", nil)
+	reqUnsubSame.RemoteAddr = "192.168.50.10:54005"
+	reqUnsubSame.Header.Set("SID", sid)
+	recUnsubSame := httptest.NewRecorder()
+	mux.ServeHTTP(recUnsubSame, reqUnsubSame)
+	if recUnsubSame.Code != http.StatusOK || h.ActiveSubscriptionCount() != 0 {
+		t.Fatalf("expected 200 unsubscribing SID from matching ClientIP, got code=%d count=%d", recUnsubSame.Code, h.ActiveSubscriptionCount())
+	}
+
+	// 5. [L-02] DLNA transcode rejects FIFO local media and uses narrowed -protocol_whitelist file,pipe for regular files.
+	netutil.SetLocalNetworkSubnets(nil)
+	h.cfg.LocalNetworkSubnets = nil
+
+	libDir := t.TempDir()
+	lib, _ := libRepo.CreateLibrary(ctx, "Movies", "movies", []string{libDir})
+	argsLog := filepath.Join(t.TempDir(), "ffmpeg-args.txt")
+	fakeFF := filepath.Join(t.TempDir(), "fake-dlna-ffmpeg.sh")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" > '" + argsLog + "'\nprintf 'TS-OUT'\n"
+	if err := os.WriteFile(fakeFF, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h.cfg.FFmpegPath = fakeFF
+
+	regPath := filepath.Join(libDir, "regular.avi")
+	_ = os.WriteFile(regPath, []byte("AVI-DATA"), 0o644)
+	regItem := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID,
+		Type: "Movie", MediaType: "Video", Name: "Reg", Path: regPath, Container: "avi",
+	}
+	_ = libRepo.UpsertItem(ctx, regItem)
+
+	exp := time.Now().UTC().Add(time.Hour).Unix()
+	expStr := strconv.FormatInt(exp, 10)
+	regSig := h.signStreamTokenForMode(regItem.ID, exp, true)
+	reqRegTC := httptest.NewRequest(http.MethodGet, "/Dlna/srv-1/stream/"+regItem.ID+"?exp="+expStr+"&sig="+regSig+"&transcode=1", nil)
+	reqRegTC.RemoteAddr = "192.168.1.50:12345"
+	recRegTC := httptest.NewRecorder()
+	mux.ServeHTTP(recRegTC, reqRegTC)
+	if recRegTC.Code != http.StatusOK || recRegTC.Body.String() != "TS-OUT" {
+		t.Fatalf("expected 200 on regular DLNA transcode, got %d %q", recRegTC.Code, recRegTC.Body.String())
+	}
+	loggedArgsBytes, _ := os.ReadFile(argsLog)
+	loggedArgs := string(loggedArgsBytes)
+	if !strings.Contains(loggedArgs, "-protocol_whitelist file,pipe") {
+		t.Fatalf("expected narrowed -protocol_whitelist file,pipe in DLNA transcode args, got: %s", loggedArgs)
+	}
+
+	fifoPath := filepath.Join(libDir, "pipe.avi")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err == nil {
+		fifoItem := &sqlite.ItemRecord{
+			ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID,
+			Type: "Movie", MediaType: "Video", Name: "FIFO", Path: fifoPath, Container: "avi",
+		}
+		_ = libRepo.UpsertItem(ctx, fifoItem)
+		fifoSig := h.signStreamTokenForMode(fifoItem.ID, exp, true)
+		reqFIFOTC := httptest.NewRequest(http.MethodGet, "/Dlna/srv-1/stream/"+fifoItem.ID+"?exp="+expStr+"&sig="+fifoSig+"&transcode=1", nil)
+		reqFIFOTC.RemoteAddr = "192.168.1.50:12346"
+		recFIFOTC := httptest.NewRecorder()
+		mux.ServeHTTP(recFIFOTC, reqFIFOTC)
+		if recFIFOTC.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 rejecting FIFO in DLNA transcode, got %d", recFIFOTC.Code)
+		}
+	}
+}
+
+

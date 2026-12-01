@@ -1809,11 +1809,21 @@ func needsBurnInStaging(p string) bool {
 }
 
 func copyFileAtomic(src, dst string) error {
+	fi, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("burn-in source %q is not a regular file", src)
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
+	if st, stErr := in.Stat(); stErr != nil || !st.Mode().IsRegular() {
+		return fmt.Errorf("burn-in source %q is not a regular file", src)
+	}
 
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -1979,11 +1989,17 @@ func stageBurnInFilesWithContext(ctx context.Context, params SessionParams, work
 		if a, err := filepath.Abs(subPath); err == nil {
 			absSub = a
 		}
-		if fi, err := os.Stat(absSub); err == nil && !fi.IsDir() {
+		if fi, err := os.Stat(absSub); err == nil && fi.Mode().IsRegular() {
 			dst := filepath.Join(workDir, "burn_sub"+safeBurnSubExt(absSub, params.SubtitleCodec))
 			if err := copyFileAtomic(absSub, dst); err == nil {
 				params.SubtitlePath = dst
+			} else {
+				params.SubtitlePath = ""
+				params.SubtitleMethod = ""
 			}
+		} else if err == nil && !fi.Mode().IsRegular() {
+			params.SubtitlePath = ""
+			params.SubtitleMethod = ""
 		}
 		return params
 	}
@@ -2009,7 +2025,7 @@ func stageBurnInFilesWithContext(ctx context.Context, params SessionParams, work
 			if a, err := filepath.Abs(inputPath); err == nil {
 				absIn = a
 			}
-			if fi, err := os.Stat(absIn); err == nil && !fi.IsDir() {
+			if fi, err := os.Stat(absIn); err == nil && fi.Mode().IsRegular() {
 				linkPath := filepath.Join(workDir, "burn_input"+safeMediaExt(absIn))
 				_ = os.Remove(linkPath)
 				if err := os.Symlink(absIn, linkPath); err == nil {
@@ -2334,7 +2350,7 @@ func escapeFFmpegFilterPath(p string) (string, error) {
 
 func fileReady(path string) bool {
 	fi, err := os.Stat(path)
-	return err == nil && !fi.IsDir() && fi.Size() > 0
+	return err == nil && fi.Mode().IsRegular() && fi.Size() > 0
 }
 
 func sanitizePathSegment(s string) string {
