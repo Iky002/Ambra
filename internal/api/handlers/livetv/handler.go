@@ -192,14 +192,22 @@ type NameIdPair struct {
 	Id   string `json:"Id"`
 }
 
+// ProviderChannelInfo stores a real channel entry parsed from an XMLTV EPG feed.
+type ProviderChannelInfo struct {
+	Id           string   `json:"Id"`
+	Name         string   `json:"Name"`
+	DisplayNames []string `json:"DisplayNames,omitempty"`
+}
+
 type liveTVState struct {
-	Channels         []ChannelInfo         `json:"channels"`
-	Programs         []ProgramInfo         `json:"programs"`
-	Recordings       []RecordingInfo       `json:"recordings"`
-	Timers           []TimerInfo           `json:"timers"`
-	SeriesTimers     []SeriesTimerInfo     `json:"series_timers"`
-	TunerHosts       []TunerHostInfo       `json:"tuner_hosts"`
-	ListingProviders []ListingProviderInfo `json:"listing_providers"`
+	Channels         []ChannelInfo                    `json:"channels"`
+	Programs         []ProgramInfo                    `json:"programs"`
+	Recordings       []RecordingInfo                  `json:"recordings"`
+	Timers           []TimerInfo                      `json:"timers"`
+	SeriesTimers     []SeriesTimerInfo                `json:"series_timers"`
+	TunerHosts       []TunerHostInfo                  `json:"tuner_hosts"`
+	ListingProviders []ListingProviderInfo            `json:"listing_providers"`
+	ProviderChannels map[string][]ProviderChannelInfo `json:"provider_channels,omitempty"`
 }
 
 const defaultLiveStreamLeaseTTL = 45 * time.Second
@@ -578,6 +586,79 @@ func (h *Handler) SnapshotListingProviders() []ListingProviderInfo {
 	out := make([]ListingProviderInfo, len(h.state.ListingProviders))
 	copy(out, h.state.ListingProviders)
 	return out
+}
+
+// SnapshotProviderChannels returns a copy of persisted XMLTV EPG channels for providerID
+// (or merged across all active providers when providerID is empty).
+func (h *Handler) SnapshotProviderChannels(providerID string) []ProviderChannelInfo {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if len(h.state.ProviderChannels) == 0 {
+		return nil
+	}
+	pid := strings.TrimSpace(providerID)
+	cloneList := func(src []ProviderChannelInfo) []ProviderChannelInfo {
+		out := make([]ProviderChannelInfo, len(src))
+		for i, pc := range src {
+			cp := pc
+			if len(pc.DisplayNames) > 0 {
+				cp.DisplayNames = append([]string(nil), pc.DisplayNames...)
+			}
+			out[i] = cp
+		}
+		return out
+	}
+	if pid != "" {
+		if list, ok := h.state.ProviderChannels[pid]; ok && len(list) > 0 {
+			return cloneList(list)
+		}
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var merged []ProviderChannelInfo
+	for _, lp := range h.state.ListingProviders {
+		for _, pc := range h.state.ProviderChannels[lp.Id] {
+			key := strings.ToLower(strings.TrimSpace(pc.Id))
+			if key == "" {
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			cp := pc
+			if len(pc.DisplayNames) > 0 {
+				cp.DisplayNames = append([]string(nil), pc.DisplayNames...)
+			}
+			merged = append(merged, cp)
+		}
+	}
+	if len(merged) == 0 {
+		for _, list := range h.state.ProviderChannels {
+			for _, pc := range list {
+				key := strings.ToLower(strings.TrimSpace(pc.Id))
+				if key == "" {
+					continue
+				}
+				if _, dup := seen[key]; dup {
+					continue
+				}
+				seen[key] = struct{}{}
+				cp := pc
+				if len(pc.DisplayNames) > 0 {
+					cp.DisplayNames = append([]string(nil), pc.DisplayNames...)
+				}
+				merged = append(merged, cp)
+			}
+		}
+	}
+	sort.SliceStable(merged, func(i, j int) bool {
+		if merged[i].Name == merged[j].Name {
+			return merged[i].Id < merged[j].Id
+		}
+		return merged[i].Name < merged[j].Name
+	})
+	return merged
 }
 
 // SetChannelDisabled updates a channel's disabled state in memory and persists state to SQLite.
@@ -4032,11 +4113,20 @@ func (h *Handler) handleSaveListingProvider(w http.ResponseWriter, r *http.Reque
 	if !replaced {
 		h.state.ListingProviders = append(h.state.ListingProviders, lp)
 	}
-	if guide != nil && len(guide.Programmes) > 0 {
-		mappings := h.loadManualChannelMappingsForProvider(r.Context(), lp.Id)
-		h.applyXMLTVGuideWithMappingsLocked(guide, mappings)
-		for _, st := range h.state.SeriesTimers {
-			h.scheduleTimersForSeriesLocked(st)
+	if guide != nil {
+		extracted := extractProviderChannelsFromGuide(guide)
+		if len(extracted) > 0 {
+			if h.state.ProviderChannels == nil {
+				h.state.ProviderChannels = make(map[string][]ProviderChannelInfo)
+			}
+			h.state.ProviderChannels[lp.Id] = extracted
+		}
+		if len(guide.Programmes) > 0 {
+			mappings := h.loadManualChannelMappingsForProvider(r.Context(), lp.Id)
+			h.applyXMLTVGuideWithMappingsLocked(guide, mappings)
+			for _, st := range h.state.SeriesTimers {
+				h.scheduleTimersForSeriesLocked(st)
+			}
 		}
 	}
 	err := h.saveStateLocked(r.Context())
@@ -4682,7 +4772,7 @@ func (h *Handler) RefreshAllGuides(ctx context.Context) error {
 			}
 			continue
 		}
-		if g != nil && len(g.Programmes) > 0 {
+		if g != nil && (len(g.Channels) > 0 || len(g.Programmes) > 0) {
 			guides = append(guides, fetchedGuide{
 				providerID:   lp.Id,
 				providerType: lp.Type,
@@ -4720,11 +4810,26 @@ func (h *Handler) RefreshAllGuides(ctx context.Context) error {
 			providersMutated = true
 			continue
 		}
+		if extracted := extractProviderChannelsFromGuide(fg.guide); len(extracted) > 0 {
+			if h.state.ProviderChannels == nil {
+				h.state.ProviderChannels = make(map[string][]ProviderChannelInfo)
+			}
+			if !providerChannelsEqual(h.state.ProviderChannels[fg.providerID], extracted) {
+				h.state.ProviderChannels[fg.providerID] = extracted
+				changed = true
+			}
+		}
 		matched := h.applyXMLTVGuideWithMappingsLocked(fg.guide, mappingsByProvider[fg.providerID])
 		for chID := range matched {
 			allMatchedChannelIDs[chID] = struct{}{}
 		}
 		if len(matched) > 0 {
+			changed = true
+		}
+	}
+	for pid := range h.state.ProviderChannels {
+		if _, ok := activeProviders[pid]; !ok {
+			delete(h.state.ProviderChannels, pid)
 			changed = true
 		}
 	}
@@ -4780,6 +4885,158 @@ func (h *Handler) RefreshAllGuides(ctx context.Context) error {
 	return firstErr
 }
 
+var (
+	epgBracketTagRe    = regexp.MustCompile(`[\(\[（【][^\)\]）】]*[\)\]）】]`)
+	epgQualityTokenRe  = regexp.MustCompile(`(?i)(?:^|[\s\-_/.|])(uhd|fhd|hd|sd|4k|8k|2160p|1080p|1080i|720p|576p|480p|hevc|h265|h264|50fps|60fps|25fps|30fps)(?:$|[\s\-_/.|])`)
+	epgCJKQualityRe    = regexp.MustCompile(`(超高清|全高清|超清|高清|标清|蓝光|备用|测试)`)
+	epgSeparatorRe     = regexp.MustCompile(`[\s\-_/.|　]+`)
+	epgCCTVAliasRe     = regexp.MustCompile(`^cctv0*([0-9]+\+?)(?:[^0-9+].*)?$`)
+	epgCCTVProtectedRe = regexp.MustCompile(`(?i)^cctv[\s\-_]*([48]k)$`)
+)
+
+func extractProviderChannelsFromGuide(guide *XMLTVGuide) []ProviderChannelInfo {
+	if guide == nil {
+		return nil
+	}
+	seen := make(map[string]int, len(guide.Channels))
+	out := make([]ProviderChannelInfo, 0, len(guide.Channels))
+	for _, xc := range guide.Channels {
+		id := strings.TrimSpace(xc.ID)
+		if id == "" {
+			continue
+		}
+		key := strings.ToLower(id)
+		var cleanedNames []string
+		nameSeen := make(map[string]struct{}, len(xc.DisplayNames))
+		for _, dn := range xc.DisplayNames {
+			t := strings.TrimSpace(dn)
+			if t == "" {
+				continue
+			}
+			nk := strings.ToLower(t)
+			if _, dup := nameSeen[nk]; dup {
+				continue
+			}
+			nameSeen[nk] = struct{}{}
+			cleanedNames = append(cleanedNames, t)
+		}
+		primary := id
+		if len(cleanedNames) > 0 {
+			primary = cleanedNames[0]
+		}
+		if idx, exists := seen[key]; exists {
+			existing := &out[idx]
+			if existing.Name == existing.Id && primary != id {
+				existing.Name = primary
+			}
+			for _, dn := range cleanedNames {
+				dup := false
+				for _, cur := range existing.DisplayNames {
+					if strings.EqualFold(cur, dn) {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					existing.DisplayNames = append(existing.DisplayNames, dn)
+				}
+			}
+			continue
+		}
+		seen[key] = len(out)
+		out = append(out, ProviderChannelInfo{
+			Id:           id,
+			Name:         primary,
+			DisplayNames: cleanedNames,
+		})
+	}
+	for _, prog := range guide.Programmes {
+		id := strings.TrimSpace(prog.Channel)
+		if id == "" {
+			continue
+		}
+		key := strings.ToLower(id)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = len(out)
+		out = append(out, ProviderChannelInfo{
+			Id:   id,
+			Name: id,
+		})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Name == out[j].Name {
+			return out[i].Id < out[j].Id
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+func providerChannelsEqual(a, b []ProviderChannelInfo) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Id != b[i].Id || a[i].Name != b[i].Name || len(a[i].DisplayNames) != len(b[i].DisplayNames) {
+			return false
+		}
+		for j := range a[i].DisplayNames {
+			if a[i].DisplayNames[j] != b[i].DisplayNames[j] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// normalizeEPGChannelName strips common IPTV resolution/quality tags (e.g. "(720p)", "HD", "高清")
+// and folds separators/case while preserving '+' (so CCTV-5+ stays distinct from CCTV-5) and
+// protecting channels whose identity is CCTV-4K / CCTV-8K.
+func normalizeEPGChannelName(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimSpace(epgBracketTagRe.ReplaceAllString(s, " "))
+	if m := epgCCTVProtectedRe.FindStringSubmatch(s); len(m) == 2 {
+		return "cctv" + strings.ToLower(m[1])
+	}
+	for {
+		next := epgQualityTokenRe.ReplaceAllString(s, " ")
+		if next == s {
+			break
+		}
+		s = next
+	}
+	stripped := epgCJKQualityRe.ReplaceAllString(s, "")
+	if strings.TrimSpace(stripped) != "" {
+		s = stripped
+	}
+	s = strings.ToLower(epgSeparatorRe.ReplaceAllString(strings.TrimSpace(s), ""))
+	if s == "" || s == "cctv" {
+		fallback := strings.ToLower(epgSeparatorRe.ReplaceAllString(strings.TrimSpace(raw), ""))
+		return fallback
+	}
+	return s
+}
+
+// epgChannelAliasKey extracts canonical aliases such as "cctv1" from "cctv1综合" or "cctv01",
+// and "cctv5+" from "cctv5+体育赛事", without collapsing "cctv10" into "cctv1" or "cctv4k" into "cctv4".
+func epgChannelAliasKey(norm string) string {
+	if norm == "" {
+		return ""
+	}
+	if strings.HasPrefix(norm, "cctv4k") || strings.HasPrefix(norm, "cctv8k") {
+		return ""
+	}
+	if m := epgCCTVAliasRe.FindStringSubmatch(norm); len(m) == 2 {
+		return "cctv" + m[1]
+	}
+	return ""
+}
+
 func (h *Handler) applyXMLTVGuideLocked(guide *XMLTVGuide) {
 	h.applyXMLTVGuideWithMappingsLocked(guide, h.loadManualChannelMappingsLocked(context.Background()))
 }
@@ -4789,19 +5046,45 @@ func (h *Handler) applyXMLTVGuideWithMappingsLocked(guide *XMLTVGuide, manualByP
 		return nil
 	}
 
-	byTvgID := make(map[string]ChannelInfo, len(h.state.Channels))
+	byTvgID := make(map[string][]ChannelInfo, len(h.state.Channels))
 	byID := make(map[string]ChannelInfo, len(h.state.Channels))
-	byName := make(map[string]ChannelInfo, len(h.state.Channels))
+	byName := make(map[string][]ChannelInfo, len(h.state.Channels))
+	byNorm := make(map[string][]ChannelInfo, len(h.state.Channels))
+	byAlias := make(map[string][]ChannelInfo, len(h.state.Channels))
+	appendUnique := func(m map[string][]ChannelInfo, k string, ch ChannelInfo) {
+		if k == "" {
+			return
+		}
+		for _, existing := range m[k] {
+			if existing.Id == ch.Id {
+				return
+			}
+		}
+		m[k] = append(m[k], ch)
+	}
+
 	mappedTunerSet := make(map[string]bool)
 	for _, ch := range h.state.Channels {
 		if k := strings.ToLower(strings.TrimSpace(ch.TvgId)); k != "" {
-			byTvgID[k] = ch
+			appendUnique(byTvgID, k, ch)
+			if norm := normalizeEPGChannelName(ch.TvgId); norm != "" {
+				appendUnique(byNorm, norm, ch)
+				if alias := epgChannelAliasKey(norm); alias != "" {
+					appendUnique(byAlias, alias, ch)
+				}
+			}
 		}
 		if k := strings.ToLower(strings.TrimSpace(ch.Id)); k != "" {
 			byID[k] = ch
 		}
 		if k := strings.ToLower(strings.TrimSpace(ch.Name)); k != "" {
-			byName[k] = ch
+			appendUnique(byName, k, ch)
+			if norm := normalizeEPGChannelName(ch.Name); norm != "" {
+				appendUnique(byNorm, norm, ch)
+				if alias := epgChannelAliasKey(norm); alias != "" {
+					appendUnique(byAlias, alias, ch)
+				}
+			}
 		}
 	}
 	for _, tunerIDs := range manualByProviderCh {
@@ -4817,46 +5100,111 @@ func (h *Handler) applyXMLTVGuideWithMappingsLocked(guide *XMLTVGuide, manualByP
 		}
 	}
 
+	filterUnmapped := func(cands []ChannelInfo) []ChannelInfo {
+		if len(cands) == 0 {
+			return nil
+		}
+		var res []ChannelInfo
+		for _, ch := range cands {
+			if !mappedTunerSet[strings.ToLower(ch.Id)] {
+				res = append(res, ch)
+			}
+		}
+		return res
+	}
+
+	matchCache := make(map[string][]ChannelInfo)
 	matchChannels := func(xmlChID string) []ChannelInfo {
 		key := strings.ToLower(strings.TrimSpace(xmlChID))
 		if key == "" {
 			return nil
 		}
+		if cached, ok := matchCache[key]; ok {
+			return cached
+		}
+
+		var result []ChannelInfo
 		// Priority 1: explicit manual ChannelMappings (ProviderChannelId -> []TunerChannelId)
 		if tunerIDs, ok := manualByProviderCh[key]; ok && len(tunerIDs) > 0 {
-			var matched []ChannelInfo
 			for _, tid := range tunerIDs {
 				if ch, exists := byID[strings.ToLower(strings.TrimSpace(tid))]; exists {
-					matched = append(matched, ch)
+					result = append(result, ch)
 				}
 			}
-			if len(matched) > 0 {
-				return matched
-			}
 		}
-		// Priority 2: automatic TvgId / Id / Name / XMLTV display-name matching
+		if len(result) > 0 {
+			matchCache[key] = result
+			return result
+		}
+
+		// Priority 2: exact case-insensitive TvgId / Id / Name / XMLTV display-name matching
 		// (skip channels that the admin explicitly pinned to a different ProviderChannelId)
-		if ch, ok := byTvgID[key]; ok && !mappedTunerSet[strings.ToLower(ch.Id)] {
-			return []ChannelInfo{ch}
+		if matched := filterUnmapped(byTvgID[key]); len(matched) > 0 {
+			matchCache[key] = matched
+			return matched
 		}
 		if ch, ok := byID[key]; ok && !mappedTunerSet[strings.ToLower(ch.Id)] {
-			return []ChannelInfo{ch}
+			result = []ChannelInfo{ch}
+			matchCache[key] = result
+			return result
 		}
-		if ch, ok := byName[key]; ok && !mappedTunerSet[strings.ToLower(ch.Id)] {
-			return []ChannelInfo{ch}
+		if matched := filterUnmapped(byName[key]); len(matched) > 0 {
+			matchCache[key] = matched
+			return matched
 		}
 		for _, dn := range xmlDisplayNames[key] {
 			dnKey := strings.ToLower(strings.TrimSpace(dn))
 			if dnKey == "" {
 				continue
 			}
-			if ch, ok := byName[dnKey]; ok && !mappedTunerSet[strings.ToLower(ch.Id)] {
-				return []ChannelInfo{ch}
+			if matched := filterUnmapped(byName[dnKey]); len(matched) > 0 {
+				matchCache[key] = matched
+				return matched
 			}
-			if ch, ok := byTvgID[dnKey]; ok && !mappedTunerSet[strings.ToLower(ch.Id)] {
-				return []ChannelInfo{ch}
+			if matched := filterUnmapped(byTvgID[dnKey]); len(matched) > 0 {
+				matchCache[key] = matched
+				return matched
 			}
 		}
+
+		// Priority 3: normalized channel name matching (strips "(720p)", "HD", "高清", separators)
+		normKeys := make([]string, 0, 1+len(xmlDisplayNames[key]))
+		seenNorm := make(map[string]struct{}, 1+len(xmlDisplayNames[key]))
+		addNorm := func(raw string) {
+			if n := normalizeEPGChannelName(raw); n != "" {
+				if _, dup := seenNorm[n]; !dup {
+					seenNorm[n] = struct{}{}
+					normKeys = append(normKeys, n)
+				}
+			}
+		}
+		for _, dn := range xmlDisplayNames[key] {
+			addNorm(dn)
+		}
+		addNorm(xmlChID)
+
+		for _, nk := range normKeys {
+			if matched := filterUnmapped(byNorm[nk]); len(matched) > 0 {
+				matchCache[key] = matched
+				return matched
+			}
+		}
+
+		// Priority 4: canonical alias matching (e.g. "CCTV-1 综合" <-> "CCTV-1 (720p)", "CCTV-5+ 体育" <-> "CCTV-5+")
+		for _, nk := range normKeys {
+			if alias := epgChannelAliasKey(nk); alias != "" {
+				if matched := filterUnmapped(byNorm[alias]); len(matched) > 0 {
+					matchCache[key] = matched
+					return matched
+				}
+				if matched := filterUnmapped(byAlias[alias]); len(matched) > 0 {
+					matchCache[key] = matched
+					return matched
+				}
+			}
+		}
+
+		matchCache[key] = nil
 		return nil
 	}
 
@@ -4916,6 +5264,7 @@ func (h *Handler) DeleteListingProvider(ctx context.Context, id string) bool {
 	for i, lp := range h.state.ListingProviders {
 		if lp.Id == id {
 			h.state.ListingProviders = append(h.state.ListingProviders[:i], h.state.ListingProviders[i+1:]...)
+			delete(h.state.ProviderChannels, id)
 			h.saveStateLocked(ctx)
 			h.mu.Unlock()
 			h.pruneOrphanedChannelMappings(ctx)
@@ -4997,6 +5346,20 @@ func cloneLiveTVState(st liveTVState) liveTVState {
 	for i := range out.SeriesTimers {
 		if st.SeriesTimers[i].Days != nil {
 			out.SeriesTimers[i].Days = append([]string(nil), st.SeriesTimers[i].Days...)
+		}
+	}
+	if st.ProviderChannels != nil {
+		out.ProviderChannels = make(map[string][]ProviderChannelInfo, len(st.ProviderChannels))
+		for k, list := range st.ProviderChannels {
+			cpList := make([]ProviderChannelInfo, len(list))
+			for i, pc := range list {
+				cp := pc
+				if len(pc.DisplayNames) > 0 {
+					cp.DisplayNames = append([]string(nil), pc.DisplayNames...)
+				}
+				cpList[i] = cp
+			}
+			out.ProviderChannels[k] = cpList
 		}
 	}
 	return out
