@@ -250,7 +250,7 @@ export function PlayerPage() {
   const { id } = useParams<{ id: string }>()
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
-  const { auth } = useAuth()
+  const { auth, isAdmin } = useAuth()
   const { locale, t } = useI18n()
   const tRef = useRef(t)
   tRef.current = t
@@ -3649,20 +3649,22 @@ export function PlayerPage() {
                       )
                     })}
                   </div>
-                  <div className="mt-1.5 border-t border-white/10 pt-1.5">
-                    <button
-                      type="button"
-                      data-testid="open-remote-subtitle-modal"
-                      onClick={() => {
-                        setActivePanel('none')
-                        setRemoteSubModalOpen(true)
-                      }}
-                      className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-amber-500/30 bg-amber-500/12 px-2.5 py-2 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/20"
-                    >
-                      <Search className="h-3.5 w-3.5" />
-                      <span>{t('itemDetailUi.searchSubtitlesOnlineBtn')}</span>
-                    </button>
-                  </div>
+                  {isAdmin && (
+                    <div className="mt-1.5 border-t border-white/10 pt-1.5">
+                      <button
+                        type="button"
+                        data-testid="open-remote-subtitle-modal"
+                        onClick={() => {
+                          setActivePanel('none')
+                          setRemoteSubModalOpen(true)
+                        }}
+                        className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-amber-500/30 bg-amber-500/12 px-2.5 py-2 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/20"
+                      >
+                        <Search className="h-3.5 w-3.5" />
+                        <span>{t('itemDetailUi.searchSubtitlesOnlineBtn')}</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -3989,15 +3991,18 @@ export function PlayerPage() {
         </div>
       </div>
 
-      <RemoteSubtitleModal
-        open={remoteSubModalOpen}
-        itemId={id || ''}
-        itemName={item?.Name}
-        onClose={() => setRemoteSubModalOpen(false)}
-        onDownloaded={() => {
-          void refetchPlaybackInfo()
-        }}
-      />
+      {isAdmin && (
+        <RemoteSubtitleModal
+          open={remoteSubModalOpen}
+          itemId={id || ''}
+          mediaSourceId={activeSource?.Id}
+          itemName={item?.Name}
+          onClose={() => setRemoteSubModalOpen(false)}
+          onDownloaded={() => {
+            void refetchPlaybackInfo()
+          }}
+        />
+      )}
     </div>
   )
 }

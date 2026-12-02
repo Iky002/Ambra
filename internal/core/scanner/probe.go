@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -171,7 +172,7 @@ func (p *Prober) Probe(ctx context.Context, filePath string) (*ProbeResult, erro
 			DisallowLoopback: !allowLoopback,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("ffprobe: invalid remote url %q: %w", filePath, err)
+			return nil, fmt.Errorf("ffprobe: invalid remote url %q: %w", redactProbeTarget(filePath), redactProbeErr(err))
 		}
 		defer proxy.Close()
 		probeTarget = proxy.URL()
@@ -210,12 +211,53 @@ func (p *Prober) Probe(ctx context.Context, filePath string) (*ProbeResult, erro
 	stdout := &limitedProbeBuffer{max: maxProbeOutputBytes}
 	cmd.Stdout = stdout
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("ffprobe %q: %w", filePath, err)
+		return nil, fmt.Errorf("ffprobe %q: %w", redactProbeTarget(filePath), redactProbeErr(err))
 	}
 	if stdout.truncated {
-		return nil, fmt.Errorf("ffprobe %q: output exceeds maximum size of %d bytes", filePath, maxProbeOutputBytes)
+		return nil, fmt.Errorf("ffprobe %q: output exceeds maximum size of %d bytes", redactProbeTarget(filePath), maxProbeOutputBytes)
 	}
 	return ParseFFprobeJSON(stdout.buf.Bytes())
+}
+
+func redactProbeTarget(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	lower := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		return raw
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		if idx := strings.IndexAny(trimmed, "?#"); idx >= 0 {
+			trimmed = trimmed[:idx]
+		}
+		if schemeIdx := strings.Index(trimmed, "://"); schemeIdx >= 0 {
+			rest := trimmed[schemeIdx+3:]
+			if slashIdx := strings.IndexByte(rest, '/'); slashIdx >= 0 {
+				rest = rest[:slashIdx]
+			}
+			if atIdx := strings.LastIndexByte(rest, '@'); atIdx >= 0 {
+				rest = rest[atIdx+1:]
+			}
+			return strings.ToLower(trimmed[:schemeIdx]) + "://" + rest + "/redacted"
+		}
+		return "http://redacted/redacted"
+	}
+	return strings.ToLower(u.Scheme) + "://" + u.Host + "/redacted"
+}
+
+func redactProbeErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue != nil {
+		return &url.Error{
+			Op:  ue.Op,
+			URL: redactProbeTarget(ue.URL),
+			Err: ue.Err,
+		}
+	}
+	return err
 }
 
 type ffprobeOutput struct {

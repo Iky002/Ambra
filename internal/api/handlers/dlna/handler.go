@@ -103,13 +103,14 @@ type DlnaProfile struct {
 }
 
 type eventSubscription struct {
-	SID       string
-	Service   string
-	UUID      string
-	Callback  string
-	ClientIP  string
-	Seq       uint32
-	ExpiresAt time.Time
+	SID          string
+	Service      string
+	UUID         string
+	Callback     string
+	ClientIP     string
+	SubscriberIP string
+	Seq          uint32
+	ExpiresAt    time.Time
 }
 
 type dlnaRateWindow struct {
@@ -129,6 +130,7 @@ type Handler struct {
 	streamSecret              []byte
 	streamResolverWithHeaders func(ctx context.Context, rawPath string) (*plugins.StreamResolveResult, error)
 	proxyClient               *http.Client
+	customProxyClient         bool
 	notifyClient              *http.Client
 
 	soapRateMu sync.Mutex
@@ -159,7 +161,7 @@ func New(cfg *config.Config, libRepo *sqlite.LibraryRepo, store *sqlite.Store) *
 		libRepo:       libRepo,
 		store:         store,
 		streamSecret:  secretSum[:],
-		proxyClient:   netutil.NewSafeHTTPClient(0, true),
+		proxyClient:   netutil.NewSafeHTTPClientNoLoopback(0, true),
 		soapRates:     make(map[string]*dlnaRateWindow),
 		profiles:      make(map[string]DlnaProfile),
 		subscriptions: make(map[string]eventSubscription),
@@ -207,6 +209,7 @@ func (h *Handler) SetProxyClient(client *http.Client) {
 	if client != nil {
 		h.mu.Lock()
 		h.proxyClient = client
+		h.customProxyClient = true
 		h.mu.Unlock()
 	}
 }
@@ -804,6 +807,21 @@ func (h *Handler) handleDLNAStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	fi, stErr := os.Stat(realPath)
+	if stErr != nil {
+		if os.IsNotExist(stErr) {
+			httpx.Error(w, http.StatusNotFound, "media file missing on disk")
+			return
+		}
+		slog.Error("dlna: failed to stat media file", "itemId", itemID, "err", stErr)
+		httpx.Error(w, http.StatusInternalServerError, "failed to stat media file")
+		return
+	}
+	if fi.IsDir() || !fi.Mode().IsRegular() {
+		httpx.Error(w, http.StatusNotFound, "media file not found")
+		return
+	}
+
 	f, err := os.Open(realPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -848,6 +866,7 @@ func (h *Handler) handleDLNAStream(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) resolveDLNAStrmTarget(ctx context.Context, realStrmPath string) (string, map[string]string, error) {
 	h.mu.RLock()
 	resolver := h.streamResolverWithHeaders
+	customClient := h.customProxyClient
 	h.mu.RUnlock()
 
 	var (
@@ -884,8 +903,14 @@ func (h *Handler) resolveDLNAStrmTarget(ctx context.Context, realStrmPath string
 	if parsed.User != nil {
 		return "", nil, errors.New("embedded credentials in strm url are disallowed")
 	}
-	if err := netutil.ValidateRemoteURL(targetURL, true); err != nil {
-		return "", nil, err
+	if customClient {
+		if err := netutil.ValidateRemoteURL(targetURL, true); err != nil {
+			return "", nil, err
+		}
+	} else {
+		if err := netutil.ValidateRemoteURLNoLoopback(targetURL, true); err != nil {
+			return "", nil, err
+		}
 	}
 	return targetURL, headers, nil
 }
@@ -942,7 +967,7 @@ func (h *Handler) proxyDLNARemoteStream(w http.ResponseWriter, r *http.Request, 
 	client := h.proxyClient
 	h.mu.RUnlock()
 	if client == nil {
-		client = netutil.NewSafeHTTPClient(0, true)
+		client = netutil.NewSafeHTTPClientNoLoopback(0, true)
 		defer client.CloseIdleConnections()
 	}
 
@@ -1051,11 +1076,20 @@ func (h *Handler) streamDLNATranscode(w http.ResponseWriter, r *http.Request, it
 
 	ffInput := mediaInput
 	if strings.HasPrefix(strings.ToLower(mediaInput), "http://") || strings.HasPrefix(strings.ToLower(mediaInput), "https://") {
-		proxy, err := transcode.StartLoopbackStreamProxy(transcode.LoopbackProxyOptions{
-			TargetURL:       mediaInput,
-			Headers:         headers,
-			AllowPrivateLAN: true,
-		})
+		h.mu.RLock()
+		customClient := h.customProxyClient
+		pClient := h.proxyClient
+		h.mu.RUnlock()
+		proxyOpts := transcode.LoopbackProxyOptions{
+			TargetURL:        mediaInput,
+			Headers:          headers,
+			AllowPrivateLAN:  true,
+			DisallowLoopback: !customClient,
+		}
+		if customClient && pClient != nil {
+			proxyOpts.Client = pClient
+		}
+		proxy, err := transcode.StartLoopbackStreamProxy(proxyOpts)
 		if err != nil {
 			httpx.Error(w, http.StatusBadGateway, "blocked upstream stream url")
 			return
@@ -1546,17 +1580,34 @@ func matchesDLNALocalSubnets(addr netip.Addr, subnets []string) bool {
 	return nonEmpty == 0
 }
 
+func normalizeDLNAClientAddr(raw string) (netip.Addr, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return netip.Addr{}, false
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
+	}
+	s = strings.Trim(s, "[]")
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.WithZone("").Unmap(), true
+}
+
 func (h *Handler) validateCallbackAddr(addr netip.Addr) error {
 	if err := validateDLNALANCallbackAddr(addr); err != nil {
 		return err
 	}
+	clean := addr.WithZone("").Unmap()
+	if !netutil.IsLANIP(clean) {
+		return errors.New("dlna callback address is outside local network")
+	}
 	if h != nil && h.cfg != nil {
 		subnets := h.cfg.Snapshot().LocalNetworkSubnets
-		if len(subnets) > 0 {
-			clean := addr.WithZone("").Unmap()
-			if !netutil.IsLANIP(clean) || !matchesDLNALocalSubnets(clean, subnets) {
-				return errors.New("dlna callback address is outside configured local network subnets")
-			}
+		if len(subnets) > 0 && !matchesDLNALocalSubnets(clean, subnets) {
+			return errors.New("dlna callback address is outside configured local network subnets")
 		}
 	}
 	return nil
@@ -1593,13 +1644,23 @@ func parseCallbackURLsWithValidator(raw string, addrValidator func(netip.Addr) e
 			return nil, false
 		}
 		host := strings.Trim(strings.TrimSpace(u.Hostname()), "[]")
-		if host == "" || strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
+		if host == "" {
 			return nil, false
 		}
-		if addr, addrErr := netip.ParseAddr(host); addrErr == nil {
-			if err := addrValidator(addr); err != nil {
-				return nil, false
-			}
+		addr, addrErr := netip.ParseAddr(host)
+		if addrErr != nil {
+			return nil, false
+		}
+		portStr := strings.TrimSpace(u.Port())
+		if portStr == "" {
+			return nil, false
+		}
+		portNum, pErr := strconv.Atoi(portStr)
+		if pErr != nil || portNum < 1024 || portNum > 65535 {
+			return nil, false
+		}
+		if err := addrValidator(addr); err != nil {
+			return nil, false
 		}
 		urls = append(urls, rawURL)
 		s = s[end+1:]
@@ -1615,25 +1676,44 @@ func (h *Handler) parseCallbackURLsForHandler(raw string) ([]string, bool) {
 	return parseCallbackURLsWithValidator(raw, h.validateCallbackAddr)
 }
 
+func (h *Handler) parseCallbackURLsForSubscriber(raw string, subscriberAddr netip.Addr) ([]string, bool) {
+	if !subscriberAddr.IsValid() {
+		return nil, false
+	}
+	expected := subscriberAddr.WithZone("").Unmap()
+	return parseCallbackURLsWithValidator(raw, func(addr netip.Addr) error {
+		if err := h.validateCallbackAddr(addr); err != nil {
+			return err
+		}
+		if addr.WithZone("").Unmap() != expected {
+			return errors.New("dlna callback address does not match subscriber client ip")
+		}
+		return nil
+	})
+}
+
 func isValidDLNACallback(raw string) bool {
 	_, ok := parseCallbackURLs(raw)
 	return ok
 }
 
 // validateDLNALANCallbackAddr enforces LAN-only UPnP GENA callbacks:
-// strictly requires private RFC1918 / IPv6 ULA addresses while rejecting loopback, link-local metadata,
-// cloud IMDS (including fd00:ec2::254), multicast, reserved ranges, and public IPs.
+// strictly requires private RFC1918 / IPv6 ULA addresses matching netutil.IsLANIP while rejecting loopback,
+// link-local metadata, cloud IMDS (including fd00:ec2::254), multicast, reserved ranges, and public IPs.
 func validateDLNALANCallbackAddr(addr netip.Addr) error {
-	addr = addr.WithZone("").Unmap()
-	if !addr.IsValid() || addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() {
+	clean := addr.WithZone("").Unmap()
+	if !clean.IsValid() || clean.IsUnspecified() || clean.IsLoopback() || clean.IsMulticast() {
 		return errors.New("dlna callback address cannot be loopback, unspecified, or multicast")
 	}
-	if err := netutil.ValidateIP(net.IP(addr.AsSlice()), true); err != nil {
+	if err := netutil.ValidateIP(net.IP(clean.AsSlice()), true); err != nil {
 		return err
 	}
 	// Block non-private addresses explicitly; allow only RFC1918 / RFC4193 private LAN addresses.
-	if !addr.IsPrivate() {
+	if !clean.IsPrivate() {
 		return errors.New("dlna callback address must be a private LAN IP")
+	}
+	if !netutil.IsLANIP(clean) {
+		return errors.New("dlna callback address is outside local network")
 	}
 	return nil
 }
@@ -1654,16 +1734,18 @@ func (h *Handler) newCallbackClient(timeout time.Duration) *http.Client {
 			if err != nil {
 				return nil, err
 			}
-			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-			if err != nil || len(ips) == 0 {
-				return nil, fmt.Errorf("resolve callback host: %w", err)
+			portNum, pErr := strconv.Atoi(port)
+			if pErr != nil || portNum < 1024 || portNum > 65535 {
+				return nil, errors.New("disallowed dlna callback port")
 			}
-			for _, ip := range ips {
-				if vErr := h.validateCallbackAddr(ip); vErr != nil {
-					return nil, vErr
-				}
+			ip, ipErr := netip.ParseAddr(strings.Trim(strings.TrimSpace(host), "[]"))
+			if ipErr != nil {
+				return nil, errors.New("dlna callback host must be an ip literal")
 			}
-			target := net.JoinHostPort(ips[0].Unmap().String(), port)
+			if vErr := h.validateCallbackAddr(ip); vErr != nil {
+				return nil, vErr
+			}
+			target := net.JoinHostPort(ip.WithZone("").Unmap().String(), strconv.Itoa(portNum))
 			return dialer.DialContext(ctx, network, target)
 		},
 		TLSHandshakeTimeout:   timeout,
@@ -1715,7 +1797,9 @@ func (h *Handler) handleEventSubscribe(service string) http.HandlerFunc {
 		uuid := r.PathValue("UuId")
 		timeoutSec := parseTimeoutHeader(r.Header.Get("TIMEOUT"))
 		sid := strings.TrimSpace(r.Header.Get("SID"))
-		clientIP := normalizeDLNARateIP(netutil.ClientIP(r))
+		rawClientIP := netutil.ClientIP(r)
+		clientIP := normalizeDLNARateIP(rawClientIP)
+		subscriberAddr, hasSubscriberAddr := normalizeDLNAClientAddr(rawClientIP)
 		now := time.Now().UTC()
 
 		h.mu.Lock()
@@ -1735,12 +1819,20 @@ func (h *Handler) handleEventSubscribe(service string) http.HandlerFunc {
 				http.Error(w, "subscription not found", http.StatusPreconditionFailed)
 				return
 			}
+			if sub.SubscriberIP != "" && hasSubscriberAddr && sub.SubscriberIP != subscriberAddr.String() {
+				http.Error(w, "subscription not found", http.StatusPreconditionFailed)
+				return
+			}
 			sub.ExpiresAt = now.Add(time.Duration(timeoutSec) * time.Second)
 			h.subscriptions[sid] = sub
 		} else {
 			// Initial subscription
 			callback := strings.TrimSpace(r.Header.Get("CALLBACK"))
-			if _, ok := h.parseCallbackURLsForHandler(callback); !ok {
+			if !hasSubscriberAddr {
+				http.Error(w, "invalid subscriber client ip", http.StatusPreconditionFailed)
+				return
+			}
+			if _, ok := h.parseCallbackURLsForSubscriber(callback, subscriberAddr); !ok {
 				http.Error(w, "invalid or missing CALLBACK header", http.StatusPreconditionFailed)
 				return
 			}
@@ -1762,12 +1854,13 @@ func (h *Handler) handleEventSubscribe(service string) http.HandlerFunc {
 			}
 			sid = "uuid:" + guid.New()
 			h.subscriptions[sid] = eventSubscription{
-				SID:       sid,
-				Service:   service,
-				UUID:      uuid,
-				Callback:  callback,
-				ClientIP:  clientIP,
-				ExpiresAt: now.Add(time.Duration(timeoutSec) * time.Second),
+				SID:          sid,
+				Service:      service,
+				UUID:         uuid,
+				Callback:     callback,
+				ClientIP:     clientIP,
+				SubscriberIP: subscriberAddr.String(),
+				ExpiresAt:    now.Add(time.Duration(timeoutSec) * time.Second),
 			}
 		}
 
@@ -1786,10 +1879,12 @@ func (h *Handler) handleEventUnsubscribe(service string) http.HandlerFunc {
 			http.Error(w, "missing SID header", http.StatusPreconditionFailed)
 			return
 		}
-		clientIP := normalizeDLNARateIP(netutil.ClientIP(r))
+		rawClientIP := netutil.ClientIP(r)
+		clientIP := normalizeDLNARateIP(rawClientIP)
+		subscriberAddr, hasSubscriberAddr := normalizeDLNAClientAddr(rawClientIP)
 		h.mu.Lock()
 		sub, ok := h.subscriptions[sid]
-		if !ok || sub.Service != service || !(sub.ClientIP == "" || clientIP == "" || sub.ClientIP == clientIP) {
+		if !ok || sub.Service != service || !(sub.ClientIP == "" || clientIP == "" || sub.ClientIP == clientIP) || (sub.SubscriberIP != "" && hasSubscriberAddr && sub.SubscriberIP != subscriberAddr.String()) {
 			h.mu.Unlock()
 			http.Error(w, "subscription not found", http.StatusPreconditionFailed)
 			return
@@ -1841,7 +1936,15 @@ func (h *Handler) BumpSystemUpdate() uint32 {
 			`  <e:property><SystemUpdateID>%d</SystemUpdateID></e:property>`+"\n"+
 			`</e:propertyset>`, newID)
 		for _, sub := range targets {
-			cbURLs, ok := h.parseCallbackURLsForHandler(sub.Callback)
+			var (
+				cbURLs []string
+				ok     bool
+			)
+			if subAddr, hasAddr := normalizeDLNAClientAddr(sub.SubscriberIP); hasAddr {
+				cbURLs, ok = h.parseCallbackURLsForSubscriber(sub.Callback, subAddr)
+			} else {
+				cbURLs, ok = h.parseCallbackURLsForHandler(sub.Callback)
+			}
 			if !ok || len(cbURLs) == 0 {
 				continue
 			}

@@ -514,11 +514,67 @@ func (s *Scanner) pruneDeletedLibraryItems(ctx context.Context, lib *sqlite.Libr
 		if skipped {
 			continue
 		}
-		if _, statErr := os.Stat(p); os.IsNotExist(statErr) {
+		if shouldPruneExistingLibraryItem(lib.Paths, p) {
 			if deleted, delErr := s.repo.DeleteItemByPath(ctx, lib.ID, p); delErr == nil && deleted {
 				stats.ItemsDeleted++
 			}
 		}
+	}
+}
+
+func isPathWithinAnyLibraryRoot(roots []string, target string) bool {
+	for _, r := range roots {
+		if strings.TrimSpace(r) == "" {
+			continue
+		}
+		if isPathWithinRoot(r, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldPruneExistingLibraryItem(roots []string, p string) bool {
+	fi, statErr := os.Stat(p)
+	if os.IsNotExist(statErr) {
+		return true
+	}
+	if statErr == nil {
+		if !fi.Mode().IsRegular() || !isPathWithinAnyLibraryRoot(roots, p) {
+			return true
+		}
+		return false
+	}
+	if _, evalErr := filepath.EvalSymlinks(p); evalErr == nil && !isPathWithinAnyLibraryRoot(roots, p) {
+		return true
+	}
+	return false
+}
+
+func (s *Scanner) pruneTargetAndPrefix(ctx context.Context, libID, cleanTarget string, stats *ScanStats) {
+	if s.repo == nil || strings.TrimSpace(cleanTarget) == "" {
+		return
+	}
+	before := stats.ItemsDeleted
+	if deleted, err := s.repo.DeleteItemByPath(ctx, libID, cleanTarget); err == nil && deleted {
+		stats.ItemsDeleted++
+	}
+	if itemPaths, listErr := s.repo.ListLibraryItemPaths(ctx, libID); listErr == nil {
+		prefix := cleanTarget + string(filepath.Separator)
+		for p := range itemPaths {
+			cp := filepath.Clean(p)
+			if cp == cleanTarget || strings.HasPrefix(cp, prefix) {
+				if ok, _ := s.repo.DeleteItemByPath(ctx, libID, p); ok {
+					stats.ItemsDeleted++
+				}
+			}
+		}
+	}
+	if deletedCount, prefixErr := s.repo.DeleteItemsByPathPrefix(ctx, libID, cleanTarget); prefixErr == nil && deletedCount > 0 {
+		stats.ItemsDeleted += int(deletedCount)
+	}
+	if stats.ItemsDeleted > before {
+		s.publishLibraryChanged(ctx, libID, *stats, "cleanup")
 	}
 }
 
@@ -549,24 +605,21 @@ func (s *Scanner) ScanPath(ctx context.Context, libraryID, targetPath string) (S
 	hops := countSymlinkHopsUnderRoot(root, cleanTarget)
 	linfo, lerr := os.Lstat(cleanTarget)
 	if lerr == nil {
+		if !isPathWithinRoot(root, cleanTarget) {
+			s.pruneTargetAndPrefix(ctx, lib.ID, cleanTarget, &stats)
+			return stats, fmt.Errorf("scanner: path %q escapes library %s root", cleanTarget, lib.ID)
+		}
 		if policy == SymlinkIgnore && (linfo.Mode()&os.ModeSymlink != 0 || hops > 0) {
+			s.pruneTargetAndPrefix(ctx, lib.ID, cleanTarget, &stats)
 			return stats, nil
 		}
 		if policy == SymlinkFollowDirect && hops > 1 {
+			s.pruneTargetAndPrefix(ctx, lib.ID, cleanTarget, &stats)
 			return stats, nil
-		}
-		if !isPathWithinRoot(root, cleanTarget) {
-			return stats, fmt.Errorf("scanner: path %q escapes library %s root", cleanTarget, lib.ID)
 		}
 	} else if !os.IsNotExist(lerr) {
 		return stats, lerr
 	} else if hops > 0 {
-		if policy == SymlinkIgnore {
-			return stats, nil
-		}
-		if policy == SymlinkFollowDirect && hops > 1 {
-			return stats, nil
-		}
 		cleanRoot := filepath.Clean(root)
 		existingAncestor := filepath.Dir(cleanTarget)
 		for {
@@ -583,7 +636,16 @@ func (s *Scanner) ScanPath(ctx context.Context, libraryID, targetPath string) (S
 			existingAncestor = parent
 		}
 		if !isPathWithinRoot(root, existingAncestor) {
+			s.pruneTargetAndPrefix(ctx, lib.ID, cleanTarget, &stats)
 			return stats, fmt.Errorf("scanner: path %q escapes library %s root", cleanTarget, lib.ID)
+		}
+		if policy == SymlinkIgnore {
+			s.pruneTargetAndPrefix(ctx, lib.ID, cleanTarget, &stats)
+			return stats, nil
+		}
+		if policy == SymlinkFollowDirect && hops > 1 {
+			s.pruneTargetAndPrefix(ctx, lib.ID, cleanTarget, &stats)
+			return stats, nil
 		}
 	}
 	info, err := os.Stat(cleanTarget)
@@ -632,6 +694,10 @@ func (s *Scanner) ScanPath(ctx context.Context, libraryID, targetPath string) (S
 		}
 		return stats, err
 	}
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		s.pruneTargetAndPrefix(ctx, lib.ID, cleanTarget, &stats)
+		return stats, nil
+	}
 	forceTV := strings.EqualFold(lib.CollectionType, "tvshows")
 	seriesCache := make(map[string]*sqlite.ItemRecord)
 	seasonCache := make(map[string]*sqlite.ItemRecord)
@@ -672,14 +738,33 @@ func (s *Scanner) ScanPath(ctx context.Context, libraryID, targetPath string) (S
 			}
 		}
 	} else {
-		dirTasks, _, err := s.runPhaseAWithRootAndDepth(ctx, lib, root, cleanTarget, hops, nil, &stats, false)
+		if deleted, delErr := s.repo.DeleteItemByPath(ctx, lib.ID, cleanTarget); delErr == nil && deleted {
+			stats.ItemsDeleted++
+		}
+		subDiscovered := make(map[string]struct{})
+		dirTasks, walkHadErr, err := s.runPhaseAWithRootAndDepth(ctx, lib, root, cleanTarget, hops, subDiscovered, &stats, false)
 		if err != nil {
 			return stats, err
+		}
+		if !walkHadErr {
+			if existingPaths, listErr := s.repo.ListLibraryItemPaths(ctx, lib.ID); listErr == nil {
+				prefix := cleanTarget + string(filepath.Separator)
+				for p := range existingPaths {
+					cp := filepath.Clean(p)
+					if (cp == cleanTarget || strings.HasPrefix(cp, prefix)) {
+						if _, seen := subDiscovered[cp]; !seen && shouldPruneExistingLibraryItem(lib.Paths, p) {
+							if ok, _ := s.repo.DeleteItemByPath(ctx, lib.ID, p); ok {
+								stats.ItemsDeleted++
+							}
+						}
+					}
+				}
+			}
 		}
 		tasks = append(tasks, dirTasks...)
 	}
 
-	if stats.ItemsAdded > 0 || stats.ItemsUpdated > 0 {
+	if stats.ItemsAdded > 0 || stats.ItemsUpdated > 0 || stats.ItemsDeleted > 0 {
 		s.publishLibraryChanged(ctx, lib.ID, stats, "discovery")
 	}
 	if len(tasks) > 0 {
@@ -842,6 +927,9 @@ func (s *Scanner) runPhaseAWithRootAndDepth(ctx context.Context, lib *sqlite.Lib
 			if path != filepath.Clean(walkRoot) && strings.HasPrefix(name, ".") {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if !info.Mode().IsRegular() {
 			return nil
 		}
 		if strings.HasPrefix(name, ".") {

@@ -156,6 +156,7 @@ export function LiveTvPage() {
   const recordingVideoRef = useRef<HTMLVideoElement | null>(null)
   const hlsRef = useRef<Hls | null>(null)
   const recordingHlsRef = useRef<Hls | null>(null)
+  const recordingPlaySessionIdRef = useRef<string | null>(null)
   const mediaRecoveryCountRef = useRef(0)
   const networkRecoveryCountRef = useRef(0)
   const volumePrefsRef = useRef<{ volume: number; muted: boolean } | null>(null)
@@ -177,7 +178,7 @@ export function LiveTvPage() {
     refetch: refetchChannels,
   } = useQuery({
     queryKey: ['liveTv', 'channels'],
-    queryFn: () => api.getLiveTvChannels(200),
+    queryFn: () => api.getLiveTvChannels(5000),
   })
 
   const channels = useMemo(() => channelsData?.Items || [], [channelsData])
@@ -265,20 +266,23 @@ export function LiveTvPage() {
   const { data: listingProvidersData, isLoading: listingProvidersLoading } = useQuery({
     queryKey: ['liveTv', 'listingProviders'],
     queryFn: () => api.getListingProviders(),
-    enabled: activeSubTab === 'mappings' && canManageLiveTv,
+    enabled: activeSubTab === 'mappings' && canManageLiveTv && isAdmin,
   })
 
   const listingProviders = useMemo(() => listingProvidersData || [], [listingProvidersData])
 
-  const activeMappingProviderId = useMemo(() => {
+  const queryMappingProviderId = useMemo(() => {
     if (
       selectedMappingProviderId &&
-      listingProviders.some((prov) => prov.Id === selectedMappingProviderId)
+      (listingProviders.length === 0 ||
+        listingProviders.some((prov) => prov.Id === selectedMappingProviderId))
     ) {
       return selectedMappingProviderId
     }
     return listingProviders[0]?.Id || ''
   }, [listingProviders, selectedMappingProviderId])
+
+  const effectiveListingProvidersLoading = isAdmin && listingProvidersLoading
 
   const {
     data: channelMappingsData,
@@ -287,11 +291,21 @@ export function LiveTvPage() {
     error: mappingsErr,
     refetch: refetchMappings,
   } = useQuery({
-    queryKey: ['liveTv', 'channelMappings', activeMappingProviderId],
-    queryFn: () => api.getChannelMappings(activeMappingProviderId),
-    enabled: activeSubTab === 'mappings' && canManageLiveTv && !listingProvidersLoading,
+    queryKey: ['liveTv', 'channelMappings', queryMappingProviderId],
+    queryFn: () => api.getChannelMappings(queryMappingProviderId),
+    enabled:
+      activeSubTab === 'mappings' && canManageLiveTv && !effectiveListingProvidersLoading,
   })
-  const mappingsLoading = listingProvidersLoading || mappingsQueryLoading
+  const mappingsLoading = effectiveListingProvidersLoading || mappingsQueryLoading
+
+  const activeMappingProviderId = useMemo(
+    () =>
+      queryMappingProviderId ||
+      channelMappingsData?.ProviderId ||
+      listingProviders[0]?.Id ||
+      '',
+    [channelMappingsData?.ProviderId, listingProviders, queryMappingProviderId],
+  )
 
   const mappingTunerChannels = useMemo(
     () =>
@@ -887,13 +901,19 @@ export function LiveTvPage() {
     if (!shouldUseRecordingHls || !video || !playingRecording) return
 
     let cancelled = false
+    const deviceId = getDeviceId()
+    const playSessionId = `dvr-${playingRecording.Id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+    recordingPlaySessionIdRef.current = playSessionId
     let hls: Hls | null = new Hls({
       enableWorker: true,
       lowLatencyMode: false,
       xhrSetup: attachEmbyHlsAuth,
     })
     recordingHlsRef.current = hls
-    const hlsUrl = getLiveTvRecordingHlsUrl(playingRecording.Id)
+    const hlsUrl = getLiveTvRecordingHlsUrl(playingRecording.Id, {
+      deviceId,
+      playSessionId,
+    })
     hls.loadSource(hlsUrl)
     hls.attachMedia(video)
     hls.on(Hls.Events.ERROR, (_evt, data) => {
@@ -905,7 +925,10 @@ export function LiveTvPage() {
           recordingHlsRef.current = null
         }
         hls = null
-        void api.stopActiveEncodings?.({ deviceId: getDeviceId() })?.catch(() => undefined)
+        if (recordingPlaySessionIdRef.current === playSessionId) {
+          recordingPlaySessionIdRef.current = null
+        }
+        void api.stopActiveEncodings?.({ deviceId, playSessionId })?.catch(() => undefined)
       }
       setRecordingPlaybackError(null)
       setRecordingFallbackDirect(true)
@@ -919,7 +942,10 @@ export function LiveTvPage() {
           recordingHlsRef.current = null
         }
         hls = null
-        void api.stopActiveEncodings?.({ deviceId: getDeviceId() })?.catch(() => undefined)
+        if (recordingPlaySessionIdRef.current === playSessionId) {
+          recordingPlaySessionIdRef.current = null
+        }
+        void api.stopActiveEncodings?.({ deviceId, playSessionId })?.catch(() => undefined)
       }
     }
   }, [shouldUseRecordingHls, playingRecording])
@@ -1960,7 +1986,7 @@ export function LiveTvPage() {
                             <button
                               type="button"
                               data-testid={`livetv-save-mapping-${tunerCh.Id}`}
-                              disabled={!isMappingDirty || isSaving}
+                              disabled={!isMappingDirty || isSaving || !activeMappingProviderId}
                               onClick={() =>
                                 setChannelMappingMutation.mutate({
                                   providerId: activeMappingProviderId,

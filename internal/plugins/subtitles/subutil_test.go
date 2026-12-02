@@ -646,3 +646,104 @@ func TestSubutilAdditionalEdgeBranches(t *testing.T) {
 		t.Fatalf("expected empty lookup on missing key, got %q", got)
 	}
 }
+
+func TestOriginDowngradeSymlinkHashMultiHopRedirectAndSecretRedaction(t *testing.T) {
+	// 1. ComputeOpenSubtitlesHash MUST reject symlinks via os.Lstat even when pointing to a valid >=128 KiB regular file
+	dir := t.TempDir()
+	realMovie := filepath.Join(dir, "real_movie.mkv")
+	if err := os.WriteFile(realMovie, bytes.Repeat([]byte{0x42}, 150*1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := ComputeOpenSubtitlesHash(realMovie); !ok {
+		t.Fatal("expected regular file hash to succeed")
+	}
+	symMovie := filepath.Join(dir, "sym_movie.mkv")
+	if err := os.Symlink(realMovie, symMovie); err == nil {
+		if _, _, ok := ComputeOpenSubtitlesHash(symMovie); ok {
+			t.Fatal("expected ComputeOpenSubtitlesHash to reject symlink via os.Lstat")
+		}
+	}
+
+	// 2. isSameOriginNoDowngrade checks
+	for _, tc := range []struct {
+		base, target string
+		want         bool
+	}{
+		{"https://subhd.tv", "https://subhd.tv/a/123", true},
+		{"https://SUBHD.TV:443", "https://subhd.tv:443/down/1.zip", true},
+		{"http://mirror.local:8080", "http://mirror.local:8080/search", true},
+		{"http://mirror.local:8080", "https://mirror.local:8080/search", true},
+		{"https://subhd.tv", "http://subhd.tv/down/1.zip", false},
+		{"https://subhd.tv", "https://oss.cdn.example.com/1.zip", false},
+		{"https://subhd.tv:443", "https://subhd.tv:8443/1.zip", false},
+		{"", "https://subhd.tv/a", false},
+		{"https://subhd.tv", "ftp://subhd.tv/a", false},
+	} {
+		if got := isSameOriginNoDowngrade(tc.base, tc.target); got != tc.want {
+			t.Fatalf("isSameOriginNoDowngrade(%q, %q) = %v, want %v", tc.base, tc.target, got, tc.want)
+		}
+	}
+
+	// 3. redactSecretError redacts raw + url.QueryEscape(secret) and preserves context sentinels
+	if redactSecretError(nil, "sec") != nil {
+		t.Fatal("expected nil for nil error")
+	}
+	rawSec := "tok+sec/99=?&x"
+	escSec := url.QueryEscape(rawSec)
+	wrappedCancel := fmt.Errorf("Get \"https://api.assrt.net/v1/sub/search?token=%s\" (auth=%s): %w", escSec, rawSec, context.Canceled)
+	redacted := redactSecretError(wrappedCancel, "", rawSec)
+	if strings.Contains(redacted.Error(), rawSec) || strings.Contains(redacted.Error(), escSec) || !strings.Contains(redacted.Error(), "REDACTED") {
+		t.Fatalf("expected raw and query-escaped secret redacted, got %q", redacted.Error())
+	}
+	if !errors.Is(redacted, context.Canceled) {
+		t.Fatal("expected context.Canceled sentinel preserved")
+	}
+	wrappedDL := fmt.Errorf("url?token=%s: %w", rawSec, context.DeadlineExceeded)
+	if !errors.Is(redactSecretError(wrappedDL, rawSec), context.DeadlineExceeded) {
+		t.Fatal("expected context.DeadlineExceeded sentinel preserved")
+	}
+
+	// 4. Multi-hop cross-origin redirect strips sensitive headers + Referer, and denies 307/308 body redirects
+	var landedHeaders http.Header
+	cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hop1" {
+			http.Redirect(w, r, "/hop2", http.StatusFound)
+			return
+		}
+		landedHeaders = r.Header.Clone()
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer cdnSrv.Close()
+
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/login307" {
+			http.Redirect(w, r, cdnSrv.URL+"/hop2", http.StatusTemporaryRedirect)
+			return
+		}
+		http.Redirect(w, r, cdnSrv.URL+"/hop1", http.StatusFound)
+	}))
+	defer originSrv.Close()
+
+	client := wrapSubtitleHTTPClient(originSrv.Client(), true)
+	headers := make(map[string]string, len(sensitiveRedirectHeaders))
+	for _, h := range sensitiveRedirectHeaders {
+		headers[h] = "secret-" + h
+	}
+	if _, _, err := doBoundedGet(context.Background(), client, originSrv.URL+"/go", headers, 1024); err != nil {
+		t.Fatalf("multi-hop subtitle redirect failed: %v", err)
+	}
+	for _, h := range sensitiveRedirectHeaders {
+		if got := landedHeaders.Get(h); got != "" {
+			t.Fatalf("expected header %s stripped across multi-hop redirect, got %q", h, got)
+		}
+	}
+
+	postReq, _ := http.NewRequest(http.MethodPost, originSrv.URL+"/login307", strings.NewReader(`{"username":"u","password":"p"}`))
+	if resp, err := client.Do(postReq); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected 307 cross-origin POST redirect with body to be rejected")
+	} else if !strings.Contains(err.Error(), "cross-origin redirect with request body denied") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+

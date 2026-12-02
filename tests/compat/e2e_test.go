@@ -349,16 +349,28 @@ func TestAmbraEndToEndEmbyCompatibility(t *testing.T) {
 		t.Fatalf("expected 412 on loopback DLNA SUBSCRIBE callback, got status=%d", resp.StatusCode)
 	}
 
-	subReq, _ := http.NewRequest("SUBSCRIBE", ts.URL+"/Dlna/"+cfg.ServerID+"/contentdirectory/events", nil)
-	subReq.Header.Set("CALLBACK", "<http://192.168.1.99:9999/notify>")
-	subReq.Header.Set("NT", "upnp:event")
-	resp, err = client.Do(subReq)
+	// Cross-host LAN callback (subscriber IP 127.0.0.1 != callback 192.168.1.99) blocked -> 412
+	crossHostSubReq, _ := http.NewRequest("SUBSCRIBE", ts.URL+"/Dlna/"+cfg.ServerID+"/contentdirectory/events", nil)
+	crossHostSubReq.Header.Set("CALLBACK", "<http://192.168.1.99:9999/notify>")
+	crossHostSubReq.Header.Set("NT", "upnp:event")
+	resp, err = client.Do(crossHostSubReq)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sid := resp.Header.Get("SID")
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || sid == "" {
-		t.Fatalf("expected 200 + SID on DLNA SUBSCRIBE, got status=%d sid=%q", resp.StatusCode, sid)
+	if resp.StatusCode != http.StatusPreconditionFailed {
+		t.Fatalf("expected 412 on cross-host DLNA SUBSCRIBE callback, got status=%d", resp.StatusCode)
+	}
+
+	// Same-IP LAN subscriber -> 200 + SID
+	subReq := httptest.NewRequest("SUBSCRIBE", "/Dlna/"+cfg.ServerID+"/contentdirectory/events", nil)
+	subReq.RemoteAddr = "192.168.1.99:54321"
+	subReq.Header.Set("CALLBACK", "<http://192.168.1.99:9999/notify>")
+	subReq.Header.Set("NT", "upnp:event")
+	subRec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(subRec, subReq)
+	sid := subRec.Header().Get("SID")
+	if subRec.Code != http.StatusOK || sid == "" {
+		t.Fatalf("expected 200 + SID on same-IP LAN DLNA SUBSCRIBE, got status=%d sid=%q", subRec.Code, sid)
 	}
 }

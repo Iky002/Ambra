@@ -93,20 +93,29 @@ type Handler struct {
 	webhookWG     sync.WaitGroup
 	webhookCh     chan webhookDispatchJob
 
-	mu             sync.RWMutex
-	state          opsState
-	partyJoinFails map[string]*partyFailWindow
+	mu                 sync.RWMutex
+	nowFn              func() time.Time
+	state              opsState
+	partyJoinFails     map[string]*partyFailWindow
+	partyMsgRates      map[string][]time.Time
+	partyStateRates    map[string][]time.Time
+	partyLastPersisted map[string]time.Time
+	partyStateDirty    bool
 }
 
 func New(store *sqlite.Store, cfg *config.Config, userRepo *sqlite.UserRepo, bus *eventbus.Bus) *Handler {
 	h := &Handler{
-		store:          store,
-		cfg:            cfg,
-		userRepo:       userRepo,
-		bus:            bus,
-		httpClient:     netutil.NewSafeHTTPClientNoLoopback(10*time.Second, true),
-		startupRates:   make(map[string][]time.Time),
-		partyJoinFails: make(map[string]*partyFailWindow),
+		store:              store,
+		cfg:                cfg,
+		userRepo:           userRepo,
+		bus:                bus,
+		httpClient:         netutil.NewSafeHTTPClientNoLoopback(10*time.Second, true),
+		startupRates:       make(map[string][]time.Time),
+		nowFn:              func() time.Time { return time.Now().UTC() },
+		partyJoinFails:     make(map[string]*partyFailWindow),
+		partyMsgRates:      make(map[string][]time.Time),
+		partyStateRates:    make(map[string][]time.Time),
+		partyLastPersisted: make(map[string]time.Time),
 		state: opsState{
 			Startup: StartupConfiguration{
 				ServerName:                "Ambra Media Server",
@@ -588,8 +597,16 @@ func cloneOpsState(st opsState) opsState {
 	return out
 }
 
+func (h *Handler) now() time.Time {
+	if h != nil && h.nowFn != nil {
+		return h.nowFn()
+	}
+	return time.Now().UTC()
+}
+
 func (h *Handler) saveStateLocked(ctx context.Context) error {
 	if h.store == nil {
+		h.partyStateDirty = false
 		return nil
 	}
 	raw, err := json.Marshal(h.state)
@@ -607,8 +624,10 @@ func (h *Handler) saveStateLocked(ctx context.Context) error {
 	)
 	if err != nil {
 		slog.Error("ops: save state failed", "err", err)
+		return err
 	}
-	return err
+	h.partyStateDirty = false
+	return nil
 }
 
 func passthrough(next http.Handler) http.Handler { return next }

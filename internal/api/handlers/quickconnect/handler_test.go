@@ -350,9 +350,16 @@ func TestQuickConnectPerIPRateLimitAndEdgeCases(t *testing.T) {
 	xffReq := httptest.NewRequest(http.MethodPost, "/", nil)
 	xffReq.RemoteAddr = "10.0.0.1:4321"
 	xffReq.Header.Set("X-Forwarded-For", "not-an-ip, 203.0.113.55:8080, 10.0.0.2")
-	xffReq.Header.Set("X-Real-IP", "203.0.113.77")
 	if got := clientIP(xffReq); got != "203.0.113.55" {
 		t.Fatalf("clientIP X-Forwarded-For = %q, want 203.0.113.55", got)
+	}
+
+	xffWithRealIP := httptest.NewRequest(http.MethodPost, "/", nil)
+	xffWithRealIP.RemoteAddr = "10.0.0.1:4321"
+	xffWithRealIP.Header.Set("X-Forwarded-For", "not-an-ip, 203.0.113.55:8080, 10.0.0.2")
+	xffWithRealIP.Header.Set("X-Real-IP", "203.0.113.77")
+	if got := clientIP(xffWithRealIP); got != "203.0.113.77" {
+		t.Fatalf("clientIP X-Real-IP precedence = %q, want 203.0.113.77", got)
 	}
 
 	xriReq := httptest.NewRequest(http.MethodPost, "/", nil)

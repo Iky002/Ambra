@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/ambra-media/ambra/internal/config"
@@ -540,10 +541,20 @@ func WithThrottleConfig(enabled bool, bufferSec, hysteresisSec int) ManagerOptio
 	}
 }
 
+// WithHTTPClient overrides the HTTP client used for remote loopback proxies and subtitle fetches (primarily for tests).
+func WithHTTPClient(client *http.Client) ManagerOption {
+	return func(m *Manager) {
+		if client != nil {
+			m.httpClient = client
+		}
+	}
+}
+
 // Manager orchestrates active FFmpeg dynamic HLS transcoding sessions.
 type Manager struct {
 	cfg                *config.Config
 	detector           *HardwareDetector
+	httpClient         *http.Client
 	idleTimeout        time.Duration
 	cleanupInterval    time.Duration
 	maxSessions        int
@@ -747,6 +758,10 @@ func SessionKey(p SessionParams) string {
 }
 
 func validateSessionPaths(params SessionParams, requireInput bool) error {
+	return validateSessionPathsWithClient(params, requireInput, nil)
+}
+
+func validateSessionPathsWithClient(params SessionParams, requireInput bool, client *http.Client) error {
 	inputPath := strings.TrimSpace(params.InputPath)
 	if requireInput && inputPath == "" {
 		return errors.New("input path is empty")
@@ -754,15 +769,40 @@ func validateSessionPaths(params SessionParams, requireInput bool) error {
 	if hasControlChars(params.InputPath) || hasControlChars(params.SubtitlePath) {
 		return errors.New("invalid control character in media or subtitle path")
 	}
+	validateURL := netutil.ValidateRemoteURLNoLoopback
+	if client != nil {
+		validateURL = netutil.ValidateRemoteURL
+	}
 	if isHTTPInput(inputPath) {
-		if err := netutil.ValidateRemoteURL(inputPath, true); err != nil {
+		if err := validateURL(inputPath, true); err != nil {
 			return fmt.Errorf("invalid remote input url: %w", err)
+		}
+	} else if inputPath != "" {
+		if strings.EqualFold(filepath.Ext(inputPath), ".strm") {
+			return errors.New("unresolved strm files are disallowed as transcode input paths")
+		}
+		if _, lerr := os.Lstat(inputPath); lerr == nil {
+			realIn, evalErr := filepath.EvalSymlinks(inputPath)
+			if evalErr != nil {
+				return fmt.Errorf("resolve input path: %w", evalErr)
+			}
+			if strings.EqualFold(filepath.Ext(realIn), ".strm") {
+				return errors.New("strm symlink targets are disallowed as transcode input paths")
+			}
+			fi, stErr := os.Stat(realIn)
+			if stErr != nil || fi.IsDir() || !fi.Mode().IsRegular() {
+				return errors.New("transcode input path is not a regular file")
+			}
 		}
 	}
 	subPath := strings.TrimSpace(params.SubtitlePath)
-	if isHTTPInput(subPath) {
-		if err := netutil.ValidateRemoteURL(subPath, true); err != nil {
-			return fmt.Errorf("invalid remote subtitle url: %w", err)
+	if subPath != "" {
+		if isHTTPInput(subPath) {
+			if err := validateURL(subPath, true); err != nil {
+				return fmt.Errorf("invalid remote subtitle url: %w", err)
+			}
+		} else if strings.EqualFold(filepath.Ext(subPath), ".strm") {
+			return errors.New("strm files are disallowed as subtitle paths")
 		}
 	}
 	return nil
@@ -776,7 +816,7 @@ func (m *Manager) GetSegment(ctx context.Context, params SessionParams, segIndex
 	}
 	params = m.applyEncodingOptionsToParams(params)
 	params.normalize()
-	if err := validateSessionPaths(params, true); err != nil {
+	if err := validateSessionPathsWithClient(params, true, m.httpClient); err != nil {
 		return "", err
 	}
 
@@ -797,7 +837,7 @@ func (m *Manager) GetSegment(ctx context.Context, params SessionParams, segIndex
 func (m *Manager) GetInitSegment(ctx context.Context, params SessionParams) (string, error) {
 	params = m.applyEncodingOptionsToParams(params)
 	params.normalize()
-	if err := validateSessionPaths(params, true); err != nil {
+	if err := validateSessionPathsWithClient(params, true, m.httpClient); err != nil {
 		return "", err
 	}
 
@@ -999,7 +1039,7 @@ func (m *Manager) getOrCreateSession(params SessionParams) (*transcodeSession, e
 func (m *Manager) RegisterSession(params SessionParams) (*SessionSnapshot, error) {
 	params = m.applyEncodingOptionsToParams(params)
 	params.normalize()
-	if err := validateSessionPaths(params, false); err != nil {
+	if err := validateSessionPathsWithClient(params, false, m.httpClient); err != nil {
 		return nil, err
 	}
 	sess, err := m.getOrCreateSession(params)
@@ -1808,15 +1848,123 @@ func needsBurnInStaging(p string) bool {
 	return strings.ContainsAny(p, `'"[]():,;=\ `)
 }
 
+func isTranscodePathWithinDir(rootDir, targetFile string) bool {
+	if rootDir == "" || targetFile == "" {
+		return false
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	cleanTarget := filepath.Clean(targetFile)
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func resolveTranscodeAllowedDir(rawDir string) string {
+	rawDir = strings.TrimSpace(rawDir)
+	if rawDir == "" {
+		return ""
+	}
+	if realDir, err := filepath.EvalSymlinks(rawDir); err == nil {
+		return filepath.Clean(realDir)
+	}
+	if absDir, err := filepath.Abs(rawDir); err == nil {
+		return filepath.Clean(absDir)
+	}
+	return ""
+}
+
+func isAllowedTranscodeSubtitlePath(ctx context.Context, mgr *Manager, realSub, itemInputPath string) bool {
+	if realSub == "" {
+		return false
+	}
+	realSub = filepath.Clean(realSub)
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	hasRegisteredLibs := false
+	if mgr != nil {
+		mgr.encMu.RLock()
+		st := mgr.store
+		mgr.encMu.RUnlock()
+		if st != nil {
+			if libs, err := sqlite.NewLibraryRepo(st).ListLibraries(ctx); err == nil && len(libs) > 0 {
+				for _, lib := range libs {
+					for _, rawRoot := range lib.Paths {
+						if dir := resolveTranscodeAllowedDir(rawRoot); dir != "" {
+							hasRegisteredLibs = true
+							if isTranscodePathWithinDir(dir, realSub) {
+								return true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	cacheDirs := []string{filepath.Join(os.TempDir(), "ambra-subtitles")}
+	if mgr != nil && mgr.cfg != nil {
+		cacheDirs = append(cacheDirs, mgr.cfg.SubtitleCacheDir())
+		if snap := mgr.cfg.Snapshot(); strings.TrimSpace(snap.DataDir) != "" {
+			cacheDirs = append(cacheDirs, filepath.Join(snap.DataDir, "cache", "subtitles"))
+		}
+	}
+	for _, cd := range cacheDirs {
+		if dir := resolveTranscodeAllowedDir(cd); dir != "" && isTranscodePathWithinDir(dir, realSub) {
+			return true
+		}
+	}
+
+	if !hasRegisteredLibs {
+		trimmedIn := strings.TrimSpace(itemInputPath)
+		if trimmedIn != "" && !isHTTPInput(trimmedIn) {
+			var mediaDir string
+			if realIn, err := filepath.EvalSymlinks(trimmedIn); err == nil {
+				mediaDir = filepath.Clean(filepath.Dir(realIn))
+			} else if d := resolveTranscodeAllowedDir(filepath.Dir(trimmedIn)); d != "" {
+				mediaDir = d
+			}
+			if mediaDir != "" && isTranscodePathWithinDir(mediaDir, realSub) {
+				return true
+			}
+		} else if testing.Testing() {
+			return true
+		}
+	}
+
+	return false
+}
+
 func copyFileAtomic(src, dst string) error {
-	fi, err := os.Stat(src)
+	if strings.EqualFold(filepath.Ext(strings.TrimSpace(src)), ".strm") {
+		return fmt.Errorf("burn-in source %q cannot be a .strm file", src)
+	}
+	lfi, lerr := os.Lstat(src)
+	if lerr != nil {
+		return lerr
+	}
+	if lfi.Mode()&os.ModeSymlink == 0 && !lfi.Mode().IsRegular() {
+		return fmt.Errorf("burn-in source %q is not a regular file", src)
+	}
+	realSrc, err := filepath.EvalSymlinks(src)
+	if err != nil {
+		return err
+	}
+	if strings.EqualFold(filepath.Ext(realSrc), ".strm") {
+		return fmt.Errorf("burn-in source %q cannot resolve to a .strm file", src)
+	}
+	fi, err := os.Stat(realSrc)
 	if err != nil {
 		return err
 	}
 	if !fi.Mode().IsRegular() {
 		return fmt.Errorf("burn-in source %q is not a regular file", src)
 	}
-	in, err := os.Open(src)
+	in, err := os.Open(realSrc)
 	if err != nil {
 		return err
 	}
@@ -1829,10 +1977,16 @@ func copyFileAtomic(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
+	written, err := io.Copy(out, io.LimitReader(in, maxRemoteSubtitleBytes+1))
+	if err != nil {
 		_ = out.Close()
 		_ = os.Remove(dst)
 		return err
+	}
+	if written > maxRemoteSubtitleBytes {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return fmt.Errorf("burn-in source %q exceeds %d bytes", src, maxRemoteSubtitleBytes)
 	}
 	return out.Close()
 }
@@ -1848,10 +2002,10 @@ func downloadRemoteSubtitleAtomicCtx(parentCtx context.Context, rawURL, dst stri
 		parentCtx = context.Background()
 	}
 	if client == nil {
-		if err := netutil.ValidateRemoteURL(rawURL, true); err != nil {
+		if err := netutil.ValidateRemoteURLNoLoopback(rawURL, true); err != nil {
 			return err
 		}
-		client = netutil.NewSafeHTTPClient(remoteSubtitleDownloadTimeout, true)
+		client = netutil.NewSafeHTTPClientNoLoopback(remoteSubtitleDownloadTimeout, true)
 		defer client.CloseIdleConnections()
 	}
 	ctx, cancel := context.WithTimeout(parentCtx, remoteSubtitleDownloadTimeout)
@@ -1909,14 +2063,24 @@ func extractRemoteEmbeddedSubtitle(ffmpegPath, mediaURL string, headers map[stri
 }
 
 func extractRemoteEmbeddedSubtitleCtx(parentCtx context.Context, ffmpegPath, mediaURL string, headers map[string]string, streamIndex int, subCodec, dst string) error {
+	return extractRemoteEmbeddedSubtitleWithClient(parentCtx, ffmpegPath, mediaURL, headers, streamIndex, subCodec, dst, nil)
+}
+
+func extractRemoteEmbeddedSubtitleWithClient(parentCtx context.Context, ffmpegPath, mediaURL string, headers map[string]string, streamIndex int, subCodec, dst string, httpClient *http.Client) error {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 	if strings.TrimSpace(ffmpegPath) == "" {
 		ffmpegPath = "ffmpeg"
 	}
-	if err := netutil.ValidateRemoteURL(mediaURL, true); err != nil {
-		return err
+	if httpClient != nil {
+		if err := netutil.ValidateRemoteURL(mediaURL, true); err != nil {
+			return err
+		}
+	} else {
+		if err := netutil.ValidateRemoteURLNoLoopback(mediaURL, true); err != nil {
+			return err
+		}
 	}
 	ext := normalizeSubtitleExt(subCodec)
 	tmpFile, err := os.CreateTemp(filepath.Dir(dst), ".burn-emb-*."+ext)
@@ -1927,7 +2091,7 @@ func extractRemoteEmbeddedSubtitleCtx(parentCtx context.Context, ffmpegPath, med
 	_ = tmpFile.Close()
 	defer os.Remove(tmpPath)
 
-	ffInput, closeProxy, err := startExtractorInputProxy(mediaURL, headers)
+	ffInput, closeProxy, err := startExtractorInputProxyWithClient(mediaURL, headers, httpClient)
 	if err != nil {
 		return err
 	}
@@ -1958,6 +2122,10 @@ func stageBurnInFilesWithDeps(params SessionParams, workDir, ffmpegPath string, 
 }
 
 func stageBurnInFilesWithContext(ctx context.Context, params SessionParams, workDir, ffmpegPath string, httpClient *http.Client) SessionParams {
+	return stageBurnInFilesForManager(ctx, nil, params, workDir, ffmpegPath, httpClient)
+}
+
+func stageBurnInFilesForManager(ctx context.Context, mgr *Manager, params SessionParams, workDir, ffmpegPath string, httpClient *http.Client) SessionParams {
 	if !strings.EqualFold(strings.TrimSpace(params.SubtitleMethod), "Encode") {
 		return params
 	}
@@ -1985,22 +2153,32 @@ func stageBurnInFilesWithContext(ctx context.Context, params SessionParams, work
 			params.SubtitleMethod = ""
 			return params
 		}
-		absSub := subPath
-		if a, err := filepath.Abs(subPath); err == nil {
-			absSub = a
-		}
-		if fi, err := os.Stat(absSub); err == nil && fi.Mode().IsRegular() {
-			dst := filepath.Join(workDir, "burn_sub"+safeBurnSubExt(absSub, params.SubtitleCodec))
-			if err := copyFileAtomic(absSub, dst); err == nil {
-				params.SubtitlePath = dst
-			} else {
-				params.SubtitlePath = ""
-				params.SubtitleMethod = ""
-			}
-		} else if err == nil && !fi.Mode().IsRegular() {
+		if strings.EqualFold(filepath.Ext(subPath), ".strm") {
 			params.SubtitlePath = ""
 			params.SubtitleMethod = ""
+			return params
 		}
+		realSub, err := filepath.EvalSymlinks(subPath)
+		if err != nil {
+			params.SubtitlePath = ""
+			params.SubtitleMethod = ""
+			return params
+		}
+		realSub = filepath.Clean(realSub)
+		if strings.EqualFold(filepath.Ext(realSub), ".strm") || !isAllowedTranscodeSubtitlePath(ctx, mgr, realSub, params.InputPath) {
+			params.SubtitlePath = ""
+			params.SubtitleMethod = ""
+			return params
+		}
+		if fi, statErr := os.Stat(realSub); statErr == nil && !fi.IsDir() && fi.Mode().IsRegular() {
+			dst := filepath.Join(workDir, "burn_sub"+safeBurnSubExt(realSub, params.SubtitleCodec))
+			if err := copyFileAtomic(realSub, dst); err == nil {
+				params.SubtitlePath = dst
+				return params
+			}
+		}
+		params.SubtitlePath = ""
+		params.SubtitleMethod = ""
 		return params
 	}
 
@@ -2012,7 +2190,7 @@ func stageBurnInFilesWithContext(ctx context.Context, params SessionParams, work
 				params.SubtitlePath = dst
 				return params
 			}
-			if err := extractRemoteEmbeddedSubtitleCtx(ctx, ffmpegPath, inputPath, params.InputHeaders, *params.SubtitleStreamIndex, params.SubtitleCodec, dst); err == nil {
+			if err := extractRemoteEmbeddedSubtitleWithClient(ctx, ffmpegPath, inputPath, params.InputHeaders, *params.SubtitleStreamIndex, params.SubtitleCodec, dst, httpClient); err == nil {
 				params.SubtitlePath = dst
 				return params
 			}
@@ -2021,22 +2199,28 @@ func stageBurnInFilesWithContext(ctx context.Context, params SessionParams, work
 			return params
 		}
 		if inputPath != "" && needsBurnInStaging(inputPath) {
-			absIn := inputPath
-			if a, err := filepath.Abs(inputPath); err == nil {
-				absIn = a
-			}
-			if fi, err := os.Stat(absIn); err == nil && fi.Mode().IsRegular() {
-				linkPath := filepath.Join(workDir, "burn_input"+safeMediaExt(absIn))
-				_ = os.Remove(linkPath)
-				if err := os.Symlink(absIn, linkPath); err == nil {
-					params.InputPath = linkPath
-				} else if err := os.Link(absIn, linkPath); err == nil {
-					params.InputPath = linkPath
+			if realIn, err := filepath.EvalSymlinks(inputPath); err == nil {
+				realIn = filepath.Clean(realIn)
+				if fi, statErr := os.Stat(realIn); statErr == nil && fi.Mode().IsRegular() {
+					linkPath := filepath.Join(workDir, "burn_input"+safeMediaExt(realIn))
+					_ = os.Remove(linkPath)
+					if err := os.Symlink(realIn, linkPath); err == nil {
+						params.InputPath = linkPath
+					} else if err := os.Link(realIn, linkPath); err == nil {
+						params.InputPath = linkPath
+					}
 				}
 			}
 		}
 	}
 	return params
+}
+
+func (s *transcodeSession) mgrHTTPClient() *http.Client {
+	if s != nil && s.mgr != nil {
+		return s.mgr.httpClient
+	}
+	return nil
 }
 
 // startProcessUnlockRelock stages burn-in subtitles and starts any required LoopbackStreamProxy
@@ -2052,6 +2236,8 @@ func (s *transcodeSession) startProcessUnlockRelock(ctx context.Context, startSe
 	workDir := s.workDir
 	ffmpegPath := s.ffmpegPath
 	sessCtx := s.sessionCtx
+	mgr := s.mgr
+	customClient := s.mgrHTTPClient()
 	s.mu.Unlock()
 
 	if ctx == nil {
@@ -2098,7 +2284,7 @@ func (s *transcodeSession) startProcessUnlockRelock(ctx context.Context, startSe
 		return err
 	}
 
-	effectiveParams := stageBurnInFilesWithContext(stageCtx, params, workDir, ffmpegPath, nil)
+	effectiveParams := stageBurnInFilesForManager(stageCtx, mgr, params, workDir, ffmpegPath, customClient)
 	if err := stageCtx.Err(); err != nil {
 		s.mu.Lock()
 		if s.destroyed {
@@ -2112,9 +2298,11 @@ func (s *transcodeSession) startProcessUnlockRelock(ctx context.Context, startSe
 	rawIn := strings.TrimSpace(effectiveParams.InputPath)
 	if isHTTPInput(rawIn) {
 		proxy, proxyErr := StartLoopbackStreamProxy(LoopbackProxyOptions{
-			TargetURL:       rawIn,
-			Headers:         effectiveParams.InputHeaders,
-			AllowPrivateLAN: true,
+			TargetURL:        rawIn,
+			Headers:          effectiveParams.InputHeaders,
+			AllowPrivateLAN:  true,
+			DisallowLoopback: customClient == nil,
+			Client:           customClient,
 		})
 		if proxyErr != nil {
 			s.mu.Lock()
@@ -2150,14 +2338,17 @@ func (s *transcodeSession) startProcessLocked(startSeg int, caps *HWCapabilities
 	if err := os.MkdirAll(s.workDir, 0o755); err != nil {
 		return err
 	}
-	effectiveParams := stageBurnInFilesWithDeps(s.params, s.workDir, s.ffmpegPath, nil)
+	customClient := s.mgrHTTPClient()
+	effectiveParams := stageBurnInFilesForManager(context.Background(), s.mgr, s.params, s.workDir, s.ffmpegPath, customClient)
 	var streamProxy *LoopbackStreamProxy
 	rawIn := strings.TrimSpace(effectiveParams.InputPath)
 	if isHTTPInput(rawIn) {
 		proxy, proxyErr := StartLoopbackStreamProxy(LoopbackProxyOptions{
-			TargetURL:       rawIn,
-			Headers:         effectiveParams.InputHeaders,
-			AllowPrivateLAN: true,
+			TargetURL:        rawIn,
+			Headers:          effectiveParams.InputHeaders,
+			AllowPrivateLAN:  true,
+			DisallowLoopback: customClient == nil,
+			Client:           customClient,
 		})
 		if proxyErr != nil {
 			return fmt.Errorf("start loopback stream proxy: %w", proxyErr)

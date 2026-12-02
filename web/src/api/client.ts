@@ -11,6 +11,7 @@ import type {
   BackupInfoResponse,
   BackupRestoreResult,
   BaseItemDto,
+  ChannelMappingOptionsResponse,
   DeviceInfo,
   FileSystemEntry,
   ItemFilters2Response,
@@ -1171,13 +1172,15 @@ export const api = {
       `/emby/Items/${encodeURIComponent(itemId)}/RemoteSearch/Subtitles/${encodeURIComponent(language)}`,
     ),
 
-  downloadRemoteSubtitle: (itemId: string, subtitleId: string) =>
-    embyFetch<void>(
-      `/emby/Items/${encodeURIComponent(itemId)}/RemoteSearch/Subtitles/${encodeURIComponent(subtitleId)}`,
+  downloadRemoteSubtitle: (itemId: string, subtitleId: string, mediaSourceId?: string) => {
+    const qs = mediaSourceId ? `?MediaSourceId=${encodeURIComponent(mediaSourceId)}` : ''
+    return embyFetch<void>(
+      `/emby/Items/${encodeURIComponent(itemId)}/RemoteSearch/Subtitles/${encodeURIComponent(subtitleId)}${qs}`,
       {
         method: 'POST',
       },
-    ),
+    )
+  },
 
   applyRemoteSearch: (
     itemId: string,
@@ -1360,16 +1363,21 @@ export const api = {
   uploadSubtitle: (
     itemId: string,
     payload: { Language: string; Format: string; IsForced?: boolean; Data: string },
-  ) =>
-    embyFetch<void>(`/emby/Videos/${encodeURIComponent(itemId)}/Subtitles`, {
+    mediaSourceId?: string,
+  ) => {
+    const qs = mediaSourceId ? `?MediaSourceId=${encodeURIComponent(mediaSourceId)}` : ''
+    return embyFetch<void>(`/emby/Videos/${encodeURIComponent(itemId)}/Subtitles${qs}`, {
       method: 'POST',
       body: JSON.stringify(payload),
-    }),
+    })
+  },
 
-  deleteSubtitle: (itemId: string, index: number) =>
-    embyFetch<void>(`/emby/Videos/${encodeURIComponent(itemId)}/Subtitles/${index}`, {
+  deleteSubtitle: (itemId: string, index: number, mediaSourceId?: string) => {
+    const qs = mediaSourceId ? `?MediaSourceId=${encodeURIComponent(mediaSourceId)}` : ''
+    return embyFetch<void>(`/emby/Videos/${encodeURIComponent(itemId)}/Subtitles/${index}${qs}`, {
       method: 'DELETE',
-    }),
+    })
+  },
 
   sendSessionPlaystateCommand: (
     sessionId: string,
@@ -1554,19 +1562,7 @@ export const api = {
       method: 'DELETE',
     }),
 
-  getChannelMappings: async (
-    providerId = '',
-  ): Promise<{
-    TunerChannels: Array<{
-      Id: string
-      Name: string
-      Number?: string
-      ProviderChannelId?: string
-    }>
-    ProviderChannels: NameIdPair[]
-    Mappings: LiveTvChannelMapping[]
-    ProviderName?: string
-  }> => {
+  getChannelMappings: async (providerId = ''): Promise<ChannelMappingOptionsResponse> => {
     const q = new URLSearchParams()
     if (providerId) q.set('providerId', providerId)
     const qs = q.toString()
@@ -1587,6 +1583,7 @@ export const api = {
             ProviderChannelId?: string
           }
       >
+      ProviderId?: string
       ProviderName?: string
     }>(`/emby/LiveTv/ChannelMappingOptions${qs ? `?${qs}` : ''}`)
 
@@ -1600,6 +1597,7 @@ export const api = {
     for (const c of providerChannels) {
       if (c.Id) providerNameById.set(c.Id, c.Name)
     }
+    const resolvedProviderId = providerId || raw?.ProviderId
     const normalizedMappings: LiveTvChannelMapping[] = (raw?.Mappings || []).map((m) => {
       const tunerId =
         ('TunerChannelId' in m && m.TunerChannelId) ||
@@ -1610,7 +1608,7 @@ export const api = {
         ('Value' in m && m.Value) ||
         ''
       return {
-        ProviderId: providerId || raw?.ProviderName,
+        ProviderId: resolvedProviderId || raw?.ProviderName,
         TunerChannelId: tunerId,
         ProviderChannelId: provId,
         TunerChannelName: tunerNameById.get(tunerId),
@@ -1621,6 +1619,7 @@ export const api = {
       TunerChannels: tunerChannels,
       ProviderChannels: providerChannels,
       Mappings: normalizedMappings,
+      ProviderId: raw?.ProviderId,
       ProviderName: raw?.ProviderName,
     }
   },
@@ -1705,6 +1704,7 @@ export const api = {
     Url?: string
     Level?: 'Normal' | 'Warning' | 'Error'
     UserId?: string
+    AdminOnly?: boolean
   }) =>
     embyFetch<NotificationItem>('/emby/Notifications/Admin', {
       method: 'POST',
@@ -1784,9 +1784,16 @@ export function getLiveTvRecordingStreamUrl(recordingId: string): string {
   return resolveApiUrl(`/emby/LiveTv/LiveRecordings/${encodeURIComponent(recordingId)}/stream`)
 }
 
-export function getLiveTvRecordingHlsUrl(recordingId: string): string {
+export function getLiveTvRecordingHlsUrl(
+  recordingId: string,
+  options?: { playSessionId?: string; deviceId?: string },
+): string {
+  const q = new URLSearchParams()
+  if (options?.deviceId) q.set('DeviceId', options.deviceId)
+  if (options?.playSessionId) q.set('PlaySessionId', options.playSessionId)
+  const qs = q.toString()
   return resolveApiUrl(
-    `/emby/LiveTv/LiveRecordings/${encodeURIComponent(recordingId)}/hls/master.m3u8`,
+    `/emby/LiveTv/LiveRecordings/${encodeURIComponent(recordingId)}/hls/master.m3u8${qs ? `?${qs}` : ''}`,
   )
 }
 

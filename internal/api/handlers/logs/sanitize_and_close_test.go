@@ -112,3 +112,41 @@ func Test31_10_LogsSanitizeQueryParamRedactsSecretsEmailsAndIPs(t *testing.T) {
 		t.Fatalf("Lines?Sanitize=true leaked sensitive data: %s", joined)
 	}
 }
+
+func TestSanitizeLogLineRedactsURLUserInfoAndSignedQueryParams(t *testing.T) {
+	raw := strings.Join([]string{
+		`fetch strm="https://iptv_user:Sup3rS3cret!@cdn.example.com/live/ch1.m3u8?sign=hmac_111&sig=hmac_222&signature=hmac_333&token=jwt_444&auth=auth_555"`,
+		`s3 presigned http://minio_user:minio_pass@s3.example.net/bucket/movie.mkv?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAEXAMPLE%2F20261201%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Signature=deadbeefcafe9999&Expires=300`,
+		`contact=ops.admin@example.org`,
+	}, "\n")
+
+	got := SanitizeLogLine(raw)
+
+	for _, secret := range []string{
+		"iptv_user", "Sup3rS3cret!", "minio_user", "minio_pass",
+		"hmac_111", "hmac_222", "hmac_333", "jwt_444", "auth_555",
+		"AKIAEXAMPLE", "deadbeefcafe9999", "ops.admin@example.org",
+	} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("SanitizeLogLine leaked %q in:\n%s", secret, got)
+		}
+	}
+
+	for _, expected := range []string{
+		"https://REDACTED@cdn.example.com/live/ch1.m3u8",
+		"https://REDACTED@s3.example.net/bucket/movie.mkv",
+		"sign=[REDACTED]",
+		"sig=[REDACTED]",
+		"signature=[REDACTED]",
+		"token=[REDACTED]",
+		"auth=[REDACTED]",
+		"X-Amz-Credential=[REDACTED]",
+		"X-Amz-Signature=[REDACTED]",
+		"Expires=300",
+		"contact=[REDACTED_EMAIL]",
+	} {
+		if !strings.Contains(got, expected) {
+			t.Fatalf("SanitizeLogLine missing expected %q in:\n%s", expected, got)
+		}
+	}
+}

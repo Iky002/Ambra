@@ -57,6 +57,12 @@ func isHardenedAdminOnlyRoute(method, tmpl string) bool {
 	if method == http.MethodPost && tmpl == "/Webhooks/Test" {
 		return true
 	}
+	if tmpl == "/Devices/CameraUploads" {
+		return true
+	}
+	if tmpl == "/Items/{Id}/RemoteSearch/Subtitles/{Language}" || tmpl == "/Items/{Id}/RemoteSearch/Subtitles/{SubtitleId}" {
+		return true
+	}
 	return false
 }
 

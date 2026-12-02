@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/go-chi/chi/v5"
 
@@ -38,6 +39,8 @@ const (
 	authRateMaxBuckets            = 4096
 	maxSubBucketsPerIP            = 8
 	authFailLogThrottle           = 15 * time.Second
+	authFailLogIPBurst            = 3
+	maxLoggedUsernameRunes        = 64
 )
 
 type Handler struct {
@@ -49,12 +52,24 @@ type Handler struct {
 	cfg        *config.Config
 
 	mu                  sync.Mutex
+	nowFn               func() time.Time
 	authRates           map[string][]time.Time
 	authIPRates         map[string][]time.Time
 	loopbackAuthRates   map[string][]time.Time
 	loopbackAuthIPRates map[string][]time.Time
 	authFailLogLast     map[string]time.Time
+	authFailLogIP       map[string][]time.Time
 	onUserDeleted       func(ctx context.Context, userID string)
+}
+
+func (h *Handler) now() time.Time {
+	h.mu.Lock()
+	fn := h.nowFn
+	h.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now().UTC()
 }
 
 func NewHandler(
@@ -75,13 +90,33 @@ func NewHandler(
 		loopbackAuthRates:   make(map[string][]time.Time),
 		loopbackAuthIPRates: make(map[string][]time.Time),
 		authFailLogLast:     make(map[string]time.Time),
+		authFailLogIP:       make(map[string][]time.Time),
 	}
 }
 
+func sanitizeActivityUsername(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if !unicode.IsControl(r) {
+			b.WriteRune(r)
+		}
+	}
+	s := strings.TrimSpace(b.String())
+	if s == "" {
+		return "unknown"
+	}
+	runes := []rune(s)
+	if len(runes) > maxLoggedUsernameRunes {
+		s = string(runes[:maxLoggedUsernameRunes])
+	}
+	return s
+}
+
 func (h *Handler) shouldLogAuthFailure(ip, key string, now time.Time) bool {
-	ipKey := strings.TrimSpace(ip)
-	userKey := strings.ToLower(strings.TrimSpace(key))
-	mapKey := ipKey + "|" + userKey
+	ipKey := normalizeLoginRateKey(ip, "")
+	cleanUser := sanitizeActivityUsername(key)
+	mapKey := normalizeLoginRateKey(ip, cleanUser)
 	cutoff := now.Add(-authFailLogThrottle)
 
 	h.mu.Lock()
@@ -89,8 +124,18 @@ func (h *Handler) shouldLogAuthFailure(ip, key string, now time.Time) bool {
 	if h.authFailLogLast == nil {
 		h.authFailLogLast = make(map[string]time.Time)
 	}
+	if h.authFailLogIP == nil {
+		h.authFailLogIP = make(map[string][]time.Time)
+	}
 	if last, ok := h.authFailLogLast[mapKey]; ok && last.After(cutoff) {
 		return false
+	}
+	if ipKey != "" {
+		pruneRateBucketsLocked(h.authFailLogIP, cutoff)
+		if len(h.authFailLogIP[ipKey]) >= authFailLogIPBurst {
+			return false
+		}
+		appendBoundedRateBucketLocked(h.authFailLogIP, ipKey, now)
 	}
 	if len(h.authFailLogLast) >= authRateMaxBuckets {
 		for k, t := range h.authFailLogLast {
@@ -282,12 +327,137 @@ func normalizeLoginRateKey(ip, username string) string {
 	return normIP + "|" + normUser
 }
 
+func removeSingleTimestampLocked(buckets map[string][]time.Time, key string, target time.Time) {
+	if buckets == nil {
+		return
+	}
+	ts, ok := buckets[key]
+	if !ok || len(ts) == 0 {
+		return
+	}
+	idx := -1
+	for i := len(ts) - 1; i >= 0; i-- {
+		if target.IsZero() || ts[i].Equal(target) {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	ts = append(ts[:idx], ts[idx+1:]...)
+	if len(ts) == 0 {
+		delete(buckets, key)
+	} else {
+		buckets[key] = ts
+	}
+}
+
 func (h *Handler) checkAuthRateLimit(ip string, now time.Time) bool {
-	if h.isLoginRateLimited(ip, "", now) {
+	return h.tryReserveLoginAttempt(ip, "", now)
+}
+
+func (h *Handler) tryReserveLoginAttempt(ip, username string, now time.Time) bool {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return true
+	}
+	loopback := isLoopbackClientIP(ip)
+	key := normalizeLoginRateKey(ip, username)
+	ipKey := normalizeLoginRateKey(ip, "")
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if loopback {
+		if h.loopbackAuthRates == nil {
+			h.loopbackAuthRates = make(map[string][]time.Time)
+		}
+		if h.loopbackAuthIPRates == nil {
+			h.loopbackAuthIPRates = make(map[string][]time.Time)
+		}
+		cutoff := now.Add(-authByNameLoopbackRateWindow)
+		pruneRateBucketsLocked(h.loopbackAuthRates, cutoff)
+		pruneRateBucketsLocked(h.loopbackAuthIPRates, cutoff)
+		if len(h.loopbackAuthRates[key]) >= authByNameLoopbackRateLimit {
+			return false
+		}
+		if username != "" && len(h.loopbackAuthRates[ipKey]) >= authByNameLoopbackRateLimit {
+			return false
+		}
+		if len(h.loopbackAuthIPRates[ipKey]) >= authByNameLoopbackIPRateLimit {
+			return false
+		}
+		recordAuthFailureBucketsLocked(h.loopbackAuthRates, h.loopbackAuthIPRates, key, ipKey, now, authByNameLoopbackRateLimit, authByNameLoopbackIPRateLimit)
+		return true
+	}
+	if h.authRates == nil {
+		h.authRates = make(map[string][]time.Time)
+	}
+	if h.authIPRates == nil {
+		h.authIPRates = make(map[string][]time.Time)
+	}
+	cutoff := now.Add(-authByNameRateWindow)
+	pruneRateBucketsLocked(h.authRates, cutoff)
+	pruneRateBucketsLocked(h.authIPRates, cutoff)
+	if len(h.authRates[key]) >= authByNameRateLimit {
 		return false
 	}
-	h.recordLoginFailure(ip, "", now)
+	if username != "" && len(h.authRates[ipKey]) >= authByNameRateLimit {
+		return false
+	}
+	if len(h.authIPRates[ipKey]) >= authByNameIPRateLimit {
+		return false
+	}
+	recordAuthFailureBucketsLocked(h.authRates, h.authIPRates, key, ipKey, now, authByNameRateLimit, authByNameIPRateLimit)
 	return true
+}
+
+func (h *Handler) clearLoginFailures(ip, username string, reservedAt time.Time) {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return
+	}
+	loopback := isLoopbackClientIP(ip)
+	key := normalizeLoginRateKey(ip, username)
+	ipKey := normalizeLoginRateKey(ip, "")
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	compMap := h.authRates
+	ipMap := h.authIPRates
+	if loopback {
+		compMap = h.loopbackAuthRates
+		ipMap = h.loopbackAuthIPRates
+	}
+	if compMap != nil {
+		if key != ipKey {
+			delete(compMap, key)
+		} else {
+			removeSingleTimestampLocked(compMap, key, reservedAt)
+		}
+	}
+	removeSingleTimestampLocked(ipMap, ipKey, reservedAt)
+}
+
+func (h *Handler) refundLoginAttempt(ip, username string, reservedAt time.Time) {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return
+	}
+	loopback := isLoopbackClientIP(ip)
+	key := normalizeLoginRateKey(ip, username)
+	ipKey := normalizeLoginRateKey(ip, "")
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	compMap := h.authRates
+	ipMap := h.authIPRates
+	if loopback {
+		compMap = h.loopbackAuthRates
+		ipMap = h.loopbackAuthIPRates
+	}
+	removeSingleTimestampLocked(compMap, key, reservedAt)
+	removeSingleTimestampLocked(ipMap, ipKey, reservedAt)
 }
 
 func (h *Handler) isLoginRateLimited(ip, username string, now time.Time) bool {
@@ -399,6 +569,25 @@ func (h *Handler) canAccessItem(ctx context.Context, ac *middleware.AuthContext,
 	}
 	if ac.User == nil {
 		return false, nil
+	}
+	if strings.EqualFold(rec.Type, "Playlist") {
+		ownerID := strings.TrimSpace(rec.ParentID)
+		if ownerID == "" || !strings.EqualFold(guid.Normalize(ownerID), guid.Normalize(ac.User.ID)) {
+			isPublic := false
+			if h.userRepo != nil {
+				if raw, cfgErr := h.userRepo.GetServerConfig(ctx, "item_visibility_"+guid.Normalize(rec.ID)); cfgErr == nil && raw != "" {
+					var vis struct {
+						IsPublic bool `json:"IsPublic"`
+					}
+					if json.Unmarshal([]byte(raw), &vis) == nil && vis.IsPublic {
+						isPublic = true
+					}
+				}
+			}
+			if !isPublic {
+				return false, nil
+			}
+		}
 	}
 	if !session.UserCanAccessLibrary(ctx, libRepo, ac.User, rec.LibraryID) {
 		return false, nil
@@ -525,7 +714,7 @@ func (h *Handler) ListPublicUsers(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]dto.UserDto, 0, len(users))
 	for _, u := range users {
-		if !isLocal && !u.Policy.EnableRemoteAccess {
+		if !isLocal && (!u.Policy.EnableRemoteAccess || u.PasswordHash == "") {
 			continue
 		}
 		d := h.authSvc.ToUserDto(u)
@@ -588,7 +777,7 @@ func (h *Handler) AuthenticateByName(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusForbidden, "Remote access is disabled on this server")
 		return
 	}
-	now := time.Now().UTC()
+	now := h.now()
 	ip := netutil.ClientIP(r)
 	if h.isLoginRateLimited(ip, "", now) {
 		httpx.Error(w, http.StatusTooManyRequests, "Too many authentication attempts")
@@ -600,7 +789,7 @@ func (h *Handler) AuthenticateByName(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	if h.isLoginRateLimited(ip, req.Username, now) {
+	if !h.tryReserveLoginAttempt(ip, req.Username, now) {
 		httpx.Error(w, http.StatusTooManyRequests, "Too many authentication attempts")
 		return
 	}
@@ -612,10 +801,22 @@ func (h *Handler) AuthenticateByName(w http.ResponseWriter, r *http.Request) {
 			} else {
 				_, _ = auth.VerifyPassword(req.Pw, u.PasswordHash)
 			}
-			h.recordLoginFailure(ip, req.Username, now)
 			if h.shouldLogAuthFailure(ip, req.Username, now) {
 				_ = h.userRepo.CreateActivityLog(r.Context(), &sqlite.ActivityLogRecord{
-					Name:     u.Name + " failed to log in (remote access disabled)",
+					Name:     sanitizeActivityUsername(u.Name) + " failed to log in (remote access disabled)",
+					Type:     "AuthenticationFailed",
+					UserID:   u.ID,
+					Severity: "Warning",
+				})
+			}
+			httpx.Error(w, http.StatusUnauthorized, "Invalid username or password")
+			return
+		}
+		if lookupErr == nil && u != nil && u.PasswordHash == "" {
+			auth.DummyPasswordWork(req.Pw)
+			if h.shouldLogAuthFailure(ip, req.Username, now) {
+				_ = h.userRepo.CreateActivityLog(r.Context(), &sqlite.ActivityLogRecord{
+					Name:     sanitizeActivityUsername(u.Name) + " failed to log in (empty password not allowed remotely)",
 					Type:     "AuthenticationFailed",
 					UserID:   u.ID,
 					Severity: "Warning",
@@ -630,12 +831,8 @@ func (h *Handler) AuthenticateByName(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, auth.ErrInvalidCredentials):
-			h.recordLoginFailure(ip, req.Username, now)
 			if h.userRepo != nil && h.shouldLogAuthFailure(ip, req.Username, now) {
-				uname := strings.TrimSpace(req.Username)
-				if uname == "" {
-					uname = "unknown"
-				}
+				uname := sanitizeActivityUsername(req.Username)
 				_ = h.userRepo.CreateActivityLog(r.Context(), &sqlite.ActivityLogRecord{
 					Name:     uname + " failed to log in",
 					Type:     "AuthenticationFailed",
@@ -644,12 +841,8 @@ func (h *Handler) AuthenticateByName(w http.ResponseWriter, r *http.Request) {
 			}
 			httpx.Error(w, http.StatusUnauthorized, "Invalid username or password")
 		case errors.Is(err, auth.ErrUserDisabled):
-			h.recordLoginFailure(ip, req.Username, now)
 			if h.userRepo != nil && h.shouldLogAuthFailure(ip, req.Username, now) {
-				uname := strings.TrimSpace(req.Username)
-				if uname == "" {
-					uname = "unknown"
-				}
+				uname := sanitizeActivityUsername(req.Username)
 				_ = h.userRepo.CreateActivityLog(r.Context(), &sqlite.ActivityLogRecord{
 					Name:     uname + " failed to log in (account disabled)",
 					Type:     "AuthenticationFailed",
@@ -658,10 +851,17 @@ func (h *Handler) AuthenticateByName(w http.ResponseWriter, r *http.Request) {
 			}
 			httpx.Error(w, http.StatusForbidden, "User account is disabled")
 		default:
+			h.refundLoginAttempt(ip, req.Username, now)
 			httpx.Error(w, http.StatusInternalServerError, "Authentication failed")
 		}
 		return
 	}
+	if !isLocal && !res.User.HasPassword {
+		_ = h.authSvc.RevokeToken(r.Context(), res.AccessToken)
+		httpx.Error(w, http.StatusUnauthorized, "Invalid username or password")
+		return
+	}
+	h.clearLoginFailures(ip, req.Username, now)
 
 	if h.sessionMgr != nil {
 		if u, err := h.userRepo.GetUserByID(r.Context(), res.User.Id); err == nil {
@@ -740,7 +940,7 @@ type createUserRequest struct {
 
 func (h *Handler) CreateUser(w http.ResponseWriter, r *http.Request) {
 	var req createUserRequest
-	if err := httpx.DecodeJSONLimit(r, &req, 0); err != nil {
+	if err := httpx.DecodeJSONLimit(r, &req, 64<<10); err != nil {
 		httpx.Error(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -754,11 +954,15 @@ func (h *Handler) CreateUser(w http.ResponseWriter, r *http.Request) {
 			httpx.Error(w, http.StatusBadRequest, "username is invalid")
 			return
 		}
+		if errors.Is(err, auth.ErrWeakPassword) || errors.Is(err, auth.ErrPasswordTooLong) {
+			httpx.Error(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if errors.Is(err, auth.ErrUserExists) {
 			httpx.Error(w, http.StatusConflict, "User already exists")
 			return
 		}
-		slog.Error("failed to create user", "username", req.Name, "error", err)
+		slog.Error("failed to create user", "username", sanitizeActivityUsername(req.Name), "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "failed to create user")
 		return
 	}
@@ -875,9 +1079,21 @@ func (h *Handler) UpdateUserPassword(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req updatePasswordRequest
-	if err := httpx.DecodeJSONLimit(r, &req, 0); err != nil {
+	if err := httpx.DecodeJSONLimit(r, &req, 64<<10); err != nil {
 		httpx.Error(w, http.StatusBadRequest, "invalid request body")
 		return
+	}
+	if len(req.NewPw) > auth.MaxPasswordBytes {
+		httpx.Error(w, http.StatusBadRequest, "password exceeds maximum length")
+		return
+	}
+	now := time.Now().UTC()
+	ip := netutil.ClientIP(r)
+	if !ac.IsAdmin() {
+		if !h.tryReserveLoginAttempt(ip, targetID, now) {
+			httpx.Error(w, http.StatusTooManyRequests, "Too many password attempts")
+			return
+		}
 	}
 	newPw := req.NewPw
 	if req.ResetPassword {
@@ -889,15 +1105,23 @@ func (h *Handler) UpdateUserPassword(w http.ResponseWriter, r *http.Request) {
 	}
 	err := h.authSvc.ChangePasswordKeepToken(r.Context(), targetID, req.CurrentPw, newPw, ac.IsAdmin(), keepToken)
 	if err != nil {
+		if !ac.IsAdmin() && !errors.Is(err, auth.ErrInvalidCredentials) {
+			h.refundLoginAttempt(ip, targetID, now)
+		}
 		switch {
 		case errors.Is(err, auth.ErrUserNotFound):
 			httpx.Error(w, http.StatusNotFound, "User not found")
 		case errors.Is(err, auth.ErrInvalidCredentials):
 			httpx.Error(w, http.StatusUnauthorized, "Current password is incorrect")
+		case errors.Is(err, auth.ErrPasswordTooLong), errors.Is(err, auth.ErrWeakPassword):
+			httpx.Error(w, http.StatusBadRequest, err.Error())
 		default:
 			httpx.Error(w, http.StatusInternalServerError, "failed to update password")
 		}
 		return
+	}
+	if !ac.IsAdmin() {
+		h.clearLoginFailures(ip, targetID, now)
 	}
 	if keepToken != "" {
 		h.disconnectUserSessionsExcept(targetID, ac.Client.DeviceID, keepToken)
@@ -1269,9 +1493,15 @@ func (h *Handler) ListSessions(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if !isAdmin && s.NowPlayingItem != nil {
-			cp := *s.NowPlayingItem
-			dto.SanitizeItemPaths(&cp)
-			s.NowPlayingItem = &cp
+			allowed, _ := h.canAccessItem(r.Context(), ac, s.NowPlayingItem.Id)
+			if !allowed {
+				s.NowPlayingItem = nil
+				s.PlayState.MediaSourceId = ""
+			} else {
+				cp := *s.NowPlayingItem
+				dto.SanitizeItemPaths(&cp)
+				s.NowPlayingItem = &cp
+			}
 		}
 		out = append(out, s)
 	}

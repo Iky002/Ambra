@@ -527,6 +527,13 @@ func ClientIP(r *http.Request) string {
 	realIPAddr, hasRealIP := lastHeaderAddr(r.Header.Values("X-Real-IP"))
 	cfIPAddr, hasCFIP := lastHeaderAddr(r.Header.Values("CF-Connecting-IP"))
 
+	if hasRealIP && !IsTrustedProxyIP(realIPAddr) {
+		return realIPAddr.String()
+	}
+	if hasCFIP && !IsTrustedProxyIP(cfIPAddr) {
+		return cfIPAddr.String()
+	}
+
 	if xffVals := r.Header.Values("X-Forwarded-For"); len(xffVals) > 0 {
 		merged := strings.Join(xffVals, ",")
 		parts := strings.Split(merged, ",")
@@ -542,14 +549,6 @@ func ClientIP(r *http.Request) string {
 			if !IsTrustedProxyIP(addr) {
 				return addr.String()
 			}
-		}
-		// If every XFF hop looked like a trusted proxy, do not fall back to a
-		// spoofable leftmost 127.0.0.1 when X-Real-IP or CF-Connecting-IP carries a non-trusted IP.
-		if hasRealIP && !IsTrustedProxyIP(realIPAddr) {
-			return realIPAddr.String()
-		}
-		if hasCFIP && !IsTrustedProxyIP(cfIPAddr) {
-			return cfIPAddr.String()
 		}
 		if rightmostValid.IsValid() {
 			return rightmostValid.String()
@@ -567,12 +566,6 @@ func ClientIP(r *http.Request) string {
 			if !IsTrustedProxyIP(addr) {
 				return addr.String()
 			}
-		}
-		if hasRealIP && !IsTrustedProxyIP(realIPAddr) {
-			return realIPAddr.String()
-		}
-		if hasCFIP && !IsTrustedProxyIP(cfIPAddr) {
-			return cfIPAddr.String()
 		}
 		if rightmostValid.IsValid() {
 			return rightmostValid.String()

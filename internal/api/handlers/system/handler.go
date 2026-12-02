@@ -490,12 +490,94 @@ func (h *Handler) UpdateConfigurationPartial(w http.ResponseWriter, r *http.Requ
 	h.applyConfigurationUpdate(w, r)
 }
 
+func isValidConfigHostname(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	trimmed := strings.TrimSuffix(host, ".")
+	if len(trimmed) == 0 {
+		return false
+	}
+	labels := strings.Split(trimmed, ".")
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return false
+		}
+		if lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(lbl); i++ {
+			ch := lbl[i]
+			isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+			if !isAlphaNum && ch != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validateConfigHTTPAddr(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || containsControl(trimmed) {
+		return "", false
+	}
+	if strings.Contains(trimmed, "://") || strings.ContainsAny(trimmed, "/#?@ \t\r\n") {
+		return "", false
+	}
+	host, portStr, err := net.SplitHostPort(trimmed)
+	if err != nil || len(portStr) == 0 || len(portStr) > 5 {
+		return "", false
+	}
+	for i := 0; i < len(portStr); i++ {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return "", false
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", false
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		addr, err := netip.ParseAddr(host)
+		if err != nil || !addr.Is6() {
+			return "", false
+		}
+		return net.JoinHostPort(host, strconv.Itoa(port)), true
+	}
+	if host != "" {
+		if _, err := netip.ParseAddr(host); err != nil && !isValidConfigHostname(host) {
+			return "", false
+		}
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port)), true
+}
+
 func (h *Handler) applyConfigurationUpdate(w http.ResponseWriter, r *http.Request) {
 	var body map[string]any
 	if err := httpx.DecodeJSONLimit(r, &body, 0); err != nil {
 		httpx.Error(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
+	var validatedHTTPAddr string
+	hasNewHTTPAddr := false
+	if rawAddr, exists := body["HTTPAddr"]; exists && rawAddr != nil {
+		s, ok := rawAddr.(string)
+		if !ok {
+			httpx.Error(w, http.StatusBadRequest, "invalid HTTPAddr")
+			return
+		}
+		if strings.TrimSpace(s) != "" {
+			cleanAddr, valid := validateConfigHTTPAddr(s)
+			if !valid {
+				httpx.Error(w, http.StatusBadRequest, "invalid HTTPAddr")
+				return
+			}
+			validatedHTTPAddr = cleanAddr
+			hasNewHTTPAddr = true
+		}
+	}
+
 	tmdbChanged := false
 	strmChanged := false
 	remoteAccessChanged := false
@@ -533,12 +615,9 @@ func (h *Handler) applyConfigurationUpdate(w http.ResponseWriter, r *http.Reques
 		if v, ok := body["PlayedThreshold"].(float64); ok && v > 0 && v <= 1 {
 			c.PlayedThreshold = v
 		}
-		if v, ok := body["HTTPAddr"].(string); ok {
-			trimmed := strings.TrimSpace(v)
-			if trimmed != "" && !containsControl(trimmed) && trimmed != c.HTTPAddr {
-				c.HTTPAddr = trimmed
-				httpAddrChanged = true
-			}
+		if hasNewHTTPAddr && validatedHTTPAddr != c.HTTPAddr {
+			c.HTTPAddr = validatedHTTPAddr
+			httpAddrChanged = true
 		}
 		if raw, exists := body["HttpServerPortNumber"]; exists {
 			if port, ok := parseIntField(raw); ok && port > 0 && port <= 65535 {
@@ -770,7 +849,13 @@ type ActivityLogEntryDto struct {
 func (h *Handler) GetActivityLogEntries(w http.ResponseWriter, r *http.Request) {
 	q := httpx.ParseQuery(r)
 	startIndex := q.Int("StartIndex", 0)
-	limit := q.Int("Limit", 50)
+	limit := q.Int("Limit", 100)
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
+	}
 	var minDate *time.Time
 	if rawDate := q.Get("MinDate"); rawDate != "" {
 		if t, err := time.Parse(time.RFC3339, rawDate); err == nil {

@@ -654,19 +654,57 @@ function isPluginUrlOrHostConfigKey(key: string): boolean {
   return norm.endsWith('url') || norm.endsWith('endpoint') || norm.endsWith('host')
 }
 
-function extractPluginUrlHostLower(val: unknown): string {
-  if (typeof val !== 'string') return ''
+const DEMO_PLUGIN_DEFAULT_BASE_URLS: Record<string, string> = {
+  'ambra.builtin.opensubtitles': 'https://api.opensubtitles.com/api/v1',
+  'ambra.builtin.assrt': 'https://api.assrt.net/v1',
+  'ambra.builtin.zimuku': 'https://srtku.com',
+  'ambra.builtin.subhd': 'https://subhd.tv',
+  'ambra.metadata.tmdb': 'https://api.themoviedb.org/3',
+  'ambra.builtin.tvdb': 'https://api4.thetvdb.com/v4',
+  'ambra.metadata.tvdb': 'https://api4.thetvdb.com/v4',
+}
+
+function extractPluginUrlOriginInfo(val: unknown): { host: string; protocol: string } {
+  if (typeof val !== 'string') return { host: '', protocol: '' }
   const trimmed = val.trim()
-  if (!trimmed) return ''
+  if (!trimmed) return { host: '', protocol: '' }
   try {
     const parsed = new URL(trimmed)
-    if (parsed.host) return parsed.host.toLowerCase()
+    if (parsed.host) {
+      return {
+        host: parsed.host.toLowerCase(),
+        protocol: parsed.protocol.toLowerCase(),
+      }
+    }
   } catch {
     if (!trimmed.includes('://') && !/[\s/]/.test(trimmed)) {
-      return trimmed.toLowerCase()
+      return { host: trimmed.toLowerCase(), protocol: '' }
     }
   }
-  return ''
+  return { host: '', protocol: '' }
+}
+
+function seedPluginDefaultBaseUrl(
+  prev: Record<string, unknown>,
+  defaultBaseUrl: string,
+): Record<string, unknown> {
+  if (!defaultBaseUrl) return prev
+  let hasNonEmptyBaseUrl = false
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(prev)) {
+    if (normalizePluginConfigKeyLookup(k) === 'baseurl') {
+      if (typeof v === 'string' && v.trim() !== '') {
+        hasNonEmptyBaseUrl = true
+        out[k] = v
+      }
+      continue
+    }
+    out[k] = v
+  }
+  if (!hasNonEmptyBaseUrl) {
+    out.base_url = defaultBaseUrl
+  }
+  return out
 }
 
 function pluginConfigUrlHostChanged(
@@ -680,9 +718,14 @@ function pluginConfigUrlHostChanged(
   for (const [k, v] of Object.entries(incoming)) {
     if (!isPluginUrlOrHostConfigKey(k)) continue
     const norm = normalizePluginConfigKeyLookup(k)
-    const oldHost = prevByNorm.has(norm) ? extractPluginUrlHostLower(prevByNorm.get(norm)) : ''
-    const newHost = extractPluginUrlHostLower(v)
-    if (newHost !== oldHost) {
+    const oldInfo = prevByNorm.has(norm)
+      ? extractPluginUrlOriginInfo(prevByNorm.get(norm))
+      : { host: '', protocol: '' }
+    const newInfo = extractPluginUrlOriginInfo(v)
+    if (newInfo.host !== oldInfo.host) {
+      return true
+    }
+    if (oldInfo.protocol === 'https:' && newInfo.protocol !== 'https:') {
       return true
     }
   }
@@ -704,10 +747,28 @@ function maskPluginConfigForResponse(cfg: Record<string, unknown>): Record<strin
 function mergePluginConfigForSave(
   prev: Record<string, unknown>,
   incoming: Record<string, unknown>,
+  canonicalPluginId = '',
 ): Record<string, unknown> {
-  const hostChanged = pluginConfigUrlHostChanged(prev, incoming)
+  const defaultBaseUrl = DEMO_PLUGIN_DEFAULT_BASE_URLS[canonicalPluginId] || ''
+  const baselinePrev = seedPluginDefaultBaseUrl(prev, defaultBaseUrl)
+
+  const normalizedIncoming: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(incoming)) {
+    if (
+      defaultBaseUrl &&
+      normalizePluginConfigKeyLookup(k) === 'baseurl' &&
+      typeof v === 'string' &&
+      v.trim() === ''
+    ) {
+      normalizedIncoming[k] = defaultBaseUrl
+    } else {
+      normalizedIncoming[k] = v
+    }
+  }
+
+  const hostChanged = pluginConfigUrlHostChanged(baselinePrev, normalizedIncoming)
   const effectivePrev: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(prev)) {
+  for (const [k, v] of Object.entries(baselinePrev)) {
     if (hostChanged && isSensitivePluginConfigKey(k)) continue
     effectivePrev[k] = v
   }
@@ -721,7 +782,7 @@ function mergePluginConfigForSave(
 
   const merged: Record<string, unknown> = {}
   const incomingNormKeys = new Set<string>()
-  for (const [key, val] of Object.entries(incoming)) {
+  for (const [key, val] of Object.entries(normalizedIncoming)) {
     incomingNormKeys.add(normalizePluginConfigKeyLookup(key))
     if (isSensitivePluginConfigKey(key) && typeof val === 'string') {
       const trimmed = val.trim()
@@ -761,7 +822,7 @@ function mergePluginConfigForSave(
       val.trim() !== ''
     ) {
       const lower = key.toLowerCase()
-      const explicitlyCleared = Object.entries(incoming).some(
+      const explicitlyCleared = Object.entries(normalizedIncoming).some(
         ([ik, iv]) =>
           typeof iv === 'string' &&
           iv.trim() === '' &&
@@ -782,6 +843,7 @@ function mergePluginConfigForSave(
 function resolveCanonicalPluginId(pluginId: string): string {
   const lower = pluginId.toLowerCase()
   if (lower === 'ambra.builtin.tmdb') return 'ambra.metadata.tmdb'
+  if (lower === 'ambra.metadata.tvdb') return 'ambra.builtin.tvdb'
   if (lower === 'ambra.builtin.strm302' || lower === 'ambra.builtin.strm') {
     return 'ambra.stream.strm302'
   }
@@ -951,6 +1013,7 @@ let demoBackups: BackupFileInfo[] = createInitialDemoBackups()
 interface DemoNotificationRecord {
   Id: string
   UserId?: string
+  AdminOnly?: boolean
   Date: string
   Name: string
   Description?: string
@@ -4657,6 +4720,19 @@ export async function demoFetch<T>(
     } as T
   }
 
+  if (pathname === '/emby/Devices/CameraUploads') {
+    requireDemoAdmin(caller)
+    if (method === 'GET') {
+      return {
+        DeviceId: qs.get('DeviceId') || qs.get('deviceId') || '',
+        FilesUploaded: [],
+      } as T
+    }
+    if (method === 'POST') {
+      return undefined as T
+    }
+  }
+
   if (pathname === '/emby/Devices') {
     if (method === 'GET') {
       if (!caller.token || !caller.userId) {
@@ -4768,7 +4844,7 @@ export async function demoFetch<T>(
               ['Enabled', 'enabled', 'Priority', 'priority'].includes(key),
             ),
           )
-        : mergePluginConfigForSave(prevCfg, body)
+        : mergePluginConfigForSave(prevCfg, body, canonicalId)
       store.pluginConfigs.set(canonicalId, nextCfg)
 
       const plugin = store.plugins.find((p) => p.Id === canonicalId || p.Id === rawPluginId)
@@ -4788,10 +4864,8 @@ export async function demoFetch<T>(
             ? nextCfg.api_key
             : typeof nextCfg.ApiKey === 'string'
               ? nextCfg.ApiKey
-              : undefined
-        if (keyCandidate !== undefined) {
-          demoRawTmdbApiKey = keyCandidate.trim()
-        }
+              : ''
+        demoRawTmdbApiKey = keyCandidate.trim()
         const langCandidate =
           typeof nextCfg.language === 'string'
             ? nextCfg.language
@@ -5143,13 +5217,11 @@ export async function demoFetch<T>(
       throw new ApiError(403, '需要管理员或 Live TV 管理权限 (403 Forbidden)')
     }
     const providerId =
-      qs.get('providerId') ||
-      qs.get('ProviderId') ||
-      demoListingProviders[0]?.Id ||
-      'epg-demo-01'
-    const activeMappings = demoLiveTvChannelMappings.filter(
-      (m) => !m.ProviderId || m.ProviderId === providerId,
-    )
+      (qs.get('providerId') || qs.get('ProviderId') || '').trim() ||
+      (demoListingProviders[0]?.Id ?? '')
+    const activeMappings = providerId
+      ? demoLiveTvChannelMappings.filter((m) => !m.ProviderId || m.ProviderId === providerId)
+      : []
     const tunerChannels = demoLiveTvChannels.map((ch) => ({
       Id: ch.Id,
       Name: ch.Name,
@@ -5157,10 +5229,12 @@ export async function demoFetch<T>(
       ProviderChannelId:
         activeMappings.find((m) => m.TunerChannelId === ch.Id)?.ProviderChannelId || undefined,
     }))
-    const providerChannels = demoLiveTvChannels.map((ch, idx) => ({
-      Id: `xmltv-${ch.Id || idx + 1}`,
-      Name: `${ch.Name} (XMLTV)`,
-    }))
+    const providerChannels = providerId
+      ? demoLiveTvChannels.map((ch, idx) => ({
+          Id: `xmltv-${ch.Id || idx + 1}`,
+          Name: `${ch.Name} (XMLTV)`,
+        }))
+      : []
     for (const m of activeMappings) {
       if (m.ProviderChannelId && !providerChannels.some((p) => p.Id === m.ProviderChannelId)) {
         providerChannels.push({
@@ -5173,6 +5247,7 @@ export async function demoFetch<T>(
       TunerChannels: tunerChannels,
       ProviderChannels: providerChannels,
       Mappings: activeMappings.map((m) => ({ ...m })),
+      ProviderId: providerId,
       ProviderName: providerId,
     } as T
   }
@@ -5188,9 +5263,13 @@ export async function demoFetch<T>(
       const body = parseJsonBody(options)
       const tunerChannelId = String(body.TunerChannelId || '').trim()
       const providerChannelId = String(body.ProviderChannelId ?? '').trim()
-      const providerId = String(
-        body.ProviderId || demoListingProviders[0]?.Id || 'epg-demo-01',
-      ).trim()
+      let providerId = String(body.ProviderId ?? '').trim()
+      if (!providerId && demoListingProviders.length === 1) {
+        providerId = demoListingProviders[0].Id || ''
+      }
+      if (!providerId) {
+        throw new ApiError(400, 'ProviderId is required')
+      }
       if (!tunerChannelId) {
         throw new ApiError(400, 'TunerChannelId 不能为空')
       }
@@ -5693,6 +5772,7 @@ export async function demoFetch<T>(
     /^\/emby\/Items\/([^/]+)\/RemoteSearch\/Subtitles\/([^/]+)$/,
   )
   if (remoteSubtitlesMatch) {
+    requireDemoAdmin(caller)
     const itemId = decodeURIComponent(remoteSubtitlesMatch[1])
     const param = decodeURIComponent(remoteSubtitlesMatch[2])
     const item = store.items.get(itemId)
@@ -5783,17 +5863,46 @@ export async function demoFetch<T>(
         },
       ]
 
-      candidates.sort((a, b) => {
-        if (a.enabled !== b.enabled) return a.enabled ? -1 : 1
-        return a.priority - b.priority
-      })
+      const enabledOnline = candidates
+        .filter((c) => c.enabled === true)
+        .sort((a, b) => a.priority - b.priority)
 
-      return candidates.map((c) => c.info) as T
+      if (enabledOnline.length > 0) {
+        return enabledOnline.map((c) => c.info) as T
+      }
+
+      const chineseVariant = store.plugins.find((p) => p.Id === 'ambra.subtitle.chinese-variant')
+      if (chineseVariant?.Enabled === true) {
+        return [
+          {
+            Id: `sub-remote-${itemId}-${lang}-demo-sample`,
+            Name: `${item.Name}.${lang}.简体中英双语.srt`,
+            ProviderName: chineseVariant.Name || 'Ambra Demo Subtitle',
+            Language: lang,
+            ThreeLetterISOLanguageName: lang,
+            Format: 'srt',
+            CommunityRating: 9.2,
+            DownloadCount: 512,
+            IsHashMatch: true,
+          },
+        ] as T
+      }
+
+      return [] as T
     }
     if (method === 'POST') {
-      requireDemoAdmin(caller)
       const subtitleId = param
-      const src = item.MediaSources?.[0]
+      const reqMsId = (qs.get('MediaSourceId') || qs.get('mediaSourceId') || '').trim()
+      let src = item.MediaSources?.[0]
+      if (reqMsId) {
+        const reqNorm = reqMsId.replace(/-/g, '').toLowerCase()
+        src = (item.MediaSources || []).find(
+          (ms) => ms.Id === reqMsId || ms.Id.replace(/-/g, '').toLowerCase() === reqNorm,
+        )
+        if (!src) {
+          throw new ApiError(404, 'MediaSource not found')
+        }
+      }
       if (src) {
         const streams = src.MediaStreams || []
         const nextIdx = streams.reduce((max, s) => Math.max(max, s.Index), -1) + 1
@@ -6207,6 +6316,21 @@ export async function demoFetch<T>(
     return undefined as T
   }
 
+  const resolveSubtitleTargetMediaSource = (item: BaseItemDto) => {
+    const reqMsId = (qs.get('MediaSourceId') || qs.get('mediaSourceId') || '').trim()
+    if (!reqMsId) {
+      return item.MediaSources?.[0]
+    }
+    const reqNorm = reqMsId.replace(/-/g, '').toLowerCase()
+    const matched = (item.MediaSources || []).find(
+      (ms) => ms.Id === reqMsId || ms.Id.replace(/-/g, '').toLowerCase() === reqNorm,
+    )
+    if (!matched) {
+      throw new ApiError(404, 'MediaSource not found')
+    }
+    return matched
+  }
+
   const uploadSubtitleMatch = pathname.match(/^\/emby\/Videos\/([^/]+)\/Subtitles$/)
   if (uploadSubtitleMatch && method === 'POST') {
     requireDemoAdmin(caller)
@@ -6215,9 +6339,17 @@ export async function demoFetch<T>(
     if (!item) throw new ApiError(404, '项目不存在')
     const body = parseJsonBody(options)
     const language = String(body.Language || 'chi').trim() || 'chi'
-    const format = String(body.Format || 'srt').trim().toLowerCase() || 'srt'
+    const format = String(body.Format || 'srt').trim().replace(/^\./, '').toLowerCase() || 'srt'
+    if (!['srt', 'vtt', 'ass', 'ssa', 'sub'].includes(format)) {
+      throw new ApiError(400, 'unsupported subtitle format')
+    }
+    const rawData = String(body.Data || '')
+    const approxBytes = Math.floor((rawData.length * 3) / 4)
+    if (approxBytes > 5 * 1024 * 1024) {
+      throw new ApiError(413, 'subtitle file exceeds 5 MB limit')
+    }
     const isForced = Boolean(body.IsForced)
-    const src = item.MediaSources?.[0]
+    const src = resolveSubtitleTargetMediaSource(item)
     if (src) {
       const streams = src.MediaStreams || []
       const nextIdx = streams.reduce((max, s) => Math.max(max, s.Index), -1) + 1
@@ -6232,7 +6364,7 @@ export async function demoFetch<T>(
         IsForced: isForced,
         IsExternal: true,
         DeliveryMethod: 'External',
-        DeliveryUrl: `data:text/plain;base64,${String(body.Data || '')}`,
+        DeliveryUrl: `data:text/plain;base64,${rawData}`,
       })
       src.MediaStreams = streams
     }
@@ -6252,12 +6384,11 @@ export async function demoFetch<T>(
     const subIdx = Number(deleteSubtitleMatch[2])
     const item = store.items.get(itemId)
     if (!item) throw new ApiError(404, '项目不存在')
-    for (const src of item.MediaSources || []) {
-      if (src.MediaStreams) {
-        src.MediaStreams = src.MediaStreams.filter(
-          (s) => !(s.Type === 'Subtitle' && s.Index === subIdx),
-        )
-      }
+    const src = resolveSubtitleTargetMediaSource(item)
+    if (src && src.MediaStreams) {
+      src.MediaStreams = src.MediaStreams.filter(
+        (s) => !(s.Type === 'Subtitle' && s.Index === subIdx),
+      )
     }
     pushActivity(`已删除「${item.Name}」的外挂字幕 #${subIdx}`, 'SubtitleDeleted', undefined, caller.userId)
     return undefined as T
@@ -6613,6 +6744,22 @@ export async function demoFetch<T>(
     if (!name) {
       throw new ApiError(400, '通知标题不能为空')
     }
+    const isSafeNotifUrl = (raw: unknown): boolean => {
+      if (raw === undefined || raw === null) return true
+      if (typeof raw !== 'string') return false
+      const u = raw.trim()
+      if (!u) return true
+      if (/[\r\n\0]/.test(u)) return false
+      if (u.startsWith('/') && !u.startsWith('//')) return true
+      const lower = u.toLowerCase()
+      return lower.startsWith('http://') || lower.startsWith('https://')
+    }
+    if (!isSafeNotifUrl(body.Url)) {
+      throw new ApiError(400, 'invalid notification Url scheme')
+    }
+    if (!isSafeNotifUrl(body.ImageUrl)) {
+      throw new ApiError(400, 'invalid notification ImageUrl scheme')
+    }
     const description = typeof body.Description === 'string' ? body.Description.trim() : undefined
     const targetUrl = typeof body.Url === 'string' && body.Url.trim() ? body.Url.trim() : undefined
     const level =
@@ -6621,10 +6768,15 @@ export async function demoFetch<T>(
         : 'Normal'
     const targetUserId =
       typeof body.UserId === 'string' && body.UserId.trim() ? body.UserId.trim() : undefined
+    const adminOnly =
+      body.AdminOnly !== undefined && body.AdminOnly !== null
+        ? Boolean(body.AdminOnly)
+        : !targetUserId
 
     const record: DemoNotificationRecord = {
       Id: `notif-demo-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
       UserId: targetUserId,
+      AdminOnly: adminOnly,
       Date: new Date().toISOString(),
       Name: name,
       Description: description,
@@ -6638,6 +6790,7 @@ export async function demoFetch<T>(
     const item: NotificationItem = {
       Id: record.Id,
       UserId: record.UserId,
+      AdminOnly: record.AdminOnly || undefined,
       Date: record.Date,
       IsRead: false,
       Name: record.Name,
@@ -6652,7 +6805,9 @@ export async function demoFetch<T>(
   if (notifSummaryMatch && method === 'GET') {
     const userId = decodeURIComponent(notifSummaryMatch[1])
     requireSelfOrAdmin(caller, userId)
-    const visible = demoNotifications.filter((n) => !n.UserId || n.UserId === userId)
+    const visible = demoNotifications.filter(
+      (n) => (!n.AdminOnly || caller.isAdmin) && (!n.UserId || n.UserId === userId),
+    )
     const unread = visible.filter((n) => !n.defaultRead && !n.readByUsers.has(userId))
     let maxLevel: 'Normal' | 'Warning' | 'Error' = 'Normal'
     if (unread.some((n) => n.Level === 'Error')) {
@@ -6682,6 +6837,7 @@ export async function demoFetch<T>(
     const targetIds = new Set([...qsIds, ...bodyIds])
 
     for (const notif of demoNotifications) {
+      if (notif.AdminOnly && !caller.isAdmin) continue
       if (notif.UserId && notif.UserId !== userId) continue
       if (targetIds.size === 0 || targetIds.has(notif.Id)) {
         notif.readByUsers.add(userId)
@@ -6696,10 +6852,13 @@ export async function demoFetch<T>(
     requireSelfOrAdmin(caller, userId)
     const startIndex = Math.max(0, Number(qs.get('StartIndex') || '0') || 0)
     const limit = Math.max(1, Number(qs.get('Limit') || '20') || 20)
-    const visible = demoNotifications.filter((n) => !n.UserId || n.UserId === userId)
+    const visible = demoNotifications.filter(
+      (n) => (!n.AdminOnly || caller.isAdmin) && (!n.UserId || n.UserId === userId),
+    )
     const paged: NotificationItem[] = visible.slice(startIndex, startIndex + limit).map((n) => ({
       Id: n.Id,
       UserId: n.UserId,
+      AdminOnly: n.AdminOnly || undefined,
       Date: n.Date,
       IsRead: Boolean(n.defaultRead || n.readByUsers.has(userId)),
       Name: n.Name,

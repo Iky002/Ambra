@@ -178,12 +178,16 @@ func TestAuditWave1_CompatExtHardeningAndRBAC(t *testing.T) {
 			t.Fatalf("H-07: HEAD %s expected 200 with 0 sessions, got code=%d sessions=%d", ep, rec.Code, tcMgr.ActiveSessionCount())
 		}
 	}
-	// Transcoding disabled user gets 403 on h264 transcode, 200 on VideoCodec=copy (since EnablePlaybackRemuxing=true)!
-	if code := call(noTCLogin.AccessToken, "", http.MethodGet, "/LiveTv/LiveRecordings/"+addedRec.Id+"/hls/master.m3u8?VideoCodec=h264", "").Code; code != http.StatusForbidden {
+	// Transcoding disabled user gets 403 on h264 transcode, 200 on local LAN VideoCodec=copy (since EnablePlaybackRemuxing=true),
+	// and 403 on remote WAN VideoCodec=copy when RemoteClientBitrateLimit requires transcoding!
+	if code := call(noTCLogin.AccessToken, "127.0.0.1:51234", http.MethodGet, "/LiveTv/LiveRecordings/"+addedRec.Id+"/hls/master.m3u8?VideoCodec=h264", "").Code; code != http.StatusForbidden {
 		t.Fatalf("H-07: expected 403 when EnableVideoPlaybackTranscoding=false, got %d", code)
 	}
-	if code := call(noTCLogin.AccessToken, "", http.MethodGet, "/LiveTv/LiveRecordings/"+addedRec.Id+"/hls/master.m3u8?VideoCodec=copy", "").Code; code != http.StatusOK {
-		t.Fatalf("H-07: expected 200 when VideoCodec=copy and EnablePlaybackRemuxing=true, got %d", code)
+	if code := call(noTCLogin.AccessToken, "127.0.0.1:51234", http.MethodGet, "/LiveTv/LiveRecordings/"+addedRec.Id+"/hls/master.m3u8?VideoCodec=copy", "").Code; code != http.StatusOK {
+		t.Fatalf("H-07: expected 200 on LAN when VideoCodec=copy and EnablePlaybackRemuxing=true, got %d", code)
+	}
+	if code := call(noTCLogin.AccessToken, "8.8.8.8:51234", http.MethodGet, "/LiveTv/LiveRecordings/"+addedRec.Id+"/hls/master.m3u8?VideoCodec=copy", "").Code; code != http.StatusForbidden {
+		t.Fatalf("M-02: expected 403 on WAN when VideoCodec=copy exceeds/unknown under RemoteClientBitrateLimit and transcoding is disabled, got %d", code)
 	}
 	// Remote non-LAN IP clamps master.m3u8 BANDWIDTH to RemoteClientBitrateLimit (1,200,000) and never overflows on huge VideoBitrate!
 	remoteMaster := call(dvrMgrLogin.AccessToken, "8.8.8.8:51234", http.MethodGet,
@@ -414,5 +418,142 @@ func TestOfflineActionsCascadePolicyAndChannelMappingBounds(t *testing.T) {
 	if rec := postJSON(admLogin.AccessToken, "/LiveTv/ChannelMappings", `{"ProviderId":"prov-1","TunerChannelId":"ch-10001","ProviderChannelId":"epg-1"}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 when >10000 mappings for a provider, got %d", rec.Code)
 	}
+
+	// 3. [M-01] GET /LiveTv/ChannelMappingOptions without ProviderId returns first listing provider's ProviderId!
+	reqOpt := httptest.NewRequest(http.MethodGet, "/LiveTv/ChannelMappingOptions", nil)
+	reqOpt.Header.Set("X-Emby-Token", admLogin.AccessToken)
+	recOpt := httptest.NewRecorder()
+	router.ServeHTTP(recOpt, reqOpt)
+	if recOpt.Code != http.StatusOK || !strings.Contains(recOpt.Body.String(), `"ProviderId":"prov-1"`) {
+		t.Fatalf("expected ChannelMappingOptions to default ProviderId to prov-1, got %d %s", recOpt.Code, recOpt.Body.String())
+	}
 }
+
+func TestLiveRecordingCodecsTokenHeadersAndHeadForbidden(t *testing.T) {
+	// Codec sanitizers
+	for _, tc := range []struct{ in, want string }{
+		{"", "h264"}, {"avc", "h264"}, {"hevc", "hevc"}, {"h265", "hevc"},
+		{"av1", "av1"}, {"vp9", "vp9"}, {"copy", "copy"}, {"mpeg2video", "h264"},
+	} {
+		if got := sanitizeLiveRecVideoCodec(tc.in); got != tc.want {
+			t.Fatalf("sanitizeLiveRecVideoCodec(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	for _, tc := range []struct{ in, want string }{
+		{"", "aac"}, {"aac", "aac"}, {"mp3", "mp3"}, {"opus", "opus"},
+		{"flac", "flac"}, {"ac3", "ac3"}, {"eac3", "eac3"}, {"vorbis", "vorbis"},
+		{"copy", "copy"}, {"pcm_s16le", "aac"},
+	} {
+		if got := sanitizeLiveRecAudioCodec(tc.in); got != tc.want {
+			t.Fatalf("sanitizeLiveRecAudioCodec(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// Token extraction across query, AuthContext, X-MediaBrowser-Token, Bearer, and X-Emby-Authorization
+	r1 := httptest.NewRequest(http.MethodGet, "/?api_key=qtok", nil)
+	if got := resolveLiveRecordingRequestToken(r1, r1.URL.Query()); got != "qtok" {
+		t.Fatalf("expected qtok, got %q", got)
+	}
+	r2 := httptest.NewRequest(http.MethodGet, "/", nil)
+	r2 = r2.WithContext(middleware.WithAuthContext(r2.Context(), &middleware.AuthContext{Token: "ctx-tok"}))
+	if got := resolveLiveRecordingRequestToken(r2, r2.URL.Query()); got != "ctx-tok" {
+		t.Fatalf("expected ctx-tok, got %q", got)
+	}
+	r3 := httptest.NewRequest(http.MethodGet, "/", nil)
+	r3.Header.Set("X-MediaBrowser-Token", "mb-tok")
+	if got := resolveLiveRecordingRequestToken(r3, r3.URL.Query()); got != "mb-tok" {
+		t.Fatalf("expected mb-tok, got %q", got)
+	}
+	r4 := httptest.NewRequest(http.MethodGet, "/", nil)
+	r4.Header.Set("Authorization", "Bearer bear-tok")
+	if got := resolveLiveRecordingRequestToken(r4, r4.URL.Query()); got != "bear-tok" {
+		t.Fatalf("expected bear-tok, got %q", got)
+	}
+	r5 := httptest.NewRequest(http.MethodGet, "/", nil)
+	r5.Header.Set("X-Emby-Authorization", `MediaBrowser Client="Web", Token="emby-hdr-tok"`)
+	if got := resolveLiveRecordingRequestToken(r5, r5.URL.Query()); got != "emby-hdr-tok" {
+		t.Fatalf("expected emby-hdr-tok, got %q", got)
+	}
+	r6 := httptest.NewRequest(http.MethodGet, "/", nil)
+	if got := resolveLiveRecordingRequestToken(r6, r6.URL.Query()); got != "" {
+		t.Fatalf("expected empty token, got %q", got)
+	}
+
+	// HEAD branch of writeCompatExtForbidden writes 403 with empty body
+	wHead := httptest.NewRecorder()
+	writeCompatExtForbidden(wHead, httptest.NewRequest(http.MethodHead, "/", nil), true, "denied")
+	if wHead.Code != http.StatusForbidden || wHead.Body.Len() != 0 {
+		t.Fatalf("expected 403 empty body for HEAD writeCompatExtForbidden, got %d %q", wHead.Code, wHead.Body.String())
+	}
+
+	// Standalone Handler (liveTV == nil) KV fallback for snapshotLiveTVProviderChannels, DefaultTunerHost, DeleteTunerHost, DeleteListingProvider
+	tmp := t.TempDir()
+	st, err := sqlite.Open(filepath.Join(tmp, "standalone_lt.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	hStandalone := New(st, config.Default(tmp))
+	rStandalone := hStandalone.BuildRouter(AuthFuncs{})
+	ctx := context.Background()
+	_ = hStandalone.writeConfigJSON(ctx, liveTVConfigKey, sharedLiveTVState{
+		TunerHosts:       []liveTVTunerHost{{Id: "th-1", Type: "m3u"}, {Id: "th-2", Type: "hdhomerun"}},
+		ListingProviders: []liveTVListingProvider{{Id: "lp-1", Type: "xmltv"}, {Id: "lp-2", Type: "xmltv"}},
+		ProviderChannels: map[string][]liveTVProviderChannel{
+			"lp-1": {{Id: "epg-a", Name: "Alpha"}, {Id: "", Name: "Empty"}},
+			"lp-2": {{Id: "EPG-A", Name: "DupAlpha"}, {Id: "epg-b", Name: "Beta"}},
+		},
+	})
+	if got := hStandalone.snapshotLiveTVProviderChannels(ctx, "lp-1"); len(got) != 2 {
+		t.Fatalf("expected 2 provider channels for lp-1, got %d", len(got))
+	}
+	if merged := hStandalone.snapshotLiveTVProviderChannels(ctx, ""); len(merged) != 2 {
+		t.Fatalf("expected 2 deduplicated merged provider channels, got %d", len(merged))
+	}
+	for _, tc := range []struct{ m, p string }{
+		{http.MethodGet, "/LiveTv/TunerHosts/Default/m3u"},
+		{http.MethodPost, "/LiveTv/TunerHosts/Delete?Id=th-1"},
+		{http.MethodPost, "/LiveTv/ListingProviders/Delete?Id=lp-1"},
+		{http.MethodGet, "/LiveTv/ListingProviders/Default"},
+		{http.MethodGet, "/LiveTv/ListingProviders/Lineups"},
+	} {
+		rec := httptest.NewRecorder()
+		rStandalone.ServeHTTP(rec, httptest.NewRequest(tc.m, tc.p, nil))
+		if rec.Code >= 400 {
+			t.Fatalf("%s %s got %d", tc.m, tc.p, rec.Code)
+		}
+	}
+	wAvail := httptest.NewRecorder()
+	hStandalone.handleAvailableListingProviders(wAvail, httptest.NewRequest(http.MethodGet, "/", nil))
+	if wAvail.Code != http.StatusOK {
+		t.Fatalf("handleAvailableListingProviders got %d", wAvail.Code)
+	}
+	hStandalone.mu.Lock()
+	hStandalone.state.ChannelMappings["orphan-prov"] = []ChannelMapping{{Name: "ch-x", Value: "epg-x"}}
+	hStandalone.mu.Unlock()
+	hStandalone.PruneOrphanedChannelMappings(ctx, map[string]struct{}{"lp-2": {}}, map[string]struct{}{"ch-1": {}})
+
+	// callerPolicy branches without userRepo & via UserIDFromCtx
+	rNonAdm := httptest.NewRequest(http.MethodGet, "/", nil)
+	rNonAdm = rNonAdm.WithContext(middleware.WithAuthContext(ctx, &middleware.AuthContext{User: &sqlite.UserRecord{ID: guid.New()}}))
+	if _, isAdm, hasAuth := hStandalone.callerPolicy(rNonAdm); isAdm || !hasAuth {
+		t.Fatalf("expected non-admin hasAuth=true")
+	}
+	var ctxUID string
+	_ = hStandalone.BuildRouter(AuthFuncs{UserIDFromCtx: func(context.Context) string { return ctxUID }})
+	ctxUID = guid.New()
+	if _, isAdm, hasAuth := hStandalone.callerPolicy(httptest.NewRequest(http.MethodGet, "/", nil)); isAdm || !hasAuth {
+		t.Fatalf("expected UserIDFromCtx no-userRepo fallback")
+	}
+	ur := sqlite.NewUserRepo(st)
+	aSvc := auth.NewService(ur, config.Default(tmp))
+	uAdm, _ := aSvc.CreateUser(ctx, "ca", "pass1234", true)
+	uReg, _ := aSvc.CreateUser(ctx, "cr", "pass1234", false)
+	hStandalone.SetUserRepo(ur)
+	for _, id := range []string{uAdm.ID, uReg.ID, guid.New()} {
+		ctxUID = id
+		_, _, _ = hStandalone.callerPolicy(httptest.NewRequest(http.MethodGet, "/", nil))
+	}
+}
+
 

@@ -34,6 +34,20 @@ var (
 		netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud metadata
 	}
 	deprecatedIPv4CompatPrefix = netip.MustParsePrefix("::/96")
+
+	sensitiveRedirectHeaders = []string{
+		"Authorization",
+		"Proxy-Authorization",
+		"Cookie",
+		"Cookie2",
+		"Api-Key",
+		"X-Api-Key",
+		"trakt-api-key",
+		"X-Emby-Token",
+		"X-MediaBrowser-Token",
+		"X-Emby-Authorization",
+		"Referer",
+	}
 )
 
 // ValidateRemoteURL validates that rawURL uses http or https, has a non-empty host,
@@ -260,26 +274,35 @@ func newSafeHTTPClientWithOpts(timeout time.Duration, allowPrivateLAN, allowLoop
 				return errors.New("redirect target url is nil")
 			}
 			crossHostname := isPublicOnlyRedirectCtx(req.Context())
-			if len(via) > 0 && via[0].URL != nil && !sameRedirectHostname(via[0].URL.Hostname(), req.URL.Hostname()) {
-				crossHostname = true
-			}
-			if len(via) > 0 && via[len(via)-1].URL != nil {
-				prev := via[len(via)-1].URL
-				if strings.EqualFold(prev.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http") {
-					return errors.New("blocked redirect downgrade from https to http")
+			crossOriginOrDowngrade := false
+			schemeDowngrade := false
+			for _, hop := range via {
+				if hop == nil || hop.URL == nil {
+					continue
 				}
-				if !sameRedirectHostname(prev.Hostname(), req.URL.Hostname()) {
+				if !sameRedirectHostname(hop.URL.Hostname(), req.URL.Hostname()) {
 					crossHostname = true
 				}
-				if !strings.EqualFold(prev.Host, req.URL.Host) {
-					for _, hdr := range []string{
-						"Authorization", "Proxy-Authorization", "Cookie",
-						"X-Emby-Token", "X-MediaBrowser-Token",
-						"X-Emby-Authorization", "X-Api-Key", "trakt-api-key",
-					} {
+				if !strings.EqualFold(hop.URL.Host, req.URL.Host) {
+					crossOriginOrDowngrade = true
+				}
+				if strings.EqualFold(hop.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+					crossOriginOrDowngrade = true
+					schemeDowngrade = true
+				}
+			}
+			if crossOriginOrDowngrade {
+				if req.Header != nil {
+					for _, hdr := range sensitiveRedirectHeaders {
 						req.Header.Del(hdr)
 					}
 				}
+				if req.Body != nil || req.GetBody != nil {
+					return errors.New("cross-origin redirect with request body denied")
+				}
+			}
+			if schemeDowngrade {
+				return errors.New("blocked redirect downgrade from https to http")
 			}
 			if crossHostname {
 				*req = *req.WithContext(context.WithValue(req.Context(), publicOnlyRedirectCtxKey{}, true))

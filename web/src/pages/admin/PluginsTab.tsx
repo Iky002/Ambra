@@ -52,6 +52,33 @@ export const DEFAULT_OPENSUBTITLES_BASE_URL = 'https://api.opensubtitles.com/api
 export const DEFAULT_ASSRT_BASE_URL = 'https://api.assrt.net/v1'
 export const DEFAULT_ZIMUKU_BASE_URL = 'https://srtku.com'
 export const DEFAULT_SUBHD_BASE_URL = 'https://subhd.tv'
+const DEFAULT_TMDB_BASE_URL = 'https://api.themoviedb.org/3'
+const DEFAULT_TVDB_BASE_URL = 'https://api4.thetvdb.com/v4'
+
+function parseUrlOriginParts(raw: string): { host: string; protocol: string } {
+  const trimmed = raw.trim()
+  if (!trimmed) return { host: '', protocol: '' }
+  try {
+    const parsed = new URL(trimmed)
+    return {
+      host: parsed.host.toLowerCase(),
+      protocol: parsed.protocol.toLowerCase(),
+    }
+  } catch {
+    return {
+      host: trimmed.toLowerCase(),
+      protocol: '',
+    }
+  }
+}
+
+export function hasOriginOrSchemeDowngradeChanged(prevUrl: string, nextUrl: string): boolean {
+  const prev = parseUrlOriginParts(prevUrl)
+  const next = parseUrlOriginParts(nextUrl)
+  if (prev.host !== next.host) return true
+  if (prev.protocol === 'https:' && next.protocol === 'http:') return true
+  return false
+}
 
 const SUBTITLE_PROVIDER_CONFIG_KEYS = [
   'api_key',
@@ -236,6 +263,7 @@ export function PluginsTab() {
   const [subhdCookie, setSubhdCookie] = useState('')
   const [subhdCookieConfigured, setSubhdCookieConfigured] = useState(false)
   const [subhdCookieCleared, setSubhdCookieCleared] = useState(false)
+  const [initialBaseUrl, setInitialBaseUrl] = useState('')
   const [enable302, setEnable302] = useState(true)
   const [extraJson, setExtraJson] = useState('{}')
 
@@ -262,6 +290,16 @@ export function PluginsTab() {
 
   const isStrmPlugin = (p: PluginInfo | null) =>
     Boolean(p && `${p.Id} ${p.Name}`.toLowerCase().includes('strm'))
+
+  const resolveDefaultBaseUrl = (p: PluginInfo | null): string => {
+    if (isOpenSubtitlesPlugin(p)) return DEFAULT_OPENSUBTITLES_BASE_URL
+    if (isAssrtPlugin(p)) return DEFAULT_ASSRT_BASE_URL
+    if (isZimukuPlugin(p)) return DEFAULT_ZIMUKU_BASE_URL
+    if (isSubhdPlugin(p)) return DEFAULT_SUBHD_BASE_URL
+    if (isTmdbPlugin(p)) return DEFAULT_TMDB_BASE_URL
+    if (isTvdbPlugin(p)) return DEFAULT_TVDB_BASE_URL
+    return ''
+  }
 
   const closeConfigModal = () => {
     loadSeqRef.current += 1
@@ -312,6 +350,7 @@ export function PluginsTab() {
     setSubhdCookie('')
     setSubhdCookieConfigured(false)
     setSubhdCookieCleared(false)
+    setInitialBaseUrl(resolveDefaultBaseUrl(plugin))
     setEnable302(true)
     setExtraJson('{}')
     setConfigLoading(true)
@@ -357,6 +396,9 @@ export function PluginsTab() {
             ''
           if (langVal) setTmdbLanguage(langVal)
 
+          const baseVal = pickNonEmptyString(cfg, ['base_url', 'BaseURL', 'BaseUrl']).trim()
+          setInitialBaseUrl(baseVal || DEFAULT_TMDB_BASE_URL)
+
           delete rest.ApiKey
           delete rest.api_key
           delete rest.TMDBApiKey
@@ -401,6 +443,9 @@ export function PluginsTab() {
             ''
           if (tvdbLangVal) setTvdbLanguage(tvdbLangVal)
 
+          const baseVal = pickNonEmptyString(cfg, ['base_url', 'BaseURL', 'BaseUrl']).trim()
+          setInitialBaseUrl(baseVal || DEFAULT_TVDB_BASE_URL)
+
           delete rest.ApiKey
           delete rest.api_key
           delete rest.Language
@@ -436,7 +481,9 @@ export function PluginsTab() {
           }
 
           const baseVal = pickNonEmptyString(cfg, ['base_url', 'BaseURL', 'BaseUrl']).trim()
-          setOsBaseUrl(baseVal || DEFAULT_OPENSUBTITLES_BASE_URL)
+          const resolvedBase = baseVal || DEFAULT_OPENSUBTITLES_BASE_URL
+          setOsBaseUrl(resolvedBase)
+          setInitialBaseUrl(resolvedBase)
 
           for (const k of SUBTITLE_PROVIDER_CONFIG_KEYS) delete rest[k]
         }
@@ -451,14 +498,18 @@ export function PluginsTab() {
           }
 
           const baseVal = pickNonEmptyString(cfg, ['base_url', 'BaseURL', 'BaseUrl']).trim()
-          setAssrtBaseUrl(baseVal || DEFAULT_ASSRT_BASE_URL)
+          const resolvedBase = baseVal || DEFAULT_ASSRT_BASE_URL
+          setAssrtBaseUrl(resolvedBase)
+          setInitialBaseUrl(resolvedBase)
 
           for (const k of SUBTITLE_PROVIDER_CONFIG_KEYS) delete rest[k]
         }
 
         if (isZimukuPlugin(plugin)) {
           const baseVal = pickNonEmptyString(cfg, ['base_url', 'BaseURL', 'BaseUrl']).trim()
-          setZimukuBaseUrl(baseVal || DEFAULT_ZIMUKU_BASE_URL)
+          const resolvedBase = baseVal || DEFAULT_ZIMUKU_BASE_URL
+          setZimukuBaseUrl(resolvedBase)
+          setInitialBaseUrl(resolvedBase)
 
           const cookieVal = pickNonEmptyString(cfg, ['cookie', 'Cookie'])
           if (cookieVal === MASKED_PLUGIN_SECRET) {
@@ -473,7 +524,9 @@ export function PluginsTab() {
 
         if (isSubhdPlugin(plugin)) {
           const baseVal = pickNonEmptyString(cfg, ['base_url', 'BaseURL', 'BaseUrl']).trim()
-          setSubhdBaseUrl(baseVal || DEFAULT_SUBHD_BASE_URL)
+          const resolvedBase = baseVal || DEFAULT_SUBHD_BASE_URL
+          setSubhdBaseUrl(resolvedBase)
+          setInitialBaseUrl(resolvedBase)
 
           const tokenVal = pickNonEmptyString(cfg, ['token', 'Token', 'api_key', 'ApiKey'])
           if (tokenVal === MASKED_PLUGIN_SECRET) {
@@ -513,6 +566,17 @@ export function PluginsTab() {
           delete rest.sync_watched
           delete rest.SyncWatched
         }
+        if (
+          !isTmdbPlugin(plugin) &&
+          !isTvdbPlugin(plugin) &&
+          !isOpenSubtitlesPlugin(plugin) &&
+          !isAssrtPlugin(plugin) &&
+          !isZimukuPlugin(plugin) &&
+          !isSubhdPlugin(plugin)
+        ) {
+          const baseVal = pickNonEmptyString(cfg, ['base_url', 'BaseURL', 'BaseUrl']).trim()
+          if (baseVal) setInitialBaseUrl(baseVal)
+        }
         setExtraJson(Object.keys(rest).length > 0 ? JSON.stringify(rest, null, 2) : '{}')
       }
     } catch (err) {
@@ -534,6 +598,50 @@ export function PluginsTab() {
       }
     }
   }
+
+  const currentEffectiveBaseUrl = (() => {
+    if (!editingPlugin) return ''
+    if (isOpenSubtitlesPlugin(editingPlugin)) {
+      return osBaseUrl.trim() || DEFAULT_OPENSUBTITLES_BASE_URL
+    }
+    if (isAssrtPlugin(editingPlugin)) {
+      return assrtBaseUrl.trim() || DEFAULT_ASSRT_BASE_URL
+    }
+    if (isZimukuPlugin(editingPlugin)) {
+      return zimukuBaseUrl.trim() || DEFAULT_ZIMUKU_BASE_URL
+    }
+    if (isSubhdPlugin(editingPlugin)) {
+      return subhdBaseUrl.trim() || DEFAULT_SUBHD_BASE_URL
+    }
+    if (extraJson.trim()) {
+      try {
+        const parsed = JSON.parse(extraJson)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            if (
+              k.trim().toLowerCase().replace(/_/g, '') === 'baseurl' &&
+              typeof v === 'string'
+            ) {
+              return v.trim() || resolveDefaultBaseUrl(editingPlugin)
+            }
+          }
+        }
+      } catch {
+        // ignore transient JSON syntax errors while typing
+      }
+    }
+    return initialBaseUrl
+  })()
+
+  const baseUrlOriginChanged = Boolean(
+    editingPlugin &&
+      (initialBaseUrl || currentEffectiveBaseUrl) &&
+      hasOriginOrSchemeDowngradeChanged(initialBaseUrl, currentEffectiveBaseUrl),
+  )
+
+  const activeConfiguredPlaceholder = baseUrlOriginChanged
+    ? t('admin.plugins.secretWillClearOnHostChangePlaceholder')
+    : t('admin.plugins.secretConfiguredPlaceholder')
 
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -568,7 +676,7 @@ export function PluginsTab() {
       const nextTmdbKey = resolveSecretForSubmit(
         tmdbApiKey,
         tmdbApiKeyConfigured,
-        tmdbApiKeyCleared,
+        tmdbApiKeyCleared || baseUrlOriginChanged,
       )
       payload.ApiKey = nextTmdbKey
       payload.api_key = nextTmdbKey
@@ -580,9 +688,13 @@ export function PluginsTab() {
       const nextTvdbKey = resolveSecretForSubmit(
         tvdbApiKey,
         tvdbApiKeyConfigured,
-        tvdbApiKeyCleared,
+        tvdbApiKeyCleared || baseUrlOriginChanged,
       )
-      const nextTvdbPin = resolveSecretForSubmit(tvdbPin, tvdbPinConfigured, tvdbPinCleared)
+      const nextTvdbPin = resolveSecretForSubmit(
+        tvdbPin,
+        tvdbPinConfigured,
+        tvdbPinCleared || baseUrlOriginChanged,
+      )
       payload.ApiKey = nextTvdbKey
       payload.api_key = nextTvdbKey
       payload.Pin = nextTvdbPin
@@ -595,13 +707,13 @@ export function PluginsTab() {
       payload.api_key = resolveSecretForSubmit(
         osApiKey,
         osApiKeyConfigured,
-        osApiKeyCleared,
+        osApiKeyCleared || baseUrlOriginChanged,
       )
       payload.username = osUsername.trim()
       payload.password = resolveSecretForSubmit(
         osPassword,
         osPasswordConfigured,
-        osPasswordCleared,
+        osPasswordCleared || baseUrlOriginChanged,
       )
       payload.base_url = osBaseUrl.trim() || DEFAULT_OPENSUBTITLES_BASE_URL
     }
@@ -610,7 +722,7 @@ export function PluginsTab() {
       payload.token = resolveSecretForSubmit(
         assrtToken,
         assrtTokenConfigured,
-        assrtTokenCleared,
+        assrtTokenCleared || baseUrlOriginChanged,
       )
       payload.base_url = assrtBaseUrl.trim() || DEFAULT_ASSRT_BASE_URL
     }
@@ -620,7 +732,7 @@ export function PluginsTab() {
       payload.cookie = resolveSecretForSubmit(
         zimukuCookie,
         zimukuCookieConfigured,
-        zimukuCookieCleared,
+        zimukuCookieCleared || baseUrlOriginChanged,
       )
     }
 
@@ -629,12 +741,12 @@ export function PluginsTab() {
       payload.token = resolveSecretForSubmit(
         subhdToken,
         subhdTokenConfigured,
-        subhdTokenCleared,
+        subhdTokenCleared || baseUrlOriginChanged,
       )
       payload.cookie = resolveSecretForSubmit(
         subhdCookie,
         subhdCookieConfigured,
-        subhdCookieCleared,
+        subhdCookieCleared || baseUrlOriginChanged,
       )
     }
 
@@ -896,6 +1008,17 @@ export function PluginsTab() {
             />
             {!configLoadError && (
               <>
+                {baseUrlOriginChanged && (
+                  <div
+                    role="alert"
+                    data-testid="plugin-baseurl-origin-warning"
+                    className="flex items-start gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-xs text-amber-200"
+                  >
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                    <p className="leading-relaxed">{t('admin.plugins.baseUrlSecretClearWarning')}</p>
+                  </div>
+                )}
+
                 <ToggleSwitch
                   checked={enabled}
                   onChange={setEnabled}
@@ -969,7 +1092,7 @@ export function PluginsTab() {
                           tmdbApiKeyCleared
                             ? t('admin.settings.tmdbKeyClearedPlaceholder')
                             : tmdbApiKeyConfigured
-                              ? t('admin.plugins.secretConfiguredPlaceholder')
+                              ? activeConfiguredPlaceholder
                               : t('admin.plugins.tmdbEmptyPlaceholder')
                         }
                         className="w-full rounded-xl border border-white/10 bg-black/40 px-3.5 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
@@ -1047,7 +1170,7 @@ export function PluginsTab() {
                           tvdbApiKeyCleared
                             ? t('admin.plugins.apiKeyClearedPlaceholder')
                             : tvdbApiKeyConfigured
-                              ? t('admin.plugins.secretConfiguredPlaceholder')
+                              ? activeConfiguredPlaceholder
                               : t('admin.plugins.tvdbKeyEmptyPlaceholder')
                         }
                         className="w-full rounded-xl border border-white/10 bg-black/40 px-3.5 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
@@ -1098,7 +1221,7 @@ export function PluginsTab() {
                           tvdbPinCleared
                             ? t('admin.plugins.apiKeyClearedPlaceholder')
                             : tvdbPinConfigured
-                              ? t('admin.plugins.secretConfiguredPlaceholder')
+                              ? activeConfiguredPlaceholder
                               : t('admin.plugins.tvdbPinEmptyPlaceholder')
                         }
                         className="w-full rounded-xl border border-white/10 bg-black/40 px-3.5 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
@@ -1142,7 +1265,7 @@ export function PluginsTab() {
                       configured={osApiKeyConfigured}
                       cleared={osApiKeyCleared}
                       emptyPlaceholder={t('admin.plugins.opensubtitlesApiKeyPlaceholder')}
-                      configuredPlaceholder={t('admin.plugins.secretConfiguredPlaceholder')}
+                      configuredPlaceholder={activeConfiguredPlaceholder}
                       clearedPlaceholder={t('admin.plugins.apiKeyClearedPlaceholder')}
                       clearLabel={t('admin.plugins.clearSecret')}
                       undoClearLabel={t('admin.plugins.undoClearSecret')}
@@ -1180,7 +1303,7 @@ export function PluginsTab() {
                       configured={osPasswordConfigured}
                       cleared={osPasswordCleared}
                       emptyPlaceholder={t('admin.plugins.opensubtitlesPasswordPlaceholder')}
-                      configuredPlaceholder={t('admin.plugins.secretConfiguredPlaceholder')}
+                      configuredPlaceholder={activeConfiguredPlaceholder}
                       clearedPlaceholder={t('admin.plugins.apiKeyClearedPlaceholder')}
                       clearLabel={t('admin.plugins.clearSecret')}
                       undoClearLabel={t('admin.plugins.undoClearSecret')}
@@ -1229,7 +1352,7 @@ export function PluginsTab() {
                       configured={assrtTokenConfigured}
                       cleared={assrtTokenCleared}
                       emptyPlaceholder={t('admin.plugins.assrtTokenPlaceholder')}
-                      configuredPlaceholder={t('admin.plugins.secretConfiguredPlaceholder')}
+                      configuredPlaceholder={activeConfiguredPlaceholder}
                       clearedPlaceholder={t('admin.plugins.apiKeyClearedPlaceholder')}
                       clearLabel={t('admin.plugins.clearSecret')}
                       undoClearLabel={t('admin.plugins.undoClearSecret')}
@@ -1295,7 +1418,7 @@ export function PluginsTab() {
                       configured={zimukuCookieConfigured}
                       cleared={zimukuCookieCleared}
                       emptyPlaceholder={t('admin.plugins.cookieOptionalPlaceholder')}
-                      configuredPlaceholder={t('admin.plugins.secretConfiguredPlaceholder')}
+                      configuredPlaceholder={activeConfiguredPlaceholder}
                       clearedPlaceholder={t('admin.plugins.apiKeyClearedPlaceholder')}
                       clearLabel={t('admin.plugins.clearSecret')}
                       undoClearLabel={t('admin.plugins.undoClearSecret')}
@@ -1344,7 +1467,7 @@ export function PluginsTab() {
                       configured={subhdTokenConfigured}
                       cleared={subhdTokenCleared}
                       emptyPlaceholder={t('admin.plugins.subhdTokenPlaceholder')}
-                      configuredPlaceholder={t('admin.plugins.secretConfiguredPlaceholder')}
+                      configuredPlaceholder={activeConfiguredPlaceholder}
                       clearedPlaceholder={t('admin.plugins.apiKeyClearedPlaceholder')}
                       clearLabel={t('admin.plugins.clearSecret')}
                       undoClearLabel={t('admin.plugins.undoClearSecret')}
@@ -1365,7 +1488,7 @@ export function PluginsTab() {
                       configured={subhdCookieConfigured}
                       cleared={subhdCookieCleared}
                       emptyPlaceholder={t('admin.plugins.cookieOptionalPlaceholder')}
-                      configuredPlaceholder={t('admin.plugins.secretConfiguredPlaceholder')}
+                      configuredPlaceholder={activeConfiguredPlaceholder}
                       clearedPlaceholder={t('admin.plugins.apiKeyClearedPlaceholder')}
                       clearLabel={t('admin.plugins.clearSecret')}
                       undoClearLabel={t('admin.plugins.undoClearSecret')}

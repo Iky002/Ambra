@@ -342,8 +342,26 @@ func (h *Handler) handleDirectStream(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusForbidden, "access denied")
 		return
 	}
+	var itemRec *sqlite.ItemRecord
+	if h.repo != nil {
+		rec, err := h.repo.GetItemRecordByID(r.Context(), itemID)
+		if errors.Is(err, sqlite.ErrNotFound) {
+			httpx.Error(w, http.StatusNotFound, "audio item not found")
+			return
+		}
+		if err != nil {
+			slog.Error("failed to load audio item", "item_id", itemID, "error", err)
+			httpx.Error(w, http.StatusInternalServerError, "failed to resolve audio path")
+			return
+		}
+		if rec == nil || (!strings.EqualFold(rec.MediaType, "Audio") && !strings.EqualFold(rec.Type, "Audio")) {
+			httpx.Error(w, http.StatusNotFound, "audio item not found")
+			return
+		}
+		itemRec = rec
+	}
 	q := httpx.ParseQuery(r)
-	mediaPath, _, _, err := h.resolveAudioPath(r.Context(), itemID, q.Get("MediaSourceId"))
+	mediaPath, srcBitrate, _, err := h.resolveAudioPath(r.Context(), itemID, q.Get("MediaSourceId"))
 	if errors.Is(err, sqlite.ErrNotFound) {
 		httpx.Error(w, http.StatusNotFound, "audio item not found")
 		return
@@ -352,6 +370,19 @@ func (h *Handler) handleDirectStream(w http.ResponseWriter, r *http.Request) {
 		slog.Error("failed to resolve audio path", "item_id", itemID, "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "failed to resolve audio path")
 		return
+	}
+	if srcBitrate <= 0 && itemRec != nil && itemRec.FileSize != nil && *itemRec.FileSize > 0 && itemRec.RuntimeTicks != nil && *itemRec.RuntimeTicks > 0 {
+		srcBitrate = int((*itemRec.FileSize * 8 * ticksPerSecond) / *itemRec.RuntimeTicks)
+	}
+	if h.cfg != nil {
+		limit := h.cfg.Snapshot().RemoteClientBitrateLimit
+		if limit <= 0 {
+			limit = h.cfg.RemoteClientBitrateLimit
+		}
+		if limit > 0 && srcBitrate > limit && !netutil.IsLocalOrLANRequest(r) {
+			httpx.Error(w, http.StatusForbidden, "direct stream exceeds remote bitrate limit; use universal audio endpoint")
+			return
+		}
 	}
 	forceProxy := false
 	if b := q.Bool("proxy"); b != nil && *b {
@@ -387,7 +418,7 @@ func (h *Handler) handleDirectStream(w http.ResponseWriter, r *http.Request) {
 		h.proxyRemoteAudioWithHeaders(w, r, mediaPath, resolvedHeaders)
 		return
 	}
-	serveAudioFile(w, r, mediaPath)
+	h.serveAudioFile(w, r, mediaPath)
 }
 
 func (h *Handler) audioDirectStreamSlotKey(r *http.Request, q httpx.Query, itemID string) string {
@@ -489,7 +520,7 @@ func (h *Handler) handleUniversal(w http.ResponseWriter, r *http.Request, urlExt
 			h.proxyRemoteAudioWithHeaders(w, r, mediaPath, resolvedHeaders)
 			return
 		}
-		serveAudioFile(w, r, mediaPath)
+		h.serveAudioFile(w, r, mediaPath)
 		return
 	}
 
@@ -1221,7 +1252,11 @@ func (h *Handler) resolveAudioPath(ctx context.Context, itemID, mediaSourceID st
 }
 
 func serveAudioFile(w http.ResponseWriter, r *http.Request, mediaPath string) {
-	fi, err := os.Stat(mediaPath)
+	(*Handler)(nil).serveAudioFile(w, r, mediaPath)
+}
+
+func (h *Handler) serveAudioFile(w http.ResponseWriter, r *http.Request, mediaPath string) {
+	lfi, err := os.Lstat(mediaPath)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
 			logAndWritePermissionDenied(w, mediaPath, err)
@@ -1232,6 +1267,61 @@ func serveAudioFile(w http.ResponseWriter, r *http.Request, mediaPath string) {
 			return
 		}
 		slog.Error("failed to stat audio file", "path", mediaPath, "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "failed to open audio file")
+		return
+	}
+	if lfi.IsDir() {
+		httpx.Error(w, http.StatusNotFound, "audio file missing on disk")
+		return
+	}
+	isSymlink := lfi.Mode()&os.ModeSymlink != 0
+
+	realPath, err := filepath.EvalSymlinks(mediaPath)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			logAndWritePermissionDenied(w, mediaPath, err)
+			return
+		}
+		if os.IsNotExist(err) {
+			httpx.Error(w, http.StatusNotFound, "audio file missing on disk")
+			return
+		}
+		httpx.Error(w, http.StatusForbidden, "audio file path is not accessible")
+		return
+	}
+	realPath = filepath.Clean(realPath)
+
+	if h != nil && h.repo != nil {
+		if libs, lErr := h.repo.ListLibraries(r.Context()); lErr == nil && len(libs) > 0 {
+			if !h.isPathWithinRegisteredLibraries(r.Context(), realPath) {
+				httpx.Error(w, http.StatusForbidden, "audio file path outside configured libraries")
+				return
+			}
+		} else if isSymlink {
+			var origDir string
+			if d, dErr := filepath.EvalSymlinks(filepath.Dir(mediaPath)); dErr == nil {
+				origDir = filepath.Clean(d)
+			} else if d, dErr := filepath.Abs(filepath.Dir(mediaPath)); dErr == nil {
+				origDir = filepath.Clean(d)
+			}
+			if origDir == "" || !isAudioPathWithinDir(origDir, realPath) {
+				httpx.Error(w, http.StatusForbidden, "audio symlink target outside allowed directory")
+				return
+			}
+		}
+	}
+
+	fi, err := os.Stat(realPath)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			logAndWritePermissionDenied(w, mediaPath, err)
+			return
+		}
+		if os.IsNotExist(err) {
+			httpx.Error(w, http.StatusNotFound, "audio file missing on disk")
+			return
+		}
+		slog.Error("failed to stat audio file", "path", realPath, "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "failed to open audio file")
 		return
 	}
@@ -1240,7 +1330,7 @@ func serveAudioFile(w http.ResponseWriter, r *http.Request, mediaPath string) {
 		return
 	}
 
-	f, err := os.Open(mediaPath)
+	f, err := os.Open(realPath)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
 			logAndWritePermissionDenied(w, mediaPath, err)
@@ -1250,7 +1340,7 @@ func serveAudioFile(w http.ResponseWriter, r *http.Request, mediaPath string) {
 			httpx.Error(w, http.StatusNotFound, "audio file missing on disk")
 			return
 		}
-		slog.Error("failed to open audio file", "path", mediaPath, "error", err)
+		slog.Error("failed to open audio file", "path", realPath, "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "failed to open audio file")
 		return
 	}
@@ -1258,7 +1348,7 @@ func serveAudioFile(w http.ResponseWriter, r *http.Request, mediaPath string) {
 
 	stat, err := f.Stat()
 	if err != nil {
-		slog.Error("failed to stat audio file", "path", mediaPath, "error", err)
+		slog.Error("failed to stat audio file", "path", realPath, "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "failed to read audio file")
 		return
 	}

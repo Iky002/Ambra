@@ -53,26 +53,28 @@ type Provider struct {
 }
 
 type providerConfig struct {
-	enabled  bool
-	apiKey   string
-	pin      string
-	language string
-	priority int
-	baseURL  string
-	client   *http.Client
+	enabled    bool
+	apiKey     string
+	pin        string
+	language   string
+	priority   int
+	baseURL    string
+	tokenEpoch uint64
+	client     *http.Client
 }
 
 func (p *Provider) snapshot() providerConfig {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return providerConfig{
-		enabled:  p.enabled,
-		apiKey:   p.apiKey,
-		pin:      p.pin,
-		language: p.language,
-		priority: p.priority,
-		baseURL:  p.baseURL,
-		client:   p.client,
+		enabled:    p.enabled,
+		apiKey:     p.apiKey,
+		pin:        p.pin,
+		language:   p.language,
+		priority:   p.priority,
+		baseURL:    p.baseURL,
+		tokenEpoch: p.tokenEpoch,
+		client:     p.client,
 	}
 }
 
@@ -139,6 +141,18 @@ func urlHostLower(raw string) string {
 	return strings.ToLower(strings.TrimSpace(u.Host))
 }
 
+func baseURLOriginChanged(oldRaw, newRaw string) bool {
+	if urlHostLower(oldRaw) != urlHostLower(newRaw) {
+		return true
+	}
+	oldU, err1 := url.Parse(strings.TrimSpace(oldRaw))
+	newU, err2 := url.Parse(strings.TrimSpace(newRaw))
+	if err1 == nil && err2 == nil && strings.EqualFold(oldU.Scheme, "https") && !strings.EqualFold(newU.Scheme, "https") {
+		return true
+	}
+	return false
+}
+
 func (p *Provider) Configure(cfg map[string]any) error {
 	if cfg == nil {
 		return nil
@@ -182,21 +196,26 @@ func (p *Provider) Configure(cfg map[string]any) error {
 	if v, ok := getInt(cfg, "priority", "Priority"); ok {
 		nextPriority = v
 	}
-	if v, ok := getString(cfg, "base_url", "BaseURL", "BaseUrl"); ok && strings.TrimSpace(v) != "" {
-		trimmed := strings.TrimRight(strings.TrimSpace(v), "/")
-		u, err := url.Parse(trimmed)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("tvdb: invalid base_url %q: must use http or https scheme with host", v)
-		}
-		if trimmed != p.baseURL {
-			if err := netutil.ValidateRemoteURL(trimmed, p.customClient); err != nil {
-				var dnsErr *net.DNSError
-				if !errors.As(err, &dnsErr) {
-					return fmt.Errorf("tvdb: unsafe base_url %q: %w", v, err)
+	if v, ok := getString(cfg, "base_url", "BaseURL", "BaseUrl"); ok {
+		var trimmed string
+		if strings.TrimSpace(v) == "" {
+			trimmed = defaultBaseURL
+		} else {
+			trimmed = strings.TrimRight(strings.TrimSpace(v), "/")
+			u, err := url.Parse(trimmed)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return fmt.Errorf("tvdb: invalid base_url %q: must use http or https scheme with host", v)
+			}
+			if trimmed != p.baseURL {
+				if err := netutil.ValidateRemoteURL(trimmed, p.customClient); err != nil {
+					var dnsErr *net.DNSError
+					if !errors.As(err, &dnsErr) {
+						return fmt.Errorf("tvdb: unsafe base_url %q: %w", v, err)
+					}
 				}
 			}
 		}
-		if urlHostLower(trimmed) != urlHostLower(p.baseURL) {
+		if baseURLOriginChanged(p.baseURL, trimmed) {
 			if !hasNewKey {
 				if nextAPIKey != "" {
 					authChanged = true
@@ -325,13 +344,13 @@ func (p *Provider) FetchMetadata(ctx context.Context, q plugins.MediaQuery) (*pl
 
 	switch strings.ToLower(strings.TrimSpace(q.ItemType)) {
 	case "series":
-		return p.fetchSeries(ctx, q, tvdbLang)
+		return p.fetchSeries(ctx, snap, q, tvdbLang)
 	case "season":
-		return p.fetchSeason(ctx, q, tvdbLang)
+		return p.fetchSeason(ctx, snap, q, tvdbLang)
 	case "episode":
-		return p.fetchEpisode(ctx, q, tvdbLang)
+		return p.fetchEpisode(ctx, snap, q, tvdbLang)
 	case "movie", "":
-		return p.fetchMovie(ctx, q, tvdbLang)
+		return p.fetchMovie(ctx, snap, q, tvdbLang)
 	default:
 		return nil, nil
 	}
@@ -354,31 +373,29 @@ func providerID(ids map[string]string, key string) string {
 	return ""
 }
 
-func (p *Provider) getToken(ctx context.Context) (string, error) {
-	p.mu.RLock()
-	if p.token != "" && time.Now().Before(p.tokenExpiry) {
-		tok := p.token
+func (p *Provider) getToken(ctx context.Context, snap providerConfig, forceRefresh bool) (string, error) {
+	if !forceRefresh {
+		p.mu.RLock()
+		tok, exp, epoch := p.token, p.tokenExpiry, p.tokenEpoch
 		p.mu.RUnlock()
-		return tok, nil
+		if epoch == snap.tokenEpoch && tok != "" && time.Now().Before(exp) {
+			return tok, nil
+		}
 	}
-	p.mu.RUnlock()
 
 	p.loginMu.Lock()
 	defer p.loginMu.Unlock()
 
-	p.mu.RLock()
-	if p.token != "" && time.Now().Before(p.tokenExpiry) {
-		tok := p.token
+	if !forceRefresh {
+		p.mu.RLock()
+		tok, exp, epoch := p.token, p.tokenExpiry, p.tokenEpoch
 		p.mu.RUnlock()
-		return tok, nil
+		if epoch == snap.tokenEpoch && tok != "" && time.Now().Before(exp) {
+			return tok, nil
+		}
 	}
-	apiKey := p.apiKey
-	pin := p.pin
-	baseURL := p.baseURL
-	epoch := p.tokenEpoch
-	p.mu.RUnlock()
 
-	if apiKey == "" {
+	if snap.apiKey == "" {
 		return "", errors.New("tvdb api_key is not configured")
 	}
 
@@ -386,22 +403,22 @@ func (p *Provider) getToken(ctx context.Context) (string, error) {
 		APIKey string `json:"apikey"`
 		PIN    string `json:"pin,omitempty"`
 	}{
-		APIKey: apiKey,
-		PIN:    pin,
+		APIKey: snap.apiKey,
+		PIN:    snap.pin,
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/login", bytes.NewReader(bodyBytes))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, snap.baseURL+"/login", bytes.NewReader(bodyBytes))
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := p.snapshot().client.Do(req)
+	resp, err := snap.client.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -433,7 +450,7 @@ func (p *Provider) getToken(ctx context.Context) (string, error) {
 	}
 
 	p.mu.Lock()
-	if p.tokenEpoch == epoch {
+	if p.tokenEpoch == snap.tokenEpoch {
 		p.token = tok
 		p.tokenExpiry = time.Now().Add(tokenTTL)
 	}
@@ -441,24 +458,24 @@ func (p *Provider) getToken(ctx context.Context) (string, error) {
 	return tok, nil
 }
 
-func (p *Provider) invalidateToken(failedToken string) {
+func (p *Provider) invalidateToken(epoch uint64, failedToken string) {
 	p.mu.Lock()
-	if p.token == failedToken {
+	if p.tokenEpoch == epoch && p.token == failedToken {
 		p.token = ""
 		p.tokenExpiry = time.Time{}
 	}
 	p.mu.Unlock()
 }
 
-func (p *Provider) getJSON(ctx context.Context, endpoint string, params url.Values, dst any) error {
+func (p *Provider) getJSON(ctx context.Context, snap providerConfig, endpoint string, params url.Values, dst any) error {
 	for attempt := 0; attempt < 2; attempt++ {
-		tok, err := p.getToken(ctx)
+		tok, err := p.getToken(ctx, snap, attempt > 0)
 		if err != nil {
 			return err
 		}
-		err = p.doGetJSON(ctx, tok, endpoint, params, dst)
+		err = p.doGetJSON(ctx, snap, tok, endpoint, params, dst)
 		if errors.Is(err, errUnauthorized) && attempt == 0 {
-			p.invalidateToken(tok)
+			p.invalidateToken(snap.tokenEpoch, tok)
 			continue
 		}
 		return err
@@ -466,8 +483,7 @@ func (p *Provider) getJSON(ctx context.Context, endpoint string, params url.Valu
 	return errUnauthorized
 }
 
-func (p *Provider) doGetJSON(ctx context.Context, token, endpoint string, params url.Values, dst any) error {
-	snap := p.snapshot()
+func (p *Provider) doGetJSON(ctx context.Context, snap providerConfig, token, endpoint string, params url.Values, dst any) error {
 	reqURL := snap.baseURL + endpoint
 	if len(params) > 0 {
 		reqURL += "?" + params.Encode()
@@ -585,7 +601,7 @@ func pickBestSearchItem(items []tvdbSearchItem, targetYear int) string {
 	return items[0].extractID()
 }
 
-func (p *Provider) searchTVDBWithFallbacks(ctx context.Context, mediaType string, q plugins.MediaQuery) (string, error) {
+func (p *Provider) searchTVDBWithFallbacks(ctx context.Context, snap providerConfig, mediaType string, q plugins.MediaQuery) (string, error) {
 	type attempt struct {
 		title string
 		year  int
@@ -622,7 +638,7 @@ func (p *Provider) searchTVDBWithFallbacks(ctx context.Context, mediaType string
 		var sr struct {
 			Data []tvdbSearchItem `json:"data"`
 		}
-		if err := p.getJSON(ctx, "/search", params, &sr); err != nil {
+		if err := p.getJSON(ctx, snap, "/search", params, &sr); err != nil {
 			lastErr = err
 			continue
 		}
@@ -689,6 +705,7 @@ type tvdbTranslationResp struct {
 
 func (p *Provider) resolveLocalization(
 	ctx context.Context,
+	snap providerConfig,
 	inline tvdbInlineTranslations,
 	translationEndpoint string,
 	tvdbLang, defaultName, defaultOverview string,
@@ -708,7 +725,7 @@ func (p *Provider) resolveLocalization(
 
 	if (name == "" || overview == "") && translationEndpoint != "" && tvdbLang != "" {
 		var tr tvdbTranslationResp
-		if err := p.getJSON(ctx, translationEndpoint, nil, &tr); err == nil {
+		if err := p.getJSON(ctx, snap, translationEndpoint, nil, &tr); err == nil {
 			if name == "" && strings.TrimSpace(tr.Data.Name) != "" {
 				name = strings.TrimSpace(tr.Data.Name)
 			}
@@ -850,14 +867,14 @@ func parseYear(yearStr flexString, dateStr string) int {
 	return 0
 }
 
-func (p *Provider) fetchSeries(ctx context.Context, q plugins.MediaQuery, tvdbLang string) (*plugins.MetadataResult, error) {
+func (p *Provider) fetchSeries(ctx context.Context, snap providerConfig, q plugins.MediaQuery, tvdbLang string) (*plugins.MetadataResult, error) {
 	tvdbID := providerID(q.ProviderIDs, "Tvdb")
 	if tvdbID == "" {
 		if strings.TrimSpace(q.Title) == "" && strings.TrimSpace(q.OriginalTitle) == "" {
 			return nil, nil
 		}
 		var err error
-		tvdbID, err = p.searchTVDBWithFallbacks(ctx, "series", q)
+		tvdbID, err = p.searchTVDBWithFallbacks(ctx, snap, "series", q)
 		if err != nil {
 			return nil, err
 		}
@@ -885,7 +902,7 @@ func (p *Provider) fetchSeries(ctx context.Context, q plugins.MediaQuery, tvdbLa
 		} `json:"data"`
 	}
 	endpoint := "/series/" + url.PathEscape(tvdbID) + "/extended"
-	if err := p.getJSON(ctx, endpoint, nil, &resp); err != nil {
+	if err := p.getJSON(ctx, snap, endpoint, nil, &resp); err != nil {
 		return nil, err
 	}
 
@@ -896,7 +913,7 @@ func (p *Provider) fetchSeries(ctx context.Context, q plugins.MediaQuery, tvdbLa
 	}
 
 	trEndpoint := "/series/" + url.PathEscape(idStr) + "/translations/" + url.PathEscape(tvdbLang)
-	name, overview := p.resolveLocalization(ctx, d.Translations, trEndpoint, tvdbLang, d.Name, d.Overview)
+	name, overview := p.resolveLocalization(ctx, snap, d.Translations, trEndpoint, tvdbLang, d.Name, d.Overview)
 
 	res := &plugins.MetadataResult{
 		Name:            name,
@@ -926,7 +943,7 @@ func (p *Provider) fetchSeries(ctx context.Context, q plugins.MediaQuery, tvdbLa
 	return res, nil
 }
 
-func (p *Provider) fetchSeason(ctx context.Context, q plugins.MediaQuery, tvdbLang string) (*plugins.MetadataResult, error) {
+func (p *Provider) fetchSeason(ctx context.Context, snap providerConfig, q plugins.MediaQuery, tvdbLang string) (*plugins.MetadataResult, error) {
 	if q.SeasonNumber < 0 {
 		return nil, nil
 	}
@@ -936,7 +953,7 @@ func (p *Provider) fetchSeason(ctx context.Context, q plugins.MediaQuery, tvdbLa
 			return nil, nil
 		}
 		var err error
-		seriesID, err = p.searchTVDBWithFallbacks(ctx, "series", q)
+		seriesID, err = p.searchTVDBWithFallbacks(ctx, snap, "series", q)
 		if err != nil {
 			return nil, err
 		}
@@ -959,7 +976,7 @@ func (p *Provider) fetchSeason(ctx context.Context, q plugins.MediaQuery, tvdbLa
 			} `json:"seasons"`
 		} `json:"data"`
 	}
-	if err := p.getJSON(ctx, "/series/"+url.PathEscape(seriesID)+"/extended", nil, &seriesResp); err != nil {
+	if err := p.getJSON(ctx, snap, "/series/"+url.PathEscape(seriesID)+"/extended", nil, &seriesResp); err != nil {
 		return nil, err
 	}
 
@@ -996,7 +1013,7 @@ func (p *Provider) fetchSeason(ctx context.Context, q plugins.MediaQuery, tvdbLa
 			Translations tvdbInlineTranslations `json:"translations"`
 		} `json:"data"`
 	}
-	if err := p.getJSON(ctx, "/seasons/"+url.PathEscape(seasonIDStr)+"/extended", nil, &seasonResp); err != nil {
+	if err := p.getJSON(ctx, snap, "/seasons/"+url.PathEscape(seasonIDStr)+"/extended", nil, &seasonResp); err != nil {
 		// Fall back gracefully to summary season info if extended endpoint fails.
 		return &plugins.MetadataResult{
 			Name:        strings.TrimSpace(fallbackName),
@@ -1011,7 +1028,7 @@ func (p *Provider) fetchSeason(ctx context.Context, q plugins.MediaQuery, tvdbLa
 		defName = strings.TrimSpace(fallbackName)
 	}
 	trEndpoint := "/seasons/" + url.PathEscape(seasonIDStr) + "/translations/" + url.PathEscape(tvdbLang)
-	name, overview := p.resolveLocalization(ctx, d.Translations, trEndpoint, tvdbLang, defName, d.Overview)
+	name, overview := p.resolveLocalization(ctx, snap, d.Translations, trEndpoint, tvdbLang, defName, d.Overview)
 
 	posterURL := pickArtworkURL(d.Artwork, 7, tvdbLang)
 	if posterURL == "" {
@@ -1030,7 +1047,7 @@ func (p *Provider) fetchSeason(ctx context.Context, q plugins.MediaQuery, tvdbLa
 	}, nil
 }
 
-func (p *Provider) fetchEpisode(ctx context.Context, q plugins.MediaQuery, tvdbLang string) (*plugins.MetadataResult, error) {
+func (p *Provider) fetchEpisode(ctx context.Context, snap providerConfig, q plugins.MediaQuery, tvdbLang string) (*plugins.MetadataResult, error) {
 	if q.SeasonNumber < 0 || q.EpisodeNumber <= 0 {
 		return nil, nil
 	}
@@ -1040,7 +1057,7 @@ func (p *Provider) fetchEpisode(ctx context.Context, q plugins.MediaQuery, tvdbL
 			return nil, nil
 		}
 		var err error
-		seriesID, err = p.searchTVDBWithFallbacks(ctx, "series", q)
+		seriesID, err = p.searchTVDBWithFallbacks(ctx, snap, "series", q)
 		if err != nil {
 			return nil, err
 		}
@@ -1073,7 +1090,7 @@ func (p *Provider) fetchEpisode(ctx context.Context, q plugins.MediaQuery, tvdbL
 				Next string `json:"next"`
 			} `json:"links"`
 		}
-		if err := p.getJSON(ctx, endpoint, params, &resp); err != nil {
+		if err := p.getJSON(ctx, snap, endpoint, params, &resp); err != nil {
 			return nil, err
 		}
 
@@ -1086,7 +1103,7 @@ func (p *Provider) fetchEpisode(ctx context.Context, q plugins.MediaQuery, tvdbL
 			if ep.ID > 0 {
 				trEndpoint = "/episodes/" + url.PathEscape(epID) + "/translations/" + url.PathEscape(tvdbLang)
 			}
-			name, overview := p.resolveLocalization(ctx, tvdbInlineTranslations{}, trEndpoint, tvdbLang, ep.Name, ep.Overview)
+			name, overview := p.resolveLocalization(ctx, snap, tvdbInlineTranslations{}, trEndpoint, tvdbLang, ep.Name, ep.Overview)
 			res := &plugins.MetadataResult{
 				Name:          name,
 				OriginalTitle: strings.TrimSpace(ep.Name),
@@ -1109,14 +1126,14 @@ func (p *Provider) fetchEpisode(ctx context.Context, q plugins.MediaQuery, tvdbL
 	return nil, nil
 }
 
-func (p *Provider) fetchMovie(ctx context.Context, q plugins.MediaQuery, tvdbLang string) (*plugins.MetadataResult, error) {
+func (p *Provider) fetchMovie(ctx context.Context, snap providerConfig, q plugins.MediaQuery, tvdbLang string) (*plugins.MetadataResult, error) {
 	tvdbID := providerID(q.ProviderIDs, "Tvdb")
 	if tvdbID == "" {
 		if strings.TrimSpace(q.Title) == "" && strings.TrimSpace(q.OriginalTitle) == "" {
 			return nil, nil
 		}
 		var err error
-		tvdbID, err = p.searchTVDBWithFallbacks(ctx, "movie", q)
+		tvdbID, err = p.searchTVDBWithFallbacks(ctx, snap, "movie", q)
 		if err != nil {
 			return nil, err
 		}
@@ -1152,7 +1169,7 @@ func (p *Provider) fetchMovie(ctx context.Context, q plugins.MediaQuery, tvdbLan
 		} `json:"data"`
 	}
 	endpoint := "/movies/" + url.PathEscape(tvdbID) + "/extended"
-	if err := p.getJSON(ctx, endpoint, nil, &resp); err != nil {
+	if err := p.getJSON(ctx, snap, endpoint, nil, &resp); err != nil {
 		return nil, err
 	}
 
@@ -1170,7 +1187,7 @@ func (p *Provider) fetchMovie(ctx context.Context, q plugins.MediaQuery, tvdbLan
 	}
 
 	trEndpoint := "/movies/" + url.PathEscape(idStr) + "/translations/" + url.PathEscape(tvdbLang)
-	name, overview := p.resolveLocalization(ctx, d.Translations, trEndpoint, tvdbLang, d.Name, d.Overview)
+	name, overview := p.resolveLocalization(ctx, snap, d.Translations, trEndpoint, tvdbLang, d.Name, d.Overview)
 
 	res := &plugins.MetadataResult{
 		Name:            name,
@@ -1247,7 +1264,7 @@ func (p *Provider) FetchImages(ctx context.Context, q plugins.MediaQuery) ([]plu
 			return nil, nil
 		}
 		var err error
-		tvdbID, err = p.searchTVDBWithFallbacks(ctx, itemKind, q)
+		tvdbID, err = p.searchTVDBWithFallbacks(ctx, snap, itemKind, q)
 		if err != nil || tvdbID == "" {
 			return nil, err
 		}
@@ -1263,7 +1280,7 @@ func (p *Provider) FetchImages(ctx context.Context, q plugins.MediaQuery) ([]plu
 	if itemKind == "series" {
 		endpoint = "/series/" + url.PathEscape(tvdbID) + "/extended"
 	}
-	if err := p.getJSON(ctx, endpoint, nil, &resp); err != nil {
+	if err := p.getJSON(ctx, snap, endpoint, nil, &resp); err != nil {
 		return nil, err
 	}
 

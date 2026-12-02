@@ -196,31 +196,44 @@ func TestCompatCoreAuditRemediationsFullSuite(t *testing.T) {
 		t.Fatalf("M-06: expected symlink directory recognized as Directory, got %+v", dirEntries[0])
 	}
 
-	// 7. [Task 6.2] CameraUploads: reject empty stream, reject bad ext/traversal, persist real upload & isolate by user
-	if r := call(guestAuth.AccessToken, http.MethodPost, "/Devices/CameraUploads?DeviceId=guest-dev&Name=empty.jpg", "", ""); r.Code != http.StatusBadRequest {
+	// 7. [Task 6.2 + H-14] CameraUploads: admin-only RBAC, reject empty stream, reject bad ext/traversal, persist real upload & isolate by user
+	if r := call(guestAuth.AccessToken, http.MethodGet, "/Devices/CameraUploads?DeviceId=guest-dev", "", ""); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin GET CameraUploads, got %d", r.Code)
+	}
+	if r := call(guestAuth.AccessToken, http.MethodPost, "/Devices/CameraUploads?DeviceId=guest-dev&Name=vacation.png", "bytes", ""); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin POST CameraUploads, got %d", r.Code)
+	}
+	if r := call(adminAuth.AccessToken, http.MethodPost, "/Devices/CameraUploads?DeviceId=adm-dev&Name=empty.jpg", "", ""); r.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for 0-byte camera upload, got %d", r.Code)
 	}
-	if r := call(guestAuth.AccessToken, http.MethodPost, "/Devices/CameraUploads?DeviceId=guest-dev&Name=shell.php", "<?php", ""); r.Code != http.StatusBadRequest {
+	if r := call(adminAuth.AccessToken, http.MethodPost, "/Devices/CameraUploads?DeviceId=adm-dev&Name=shell.php", "<?php", ""); r.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for disallowed camera upload extension, got %d", r.Code)
 	}
-	if r := call(guestAuth.AccessToken, http.MethodPost, "/Devices/CameraUploads?DeviceId=guest-dev&Name=../escape.jpg", "bytes", ""); r.Code != http.StatusBadRequest {
+	if r := call(adminAuth.AccessToken, http.MethodPost, "/Devices/CameraUploads?DeviceId=adm-dev&Name=../escape.jpg", "bytes", ""); r.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for traversal in camera upload Name, got %d", r.Code)
 	}
-	if r := call(guestAuth.AccessToken, http.MethodPost, "/Devices/CameraUploads?DeviceId=guest-dev&Name=photo.jpg&Album=../bad", "bytes", ""); r.Code != http.StatusBadRequest {
+	if r := call(adminAuth.AccessToken, http.MethodPost, "/Devices/CameraUploads?DeviceId=adm-dev&Name=photo.jpg&Album=../bad", "bytes", ""); r.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for traversal in camera upload Album, got %d", r.Code)
 	}
 	imgBytes := "\x89PNG\r\n\x1a\nreal-camera-photo"
-	if r := call(guestAuth.AccessToken, http.MethodPost, "/Devices/CameraUploads?DeviceId=guest-dev&Id=cam-1&Name=vacation.png&Album=Summer2026", imgBytes, ""); r.Code != http.StatusNoContent {
+	if r := call(adminAuth.AccessToken, http.MethodPost, "/Devices/CameraUploads?DeviceId=adm-dev&Id=cam-1&Name=vacation.png&Album=Summer2026", imgBytes, ""); r.Code != http.StatusNoContent {
 		t.Fatalf("valid camera upload failed: %d %s", r.Code, r.Body.String())
 	}
-	getCam := call(guestAuth.AccessToken, http.MethodGet, "/Devices/CameraUploads?DeviceId=guest-dev", "", "")
+	getCam := call(adminAuth.AccessToken, http.MethodGet, "/Devices/CameraUploads?DeviceId=adm-dev", "", "")
 	if getCam.Code != http.StatusOK || !strings.Contains(getCam.Body.String(), "vacation.png") {
 		t.Fatalf("GET CameraUploads failed: %d %s", getCam.Code, getCam.Body.String())
 	}
-	// Admin querying same DeviceId under admin's own callerUID sees 0 uploads (strict per-user isolation!)
-	getAdminCam := call(adminAuth.AccessToken, http.MethodGet, "/Devices/CameraUploads?DeviceId=guest-dev", "", "")
-	if strings.Contains(getAdminCam.Body.String(), "vacation.png") {
-		t.Fatalf("expected CameraUploads isolated by caller UserID, got %s", getAdminCam.Body.String())
+	// Second admin querying same DeviceId under its own callerUID sees 0 uploads (strict per-user isolation!)
+	if _, err := authSvc.CreateUser(ctx, "admin2", "admin2pass", true); err != nil {
+		t.Fatal(err)
+	}
+	admin2Auth, err := authSvc.AuthenticateByName(ctx, "admin2", "admin2pass", "", auth.ClientInfo{DeviceID: "adm-dev", Client: "Web"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	getAdmin2Cam := call(admin2Auth.AccessToken, http.MethodGet, "/Devices/CameraUploads?DeviceId=adm-dev", "", "")
+	if strings.Contains(getAdmin2Cam.Body.String(), "vacation.png") {
+		t.Fatalf("expected CameraUploads isolated by caller UserID, got %s", getAdmin2Cam.Body.String())
 	}
 
 	// 8. [Task 6.5] Co-watching AdditionalUsers & real DB Likes/Dislikes persistence

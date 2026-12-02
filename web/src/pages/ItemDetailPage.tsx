@@ -416,8 +416,8 @@ export function ItemDetailPage() {
     },
   })
 
-  const ALLOWED_SUBTITLE_EXTENSIONS = new Set(['srt', 'vtt', 'ass', 'ssa', 'sub', 'sup'])
-  const MAX_SUBTITLE_UPLOAD_BYTES = 20 * 1024 * 1024 // 20 MB
+  const ALLOWED_SUBTITLE_EXTENSIONS = new Set(['srt', 'vtt', 'ass', 'ssa', 'sub'])
+  const MAX_SUBTITLE_UPLOAD_BYTES = 5 * 1024 * 1024 // 5 MB
 
   const validateSubtitleFile = (file: File): string | null => {
     const extMatch = file.name.toLowerCase().match(/\.([a-z0-9]+)$/)
@@ -439,12 +439,16 @@ export function ItemDetailPage() {
       const extMatch = subFile.name.toLowerCase().match(/\.([a-z0-9]+)$/)
       const format = extMatch ? extMatch[1] : 'srt'
       const data = await readFileAsBase64(subFile)
-      await api.uploadSubtitle(item.Id, {
-        Language: subLang,
-        Format: format,
-        IsForced: subForced,
-        Data: data,
-      })
+      await api.uploadSubtitle(
+        item.Id,
+        {
+          Language: subLang,
+          Format: format,
+          IsForced: subForced,
+          Data: data,
+        },
+        activeSource?.Id,
+      )
     },
     onSuccess: async () => {
       setSubFile(null)
@@ -464,7 +468,8 @@ export function ItemDetailPage() {
   })
 
   const deleteSubtitleMutation = useMutation({
-    mutationFn: (streamIndex: number) => api.deleteSubtitle(item!.Id, streamIndex),
+    mutationFn: (streamIndex: number) =>
+      api.deleteSubtitle(item!.Id, streamIndex, activeSource?.Id),
     onSuccess: async (_data, deletedIndex) => {
       setSubError(null)
       if (selectedSubIdx === deletedIndex) {
@@ -1404,16 +1409,16 @@ export function ItemDetailPage() {
                         <Subtitles className="h-3.5 w-3.5 text-amber-400" />
                         {t('detail.subtitleTrack')} ({subtitleStreams.length})
                       </label>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setRemoteSubModalOpen(true)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[11px] font-medium text-amber-300 transition-colors hover:border-amber-400/40 hover:bg-amber-500/15"
-                        >
-                          <ScanSearch className="h-3 w-3" />
-                          <span>{t('itemDetailUi.searchSubtitlesOnlineBtn')}</span>
-                        </button>
-                        {isAdmin && (
+                      {isAdmin && (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setRemoteSubModalOpen(true)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[11px] font-medium text-amber-300 transition-colors hover:border-amber-400/40 hover:bg-amber-500/15"
+                          >
+                            <ScanSearch className="h-3 w-3" />
+                            <span>{t('itemDetailUi.searchSubtitlesOnlineBtn')}</span>
+                          </button>
                           <button
                             type="button"
                             onClick={() => {
@@ -1425,8 +1430,8 @@ export function ItemDetailPage() {
                             <Upload className="h-3 w-3" />
                             <span>{t('detail.manageSubtitles')}</span>
                           </button>
-                        )}
-                      </div>
+                        </div>
+                      )}
                     </div>
                     <select
                       id="detail-subtitle-select"
@@ -2467,7 +2472,7 @@ export function ItemDetailPage() {
                 <input
                   ref={subFileInputRef}
                   type="file"
-                  accept=".srt,.vtt,.ass,.ssa,.sub,.sup"
+                  accept=".srt,.vtt,.ass,.ssa,.sub"
                   aria-label={t('itemDetailUi.selectSubtitleFileAria')}
                   onChange={(e) => {
                     const picked = e.target.files?.[0] || null
@@ -2570,16 +2575,16 @@ export function ItemDetailPage() {
             onClose={() => setMergeModalOpen(false)}
             onMerged={(msg) => showToast('success', msg)}
           />
+          <RemoteSubtitleModal
+            open={remoteSubModalOpen}
+            itemId={item.Id}
+            mediaSourceId={activeSource?.Id}
+            itemName={item.Name}
+            onClose={() => setRemoteSubModalOpen(false)}
+            onDownloaded={(msg) => showToast('success', msg)}
+          />
         </>
       )}
-
-      <RemoteSubtitleModal
-        open={remoteSubModalOpen}
-        itemId={item.Id}
-        itemName={item.Name}
-        onClose={() => setRemoteSubModalOpen(false)}
-        onDownloaded={(msg) => showToast('success', msg)}
-      />
 
       {canDeleteItem && (
         <AdminModal

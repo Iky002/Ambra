@@ -202,23 +202,27 @@ func (h *Handler) ApplySavedConfigs(ctx context.Context) error {
 
 	var errs []error
 	for _, e := range entries {
-		if p, ok := h.findPlugin(e.pluginID); ok {
+		canonicalID := e.pluginID
+		p, found := h.findPlugin(e.pluginID)
+		if found && p != nil {
+			if mfID := p.Manifest().ID; mfID != "" {
+				canonicalID = mfID
+			}
 			if filter, ok := p.(plugins.ServerConfigFilter); ok {
 				e.cfg = filter.FilterServerConfig(e.cfg)
 				// Remove legacy server-wide credentials from persisted configuration.
-				if err := h.saveConfig(ctx, e.pluginID, e.cfg); err != nil {
+				if err := h.saveConfig(ctx, canonicalID, e.cfg); err != nil {
 					errs = append(errs, err)
 					continue
 				}
 			}
 		}
 		h.mu.Lock()
-		h.configs[e.pluginID] = cloneMap(e.cfg)
-		p := h.tracked[e.pluginID]
+		h.configs[canonicalID] = cloneMap(e.cfg)
 		h.mu.Unlock()
-		if p != nil {
+		if found && p != nil {
 			if err := p.Configure(cloneMap(e.cfg)); err != nil {
-				slog.Error("pluginadmin: failed to apply saved config", "pluginId", e.pluginID, "err", err)
+				slog.Error("pluginadmin: failed to apply saved config", "pluginId", canonicalID, "err", err)
 				errs = append(errs, err)
 				continue
 			}
@@ -767,6 +771,21 @@ func extractURLHostLower(v any) string {
 	return ""
 }
 
+func extractURLSchemeLower(v any) string {
+	s, ok := v.(string)
+	if !ok {
+		return ""
+	}
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return ""
+	}
+	if u, err := url.Parse(trimmed); err == nil && u.Host != "" {
+		return strings.ToLower(strings.TrimSpace(u.Scheme))
+	}
+	return ""
+}
+
 func seedDefaultURLHostKeys(defaults, prev map[string]any) map[string]any {
 	if len(defaults) == 0 {
 		return prev
@@ -799,6 +818,13 @@ func seedDefaultURLHostKeys(defaults, prev map[string]any) map[string]any {
 			}
 			out[k] = seedDefaultURLHostKeys(subDef, subPrev)
 			continue
+		}
+		if s, isStr := v.(string); isStr && strings.TrimSpace(s) == "" {
+			if defKey, hasDef := normToDefKey[norm]; hasDef {
+				if defStr, okDef := out[defKey].(string); okDef && strings.TrimSpace(defStr) != "" {
+					continue
+				}
+			}
 		}
 		if defKey, hasDef := normToDefKey[norm]; hasDef && defKey != k {
 			delete(out, defKey)
@@ -834,10 +860,16 @@ func configURLHostChanged(prev, incoming map[string]any) bool {
 		}
 		newHost := extractURLHostLower(v)
 		oldHost := ""
+		oldScheme := ""
 		if hasPrev {
 			oldHost = extractURLHostLower(prevVal)
+			oldScheme = extractURLSchemeLower(prevVal)
 		}
 		if newHost != oldHost {
+			return true
+		}
+		newScheme := extractURLSchemeLower(v)
+		if oldScheme == "https" && newScheme != "" && newScheme != "https" {
 			return true
 		}
 	}
@@ -855,11 +887,38 @@ func stripSensitiveKeys(src map[string]any) (map[string]any, []string) {
 			continue
 		}
 		if sub, ok := v.(map[string]any); ok {
-			cleanedSub, _ := stripSensitiveKeys(sub)
+			cleanedSub, subCleared := stripSensitiveKeys(sub)
+			cleared = append(cleared, subCleared...)
 			out[k] = cleanedSub
 			continue
 		}
+		if arr, ok := v.([]any); ok {
+			cleanedArr, arrCleared := stripSensitiveSlice(arr)
+			cleared = append(cleared, arrCleared...)
+			out[k] = cleanedArr
+			continue
+		}
 		out[k] = cloneValue(v)
+	}
+	return out, cleared
+}
+
+func stripSensitiveSlice(src []any) ([]any, []string) {
+	out := make([]any, len(src))
+	var cleared []string
+	for i, elem := range src {
+		switch val := elem.(type) {
+		case map[string]any:
+			cleanedMap, mapCleared := stripSensitiveKeys(val)
+			cleared = append(cleared, mapCleared...)
+			out[i] = cleanedMap
+		case []any:
+			cleanedSub, subCleared := stripSensitiveSlice(val)
+			cleared = append(cleared, subCleared...)
+			out[i] = cleanedSub
+		default:
+			out[i] = cloneValue(elem)
+		}
 	}
 	return out, cleared
 }
@@ -906,6 +965,10 @@ func mergePluginConfig(prev, incoming map[string]any) map[string]any {
 }
 
 func mergePluginConfigInternal(prev, incoming map[string]any, forceSensitive bool) map[string]any {
+	return mergePluginConfigWithOpts(prev, incoming, forceSensitive, false)
+}
+
+func mergePluginConfigWithOpts(prev, incoming map[string]any, forceSensitive, emptyOnMissingMasked bool) map[string]any {
 	merged := cloneMap(prev)
 	existingByLower := make(map[string]string, len(merged))
 	existingByNorm := make(map[string]string, len(merged))
@@ -933,6 +996,9 @@ func mergePluginConfigInternal(prev, incoming map[string]any, forceSensitive boo
 				if oldStr, okOld := merged[targetKey].(string); okOld && strings.TrimSpace(oldStr) != "" {
 					continue
 				}
+				if emptyOnMissingMasked {
+					merged[targetKey] = ""
+				}
 				// Never persist literal masked placeholder "********" when no prior secret exists.
 				continue
 			}
@@ -940,9 +1006,9 @@ func mergePluginConfigInternal(prev, incoming map[string]any, forceSensitive boo
 			merged[targetKey] = val
 		case map[string]any:
 			if prevMap, okPrev := merged[targetKey].(map[string]any); okPrev {
-				merged[targetKey] = mergePluginConfigInternal(prevMap, val, keySensitive)
+				merged[targetKey] = mergePluginConfigWithOpts(prevMap, val, keySensitive, emptyOnMissingMasked)
 			} else {
-				merged[targetKey] = mergePluginConfigInternal(map[string]any{}, val, keySensitive)
+				merged[targetKey] = mergePluginConfigWithOpts(map[string]any{}, val, keySensitive, emptyOnMissingMasked)
 			}
 		case []any:
 			if prevSlice, okPrev := merged[targetKey].([]any); okPrev {
@@ -984,11 +1050,11 @@ func mergePluginSlice(prev, incoming []any, forceSensitive bool) []any {
 		case map[string]any:
 			if hasPrev {
 				if prevMap, okPrev := prevElem.(map[string]any); okPrev {
-					out[i] = mergePluginConfigInternal(prevMap, val, forceSensitive)
+					out[i] = mergePluginConfigWithOpts(prevMap, val, forceSensitive, true)
 					continue
 				}
 			}
-			out[i] = cloneMap(val)
+			out[i] = mergePluginConfigWithOpts(map[string]any{}, val, forceSensitive, true)
 		case []any:
 			if hasPrev {
 				if prevSub, okPrev := prevElem.([]any); okPrev {
@@ -996,7 +1062,7 @@ func mergePluginSlice(prev, incoming []any, forceSensitive bool) []any {
 					continue
 				}
 			}
-			out[i] = cloneSlice(val)
+			out[i] = mergePluginSlice(nil, val, forceSensitive)
 		default:
 			out[i] = cloneValue(elem)
 		}

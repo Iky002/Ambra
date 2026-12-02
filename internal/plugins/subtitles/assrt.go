@@ -87,15 +87,15 @@ func (p *AssrtProvider) SetHTTPClient(c *http.Client) {
 }
 
 func (p *AssrtProvider) DefaultConfig() map[string]any {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
+	snap := p.snapshot()
 	out := map[string]any{
-		"enabled":  p.enabled,
-		"priority": p.priority,
-		"base_url": p.baseURL,
+		"enabled":    snap.enabled,
+		"priority":   snap.priority,
+		"base_url":   snap.baseURL,
+		"user_agent": snap.userAgent,
 	}
-	if p.token != "" {
-		out["token"] = p.token
+	if snap.token != "" {
+		out["token"] = snap.token
 	}
 	return out
 }
@@ -143,12 +143,18 @@ func (p *AssrtProvider) Configure(cfg map[string]any) error {
 	if v, ok := getString(cfg, "user_agent", "UserAgent"); ok && strings.TrimSpace(v) != "" {
 		nextUA = strings.TrimSpace(v)
 	}
-	if v, ok := getString(cfg, "base_url", "BaseURL", "BaseUrl"); ok && strings.TrimSpace(v) != "" {
-		trimmed, err := validateConfigurableBaseURL("assrt", v, p.baseURL, p.customClient)
-		if err != nil {
-			return err
+	if v, ok := getString(cfg, "base_url", "BaseURL", "BaseUrl"); ok {
+		var trimmed string
+		if strings.TrimSpace(v) == "" {
+			trimmed = assrtDefaultURL
+		} else {
+			var err error
+			trimmed, err = validateConfigurableBaseURL("assrt", v, p.baseURL, p.customClient)
+			if err != nil {
+				return err
+			}
 		}
-		if urlHostLower(trimmed) != urlHostLower(p.baseURL) && !hasNewToken {
+		if baseURLOriginChanged(p.baseURL, trimmed) && !hasNewToken {
 			nextToken = ""
 		}
 		nextBaseURL = trimmed
@@ -200,7 +206,7 @@ func (p *AssrtProvider) SearchSubtitles(ctx context.Context, q plugins.SubtitleS
 		"Accept":        "application/json",
 	}, maxAPIResponseBytes)
 	if err != nil {
-		return nil, fmt.Errorf("assrt: search request failed: %w", err)
+		return nil, fmt.Errorf("assrt: search request failed: %w", redactSecretError(err, snap.token))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("assrt: search returned status %d", resp.StatusCode)
@@ -224,10 +230,10 @@ func (p *AssrtProvider) SearchSubtitles(ctx context.Context, q plugins.SubtitleS
 		} `json:"sub"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("assrt: invalid search JSON: %w", err)
+		return nil, fmt.Errorf("assrt: invalid search JSON: %w", redactSecretError(err, snap.token))
 	}
 	if parsed.Status != 0 {
-		return nil, fmt.Errorf("assrt: api status %d: %s", parsed.Status, parsed.Errmsg)
+		return nil, redactSecretError(fmt.Errorf("assrt: api status %d: %s", parsed.Status, parsed.Errmsg), snap.token)
 	}
 
 	out := make([]plugins.RemoteSubtitleInfo, 0, len(parsed.Sub.Subs))
@@ -284,7 +290,7 @@ func (p *AssrtProvider) DownloadSubtitle(ctx context.Context, subtitleID string)
 		"Accept":        "application/json",
 	}, maxAPIResponseBytes)
 	if err != nil {
-		return nil, fmt.Errorf("assrt: detail request failed: %w", err)
+		return nil, fmt.Errorf("assrt: detail request failed: %w", redactSecretError(err, snap.token))
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, fmt.Errorf("assrt: subtitle %d not found: %w", numericID, sqlite.ErrNotFound)
@@ -313,10 +319,10 @@ func (p *AssrtProvider) DownloadSubtitle(ctx context.Context, subtitleID string)
 		} `json:"sub"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("assrt: invalid detail JSON: %w", err)
+		return nil, fmt.Errorf("assrt: invalid detail JSON: %w", redactSecretError(err, snap.token))
 	}
 	if parsed.Status != 0 {
-		return nil, fmt.Errorf("assrt: detail api status %d: %s", parsed.Status, parsed.Errmsg)
+		return nil, redactSecretError(fmt.Errorf("assrt: detail api status %d: %s", parsed.Status, parsed.Errmsg), snap.token)
 	}
 	if len(parsed.Sub.Subs) == 0 {
 		return nil, fmt.Errorf("assrt: subtitle %d empty detail: %w", numericID, sqlite.ErrNotFound)
@@ -353,14 +359,14 @@ func (p *AssrtProvider) DownloadSubtitle(ctx context.Context, subtitleID string)
 	}
 
 	if err := ValidateDownloadURL(bestURL, snap.customClient); err != nil {
-		return nil, fmt.Errorf("assrt: unsafe download url: %w", err)
+		return nil, fmt.Errorf("assrt: unsafe download url: %w", redactSecretError(err, snap.token))
 	}
 
 	rawSub, dlResp, err := doBoundedGet(ctx, snap.client, bestURL, map[string]string{
 		"User-Agent": snap.userAgent,
 	}, maxSubtitleDownloadBytes)
 	if err != nil {
-		return nil, fmt.Errorf("assrt: download subtitle failed: %w", err)
+		return nil, fmt.Errorf("assrt: download subtitle failed: %w", redactSecretError(err, snap.token))
 	}
 	if dlResp.StatusCode == http.StatusNotFound {
 		return nil, fmt.Errorf("assrt: subtitle download 404: %w", sqlite.ErrNotFound)
@@ -372,7 +378,7 @@ func (p *AssrtProvider) DownloadSubtitle(ctx context.Context, subtitleID string)
 	fnHint := firstNonEmpty(bestName, filenameFromResponse(dlResp, bestURL), fmtHint)
 	utf8Bytes, format, lang, err := ExtractAndDecodeSubtitle(rawSub, fnHint, epHint, effectiveLang)
 	if err != nil {
-		return nil, fmt.Errorf("assrt: %w", err)
+		return nil, fmt.Errorf("assrt: %w", redactSecretError(err, snap.token))
 	}
 	return &plugins.SubtitleDownloadResult{
 		Language: lang,

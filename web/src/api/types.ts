@@ -316,6 +316,7 @@ export interface ParentalRatingOption {
 export interface NotificationItem {
   Id: string
   UserId?: string
+  AdminOnly?: boolean
   Date: string
   IsRead: boolean
   Name: string
@@ -619,6 +620,19 @@ export interface LiveTvChannelMapping {
   ProviderChannelId: string
   TunerChannelName?: string
   ProviderChannelName?: string
+}
+
+export interface ChannelMappingOptionsResponse {
+  TunerChannels: Array<{
+    Id: string
+    Name: string
+    Number?: string
+    ProviderChannelId?: string
+  }>
+  ProviderChannels: NameIdPair[]
+  Mappings: LiveTvChannelMapping[]
+  ProviderId?: string
+  ProviderName?: string
 }
 
 export interface ItemFilters2Response {

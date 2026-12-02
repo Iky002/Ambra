@@ -256,41 +256,41 @@ run_hc_case() {
 
 # 9a. Default fallback -> http://127.0.0.1:8096/System/Ping
 hc_out="$(run_hc_case default_port)"
-assert_contains "$hc_out" "CURL|-fsS http://127.0.0.1:8096/System/Ping" "hc default_port"
+assert_contains "$hc_out" "CURL|-g -fsS --max-time 4 http://127.0.0.1:8096/System/Ping" "hc default_port"
 
 # 9b. AMBRA_HTTP_ADDR wildcard mappings ("", 0.0.0.0, [::], ::, *)
 hc_out="$(run_hc_case wildcard_colon AMBRA_HTTP_ADDR=":9090")"
-assert_contains "$hc_out" "CURL|-fsS http://127.0.0.1:9090/System/Ping" "hc wildcard :9090"
+assert_contains "$hc_out" "CURL|-g -fsS --max-time 4 http://127.0.0.1:9090/System/Ping" "hc wildcard :9090"
 
 hc_out="$(run_hc_case wildcard_ipv4 AMBRA_HTTP_ADDR="0.0.0.0:9091")"
-assert_contains "$hc_out" "CURL|-fsS http://127.0.0.1:9091/System/Ping" "hc wildcard 0.0.0.0"
+assert_contains "$hc_out" "CURL|-g -fsS --max-time 4 http://127.0.0.1:9091/System/Ping" "hc wildcard 0.0.0.0"
 
 hc_out="$(run_hc_case wildcard_ipv6_bracket AMBRA_HTTP_ADDR="[::]:9092")"
-assert_contains "$hc_out" "CURL|-fsS http://127.0.0.1:9092/System/Ping" "hc wildcard [::]"
+assert_contains "$hc_out" "CURL|-g -fsS --max-time 4 http://127.0.0.1:9092/System/Ping" "hc wildcard [::]"
 
 hc_out="$(run_hc_case wildcard_ipv6_bare AMBRA_HTTP_ADDR="::")"
-assert_contains "$hc_out" "CURL|-fsS http://127.0.0.1:8096/System/Ping" "hc wildcard ::"
+assert_contains "$hc_out" "CURL|-g -fsS --max-time 4 http://127.0.0.1:8096/System/Ping" "hc wildcard ::"
 
 hc_out="$(run_hc_case wildcard_star AMBRA_HTTP_ADDR="*:9093")"
-assert_contains "$hc_out" "CURL|-fsS http://127.0.0.1:9093/System/Ping" "hc wildcard *"
+assert_contains "$hc_out" "CURL|-g -fsS --max-time 4 http://127.0.0.1:9093/System/Ping" "hc wildcard *"
 
 # 9c. Explicit IPv4 and bracketed IPv6 bind hosts preserved
 hc_out="$(run_hc_case explicit_ipv4 AMBRA_HTTP_ADDR="192.168.10.25:8123")"
-assert_contains "$hc_out" "CURL|-fsS http://192.168.10.25:8123/System/Ping" "hc explicit IPv4"
+assert_contains "$hc_out" "CURL|-g -fsS --max-time 4 http://192.168.10.25:8123/System/Ping" "hc explicit IPv4"
 
 hc_out="$(run_hc_case explicit_ipv6 AMBRA_HTTP_ADDR="[::1]:8124")"
-assert_contains "$hc_out" "CURL|-fsS http://[::1]:8124/System/Ping" "hc explicit bracketed IPv6"
+assert_contains "$hc_out" "CURL|-g -fsS --max-time 4 http://[::1]:8124/System/Ping" "hc explicit bracketed IPv6"
 
 # 9d. /proc/1/cmdline (-addr / --addr=...) resolution
 CMDLINE_SEPARATE="${TMP_DIR}/cmdline_sep"
 printf '/usr/local/bin/ambra\000-data\000/data\000-addr\0000.0.0.0:8899\000' > "$CMDLINE_SEPARATE"
 hc_out="$(run_hc_case cmdline_sep AMBRA_PROC_CMDLINE="$CMDLINE_SEPARATE")"
-assert_contains "$hc_out" "CURL|-fsS http://127.0.0.1:8899/System/Ping" "hc cmdline -addr"
+assert_contains "$hc_out" "CURL|-g -fsS --max-time 4 http://127.0.0.1:8899/System/Ping" "hc cmdline -addr"
 
 CMDLINE_EQ="${TMP_DIR}/cmdline_eq"
 printf '/usr/local/bin/ambra\000--addr=[fd00::1]:8877\000' > "$CMDLINE_EQ"
 hc_out="$(run_hc_case cmdline_eq AMBRA_PROC_CMDLINE="$CMDLINE_EQ")"
-assert_contains "$hc_out" "CURL|-fsS http://[fd00::1]:8877/System/Ping" "hc cmdline --addr="
+assert_contains "$hc_out" "CURL|-g -fsS --max-time 4 http://[fd00::1]:8877/System/Ping" "hc cmdline --addr="
 
 # 9e. ${DATA_DIR}/config/ambra.json "http_addr" resolution
 HC_DATA_DIR="${TMP_DIR}/hc_data"
@@ -302,9 +302,26 @@ cat > "${HC_DATA_DIR}/config/ambra.json" <<'EOF'
 }
 EOF
 hc_out="$(run_hc_case config_json DATA_DIR="$HC_DATA_DIR")"
-assert_contains "$hc_out" "CURL|-fsS http://127.0.0.2:7096/System/Ping" "hc ambra.json http_addr"
+assert_contains "$hc_out" "CURL|-g -fsS --max-time 4 http://127.0.0.2:7096/System/Ping" "hc ambra.json http_addr"
 
-# 9f. Propagates non-zero exit when curl fails
+# 9f. Rejects URL path/fragment injection in ambra.json and symlinked ambra.json
+HC_INJ_DIR="${TMP_DIR}/hc_inj"
+mkdir -p "${HC_INJ_DIR}/config"
+cat > "${HC_INJ_DIR}/config/ambra.json" <<'EOF'
+{
+  "http_addr": "169.254.169.254/latest/meta-data#:80"
+}
+EOF
+hc_out="$(run_hc_case config_inj DATA_DIR="$HC_INJ_DIR")"
+assert_contains "$hc_out" "CURL|-g -fsS --max-time 4 http://127.0.0.1:80/System/Ping" "hc ambra.json injection sanitized"
+
+HC_SYM_DIR="${TMP_DIR}/hc_sym"
+mkdir -p "${HC_SYM_DIR}/config"
+ln -s "${HC_DATA_DIR}/config/ambra.json" "${HC_SYM_DIR}/config/ambra.json"
+hc_out="$(run_hc_case config_sym DATA_DIR="$HC_SYM_DIR")"
+assert_contains "$hc_out" "CURL|-g -fsS --max-time 4 http://127.0.0.1:8096/System/Ping" "hc symlink ambra.json ignored"
+
+# 9g. Propagates non-zero exit when curl fails
 if env -i PATH="${MOCK_BIN}:${ORIG_PATH}" MOCK_CURL_OUT="${TMP_DIR}/hc_fail.out" MOCK_CURL_FAIL=1 AMBRA_PROC_CMDLINE="$EMPTY_CMDLINE" \
   sh "$HEALTHCHECK"; then
   printf 'FAIL [hc_curl_fail]: expected non-zero exit status when curl fails\n' >&2

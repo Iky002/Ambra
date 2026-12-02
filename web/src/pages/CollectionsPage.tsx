@@ -26,16 +26,19 @@ import { AdminModal, FeedbackBanner } from './admin/adminUtils'
 type CollectionTab = 'BoxSet' | 'Playlist'
 const COLLECTIONS_PAGE_SIZE = 48
 
-function canEditPlaylist(
+function normGuid(id: string): string {
+  return id.replace(/-/g, '').toLowerCase()
+}
+
+export function canEditPlaylist(
   pl: BaseItemDto | null | undefined,
   userId: string,
   isAdmin: boolean,
 ): boolean {
   if (!pl || pl.Type !== 'Playlist') return false
   return (
-    isAdmin ||
-    !pl.ParentId ||
-    pl.ParentId.replace(/-/g, '').toLowerCase() === userId.replace(/-/g, '').toLowerCase()
+    Boolean(isAdmin) ||
+    (Boolean(pl.ParentId) && Boolean(userId) && normGuid(pl.ParentId!) === normGuid(userId))
   )
 }
 

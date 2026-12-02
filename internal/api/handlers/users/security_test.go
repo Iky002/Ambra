@@ -187,6 +187,8 @@ func TestAuthenticateByNameIPAggregateAndDeterministicCap(t *testing.T) {
 
 	r := chi.NewRouter()
 	authMW := middleware.NewAuth(authSvc, sessMgr)
+	fixedSprayTime := time.Now().UTC()
+	h.nowFn = func() time.Time { return fixedSprayTime }
 	RegisterRoutes(r, authMW, h)
 
 	// 1. Single IP spraying arbitrary distinct usernames MUST hit 429 at authByNameIPRateLimit (60).

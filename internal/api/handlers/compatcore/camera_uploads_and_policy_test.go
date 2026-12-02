@@ -136,51 +136,65 @@ func TestCameraUploadsDeduplicationCleanupAndValidationV0110(t *testing.T) {
 		Client: auth.ClientInfo{DeviceID: "dev-admin"},
 	}
 
-	// Validation & RBAC failures on CameraUploads.
-	if r := doAuthCtxReqV0110(t, env.router, user2AC, http.MethodGet, "/Devices/CameraUploads", nil, ""); r.Code != http.StatusBadRequest {
+	// Non-admin user2AC is strictly rejected with 403 Forbidden on GET and POST /Devices/CameraUploads.
+	if r := doAuthCtxReqV0110(t, env.router, user2AC, http.MethodGet, "/Devices/CameraUploads?DeviceId=dev-user2", nil, ""); r.Code != http.StatusForbidden {
+		t.Fatalf("non-admin GET CameraUploads expected 403, got %d", r.Code)
+	}
+	if r := doAuthCtxReqV0110(t, env.router, user2AC, http.MethodPost, "/Devices/CameraUploads?DeviceId=dev-user2&Name=a.jpg", []byte("img"), "image/jpeg"); r.Code != http.StatusForbidden {
+		t.Fatalf("non-admin POST CameraUploads expected 403, got %d", r.Code)
+	}
+
+	// Admin validation failures on CameraUploads.
+	if r := doAuthCtxReqV0110(t, env.router, adminAC, http.MethodGet, "/Devices/CameraUploads", nil, ""); r.Code != http.StatusBadRequest {
 		t.Fatalf("missing DeviceId GET expected 400, got %d", r.Code)
 	}
-	if r := doAuthCtxReqV0110(t, env.router, user2AC, http.MethodGet, "/Devices/CameraUploads?DeviceId=dev-admin", nil, ""); r.Code != http.StatusForbidden {
-		t.Fatalf("cross-user DeviceId GET expected 403, got %d", r.Code)
-	}
-	if r := doAuthCtxReqV0110(t, env.router, user2AC, http.MethodPost, "/Devices/CameraUploads", []byte("img"), "image/jpeg"); r.Code != http.StatusBadRequest {
+	if r := doAuthCtxReqV0110(t, env.router, adminAC, http.MethodPost, "/Devices/CameraUploads", []byte("img"), "image/jpeg"); r.Code != http.StatusBadRequest {
 		t.Fatalf("missing DeviceId POST expected 400, got %d", r.Code)
 	}
-	if r := doAuthCtxReqV0110(t, env.router, user2AC, http.MethodPost, "/Devices/CameraUploads?DeviceId=dev-admin&Name=a.jpg", []byte("img"), "image/jpeg"); r.Code != http.StatusForbidden {
-		t.Fatalf("cross-user DeviceId POST expected 403, got %d", r.Code)
-	}
-	if r := doAuthCtxReqV0110(t, env.router, user2AC, http.MethodPost, "/Devices/CameraUploads?DeviceId=dev-user2&Name=bad.exe", []byte("img"), ""); r.Code != http.StatusBadRequest {
+	if r := doAuthCtxReqV0110(t, env.router, adminAC, http.MethodPost, "/Devices/CameraUploads?DeviceId=dev-admin&Name=bad.exe", []byte("img"), ""); r.Code != http.StatusBadRequest {
 		t.Fatalf("bad ext POST expected 400, got %d", r.Code)
 	}
-	if r := doAuthCtxReqV0110(t, env.router, user2AC, http.MethodPost, "/Devices/CameraUploads?DeviceId=dev-user2&Name=a.jpg&Album=..", []byte("img"), ""); r.Code != http.StatusBadRequest {
+	if r := doAuthCtxReqV0110(t, env.router, adminAC, http.MethodPost, "/Devices/CameraUploads?DeviceId=dev-admin&Name=a.jpg&Album=..", []byte("img"), ""); r.Code != http.StatusBadRequest {
 		t.Fatalf("bad Album POST expected 400, got %d", r.Code)
 	}
-	if r := doAuthCtxReqV0110(t, env.router, user2AC, http.MethodPost, "/Devices/CameraUploads?DeviceId=dev-user2&Name=a.jpg&Id=bad%00id", []byte("img"), ""); r.Code != http.StatusBadRequest {
+	if r := doAuthCtxReqV0110(t, env.router, adminAC, http.MethodPost, "/Devices/CameraUploads?DeviceId=dev-admin&Name=a.jpg&Id=bad%00id", []byte("img"), ""); r.Code != http.StatusBadRequest {
 		t.Fatalf("control char Id POST expected 400, got %d", r.Code)
 	}
-	if r := doAuthCtxReqV0110(t, env.router, user2AC, http.MethodPost, "/Devices/CameraUploads?DeviceId=dev-user2&Name=a.jpg", []byte{}, "image/jpeg"); r.Code != http.StatusBadRequest {
+	if r := doAuthCtxReqV0110(t, env.router, adminAC, http.MethodPost, "/Devices/CameraUploads?DeviceId=dev-admin&Name=a.jpg", []byte{}, "image/jpeg"); r.Code != http.StatusBadRequest {
 		t.Fatalf("empty upload body expected 400, got %d", r.Code)
 	}
-	bigReq := httptest.NewRequest(http.MethodPost, "/Devices/CameraUploads?DeviceId=dev-user2&Name=a.jpg", strings.NewReader("x"))
+	bigReq := httptest.NewRequest(http.MethodPost, "/Devices/CameraUploads?DeviceId=dev-admin&Name=a.jpg", strings.NewReader("x"))
 	bigReq.ContentLength = maxCameraUploadBytes + 1
-	bigReq = bigReq.WithContext(middleware.WithAuthContext(bigReq.Context(), user2AC))
+	bigReq = bigReq.WithContext(middleware.WithAuthContext(bigReq.Context(), adminAC))
 	bigRec := httptest.NewRecorder()
 	env.router.ServeHTTP(bigRec, bigReq)
 	if bigRec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized ContentLength expected 413, got %d", bigRec.Code)
 	}
 
-	// Stream upload + deduplication by FileID + MIME auto-detection when Content-Type is application/json.
+	// Stream upload + deduplication by FileID + orphan physical file cleanup on rename + MIME auto-detection.
 	payload1 := []byte("first-camera-photo-data")
 	payload2 := []byte("updated-camera-photo-data-longer")
-	if r := doAuthCtxReqV0110(t, env.router, user2AC, http.MethodPost, "/Devices/CameraUploads?DeviceId=dev-user2&Name=IMG_100.jpg&Album=Summer&Id=photo-100", payload1, "application/json"); r.Code != http.StatusNoContent {
+	if r := doAuthCtxReqV0110(t, env.router, adminAC, http.MethodPost, "/Devices/CameraUploads?DeviceId=dev-admin&Name=IMG_100.jpg&Album=Summer&Id=photo-100", payload1, "application/json"); r.Code != http.StatusNoContent {
 		t.Fatalf("upload 1 failed: %d %s", r.Code, r.Body.String())
 	}
-	if r := doAuthCtxReqV0110(t, env.router, user2AC, http.MethodPost, "/Devices/CameraUploads?DeviceId=dev-user2&Name=IMG_100.jpg&Album=Summer&Id=photo-100", payload2, ""); r.Code != http.StatusNoContent {
-		t.Fatalf("upload 2 (dedupe upsert) failed: %d %s", r.Code, r.Body.String())
+	adminDir := sanitizeFilename(guid.Normalize(env.admin.ID))
+	oldPhysPath := filepath.Join(env.cfg.DataDir, "camera-uploads", adminDir, "Summer", "IMG_100.jpg")
+	if _, err := os.Stat(oldPhysPath); err != nil {
+		t.Fatalf("expected initial upload file on disk at %s: %v", oldPhysPath, err)
+	}
+	if r := doAuthCtxReqV0110(t, env.router, adminAC, http.MethodPost, "/Devices/CameraUploads?DeviceId=dev-admin&Name=IMG_100_v2.jpg&Album=Autumn&Id=photo-100", payload2, ""); r.Code != http.StatusNoContent {
+		t.Fatalf("upload 2 (dedupe rename upsert) failed: %d %s", r.Code, r.Body.String())
+	}
+	newPhysPath := filepath.Join(env.cfg.DataDir, "camera-uploads", adminDir, "Autumn", "IMG_100_v2.jpg")
+	if _, err := os.Stat(oldPhysPath); !os.IsNotExist(err) {
+		t.Fatalf("expected superseded orphan camera upload file %s to be cleaned up, stat err=%v", oldPhysPath, err)
+	}
+	if _, err := os.Stat(newPhysPath); err != nil {
+		t.Fatalf("expected renamed camera upload file on disk at %s: %v", newPhysPath, err)
 	}
 
-	listRes := doAuthCtxReqV0110(t, env.router, user2AC, http.MethodGet, "/Devices/CameraUploads?DeviceId=dev-user2", nil, "")
+	listRes := doAuthCtxReqV0110(t, env.router, adminAC, http.MethodGet, "/Devices/CameraUploads?DeviceId=dev-admin", nil, "")
 	if listRes.Code != http.StatusOK {
 		t.Fatalf("GET CameraUploads failed: %d %s", listRes.Code, listRes.Body.String())
 	}
@@ -191,8 +205,55 @@ func TestCameraUploadsDeduplicationCleanupAndValidationV0110(t *testing.T) {
 	if err := json.Unmarshal(listRes.Body.Bytes(), &listBody); err != nil {
 		t.Fatal(err)
 	}
-	if len(listBody.FilesUploaded) != 1 || listBody.FilesUploaded[0]["Id"] != "photo-100" || int64(listBody.FilesUploaded[0]["Size"].(float64)) != int64(len(payload2)) {
-		t.Fatalf("expected 1 deduplicated camera upload with updated size, got %+v", listBody)
+	if len(listBody.FilesUploaded) != 1 || listBody.FilesUploaded[0]["Id"] != "photo-100" || listBody.FilesUploaded[0]["Name"] != "IMG_100_v2.jpg" || int64(listBody.FilesUploaded[0]["Size"].(float64)) != int64(len(payload2)) {
+		t.Fatalf("expected 1 deduplicated camera upload with updated name & size, got %+v", listBody)
+	}
+
+	// Enforce per-user byte quota (10 GiB) and file count quota (2000).
+	quotaAdmin, err := authSvc.CreateUser(ctx, "quota-admin", "adminpass", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = env.userRepo.CreateAccessToken(ctx, &sqlite.AccessTokenRecord{
+		Token: "tok-quota-adm", UserID: quotaAdmin.ID, DeviceID: "dev-quota", DeviceName: "QuotaPhone", AppName: "Emby", AppVersion: "1.0",
+	})
+	quotaAC := &middleware.AuthContext{
+		User:   quotaAdmin,
+		Token:  "tok-quota-adm",
+		Client: auth.ClientInfo{DeviceID: "dev-quota"},
+	}
+	if err := env.userRepo.UpsertCameraUpload(ctx, &sqlite.CameraUploadRecord{
+		UserID: quotaAdmin.ID, DeviceID: "dev-quota", FileID: "near-bytes", Name: "big.mp4", Album: "Roll",
+		MimeType: "video/mp4", FilePath: "camera-uploads/q/big.mp4", FileSize: maxCameraUploadTotalBytes - 4,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if r := doAuthCtxReqV0110(t, env.router, quotaAC, http.MethodPost, "/Devices/CameraUploads?DeviceId=dev-quota&Id=over-bytes&Name=over.jpg", []byte("12345"), "image/jpeg"); r.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 when exceeding 10 GiB per-user camera upload byte quota, got %d %s", r.Code, r.Body.String())
+	}
+	// Seed 2000 tiny entries to verify count quota blocks a 2001st distinct FileID while allowing update of an existing FileID.
+	tx, err := env.store.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = tx.ExecContext(ctx, `DELETE FROM camera_uploads WHERE user_id = ?`, guid.Normalize(quotaAdmin.ID))
+	for i := 0; i < maxCameraUploadsPerUser; i++ {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO camera_uploads (user_id, device_id, file_id, name, album, mime_type, file_path, file_size, item_id, created_at)
+			VALUES (?, 'dev-quota', ?, 'p.jpg', 'Roll', 'image/jpeg', 'camera-uploads/q/p.jpg', 10, '', 1)`,
+			guid.Normalize(quotaAdmin.ID), fmt.Sprintf("f-%d", i),
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if r := doAuthCtxReqV0110(t, env.router, quotaAC, http.MethodPost, "/Devices/CameraUploads?DeviceId=dev-quota&Id=f-2000&Name=extra.jpg", []byte("ok"), "image/jpeg"); r.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 when exceeding %d per-user camera upload count quota, got %d", maxCameraUploadsPerUser, r.Code)
+	}
+	if r := doAuthCtxReqV0110(t, env.router, quotaAC, http.MethodPost, "/Devices/CameraUploads?DeviceId=dev-quota&Id=f-0&Name=replace0.jpg", []byte("ok"), "image/jpeg"); r.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 when updating existing FileID at count limit, got %d %s", r.Code, r.Body.String())
 	}
 
 	// Non-admin postDevicesDelete direct handler call (disconnects own device), then admin POST /Devices/Delete cleans device artifacts!
@@ -204,11 +265,11 @@ func TestCameraUploadsDeduplicationCleanupAndValidationV0110(t *testing.T) {
 		t.Fatalf("non-admin own postDevicesDelete expected 204, got %d", selfDelRec.Code)
 	}
 
-	// Admin deletes device -> purges camera_uploads table rows for dev-user2.
-	if r := doAuthCtxReqV0110(t, env.router, adminAC, http.MethodPost, "/Devices/Delete", []byte(`{"Id":"dev-user2"}`), "application/json"); r.Code != http.StatusNoContent {
+	// Admin deletes device -> purges camera_uploads table rows for dev-admin.
+	if r := doAuthCtxReqV0110(t, env.router, adminAC, http.MethodPost, "/Devices/Delete", []byte(`{"Id":"dev-admin"}`), "application/json"); r.Code != http.StatusNoContent {
 		t.Fatalf("admin POST /Devices/Delete expected 204, got %d", r.Code)
 	}
-	afterDelRes := doAuthCtxReqV0110(t, env.router, adminAC, http.MethodGet, "/Devices/CameraUploads?DeviceId=dev-user2", nil, "")
+	afterDelRes := doAuthCtxReqV0110(t, env.router, adminAC, http.MethodGet, "/Devices/CameraUploads?DeviceId=dev-admin", nil, "")
 	_ = json.Unmarshal(afterDelRes.Body.Bytes(), &listBody)
 	if len(listBody.FilesUploaded) != 0 {
 		t.Fatalf("expected camera uploads purged after device delete, got %+v", listBody.FilesUploaded)

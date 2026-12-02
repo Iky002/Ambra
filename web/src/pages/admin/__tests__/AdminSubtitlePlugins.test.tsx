@@ -438,9 +438,8 @@ describe('Built-in Online Subtitle Provider Plugins', () => {
     })
 
     const subs = await api.searchRemoteSubtitles('item-dune-2', 'chi')
-    expect(subs.length).toBeGreaterThanOrEqual(4)
-    expect(subs[0].ProviderName).toBe('SubHD 字幕站')
-    expect(subs[1].ProviderName).toBe('Zimuku 字幕库')
+    expect(subs).toHaveLength(2)
+    expect(subs.map((s) => s.ProviderName)).toEqual(['SubHD 字幕站', 'Zimuku 字幕库'])
 
     // 5. 下载远端字幕并验证外挂字幕轨写入条目 PlaybackInfo
     const beforePb = await api.getPlaybackInfo('item-dune-2', auth.User.Id)
@@ -456,5 +455,79 @@ describe('Built-in Online Subtitle Provider Plugins', () => {
     )
     expect(afterSubs.length).toBe(beforeSubCount + 1)
     expect(afterSubs[afterSubs.length - 1].Title).toContain(subs[0].Id)
+  })
+
+  it('H-09: PluginsTab 在修改 base_url 域名或将 HTTPS 降级为 HTTP 时展示安全警告横幅、更新密钥占位提示，并在未重填时自动清空旧密钥', async () => {
+    vi.spyOn(api, 'getPlugins').mockResolvedValue(SUBTITLE_PLUGINS)
+    const getCfgSpy = vi.spyOn(api, 'getPluginConfiguration').mockResolvedValueOnce({
+      enabled: true,
+      priority: 35,
+      base_url: 'https://subhd.tv',
+      token: MASKED_PLUGIN_SECRET,
+      cookie: MASKED_PLUGIN_SECRET,
+    })
+    const updateSpy = vi.spyOn(api, 'updatePluginConfiguration').mockResolvedValue(undefined)
+
+    renderWithQueryClient(<PluginsTab />)
+
+    const subhdCard = (await screen.findByText('SubHD 字幕站')).closest(
+      'div.rounded-2xl',
+    ) as HTMLElement
+    fireEvent.click(within(subhdCard).getByRole('button', { name: '编辑配置' }))
+
+    const urlInput = (await screen.findByLabelText('镜像站 / Base URL')) as HTMLInputElement
+    const tokenInput = screen.getByLabelText('API Token（可选）') as HTMLInputElement
+    const cookieInput = screen.getByLabelText('Cookie（可选）') as HTMLInputElement
+
+    // 初始同源 HTTPS：无警告横幅，显示常规已配置占位符
+    expect(screen.queryByTestId('plugin-baseurl-origin-warning')).not.toBeInTheDocument()
+    expect(tokenInput.placeholder).toContain('已配置密钥')
+    expect(cookieInput.placeholder).toContain('已配置密钥')
+
+    // 1. 同域名仅修改路径：不触发警告
+    fireEvent.change(urlInput, { target: { value: 'https://subhd.tv/v2' } })
+    expect(screen.queryByTestId('plugin-baseurl-origin-warning')).not.toBeInTheDocument()
+    expect(tokenInput.placeholder).toContain('已配置密钥')
+
+    // 2. HTTPS -> HTTP 协议降级（同域名）：立即触发警告横幅并切换占位符
+    fireEvent.change(urlInput, { target: { value: 'http://subhd.tv/v2' } })
+    expect(screen.getByTestId('plugin-baseurl-origin-warning')).toHaveTextContent(
+      /将 HTTPS 降级为 HTTP/,
+    )
+    expect(tokenInput.placeholder).toContain('域名或协议已变更')
+    expect(cookieInput.placeholder).toContain('域名或协议已变更')
+
+    // 3. 修改为第三方镜像域名，仅重填 cookie，token 留空 -> 保存时 token 清空为空串、cookie 使用新值
+    fireEvent.change(urlInput, { target: { value: 'https://other-subhd.example.com' } })
+    expect(screen.getByTestId('plugin-baseurl-origin-warning')).toBeInTheDocument()
+    fireEvent.change(cookieInput, { target: { value: 'new_mirror_cookie=1' } })
+
+    fireEvent.click(screen.getByRole('button', { name: '保存配置' }))
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith('ambra.builtin.subhd', {
+        enabled: true,
+        Enabled: true,
+        priority: 35,
+        Priority: 35,
+        base_url: 'https://other-subhd.example.com',
+        token: '',
+        cookie: 'new_mirror_cookie=1',
+      })
+    })
+
+    // 4. 若原本是镜像域名，清空输入框回退默认官方域名（不同 Host）同样触发警告
+    getCfgSpy.mockResolvedValueOnce({
+      enabled: true,
+      priority: 28,
+      base_url: 'https://assrt-mirror.example.org/v1',
+      token: MASKED_PLUGIN_SECRET,
+    })
+    const assrtCard = screen.getByText('Assrt 射手网(伪)').closest('div.rounded-2xl') as HTMLElement
+    fireEvent.click(within(assrtCard).getByRole('button', { name: '编辑配置' }))
+    const assrtUrlInput = (await screen.findByLabelText('API Base URL')) as HTMLInputElement
+    expect(screen.queryByTestId('plugin-baseurl-origin-warning')).not.toBeInTheDocument()
+
+    fireEvent.change(assrtUrlInput, { target: { value: '' } })
+    expect(screen.getByTestId('plugin-baseurl-origin-warning')).toBeInTheDocument()
   })
 })

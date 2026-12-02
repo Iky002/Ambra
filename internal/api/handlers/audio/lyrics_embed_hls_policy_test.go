@@ -591,11 +591,20 @@ func TestV0110_AudioHLSPlaylistsSegmentsAndPolicies(t *testing.T) {
 		}
 	}
 	rOK := httptest.NewRequest(http.MethodGet, "/Audio/"+trackRated.ID+"/stream", nil)
+	rOK.RemoteAddr = "127.0.0.1:1234"
 	rOK = rOK.WithContext(middleware.WithAuthContext(rOK.Context(), resAC))
 	wOK := httptest.NewRecorder()
 	muxNoUR.ServeHTTP(wOK, rOK)
 	if wOK.Code != http.StatusOK {
-		t.Fatalf("no-userRepo canAccessItem expected 200 for trackRated, got %d", wOK.Code)
+		t.Fatalf("no-userRepo canAccessItem expected 200 on LAN for trackRated, got %d", wOK.Code)
+	}
+	rWAN := httptest.NewRequest(http.MethodGet, "/Audio/"+trackRated.ID+"/stream", nil)
+	rWAN.RemoteAddr = "8.8.8.8:1234"
+	rWAN = rWAN.WithContext(middleware.WithAuthContext(rWAN.Context(), resAC))
+	wWAN := httptest.NewRecorder()
+	muxNoUR.ServeHTTP(wWAN, rWAN)
+	if wWAN.Code != http.StatusForbidden {
+		t.Fatalf("M-02: expected 403 on WAN DirectStream when bitrate exceeds RemoteClientBitrateLimit, got %d", wWAN.Code)
 	}
 
 	// 2. Embedded lyrics via GET /Audio/{Id}/lyrics (fileSeg == "lyrics") + oversized external LRC 413

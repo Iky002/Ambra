@@ -57,6 +57,7 @@ interface ChannelMappingOptionsRaw {
     TunerChannelId?: string
     ProviderChannelId?: string
   }>
+  ProviderId?: string
   ProviderName?: string
 }
 
@@ -175,6 +176,8 @@ export function LiveTvTab() {
       }
     },
   })
+
+  const effectiveProviderId = activeProviderId || mappingOptions?.ProviderId || ''
 
   const serverMappingsByTunerId = useMemo(() => {
     const map: Record<string, string> = {}
@@ -435,6 +438,7 @@ export function LiveTvTab() {
   })
 
   const handleSaveChannelMapping = async (tunerChannelId: string) => {
+    if (!effectiveProviderId) return
     const providerChannelId = (
       draftMappings[tunerChannelId] ??
       serverMappingsByTunerId[tunerChannelId] ??
@@ -448,7 +452,7 @@ export function LiveTvTab() {
         {
           method: 'POST',
           body: JSON.stringify({
-            ProviderId: activeProviderId,
+            ProviderId: effectiveProviderId,
             TunerChannelId: tunerChannelId,
             ProviderChannelId: providerChannelId,
           }),
@@ -1335,7 +1339,7 @@ export function LiveTvTab() {
                               <button
                                 type="button"
                                 data-testid={`save-channel-mapping-${ch.Id}`}
-                                disabled={isSaving}
+                                disabled={isSaving || !effectiveProviderId}
                                 onClick={() => void handleSaveChannelMapping(ch.Id)}
                                 className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/15 px-2.5 py-1.5 text-xs font-semibold text-amber-300 transition-colors hover:bg-amber-500/25 disabled:opacity-50"
                               >

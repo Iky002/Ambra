@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -47,6 +48,7 @@ const (
 	maxLiveStreamSessionSeconds = int64(24 * 60 * 60)
 	maxTimers                   = 1000
 	maxSeriesTimers             = 200
+	maxTotalLiveTVPrograms      = 250_000
 )
 
 // AuthFuncs decouples route registration from the concrete middleware package.
@@ -1137,24 +1139,126 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, auth AuthFuncs) {
 	handleLiveTvAccess("GET /LiveTv/GuideInfo", h.handleGuideInfo)
 }
 
+func computeStreamTokenHash(rawToken string) string {
+	tok := strings.TrimSpace(rawToken)
+	if tok == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(tok))
+	return hex.EncodeToString(sum[:8])
+}
+
+func normalizeStreamTokenHash(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return "", true
+	}
+	if len(s) != 16 {
+		return "", false
+	}
+	if _, err := hex.DecodeString(s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func storedTokenMatchesStreamHash(stored, normTH string) bool {
+	stored = strings.TrimSpace(stored)
+	if stored == "" || len(normTH) != 16 {
+		return false
+	}
+	if strings.HasPrefix(stored, "sha256:") {
+		rest := strings.ToLower(strings.TrimPrefix(stored, "sha256:"))
+		if len(rest) >= 16 && subtle.ConstantTimeCompare([]byte(rest[:16]), []byte(normTH)) == 1 {
+			return true
+		}
+	}
+	cand := computeStreamTokenHash(stored)
+	return len(cand) == 16 && subtle.ConstantTimeCompare([]byte(cand), []byte(normTH)) == 1
+}
+
+func isActiveStreamTokenHash(ctx context.Context, ur *sqlite.UserRepo, uid, normTH string) bool {
+	if ur == nil || normTH == "" {
+		return true
+	}
+	store := ur.Store()
+	if store == nil || store.Reader == nil {
+		return true
+	}
+	scanMatch := func(query string, args ...any) (bool, error) {
+		rows, err := store.Reader.QueryContext(ctx, query, args...)
+		if err != nil {
+			return false, err
+		}
+		defer rows.Close()
+		matched := false
+		for rows.Next() {
+			var tok string
+			if err := rows.Scan(&tok); err != nil {
+				return false, err
+			}
+			if storedTokenMatchesStreamHash(tok, normTH) {
+				matched = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return false, err
+		}
+		return matched, nil
+	}
+	if uid != "" {
+		ok, err := scanMatch(`SELECT token FROM access_tokens WHERE user_id = ?`, uid)
+		return err == nil && ok
+	}
+	if ok, err := scanMatch(`SELECT token FROM api_keys`); err == nil && ok {
+		return true
+	}
+	ok, err := scanMatch(`SELECT token FROM access_tokens`)
+	return err == nil && ok
+}
+
+func (h *Handler) callerStreamTokenHash(r *http.Request) string {
+	if r == nil || h.getUserRepo() == nil {
+		return ""
+	}
+	ac, ok := middleware.AuthFromContext(r.Context())
+	if !ok || ac == nil || strings.TrimSpace(ac.Token) == "" {
+		return ""
+	}
+	return computeStreamTokenHash(ac.Token)
+}
+
 func (h *Handler) isSignedStreamUserAllowed(ctx context.Context, rawUID string) bool {
 	return h.isSignedStreamUserAllowedWithRemote(ctx, rawUID, false)
 }
 
 func (h *Handler) isSignedStreamUserAllowedWithRemote(ctx context.Context, rawUID string, isRemote bool) bool {
+	return h.isSignedStreamUserAndTokenAllowedWithRemote(ctx, rawUID, "", isRemote)
+}
+
+func (h *Handler) isSignedStreamUserAndTokenAllowedWithRemote(ctx context.Context, rawUID, rawTH string, isRemote bool) bool {
 	if isRemote && h.cfg != nil && !h.cfg.Snapshot().IsGlobalRemoteAccessEnabled() {
 		return false
 	}
+	normTH, okTH := normalizeStreamTokenHash(rawTH)
+	if !okTH {
+		return false
+	}
 	uid := guid.Normalize(rawUID)
+	ur := h.getUserRepo()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if normTH != "" && ur != nil {
+		if !isActiveStreamTokenHash(ctx, ur, uid, normTH) {
+			return false
+		}
+	}
 	if uid == "" {
 		return true
 	}
-	ur := h.getUserRepo()
 	if ur == nil {
 		return true
-	}
-	if ctx == nil {
-		ctx = context.Background()
 	}
 	u, err := ur.GetUserByID(ctx, uid)
 	if err != nil || u == nil || u.IsDisabled || u.Policy.IsDisabled {
@@ -1173,11 +1277,15 @@ func (h *Handler) isSignedStreamUserAllowedWithRemote(ctx context.Context, rawUI
 }
 
 func (h *Handler) isSignedStreamAllowedForRequest(r *http.Request, rawUID string) bool {
+	return h.isSignedStreamAllowedForRequestWithTH(r, rawUID, "")
+}
+
+func (h *Handler) isSignedStreamAllowedForRequestWithTH(r *http.Request, rawUID, rawTH string) bool {
 	if r == nil {
-		return h.isSignedStreamUserAllowedWithRemote(context.Background(), rawUID, false)
+		return h.isSignedStreamUserAndTokenAllowedWithRemote(context.Background(), rawUID, rawTH, false)
 	}
 	isRemote := !netutil.IsLocalOrLANRequest(r)
-	return h.isSignedStreamUserAllowedWithRemote(r.Context(), rawUID, isRemote)
+	return h.isSignedStreamUserAndTokenAllowedWithRemote(r.Context(), rawUID, rawTH, isRemote)
 }
 
 func (h *Handler) isCallerRemoteAllowed(r *http.Request) bool {
@@ -1237,15 +1345,16 @@ func (h *Handler) validateSignedStreamTarget(r *http.Request) (valid bool, revok
 	iatStr := strings.TrimSpace(q.Get("iat"))
 	lanParam := strings.TrimSpace(q.Get("lan"))
 	uidParam := strings.TrimSpace(q.Get("uid"))
+	thParam := strings.TrimSpace(q.Get("th"))
 	if target == "" || sig == "" || expStr == "" || (lanParam != "0" && lanParam != "1") {
 		return false, false
 	}
 	reqAllowLAN := lanParam == "1"
 	if iatStr != "" {
-		if _, _, ok := h.verifyProxyTargetWithIATAndUser(id, target, reqAllowLAN, iatStr, expStr, uidParam, sig); !ok {
+		if _, _, ok := h.verifyProxyTargetWithIATUserAndTH(id, target, reqAllowLAN, iatStr, expStr, uidParam, thParam, sig); !ok {
 			return false, false
 		}
-	} else if !h.verifyProxyTargetWithUser(id, target, reqAllowLAN, expStr, uidParam, sig) {
+	} else if !h.verifyProxyTargetWithUserAndTH(id, target, reqAllowLAN, expStr, uidParam, thParam, sig) {
 		return false, false
 	}
 	ch, ok := h.GetChannelByID(id)
@@ -1255,7 +1364,7 @@ func (h *Handler) validateSignedStreamTarget(r *http.Request) (valid bool, revok
 	if reqAllowLAN && !h.channelAllowsPrivateLANForChannel(ch) {
 		return false, false
 	}
-	if !h.isSignedStreamAllowedForRequest(r, uidParam) {
+	if !h.isSignedStreamAllowedForRequestWithTH(r, uidParam, thParam) {
 		return false, true
 	}
 	return true, false
@@ -1563,6 +1672,10 @@ func (h *Handler) signProxyTarget(channelID, target string, allowPrivateLAN bool
 }
 
 func (h *Handler) signProxyTargetWithUser(channelID, target string, allowPrivateLAN bool, exp int64, uid string) string {
+	return h.signProxyTargetWithUserAndTH(channelID, target, allowPrivateLAN, exp, uid, "")
+}
+
+func (h *Handler) signProxyTargetWithUserAndTH(channelID, target string, allowPrivateLAN bool, exp int64, uid, th string) string {
 	lanFlag := "0"
 	if allowPrivateLAN {
 		lanFlag = "1"
@@ -1579,6 +1692,10 @@ func (h *Handler) signProxyTargetWithUser(channelID, target string, allowPrivate
 		mac.Write([]byte{0})
 		mac.Write([]byte("uid=" + normUID))
 	}
+	if normTH, ok := normalizeStreamTokenHash(th); ok && normTH != "" {
+		mac.Write([]byte{0})
+		mac.Write([]byte("th=" + normTH))
+	}
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
@@ -1587,7 +1704,15 @@ func (h *Handler) verifyProxyTarget(channelID, target string, allowPrivateLAN bo
 }
 
 func (h *Handler) verifyProxyTargetWithUser(channelID, target string, allowPrivateLAN bool, expStr, uid, sig string) bool {
+	return h.verifyProxyTargetWithUserAndTH(channelID, target, allowPrivateLAN, expStr, uid, "", sig)
+}
+
+func (h *Handler) verifyProxyTargetWithUserAndTH(channelID, target string, allowPrivateLAN bool, expStr, uid, th, sig string) bool {
 	if len(h.proxySecret) == 0 {
+		return false
+	}
+	normTH, ok := normalizeStreamTokenHash(th)
+	if !ok {
 		return false
 	}
 	exp, err := strconv.ParseInt(strings.TrimSpace(expStr), 10, 64)
@@ -1598,7 +1723,7 @@ func (h *Handler) verifyProxyTargetWithUser(channelID, target string, allowPriva
 	if err != nil || len(got) != sha256.Size {
 		return false
 	}
-	expectedHex := h.signProxyTargetWithUser(channelID, target, allowPrivateLAN, exp, uid)
+	expectedHex := h.signProxyTargetWithUserAndTH(channelID, target, allowPrivateLAN, exp, uid, normTH)
 	expected, err := hex.DecodeString(expectedHex)
 	if err != nil {
 		return false
@@ -1611,6 +1736,10 @@ func (h *Handler) signProxyTargetWithIAT(channelID, target string, allowPrivateL
 }
 
 func (h *Handler) signProxyTargetWithIATAndUser(channelID, target string, allowPrivateLAN bool, iat, exp int64, uid string) string {
+	return h.signProxyTargetWithIATUserAndTH(channelID, target, allowPrivateLAN, iat, exp, uid, "")
+}
+
+func (h *Handler) signProxyTargetWithIATUserAndTH(channelID, target string, allowPrivateLAN bool, iat, exp int64, uid, th string) string {
 	lanFlag := "0"
 	if allowPrivateLAN {
 		lanFlag = "1"
@@ -1629,6 +1758,10 @@ func (h *Handler) signProxyTargetWithIATAndUser(channelID, target string, allowP
 		mac.Write([]byte{0})
 		mac.Write([]byte("uid=" + normUID))
 	}
+	if normTH, ok := normalizeStreamTokenHash(th); ok && normTH != "" {
+		mac.Write([]byte{0})
+		mac.Write([]byte("th=" + normTH))
+	}
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
@@ -1637,7 +1770,15 @@ func (h *Handler) verifyProxyTargetWithIAT(channelID, target string, allowPrivat
 }
 
 func (h *Handler) verifyProxyTargetWithIATAndUser(channelID, target string, allowPrivateLAN bool, iatStr, expStr, uid, sig string) (int64, int64, bool) {
+	return h.verifyProxyTargetWithIATUserAndTH(channelID, target, allowPrivateLAN, iatStr, expStr, uid, "", sig)
+}
+
+func (h *Handler) verifyProxyTargetWithIATUserAndTH(channelID, target string, allowPrivateLAN bool, iatStr, expStr, uid, th, sig string) (int64, int64, bool) {
 	if len(h.proxySecret) == 0 {
+		return 0, 0, false
+	}
+	normTH, ok := normalizeStreamTokenHash(th)
+	if !ok {
 		return 0, 0, false
 	}
 	nowUnix := h.nowUTC().Unix()
@@ -1653,7 +1794,7 @@ func (h *Handler) verifyProxyTargetWithIATAndUser(channelID, target string, allo
 	if err != nil || len(got) != sha256.Size {
 		return 0, 0, false
 	}
-	expectedHex := h.signProxyTargetWithIATAndUser(channelID, target, allowPrivateLAN, iat, exp, uid)
+	expectedHex := h.signProxyTargetWithIATUserAndTH(channelID, target, allowPrivateLAN, iat, exp, uid, normTH)
 	expected, err := hex.DecodeString(expectedHex)
 	if err != nil || !hmac.Equal(got, expected) {
 		return 0, 0, false
@@ -1773,6 +1914,7 @@ func (h *Handler) handleStreamChannel(w http.ResponseWriter, r *http.Request) {
 	var sessionIAT int64
 	var maxExp int64
 	var streamUID string
+	var streamTH string
 	if target := strings.TrimSpace(r.URL.Query().Get("target")); target != "" {
 		q := r.URL.Query()
 		sig := strings.TrimSpace(q.Get("sig"))
@@ -1780,6 +1922,7 @@ func (h *Handler) handleStreamChannel(w http.ResponseWriter, r *http.Request) {
 		iatStr := strings.TrimSpace(q.Get("iat"))
 		lanParam := strings.TrimSpace(q.Get("lan"))
 		uidParam := strings.TrimSpace(q.Get("uid"))
+		thParam := strings.TrimSpace(q.Get("th"))
 		if lanParam != "0" && lanParam != "1" {
 			httpx.Error(w, http.StatusForbidden, "invalid or missing target scope")
 			return
@@ -1790,14 +1933,14 @@ func (h *Handler) handleStreamChannel(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if iatStr != "" {
-			iat, _, valid := h.verifyProxyTargetWithIATAndUser(id, target, reqAllowLAN, iatStr, expStr, uidParam, sig)
+			iat, _, valid := h.verifyProxyTargetWithIATUserAndTH(id, target, reqAllowLAN, iatStr, expStr, uidParam, thParam, sig)
 			if !valid {
 				httpx.Error(w, http.StatusForbidden, "invalid, expired, or missing target signature")
 				return
 			}
 			sessionIAT = iat
 		} else {
-			if !h.verifyProxyTargetWithUser(id, target, reqAllowLAN, expStr, uidParam, sig) {
+			if !h.verifyProxyTargetWithUserAndTH(id, target, reqAllowLAN, expStr, uidParam, thParam, sig) {
 				httpx.Error(w, http.StatusForbidden, "invalid, expired, or missing target signature")
 				return
 			}
@@ -1805,7 +1948,7 @@ func (h *Handler) handleStreamChannel(w http.ResponseWriter, r *http.Request) {
 				maxExp = parsedExp
 			}
 		}
-		if !h.isSignedStreamAllowedForRequest(r, uidParam) {
+		if !h.isSignedStreamAllowedForRequestWithTH(r, uidParam, thParam) {
 			httpx.Error(w, http.StatusForbidden, "Live TV stream access revoked for this user")
 			return
 		}
@@ -1816,6 +1959,7 @@ func (h *Handler) handleStreamChannel(w http.ResponseWriter, r *http.Request) {
 		streamURL = target
 		allowPrivateLAN = reqAllowLAN
 		streamUID = guid.Normalize(uidParam)
+		streamTH, _ = normalizeStreamTokenHash(thParam)
 	} else {
 		if !h.isCallerRemoteAllowed(r) {
 			httpx.Error(w, http.StatusForbidden, "Remote access is disabled")
@@ -1825,8 +1969,9 @@ func (h *Handler) handleStreamChannel(w http.ResponseWriter, r *http.Request) {
 		if callerID, _, hasAuth := h.callerAuthInfo(r); hasAuth && callerID != "" {
 			streamUID = guid.Normalize(callerID)
 		}
+		streamTH = h.callerStreamTokenHash(r)
 	}
-	h.proxyChannelStreamWithSessionAndUser(w, r, id, streamURL, allowPrivateLAN, sessionIAT, maxExp, streamUID)
+	h.proxyChannelStreamWithSessionUserAndTH(w, r, id, streamURL, allowPrivateLAN, sessionIAT, maxExp, streamUID, streamTH)
 }
 
 type flushWriter struct {
@@ -1939,6 +2084,10 @@ func (h *Handler) proxyChannelStreamWithSession(w http.ResponseWriter, r *http.R
 }
 
 func (h *Handler) proxyChannelStreamWithSessionAndUser(w http.ResponseWriter, r *http.Request, channelID, streamURL string, allowPrivateLAN bool, sessionIAT, maxExp int64, verifiedUID string) {
+	h.proxyChannelStreamWithSessionUserAndTH(w, r, channelID, streamURL, allowPrivateLAN, sessionIAT, maxExp, verifiedUID, "")
+}
+
+func (h *Handler) proxyChannelStreamWithSessionUserAndTH(w http.ResponseWriter, r *http.Request, channelID, streamURL string, allowPrivateLAN bool, sessionIAT, maxExp int64, verifiedUID, verifiedTH string) {
 	var streamUID string
 	if v := strings.TrimSpace(verifiedUID); v != "" {
 		streamUID = guid.Normalize(v)
@@ -1946,6 +2095,13 @@ func (h *Handler) proxyChannelStreamWithSessionAndUser(w http.ResponseWriter, r 
 		if callerID, _, hasAuth := h.callerAuthInfo(r); hasAuth && callerID != "" {
 			streamUID = guid.Normalize(callerID)
 		}
+	}
+	isSignedSubTarget := r != nil && strings.TrimSpace(r.URL.Query().Get("target")) != ""
+	var streamTH string
+	if normTH, ok := normalizeStreamTokenHash(verifiedTH); ok && normTH != "" {
+		streamTH = normTH
+	} else if !isSignedSubTarget {
+		streamTH = h.callerStreamTokenHash(r)
 	}
 	trimmed := strings.TrimSpace(streamURL)
 	if err := h.validateStreamURL(trimmed, allowPrivateLAN); err != nil {
@@ -1962,7 +2118,6 @@ func (h *Handler) proxyChannelStreamWithSessionAndUser(w http.ResponseWriter, r 
 		return
 	}
 
-	isSignedSubTarget := r != nil && strings.TrimSpace(r.URL.Query().Get("target")) != ""
 	isHLSStream := isSignedSubTarget || isHLSStreamURLForHub(trimmed)
 	if r == nil || r.Method != http.MethodHead {
 		if isHLSStream {
@@ -1986,7 +2141,7 @@ func (h *Handler) proxyChannelStreamWithSessionAndUser(w http.ResponseWriter, r 
 
 	// Multiplex continuous named channel streams across concurrent viewers via LiveStreamHub.
 	if h.streamHub != nil && strings.TrimSpace(channelID) != "" && !isSignedSubTarget && !isHLSStreamURLForHub(trimmed) {
-		h.serveMultiplexedStream(w, r, channelID, trimmed, ua, allowPrivateLAN, sessionIAT, maxExp, streamUID, client)
+		h.serveMultiplexedStream(w, r, channelID, trimmed, ua, allowPrivateLAN, sessionIAT, maxExp, streamUID, streamTH, client)
 		return
 	}
 
@@ -2071,7 +2226,7 @@ func (h *Handler) proxyChannelStreamWithSessionAndUser(w http.ResponseWriter, r 
 			}
 
 			proxyBase := computeHLSProxyBase(r, channelID)
-			rewritten := h.rewriteHLSPlaylistWithSessionAndUser(string(raw), originURL, baseURL, channelID, proxyBase, "", allowPrivateLAN, sessionIAT, maxExp, streamUID)
+			rewritten := h.rewriteHLSPlaylistWithSessionUserAndTH(string(raw), originURL, baseURL, channelID, proxyBase, "", allowPrivateLAN, sessionIAT, maxExp, streamUID, streamTH)
 			safeCT := "application/vnd.apple.mpegurl"
 			if !sniffedHLS {
 				safeCT = sanitizeLiveTVProxyContentType(ct, "application/vnd.apple.mpegurl")
@@ -2124,7 +2279,7 @@ func (h *Handler) serveMultiplexedStream(
 	channelID, streamURL, userAgent string,
 	allowPrivateLAN bool,
 	sessionIAT, maxExp int64,
-	streamUID string,
+	streamUID, streamTH string,
 	client *http.Client,
 ) {
 	key := streamKeyForChannel(channelID, streamURL, allowPrivateLAN)
@@ -2159,7 +2314,7 @@ func (h *Handler) serveMultiplexedStream(
 		if channelID != "" {
 			originURL, _ := url.Parse(strings.TrimSpace(streamURL))
 			proxyBase := computeHLSProxyBase(r, channelID)
-			rewritten := h.rewriteHLSPlaylistWithSessionAndUser(string(b.hlsRaw), originURL, b.baseURL, channelID, proxyBase, "", allowPrivateLAN, sessionIAT, maxExp, streamUID)
+			rewritten := h.rewriteHLSPlaylistWithSessionUserAndTH(string(b.hlsRaw), originURL, b.baseURL, channelID, proxyBase, "", allowPrivateLAN, sessionIAT, maxExp, streamUID, streamTH)
 			safeCT := "application/vnd.apple.mpegurl"
 			if isHLSPlaylistResponse(b.contentType, nil) {
 				safeCT = sanitizeLiveTVProxyContentType(b.contentType, "application/vnd.apple.mpegurl")
@@ -2306,6 +2461,10 @@ func (h *Handler) rewriteHLSPlaylistWithSession(playlist string, baseURL *url.UR
 }
 
 func (h *Handler) rewriteHLSPlaylistWithSessionAndUser(playlist string, originURL, baseURL *url.URL, channelID, proxyBase, token string, allowPrivateLAN bool, sessionIAT, maxExp int64, uid string) string {
+	return h.rewriteHLSPlaylistWithSessionUserAndTH(playlist, originURL, baseURL, channelID, proxyBase, token, allowPrivateLAN, sessionIAT, maxExp, uid, "")
+}
+
+func (h *Handler) rewriteHLSPlaylistWithSessionUserAndTH(playlist string, originURL, baseURL *url.URL, channelID, proxyBase, token string, allowPrivateLAN bool, sessionIAT, maxExp int64, uid, th string) string {
 	if originURL == nil {
 		originURL = baseURL
 	}
@@ -2324,6 +2483,7 @@ func (h *Handler) rewriteHLSPlaylistWithSessionAndUser(playlist string, originUR
 		exp = maxExp
 	}
 	normUID := guid.Normalize(uid)
+	normTH, _ := normalizeStreamTokenHash(th)
 	rewriteURI := func(rawURI string) (string, bool) {
 		trimmed := strings.TrimSpace(rawURI)
 		if trimmed == "" {
@@ -2352,17 +2512,23 @@ func (h *Handler) rewriteHLSPlaylistWithSessionAndUser(playlist string, originUR
 		}
 		var proxied string
 		if sessionIAT > 0 {
-			sig := h.signProxyTargetWithIATAndUser(channelID, resolvedStr, subAllowLAN, sessionIAT, exp, normUID)
+			sig := h.signProxyTargetWithIATUserAndTH(channelID, resolvedStr, subAllowLAN, sessionIAT, exp, normUID, normTH)
 			proxied = proxyBase + "?target=" + url.QueryEscape(resolvedStr) + "&exp=" + strconv.FormatInt(exp, 10) + "&iat=" + strconv.FormatInt(sessionIAT, 10) + "&lan=" + lanFlag
 			if normUID != "" {
 				proxied += "&uid=" + url.QueryEscape(normUID)
 			}
+			if normTH != "" {
+				proxied += "&th=" + url.QueryEscape(normTH)
+			}
 			proxied += "&sig=" + sig
 		} else {
-			sig := h.signProxyTargetWithUser(channelID, resolvedStr, subAllowLAN, exp, normUID)
+			sig := h.signProxyTargetWithUserAndTH(channelID, resolvedStr, subAllowLAN, exp, normUID, normTH)
 			proxied = proxyBase + "?target=" + url.QueryEscape(resolvedStr) + "&exp=" + strconv.FormatInt(exp, 10) + "&lan=" + lanFlag
 			if normUID != "" {
 				proxied += "&uid=" + url.QueryEscape(normUID)
+			}
+			if normTH != "" {
+				proxied += "&th=" + url.QueryEscape(normTH)
 			}
 			proxied += "&sig=" + sig
 		}
@@ -5320,10 +5486,17 @@ func (h *Handler) applyXMLTVGuideWithMappingsLocked(guide *XMLTVGuide, manualByP
 	}
 
 	matchedChannelIDs := make(map[string]struct{})
-	newPrograms := make([]ProgramInfo, 0, len(guide.Programmes))
+	initCap := len(guide.Programmes)
+	if initCap > maxTotalLiveTVPrograms {
+		initCap = maxTotalLiveTVPrograms
+	}
+	newPrograms := make([]ProgramInfo, 0, initCap)
 	serverID := h.serverID()
 
 	for _, prog := range guide.Programmes {
+		if len(newPrograms) >= maxTotalLiveTVPrograms {
+			break
+		}
 		chs := matchChannels(prog.Channel)
 		if len(chs) == 0 {
 			continue
@@ -5333,6 +5506,9 @@ func (h *Handler) applyXMLTVGuideWithMappingsLocked(guide *XMLTVGuide, manualByP
 			isSeries = true
 		}
 		for _, ch := range chs {
+			if len(newPrograms) >= maxTotalLiveTVPrograms {
+				break
+			}
 			matchedChannelIDs[ch.Id] = struct{}{}
 			newPrograms = append(newPrograms, ProgramInfo{
 				Id:            guid.New(),
@@ -5358,8 +5534,15 @@ func (h *Handler) applyXMLTVGuideWithMappingsLocked(guide *XMLTVGuide, manualByP
 		return nil
 	}
 
-	kept := make([]ProgramInfo, 0, len(h.state.Programs)+len(newPrograms))
+	maxOld := maxTotalLiveTVPrograms - len(newPrograms)
+	if maxOld < 0 {
+		maxOld = 0
+	}
+	kept := make([]ProgramInfo, 0, min(len(h.state.Programs), maxOld)+len(newPrograms))
 	for _, p := range h.state.Programs {
+		if len(kept) >= maxOld {
+			break
+		}
 		if _, replace := matchedChannelIDs[p.ChannelId]; !replace {
 			kept = append(kept, p)
 		}

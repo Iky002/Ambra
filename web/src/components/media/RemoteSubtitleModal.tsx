@@ -8,6 +8,7 @@ import { useI18n } from '../../i18n/I18nContext'
 interface RemoteSubtitleModalProps {
   open: boolean
   itemId: string
+  mediaSourceId?: string
   itemName?: string
   initialLanguage?: string
   onClose: () => void
@@ -28,6 +29,7 @@ const SUBTITLE_LANGUAGES: Array<{ code: string; labelKey: string }> = [
 export function RemoteSubtitleModal({
   open,
   itemId,
+  mediaSourceId,
   itemName,
   initialLanguage = 'chi',
   onClose,
@@ -73,7 +75,8 @@ export function RemoteSubtitleModal({
   })
 
   const downloadMutation = useMutation({
-    mutationFn: (sub: RemoteSubtitleInfo) => api.downloadRemoteSubtitle(itemId, sub.Id),
+    mutationFn: (sub: RemoteSubtitleInfo) =>
+      api.downloadRemoteSubtitle(itemId, sub.Id, mediaSourceId),
     onMutate: (sub) => {
       setDownloadingId(sub.Id)
       setFeedback(null)

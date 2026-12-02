@@ -365,10 +365,16 @@ describe('Stream 3: ItemDetailPage Emby Parity (Media Info / Chapters / Subtitle
       if (url.includes('/Similar')) {
         return jsonRes({ Items: [], TotalRecordCount: 0 })
       }
-      if (url === '/emby/Videos/movie-parity-1/Subtitles/3' && method === 'DELETE') {
+      if (
+        url === '/emby/Videos/movie-parity-1/Subtitles/3?MediaSourceId=src-parity-1' &&
+        method === 'DELETE'
+      ) {
         return emptyRes(204)
       }
-      if (url === '/emby/Videos/movie-parity-1/Subtitles' && method === 'POST') {
+      if (
+        url === '/emby/Videos/movie-parity-1/Subtitles?MediaSourceId=src-parity-1' &&
+        method === 'POST'
+      ) {
         return emptyRes(204)
       }
       return jsonRes({})
@@ -412,7 +418,7 @@ describe('Stream 3: ItemDetailPage Emby Parity (Media Info / Chapters / Subtitle
       expect(
         fetchSpy.mock.calls.some(
           ([u, init]) =>
-            String(u) === '/emby/Videos/movie-parity-1/Subtitles/3' &&
+            String(u) === '/emby/Videos/movie-parity-1/Subtitles/3?MediaSourceId=src-parity-1' &&
             (init as RequestInit)?.method === 'DELETE',
         ),
       ).toBe(true)
@@ -431,7 +437,7 @@ describe('Stream 3: ItemDetailPage Emby Parity (Media Info / Chapters / Subtitle
     await waitFor(() => {
       const uploadCall = fetchSpy.mock.calls.find(
         ([u, init]) =>
-          String(u) === '/emby/Videos/movie-parity-1/Subtitles' &&
+          String(u) === '/emby/Videos/movie-parity-1/Subtitles?MediaSourceId=src-parity-1' &&
           (init as RequestInit)?.method === 'POST',
       )
       expect(uploadCall).toBeDefined()

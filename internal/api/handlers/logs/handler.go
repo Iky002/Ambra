@@ -22,9 +22,11 @@ import (
 )
 
 var (
-	reLogKVToken     = regexp.MustCompile(`(?i)\b(api_key|x-emby-token|x-mediabrowser-token|access_token|tmdb_api_key)(\s*[:=]\s*"?)([^\s&"',;\r\n]+)`)
+	reLogURLUserInfo = regexp.MustCompile(`(?i)(https?://)[^/\s:@"']+:[^/\s@"']+@`)
+	reLogSignedQuery = regexp.MustCompile(`(?i)([?&](?:sign|sig|signature|token|auth|x-amz-signature|x-amz-credential)=)([^&\s"',;\r\n]+)`)
 	reLogAuthToken   = regexp.MustCompile(`(?i)(\bToken\s*=\s*")([^"]+)(")`)
-	reLogJSONToken   = regexp.MustCompile(`(?i)"(AccessToken|X-Emby-Token|X-MediaBrowser-Token|api_key|Secret|Password|Pw)"(\s*:\s*")([^"]+)(")`)
+	reLogKVToken     = regexp.MustCompile(`(?i)\b(api_key|x-emby-token|x-mediabrowser-token|access_token|tmdb_api_key|x-amz-signature|x-amz-credential)(\s*[:=]\s*"?)([^\s&"',;\r\n]+)`)
+	reLogJSONToken   = regexp.MustCompile(`(?i)"(AccessToken|X-Emby-Token|X-MediaBrowser-Token|api_key|Secret|Password|Pw|X-Amz-Signature|X-Amz-Credential)"(\s*:\s*")([^"]+)(")`)
 	reLogBearer      = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
 	reLogEmail       = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	reLogBracketIPv6 = regexp.MustCompile(`\[([0-9a-fA-F:.%]+)\](:\d{1,5})?`)
@@ -32,13 +34,20 @@ var (
 	reLogRawIPv6     = regexp.MustCompile(`(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}(?:%[A-Za-z0-9_.-]+)?(?:\.[0-9]{1,3}){0,3}`)
 )
 
-// SanitizeLogLine redacts tokens, Bearer credentials, email addresses, and non-loopback IPv4/IPv6 addresses.
+// SanitizeLogLine redacts URL userinfo, signed query params, tokens, Bearer credentials, email addresses, and non-loopback IPv4/IPv6 addresses.
 func SanitizeLogLine(line string) string {
-	s := reLogKVToken.ReplaceAllString(line, "${1}${2}[REDACTED]")
+	s := reLogURLUserInfo.ReplaceAllString(line, "https://REDACTED@")
+	s = reLogSignedQuery.ReplaceAllString(s, "${1}[REDACTED]")
 	s = reLogAuthToken.ReplaceAllString(s, "${1}[REDACTED]${3}")
+	s = reLogKVToken.ReplaceAllString(s, "${1}${2}[REDACTED]")
 	s = reLogJSONToken.ReplaceAllString(s, `"${1}"${2}[REDACTED]${4}`)
 	s = reLogBearer.ReplaceAllString(s, "Bearer [REDACTED]")
-	s = reLogEmail.ReplaceAllString(s, "[REDACTED_EMAIL]")
+	s = reLogEmail.ReplaceAllStringFunc(s, func(match string) string {
+		if strings.HasPrefix(match, "REDACTED@") {
+			return match
+		}
+		return "[REDACTED_EMAIL]"
+	})
 	s = reLogBracketIPv6.ReplaceAllStringFunc(s, func(match string) string {
 		sub := reLogBracketIPv6.FindStringSubmatch(match)
 		if len(sub) < 2 {

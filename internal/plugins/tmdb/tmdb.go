@@ -73,7 +73,7 @@ func (p *Provider) snapshot() providerConfig {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	apiKey := p.apiKey
-	if apiKey == "" && urlHostLower(p.baseURL) == urlHostLower(defaultBaseURL) {
+	if apiKey == "" && isOfficialTMDBHTTPSBaseURL(p.baseURL) {
 		apiKey = p.defaultAPIKey
 	}
 	return providerConfig{
@@ -178,6 +178,33 @@ func urlHostLower(raw string) string {
 	return strings.ToLower(strings.TrimSpace(u.Host))
 }
 
+func isOfficialTMDBHTTPSBaseURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.User != nil {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(u.Hostname()), "api.themoviedb.org") {
+		return false
+	}
+	port := u.Port()
+	return port == "" || port == "443"
+}
+
+func baseURLOriginChanged(oldRaw, newRaw string) bool {
+	if urlHostLower(oldRaw) != urlHostLower(newRaw) {
+		return true
+	}
+	oldU, err1 := url.Parse(strings.TrimSpace(oldRaw))
+	newU, err2 := url.Parse(strings.TrimSpace(newRaw))
+	if err1 == nil && err2 == nil && strings.EqualFold(oldU.Scheme, "https") && !strings.EqualFold(newU.Scheme, "https") {
+		return true
+	}
+	return false
+}
+
 func (p *Provider) Configure(cfg map[string]any) error {
 	if cfg == nil {
 		return nil
@@ -206,12 +233,18 @@ func (p *Provider) Configure(cfg map[string]any) error {
 		nextLanguage = v
 	}
 	for _, k := range []string{"base_url", "BaseUrl", "BaseURL"} {
-		if v, ok := cfg[k].(string); ok && strings.TrimSpace(v) != "" {
-			valid, err := validateHTTPBaseURL(v, p.baseURL, p.customClient)
-			if err != nil {
-				return fmt.Errorf("tmdb base_url: %w", err)
+		if v, ok := cfg[k].(string); ok {
+			var valid string
+			if strings.TrimSpace(v) == "" {
+				valid = defaultBaseURL
+			} else {
+				var err error
+				valid, err = validateHTTPBaseURL(v, p.baseURL, p.customClient)
+				if err != nil {
+					return fmt.Errorf("tmdb base_url: %w", err)
+				}
 			}
-			if urlHostLower(valid) != urlHostLower(p.baseURL) && !hasNewAPIKey {
+			if baseURLOriginChanged(p.baseURL, valid) && !hasNewAPIKey {
 				nextAPIKey = ""
 			}
 			nextBaseURL = valid
@@ -219,12 +252,16 @@ func (p *Provider) Configure(cfg map[string]any) error {
 		}
 	}
 	for _, k := range []string{"image_base_url", "ImageBaseUrl", "ImageBaseURL"} {
-		if v, ok := cfg[k].(string); ok && strings.TrimSpace(v) != "" {
-			valid, err := validateHTTPBaseURL(v, p.imageBaseURL, p.customClient)
-			if err != nil {
-				return fmt.Errorf("tmdb image_base_url: %w", err)
+		if v, ok := cfg[k].(string); ok {
+			if strings.TrimSpace(v) == "" {
+				nextImageBaseURL = defaultImageBaseURL
+			} else {
+				valid, err := validateHTTPBaseURL(v, p.imageBaseURL, p.customClient)
+				if err != nil {
+					return fmt.Errorf("tmdb image_base_url: %w", err)
+				}
+				nextImageBaseURL = valid
 			}
-			nextImageBaseURL = valid
 			break
 		}
 	}

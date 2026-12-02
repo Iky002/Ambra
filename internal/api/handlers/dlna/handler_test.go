@@ -536,6 +536,7 @@ func TestUPnPEventSubscriptions(t *testing.T) {
 
 	// Missing CALLBACK -> 412
 	req := httptest.NewRequest("SUBSCRIBE", "/Dlna/srv/contentdirectory/events", nil)
+	req.RemoteAddr = "192.168.1.50:54321"
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusPreconditionFailed {
@@ -544,6 +545,7 @@ func TestUPnPEventSubscriptions(t *testing.T) {
 
 	// Valid SUBSCRIBE
 	req = httptest.NewRequest("SUBSCRIBE", "/Dlna/srv/contentdirectory/events", nil)
+	req.RemoteAddr = "192.168.1.50:54321"
 	req.Header.Set("CALLBACK", "<http://192.168.1.50:9000/notify>")
 	req.Header.Set("NT", "upnp:event")
 	req.Header.Set("TIMEOUT", "Second-600")
@@ -565,6 +567,7 @@ func TestUPnPEventSubscriptions(t *testing.T) {
 
 	// Renew with valid SID
 	req = httptest.NewRequest("SUBSCRIBE", "/Dlna/srv/contentdirectory/events", nil)
+	req.RemoteAddr = "192.168.1.50:54321"
 	req.Header.Set("SID", sid)
 	req.Header.Set("TIMEOUT", "Second-infinite")
 	rec = httptest.NewRecorder()
@@ -575,6 +578,7 @@ func TestUPnPEventSubscriptions(t *testing.T) {
 
 	// Renew on wrong service -> 412
 	req = httptest.NewRequest("SUBSCRIBE", "/Dlna/srv/connectionmanager/events", nil)
+	req.RemoteAddr = "192.168.1.50:54321"
 	req.Header.Set("SID", sid)
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
@@ -584,6 +588,7 @@ func TestUPnPEventSubscriptions(t *testing.T) {
 
 	// UNSUBSCRIBE without SID -> 412
 	req = httptest.NewRequest("UNSUBSCRIBE", "/Dlna/srv/contentdirectory/events", nil)
+	req.RemoteAddr = "192.168.1.50:54321"
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusPreconditionFailed {
@@ -592,6 +597,7 @@ func TestUPnPEventSubscriptions(t *testing.T) {
 
 	// UNSUBSCRIBE valid SID -> 200
 	req = httptest.NewRequest("UNSUBSCRIBE", "/Dlna/srv/contentdirectory/events", nil)
+	req.RemoteAddr = "192.168.1.50:54321"
 	req.Header.Set("SID", sid)
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
@@ -604,6 +610,7 @@ func TestUPnPEventSubscriptions(t *testing.T) {
 
 	// UNSUBSCRIBE already-removed SID -> 412
 	req = httptest.NewRequest("UNSUBSCRIBE", "/Dlna/srv/contentdirectory/events", nil)
+	req.RemoteAddr = "192.168.1.50:54321"
 	req.Header.Set("SID", sid)
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
@@ -909,9 +916,10 @@ func TestDLNASignedStreamAndGENACap(t *testing.T) {
 	// 3. GENA subscription cap (256) and expiry pruning (using distinct LAN IPs to respect per-IP cap)
 	var firstSID string
 	for i := 0; i < maxDLNASubscriptions; i++ {
+		subIP := "192.168." + strconv.Itoa(1+i/maxDLNASubscriptionsPerIP) + "." + strconv.Itoa(10+i%maxDLNASubscriptionsPerIP)
 		req := httptest.NewRequest("SUBSCRIBE", "/Dlna/srv/contentdirectory/events", nil)
-		req.RemoteAddr = "192.168." + strconv.Itoa(1+i/maxDLNASubscriptionsPerIP) + "." + strconv.Itoa(10+i%maxDLNASubscriptionsPerIP) + ":9000"
-		req.Header.Set("CALLBACK", "<http://192.168.1.50:9000/notify>")
+		req.RemoteAddr = subIP + ":9000"
+		req.Header.Set("CALLBACK", "<http://"+subIP+":9000/notify>")
 		req.Header.Set("TIMEOUT", "Second-600")
 		recSub := httptest.NewRecorder()
 		mux.ServeHTTP(recSub, req)
@@ -929,7 +937,7 @@ func TestDLNASignedStreamAndGENACap(t *testing.T) {
 	// 257th subscription must be rejected with 503 Service Unavailable
 	reqOverflow := httptest.NewRequest("SUBSCRIBE", "/Dlna/srv/contentdirectory/events", nil)
 	reqOverflow.RemoteAddr = "192.168.250.10:9000"
-	reqOverflow.Header.Set("CALLBACK", "<http://192.168.1.50:9000/notify>")
+	reqOverflow.Header.Set("CALLBACK", "<http://192.168.250.10:9000/notify>")
 	recOverflow := httptest.NewRecorder()
 	mux.ServeHTTP(recOverflow, reqOverflow)
 	if recOverflow.Code != http.StatusServiceUnavailable {
@@ -944,7 +952,8 @@ func TestDLNASignedStreamAndGENACap(t *testing.T) {
 	h.mu.Unlock()
 
 	reqAfterPrune := httptest.NewRequest("SUBSCRIBE", "/Dlna/srv/contentdirectory/events", nil)
-	reqAfterPrune.Header.Set("CALLBACK", "<http://192.168.1.50:9000/notify>")
+	reqAfterPrune.RemoteAddr = "192.168.1.10:9000"
+	reqAfterPrune.Header.Set("CALLBACK", "<http://192.168.1.10:9000/notify>")
 	recAfterPrune := httptest.NewRecorder()
 	mux.ServeHTTP(recAfterPrune, reqAfterPrune)
 	if recAfterPrune.Code != http.StatusOK {

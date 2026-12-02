@@ -1,4 +1,6 @@
 import type { MediaStream } from '../api/types'
+import { getActiveLocale, translateForLocale } from '../i18n/I18nContext'
+import type { LocaleCode } from '../i18n/types'
 
 export type SubtitleEngineKind = 'ass' | 'pgs' | 'vtt' | 'none'
 
@@ -56,19 +58,32 @@ export function detectChineseVariant(stream: MediaStream): string | undefined {
   return undefined
 }
 
-export function getSubtitleMeta(stream?: MediaStream | null): SubtitleMeta {
+function localizeVariantBadge(variant: string | undefined, locale: LocaleCode): string | undefined {
+  if (!variant) return undefined
+  if (variant === '双语') return translateForLocale(locale, 'subtitleMeta.variantBilingual')
+  if (variant === '简繁') return translateForLocale(locale, 'subtitleMeta.variantChsCht')
+  if (variant === '简体') return translateForLocale(locale, 'subtitleMeta.variantChs')
+  if (variant === '繁体') return translateForLocale(locale, 'subtitleMeta.variantCht')
+  return variant
+}
+
+export function getSubtitleMeta(
+  stream?: MediaStream | null,
+  locale: LocaleCode = getActiveLocale(),
+): SubtitleMeta {
   if (!stream) {
     return {
       engine: 'none',
-      engineLabel: '关闭',
+      engineLabel: translateForLocale(locale, 'subtitleMeta.engineOff'),
       formatBadge: '',
-      displayLabel: '关闭字幕',
+      displayLabel: translateForLocale(locale, 'player.subtitleOff'),
     }
   }
 
   const engine = detectSubtitleEngine(stream)
   const codec = (stream.Codec || '').toUpperCase()
   const variantBadge = detectChineseVariant(stream)
+  const localizedVariant = localizeVariantBadge(variantBadge, locale)
 
   let formatBadge = codec || 'SUB'
   let engineLabel = 'Native VTT'
@@ -88,17 +103,22 @@ export function getSubtitleMeta(stream?: MediaStream | null): SubtitleMeta {
     stream.Title ||
     stream.DisplayLanguage ||
     stream.Language ||
-    `字幕轨 #${stream.Index}`
+    translateForLocale(locale, 'subtitleMeta.trackFallback', { index: stream.Index })
 
   const tags: string[] = []
-  if (variantBadge && !baseName.includes(variantBadge)) {
-    tags.push(variantBadge)
+  if (
+    variantBadge &&
+    localizedVariant &&
+    !baseName.includes(variantBadge) &&
+    !baseName.toLowerCase().includes(localizedVariant.toLowerCase())
+  ) {
+    tags.push(localizedVariant)
   }
   if (!baseName.toUpperCase().includes(formatBadge)) {
     tags.push(formatBadge)
   }
   if (stream.IsDefault) {
-    tags.push('默认')
+    tags.push(translateForLocale(locale, 'subtitleMeta.tagDefault'))
   }
 
   const displayLabel = tags.length > 0 ? `${baseName} [${tags.join(' · ')}]` : baseName
@@ -112,13 +132,23 @@ export function getSubtitleMeta(stream?: MediaStream | null): SubtitleMeta {
   }
 }
 
-export function getAudioLabel(stream: MediaStream): string {
+export function formatSubtitleLabel(
+  stream?: MediaStream | null,
+  locale: LocaleCode = getActiveLocale(),
+): string {
+  return getSubtitleMeta(stream, locale).displayLabel
+}
+
+export function getAudioLabel(
+  stream: MediaStream,
+  locale: LocaleCode = getActiveLocale(),
+): string {
   const base =
     stream.DisplayTitle ||
     stream.Title ||
     stream.DisplayLanguage ||
     stream.Language ||
-    `音轨 #${stream.Index}`
+    translateForLocale(locale, 'subtitleMeta.audioTrackFallback', { index: stream.Index })
   const parts: string[] = []
   if (stream.Codec && !base.toUpperCase().includes(stream.Codec.toUpperCase())) {
     parts.push(stream.Codec.toUpperCase())
@@ -136,6 +166,8 @@ export function getAudioLabel(stream: MediaStream): string {
   }
   return parts.length > 0 ? `${base} (${parts.join(' ')})` : base
 }
+
+export const formatAudioLabel = getAudioLabel
 
 /**
  * 将 SRT 文本转换为标准 WebVTT，并解析为时间轴 Cue 数组以便自定义高质量渲染。

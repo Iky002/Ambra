@@ -163,3 +163,91 @@ func TestAuditV0109_M27_AtomicConfigureAndL28_PascalCaseEnabled(t *testing.T) {
 		t.Fatal("expected Enabled=true via PascalCase key")
 	}
 }
+
+func TestDefaultAPIKeyStrictHTTPSPortEmptyResetDowngradeAndFetchImages(t *testing.T) {
+	ctx := context.Background()
+	p := New("", "zh-CN").WithDefaultAPIKey("builtin-tmdb-key")
+	p.SetHTTPClient(nil) // nil client ignored safely
+	p.SetHTTPClient(&http.Client{})
+
+	// 1. Built-in defaultAPIKey allowed ONLY on https://api.themoviedb.org with default port ("" or 443)
+	if err := p.Configure(map[string]any{"base_url": "https://api.themoviedb.org:443/3"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.snapshot().apiKey; got != "builtin-tmdb-key" {
+		t.Fatalf("expected defaultAPIKey on https://api.themoviedb.org:443/3, got %q", got)
+	}
+	for _, disallowed := range []string{
+		"http://api.themoviedb.org/3",
+		"https://api.themoviedb.org:8443/3",
+		"https://user:pass@api.themoviedb.org/3",
+		"https://93.184.216.34/3",
+	} {
+		if err := p.Configure(map[string]any{"base_url": disallowed}); err != nil {
+			t.Fatalf("Configure(%q): %v", disallowed, err)
+		}
+		if got := p.snapshot().apiKey; got != "" {
+			t.Fatalf("defaultAPIKey MUST NOT be injected on %q, got %q", disallowed, got)
+		}
+	}
+
+	// 2. HTTPS -> HTTP downgrade clears user api_key; empty base_url / image_base_url resets to built-in defaults and clears custom mirror key
+	if err := p.Configure(map[string]any{
+		"base_url":       "https://93.184.216.34/3",
+		"image_base_url": "https://93.184.216.34/img",
+		"api_key":        "custom-mirror-key",
+		"priority":       int64(18),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defCfg := p.DefaultConfig()
+	if defCfg["api_key"] != "custom-mirror-key" || defCfg["priority"] != 18 {
+		t.Fatalf("unexpected DefaultConfig: %+v", defCfg)
+	}
+	if err := p.Configure(map[string]any{"base_url": "http://93.184.216.34/3"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.snapshot().apiKey; got != "" {
+		t.Fatalf("expected api_key cleared on https->http downgrade, got %q", got)
+	}
+	_ = p.Configure(map[string]any{"api_key": "mirror-key-2"})
+	if err := p.Configure(map[string]any{"base_url": "  ", "image_base_url": ""}); err != nil {
+		t.Fatal(err)
+	}
+	snap := p.snapshot()
+	if snap.baseURL != defaultBaseURL || snap.imageBaseURL != defaultImageBaseURL {
+		t.Fatalf("expected empty base_url/image_base_url reset to defaults, got %+v", snap)
+	}
+	if _, hasUserKey := p.DefaultConfig()["api_key"]; hasUserKey {
+		t.Fatalf("expected custom mirror user api_key cleared on reset to default base_url: %+v", p.DefaultConfig())
+	}
+
+	// 3. Exercise FetchImages (disabled skip, empty title skip, title search -> images hit)
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/search/movie":
+			_, _ = w.Write([]byte(`{"results":[{"id":550,"title":"Fight Club","release_date":"1999-10-15"}]}`))
+		case "/movie/550/images":
+			_, _ = w.Write([]byte(`{"posters":[{"file_path":"/fc.jpg","width":500,"height":750,"iso_639_1":"en","vote_average":8.5}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer imgSrv.Close()
+
+	pImg := New("img-key", "en-US")
+	pImg.SetHTTPClient(imgSrv.Client())
+	_ = pImg.Configure(map[string]any{"base_url": imgSrv.URL, "api_key": "img-key", "enabled": false})
+	if hits, err := pImg.FetchImages(ctx, plugins.MediaQuery{ItemType: "Movie", Title: "Fight Club"}); err != nil || hits != nil {
+		t.Fatalf("expected nil when disabled, got %+v %v", hits, err)
+	}
+	_ = pImg.Configure(map[string]any{"enabled": true})
+	if hits, err := pImg.FetchImages(ctx, plugins.MediaQuery{ItemType: "Movie"}); err != nil || hits != nil {
+		t.Fatalf("expected nil when title and provider IDs empty, got %+v %v", hits, err)
+	}
+	hits, err := pImg.FetchImages(ctx, plugins.MediaQuery{ItemType: "Movie", OriginalTitle: "Fight Club", Year: 1999})
+	if err != nil || len(hits) != 1 || hits[0].Type != "Primary" {
+		t.Fatalf("FetchImages via search fallback failed: %+v %v", hits, err)
+	}
+}
+

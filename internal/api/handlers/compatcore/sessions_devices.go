@@ -705,7 +705,38 @@ func (h *Handler) cameraUploadsRootDir() string {
 	return filepath.Join(os.TempDir(), "ambra-camera-uploads")
 }
 
+func removeSupersededCameraUploadFile(rootDir, oldRecordedPath, currentFinalPath string) {
+	trimmed := strings.TrimSpace(oldRecordedPath)
+	if trimmed == "" {
+		return
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	var candidate string
+	if filepath.IsAbs(trimmed) {
+		candidate = filepath.Clean(trimmed)
+	} else {
+		slashed := strings.TrimPrefix(filepath.ToSlash(trimmed), "/")
+		slashed = strings.TrimPrefix(slashed, "camera-uploads/")
+		if slashed == "" {
+			return
+		}
+		candidate = filepath.Clean(filepath.Join(cleanRoot, filepath.FromSlash(slashed)))
+	}
+	if candidate == filepath.Clean(currentFinalPath) {
+		return
+	}
+	rel, err := filepath.Rel(cleanRoot, candidate)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return
+	}
+	_ = os.Remove(candidate)
+}
+
 func (h *Handler) getDeviceCameraUploads(w http.ResponseWriter, r *http.Request) {
+	if !h.isCallerAdmin(r) {
+		httpx.Error(w, http.StatusForbidden, "admin required")
+		return
+	}
 	q := httpx.ParseQuery(r)
 	deviceID := strings.TrimSpace(q.Get("DeviceId"))
 	if deviceID == "" {
@@ -757,6 +788,10 @@ func (h *Handler) getDeviceCameraUploads(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *Handler) postDeviceCameraUploads(w http.ResponseWriter, r *http.Request) {
+	if !h.isCallerAdmin(r) {
+		httpx.Error(w, http.StatusForbidden, "admin required")
+		return
+	}
 	q := httpx.ParseQuery(r)
 	deviceID := strings.TrimSpace(q.Get("DeviceId"))
 	if deviceID == "" {
@@ -811,6 +846,25 @@ func (h *Handler) postDeviceCameraUploads(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	var existingCount int
+	var existingBytes int64
+	if h.userRepo != nil {
+		var qErr error
+		existingCount, existingBytes, qErr = h.userRepo.GetCameraUploadUsageExcluding(r.Context(), callerUID, deviceID, fileID)
+		if qErr != nil {
+			httpx.Error(w, http.StatusInternalServerError, "failed to check camera upload quota")
+			return
+		}
+		if existingCount >= maxCameraUploadsPerUser {
+			httpx.Error(w, http.StatusRequestEntityTooLarge, "camera upload count quota exceeded")
+			return
+		}
+		if r.ContentLength > 0 && existingBytes+r.ContentLength > maxCameraUploadTotalBytes {
+			httpx.Error(w, http.StatusRequestEntityTooLarge, "camera upload storage quota exceeded")
+			return
+		}
+	}
+
 	safeUserDir := sanitizeFilename(callerUID)
 	rootDir := h.cameraUploadsRootDir()
 	albumDir := filepath.Join(rootDir, safeUserDir, safeAlbum)
@@ -859,6 +913,10 @@ func (h *Handler) postDeviceCameraUploads(w http.ResponseWriter, r *http.Request
 		httpx.Error(w, http.StatusInternalServerError, "failed to flush camera upload file")
 		return
 	}
+	if h.userRepo != nil && existingBytes+written > maxCameraUploadTotalBytes {
+		httpx.Error(w, http.StatusRequestEntityTooLarge, "camera upload storage quota exceeded")
+		return
+	}
 
 	finalPath := filepath.Join(albumDir, safeName)
 	relFileCheck, relFileErr := filepath.Rel(albumDir, finalPath)
@@ -883,7 +941,7 @@ func (h *Handler) postDeviceCameraUploads(w http.ResponseWriter, r *http.Request
 	relPath := filepath.ToSlash(filepath.Join("camera-uploads", safeUserDir, safeAlbum, safeName))
 
 	if h.userRepo != nil {
-		if err := h.userRepo.UpsertCameraUpload(r.Context(), &sqlite.CameraUploadRecord{
+		oldRelPath, err := h.userRepo.UpsertCameraUploadReplacing(r.Context(), &sqlite.CameraUploadRecord{
 			UserID:   callerUID,
 			DeviceID: deviceID,
 			FileID:   fileID,
@@ -892,10 +950,14 @@ func (h *Handler) postDeviceCameraUploads(w http.ResponseWriter, r *http.Request
 			MimeType: contentType,
 			FilePath: relPath,
 			FileSize: written,
-		}); err != nil {
+		})
+		if err != nil {
 			_ = os.Remove(finalPath)
 			httpx.Error(w, http.StatusInternalServerError, "failed to record camera upload")
 			return
+		}
+		if oldRelPath != "" && oldRelPath != relPath {
+			removeSupersededCameraUploadFile(rootDir, oldRelPath, finalPath)
 		}
 	} else {
 		kvKey := "device_camera_uploads:" + callerUID + ":" + deviceID

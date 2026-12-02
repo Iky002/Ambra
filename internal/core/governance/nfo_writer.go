@@ -10,10 +10,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 )
+
+var isTestingProcess = testing.Testing
 
 type nfoActor struct {
 	Name  string `xml:"name"`
@@ -392,8 +395,11 @@ func (s *Service) verifyWithinRegisteredLibraryRoots(ctx context.Context, librar
 		candidates = allRoots
 	}
 	if len(candidates) == 0 {
-		// Isolated unit test with no registered libraries in DB.
-		return nil
+		if isTestingProcess() {
+			// Isolated unit test with no registered libraries in DB.
+			return nil
+		}
+		return fmt.Errorf("%w: no registered library roots available to validate NFO target directory %q", ErrInvalidArgument, realParentDir)
 	}
 
 	for _, root := range candidates {
