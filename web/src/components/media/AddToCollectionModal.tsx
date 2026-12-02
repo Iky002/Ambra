@@ -136,7 +136,13 @@ export function AddToCollectionModal({
     },
   })
 
-  const list = effectiveTab === 'BoxSet' ? boxSetsData?.Items || [] : playlistsData?.Items || []
+  const normGuid = (id: string) => id.replace(/-/g, '').toLowerCase()
+  const ownedPlaylists = (playlistsData?.Items || []).filter(
+    (pl) =>
+      Boolean(isAdmin) ||
+      (Boolean(pl.ParentId) && Boolean(userId) && normGuid(pl.ParentId!) === normGuid(userId)),
+  )
+  const list = effectiveTab === 'BoxSet' ? boxSetsData?.Items || [] : ownedPlaylists
   const isLoading = effectiveTab === 'BoxSet' ? boxSetsLoading : playlistsLoading
   const isBusy = addExistingMutation.isPending || createMutation.isPending
 

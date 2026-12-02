@@ -46,12 +46,16 @@ func TestResolveSTRMExtraBranches(t *testing.T) {
 		t.Fatalf("unexpected http result: res=%+v err=%v", res, err)
 	}
 
-	// Local file path, file://, concat:, and cloud metadata URLs must be rejected
+	// Local file path, file://, concat:, loopback, and cloud metadata URLs must be rejected
 	for _, unsafeTarget := range []string{
 		"/mnt/media/movie.mkv",
 		"file:///etc/passwd",
 		"concat:/etc/passwd",
 		"http://169.254.169.254/latest/meta-data/",
+		"http://127.0.0.1:8096/System/Info",
+		"http://[::1]:8096/System/Info",
+		"http://localhost:8096/System/Info",
+		"http://sub.localhost/stream.mkv",
 	} {
 		badPath := filepath.Join(dir, "unsafe.strm")
 		_ = os.WriteFile(badPath, []byte(unsafeTarget+"\n"), 0o644)
@@ -69,7 +73,7 @@ func TestResolveSTRMExtraBranches(t *testing.T) {
 		t.Fatalf("expected error for directory .strm path, got res=%+v err=%v", res, err)
 	}
 
-	// Symlink inside parent tree is allowed; symlink escaping parent directory is rejected
+	// Symlink inside parent tree is allowed; symlink to directory, dangling symlink, or escaping symlink is rejected
 	subDir := filepath.Join(dir, "nested")
 	outsideDir := t.TempDir()
 	if err := os.MkdirAll(subDir, 0o755); err != nil {
@@ -81,6 +85,20 @@ func TestResolveSTRMExtraBranches(t *testing.T) {
 	if err := os.Symlink(inTreeTarget, inTreeLink); err == nil {
 		if res, err := r.ResolveStream(ctx, inTreeLink); err != nil || res == nil || res.URL != "https://93.184.216.34/ok.mp4" {
 			t.Fatalf("expected symlink within parent tree to resolve, got res=%+v err=%v", res, err)
+		}
+	}
+
+	dirTargetLink := filepath.Join(dir, "linked-dir.strm")
+	if err := os.Symlink(subDir, dirTargetLink); err == nil {
+		if res, err := r.ResolveStream(ctx, dirTargetLink); err == nil || res != nil {
+			t.Fatalf("expected symlink to directory to be rejected, got res=%+v err=%v", res, err)
+		}
+	}
+
+	danglingLink := filepath.Join(dir, "dangling.strm")
+	if err := os.Symlink(filepath.Join(subDir, "does-not-exist.strm"), danglingLink); err == nil {
+		if res, err := r.ResolveStream(ctx, danglingLink); err == nil || res != nil {
+			t.Fatalf("expected dangling symlink to be rejected, got res=%+v err=%v", res, err)
 		}
 	}
 

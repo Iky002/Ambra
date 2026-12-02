@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -739,10 +741,42 @@ func (r *UserRepo) DeleteAPIKeyByIDOrToken(ctx context.Context, idOrToken string
 // --- Camera Uploads ---
 
 func (r *UserRepo) UpsertCameraUpload(ctx context.Context, rec *CameraUploadRecord) error {
+	oldPath, err := r.UpsertCameraUploadReplacing(ctx, rec)
+	if err != nil {
+		return err
+	}
+	if oldPath != "" && oldPath != rec.FilePath && filepath.IsAbs(oldPath) {
+		_ = os.Remove(oldPath)
+	}
+	return nil
+}
+
+// UpsertCameraUploadReplacing atomically upserts rec and returns any previously recorded
+// file_path when it differs from rec.FilePath so callers can clean up superseded files.
+func (r *UserRepo) UpsertCameraUploadReplacing(ctx context.Context, rec *CameraUploadRecord) (string, error) {
 	if rec.CreatedAt.IsZero() {
 		rec.CreatedAt = time.Now().UTC()
 	}
-	_, err := r.store.Writer.ExecContext(ctx, `
+	normUID := guid.Normalize(rec.UserID)
+	devID := strings.TrimSpace(rec.DeviceID)
+	fileID := strings.TrimSpace(rec.FileID)
+
+	tx, err := r.store.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var oldPath string
+	qErr := tx.QueryRowContext(ctx,
+		`SELECT file_path FROM camera_uploads WHERE user_id = ? AND device_id = ? AND file_id = ?`,
+		normUID, devID, fileID,
+	).Scan(&oldPath)
+	if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+		return "", qErr
+	}
+
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO camera_uploads (user_id, device_id, file_id, name, album, mime_type, file_path, file_size, item_id, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(user_id, device_id, file_id) DO UPDATE SET
@@ -753,10 +787,32 @@ func (r *UserRepo) UpsertCameraUpload(ctx context.Context, rec *CameraUploadReco
 			file_size = excluded.file_size,
 			item_id = excluded.item_id,
 			created_at = excluded.created_at`,
-		guid.Normalize(rec.UserID), strings.TrimSpace(rec.DeviceID), strings.TrimSpace(rec.FileID),
+		normUID, devID, fileID,
 		rec.Name, rec.Album, rec.MimeType, rec.FilePath, rec.FileSize, rec.ItemID, rec.CreatedAt.Unix(),
-	)
-	return err
+	); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	if oldPath == rec.FilePath {
+		return "", nil
+	}
+	return oldPath, nil
+}
+
+// GetCameraUploadUsageExcluding returns the count and cumulative bytes of camera uploads
+// owned by userID excluding any existing entry for (deviceID, fileID).
+func (r *UserRepo) GetCameraUploadUsageExcluding(ctx context.Context, userID, deviceID, fileID string) (int, int64, error) {
+	var count int
+	var totalBytes int64
+	err := r.store.Reader.QueryRowContext(ctx, `
+		SELECT COUNT(*), COALESCE(SUM(file_size), 0)
+		FROM camera_uploads
+		WHERE user_id = ? AND NOT (device_id = ? AND file_id = ?)`,
+		guid.Normalize(userID), strings.TrimSpace(deviceID), strings.TrimSpace(fileID),
+	).Scan(&count, &totalBytes)
+	return count, totalBytes, err
 }
 
 func (r *UserRepo) ListCameraUploads(ctx context.Context, userID, deviceID string) ([]CameraUploadRecord, error) {

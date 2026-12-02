@@ -478,8 +478,15 @@ func TestPartiesCurrentInfoMessagesBruteForceAndPurgeV0110(t *testing.T) {
 	if r := doAuthReq(t, mux, member, http.MethodPost, "/Parties/Messages", map[string]any{"Message": "   "}); r.Code != http.StatusNoContent {
 		t.Fatalf("blank message expected 204, got %d", r.Code)
 	}
-	// Send 102 messages to exercise ring-buffer cap at maxPartyMessagesPerRoom (100).
+	// Send 102 messages across rate-limit windows to exercise ring-buffer cap at maxPartyMessagesPerRoom (100).
+	msgClock := time.Now().UTC()
+	h.mu.Lock()
+	h.nowFn = func() time.Time { return msgClock }
+	h.mu.Unlock()
 	for i := 0; i < maxPartyMessagesPerRoom+2; i++ {
+		if i > 0 && i%15 == 0 {
+			msgClock = msgClock.Add(partyMsgRateWindow + time.Second)
+		}
 		r := doAuthReq(t, mux, member, http.MethodPost, "/Parties/Messages", map[string]any{"Message": fmt.Sprintf("msg-%d", i)})
 		if r.Code != http.StatusNoContent {
 			t.Fatalf("post message %d failed: %d", i, r.Code)
@@ -723,7 +730,7 @@ func TestBackupFileFallbackPackagesPartyStateAndClosedDBRollbacksV0110(t *testin
 	if r := doReq(t, mux, http.MethodPost, "/Parties/"+p.Id+"/Leave", map[string]any{"UserId": "u-mem"}); r.Code != http.StatusInternalServerError {
 		t.Fatalf("expected 500 on closed DB leave party, got %d", r.Code)
 	}
-	if r := doReq(t, mux, http.MethodPost, "/Parties/"+p.Id+"/State", map[string]any{"IsPaused": false}); r.Code != http.StatusInternalServerError {
+	if r := doReq(t, mux, http.MethodPost, "/Parties/"+p.Id+"/State", map[string]any{"ItemId": "closed-db-item", "IsPaused": false}); r.Code != http.StatusInternalServerError {
 		t.Fatalf("expected 500 on closed DB update state, got %d", r.Code)
 	}
 	if r := doReq(t, mux, http.MethodDelete, "/Parties/"+p.Id, nil); r.Code != http.StatusInternalServerError {

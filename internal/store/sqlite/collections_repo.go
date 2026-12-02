@@ -1073,11 +1073,25 @@ func (r *LibraryRepo) isSeedAccessibleUnderUserPolicy(
 	allowedLibraryIDs []string,
 	policy dto.UserPolicy,
 ) (bool, error) {
+	return r.isSeedAccessibleForUser(ctx, "", policy.IsAdministrator, seedRec, allowedLibraryIDs, policy)
+}
+
+func (r *LibraryRepo) isSeedAccessibleForUser(
+	ctx context.Context,
+	userID string,
+	viewerIsAdmin bool,
+	seedRec *ItemRecord,
+	allowedLibraryIDs []string,
+	policy dto.UserPolicy,
+) (bool, error) {
 	if seedRec == nil {
 		return false, nil
 	}
-	if policy.IsAdministrator {
+	if viewerIsAdmin || policy.IsAdministrator {
 		return true, nil
+	}
+	if strings.EqualFold(seedRec.Type, "Playlist") && !r.CanUserViewPlaylist(ctx, userID, false, seedRec) {
+		return false, nil
 	}
 	if allowedLibraryIDs != nil && seedRec.LibraryID != "" &&
 		seedRec.LibraryID != "collections" && seedRec.LibraryID != "playlists" {
@@ -1138,15 +1152,6 @@ func (r *LibraryRepo) GetSimilarItemsWithUserPolicy(
 	if err != nil {
 		return nil, 0, err
 	}
-	accessible, err := r.isSeedAccessibleUnderUserPolicy(ctx, seedRec, allowedLibraryIDs, policy)
-	if err != nil {
-		return nil, 0, err
-	}
-	if !accessible {
-		return []dto.BaseItemDto{}, 0, nil
-	}
-	seedType := seedRec.Type
-	pPol := policyFromUserPolicy(policy)
 	normViewer := guid.Normalize(userID)
 	viewerIsAdmin := policy.IsAdministrator
 	if !viewerIsAdmin && normViewer != "" {
@@ -1155,6 +1160,15 @@ func (r *LibraryRepo) GetSimilarItemsWithUserPolicy(
 			viewerIsAdmin = true
 		}
 	}
+	accessible, err := r.isSeedAccessibleForUser(ctx, userID, viewerIsAdmin, seedRec, allowedLibraryIDs, policy)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !accessible {
+		return []dto.BaseItemDto{}, 0, nil
+	}
+	seedType := seedRec.Type
+	pPol := policyFromUserPolicy(policy)
 	playlistPublicOnly := !viewerIsAdmin && normViewer == ""
 
 	// Find genres of seed item
@@ -1299,12 +1313,20 @@ func (r *LibraryRepo) GetInstantMixWithUserPolicy(
 	if err != nil {
 		return nil, 0, err
 	}
+	normViewer := guid.Normalize(userID)
+	viewerIsAdmin := policy.IsAdministrator
+	if !viewerIsAdmin && normViewer != "" {
+		var isAdmin int
+		if err := r.store.Reader.QueryRowContext(ctx, `SELECT is_admin FROM users WHERE id = ? OR id = ?`, normViewer, strings.TrimSpace(userID)).Scan(&isAdmin); err == nil && isAdmin == 1 {
+			viewerIsAdmin = true
+		}
+	}
 	// Note: for Playlist seeds, Playlists themselves do not require AllowedTags unless tagged with BlockedTags;
 	// non-playlist seeds check full user policy.
-	if strings.EqualFold(seedRec.Type, "Playlist") && !policy.IsAdministrator {
+	if strings.EqualFold(seedRec.Type, "Playlist") && !viewerIsAdmin {
 		playlistSeedPolicy := policy
 		playlistSeedPolicy.AllowedTags = nil
-		accessible, err := r.isSeedAccessibleUnderUserPolicy(ctx, seedRec, allowedLibraryIDs, playlistSeedPolicy)
+		accessible, err := r.isSeedAccessibleForUser(ctx, userID, viewerIsAdmin, seedRec, allowedLibraryIDs, playlistSeedPolicy)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -1312,7 +1334,7 @@ func (r *LibraryRepo) GetInstantMixWithUserPolicy(
 			return []dto.BaseItemDto{}, 0, nil
 		}
 	} else {
-		accessible, err := r.isSeedAccessibleUnderUserPolicy(ctx, seedRec, allowedLibraryIDs, policy)
+		accessible, err := r.isSeedAccessibleForUser(ctx, userID, viewerIsAdmin, seedRec, allowedLibraryIDs, policy)
 		if err != nil {
 			return nil, 0, err
 		}

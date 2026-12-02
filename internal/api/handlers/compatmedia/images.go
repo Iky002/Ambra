@@ -479,10 +479,40 @@ func (h *Handler) configDataDir() string {
 	return strings.TrimSpace(h.cfg.Snapshot().DataDir)
 }
 
+func (h *Handler) isManagedImageStillReferenced(ctx context.Context, paths ...string) bool {
+	if h == nil || h.store == nil || h.store.Reader == nil {
+		return false
+	}
+	seen := make(map[string]bool, len(paths)*2)
+	for _, p := range paths {
+		raw := strings.TrimSpace(p)
+		if raw == "" {
+			continue
+		}
+		candidates := []string{raw, filepath.Clean(raw)}
+		for _, c := range candidates {
+			if c == "" || c == "." || seen[c] {
+				continue
+			}
+			seen[c] = true
+			var cnt int
+			if err := h.store.Reader.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM item_images WHERE path = ?`, c,
+			).Scan(&cnt); err == nil && cnt > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (h *Handler) cleanupReplacedImageFile(oldPath, newPath string) {
 	oldClean := filepath.Clean(strings.TrimSpace(oldPath))
 	newClean := filepath.Clean(strings.TrimSpace(newPath))
 	if oldClean == "" || oldClean == "." || oldClean == newClean {
+		return
+	}
+	if h.isManagedImageStillReferenced(context.Background(), oldPath, oldClean) {
 		return
 	}
 	managedDirs := []string{filepath.Join(os.TempDir(), "ambra-images")}
@@ -569,7 +599,8 @@ func (h *Handler) handleDeleteItemImage(w http.ResponseWriter, r *http.Request) 
 				if rel, err := filepath.Rel(managedRoot, cleanImg); err == nil &&
 					rel != "." && rel != ".." &&
 					!strings.HasPrefix(rel, ".."+string(filepath.Separator)) &&
-					!filepath.IsAbs(rel) {
+					!filepath.IsAbs(rel) &&
+					!h.isManagedImageStillReferenced(r.Context(), imgPath, cleanImg) {
 					_ = os.Remove(cleanImg)
 				}
 			}

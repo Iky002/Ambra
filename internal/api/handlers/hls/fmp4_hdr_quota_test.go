@@ -37,6 +37,8 @@ func TestHLSV0104SecurityFMP4InitHDRQuotaAndScopedStop(t *testing.T) {
 	lib, _ := repo.CreateLibrary(ctx, "Movies", "movies", []string{tmp})
 	mkvPath := filepath.Join(tmp, "hdr_movie.mkv")
 	_ = os.WriteFile(mkvPath, []byte("fake-mkv"), 0o644)
+	subSrtPath := filepath.Join(tmp, "sub.srt")
+	_ = os.WriteFile(subSrtPath, []byte("1\n00:00:01,000 --> 00:00:02,000\nHi\n"), 0o644)
 
 	hdrItem := &sqlite.ItemRecord{
 		ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID,
@@ -52,7 +54,7 @@ func TestHLSV0104SecurityFMP4InitHDRQuotaAndScopedStop(t *testing.T) {
 		Streams: []sqlite.MediaStreamRecord{
 			{StreamIndex: 0, StreamType: "Video", Codec: "hevc", Width: 3840, Height: 2160, VideoRange: "HDR10"},
 			{StreamIndex: 1, StreamType: "Audio", Codec: "aac", Channels: 2},
-			{StreamIndex: 2, StreamType: "Subtitle", Codec: "srt", IsExternal: true, Path: filepath.Join(tmp, "sub.srt")},
+			{StreamIndex: 2, StreamType: "Subtitle", Codec: "srt", IsExternal: true, Path: subSrtPath},
 		},
 	}})
 
@@ -88,8 +90,8 @@ func TestHLSV0104SecurityFMP4InitHDRQuotaAndScopedStop(t *testing.T) {
 	adminAC := &middleware.AuthContext{User: admin}
 	apiKeyAC := &middleware.AuthContext{IsAPIKey: true}
 
-	// 1. Non-.strm HTTP src.Path & SubtitlePath SSRF validation
-	for _, badURL := range []string{"http://169.254.169.254/latest/meta-data/", "http://[fe80::1]/video.mp4"} {
+	// 1. Non-.strm HTTP src.Path & SubtitlePath SSRF validation (including loopback)
+	for _, badURL := range []string{"http://169.254.169.254/latest/meta-data/", "http://[fe80::1]/video.mp4", "http://127.0.0.1:8096/video.mp4", "http://localhost:8096/video.mp4"} {
 		req := httptest.NewRequest(http.MethodGet, "/Videos/x/main.m3u8?SubtitleStreamIndex=2&SubtitleMethod=Encode", nil)
 		p := h.buildSessionParams(req, &sqlite.ItemRecord{ID: "x", Path: badURL}, &sqlite.MediaSourceRecord{
 			ID: "ms", Path: badURL,

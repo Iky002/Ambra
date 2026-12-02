@@ -150,3 +150,83 @@ func TestEmbyPrefixDynamicSegmentsV0109(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbyPrefixDynamicSubtitlesWebhooksPartiesAndTasks(t *testing.T) {
+	r := chi.NewRouter()
+	r.Use(EmbyPrefixAndCase)
+
+	// Items RemoteSearch Subtitles & Apply
+	r.Get("/Items/{Id}/RemoteSearch/Subtitles/{Language}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("subsearch:" + chi.URLParam(r, "Id") + ":" + chi.URLParam(r, "Language")))
+	})
+	r.Post("/Items/{Id}/RemoteSearch/Subtitles/{SubtitleId}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("subdl:" + chi.URLParam(r, "Id") + ":" + chi.URLParam(r, "SubtitleId")))
+	})
+	r.Post("/Items/RemoteSearch/Apply/{Id}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("apply:" + chi.URLParam(r, "Id")))
+	})
+
+	// Webhooks static + dynamic
+	r.Post("/Webhooks/Test", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("static:WebhooksTest")) })
+	r.Get("/Webhooks/Sample", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("static:WebhooksSample")) })
+	r.Delete("/Webhooks/{Id}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("whdel:" + chi.URLParam(r, "Id")))
+	})
+
+	// Parties static + dynamic
+	r.Get("/Parties/Info", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("static:PartiesInfo")) })
+	r.Get("/Parties/Messages", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("static:PartiesMessages")) })
+	r.Post("/Parties/Leave", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("static:PartiesLeave")) })
+	r.Get("/Parties/{Id}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("party:" + chi.URLParam(r, "Id")))
+	})
+	r.Post("/Parties/{Id}/Join", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("partyjoin:" + chi.URLParam(r, "Id")))
+	})
+
+	// ScheduledTasks static + dynamic
+	r.Get("/ScheduledTasks/{Id}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("task:" + chi.URLParam(r, "Id")))
+	})
+	r.Post("/ScheduledTasks/{Id}/Triggers", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("triggers:" + chi.URLParam(r, "Id")))
+	})
+	r.Post("/ScheduledTasks/Running/{Id}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("run:" + chi.URLParam(r, "Id")))
+	})
+	r.Post("/ScheduledTasks/Running/{Id}/Delete", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("stop:" + chi.URLParam(r, "Id")))
+	})
+
+	cases := []struct {
+		method string
+		path   string
+		want   string
+	}{
+		{http.MethodGet, "/emby/items/movies/remotesearch/subtitles/full", "subsearch:movies:full"},
+		{http.MethodPost, "/emby/items/movies/remotesearch/subtitles/download", "subdl:movies:download"},
+		{http.MethodPost, "/emby/items/item1/remotesearch/subtitles/opensub%2Ffull", "subdl:item1:opensub%2Ffull"},
+		{http.MethodPost, "/emby/items/remotesearch/apply/movies", "apply:movies"},
+		{http.MethodPost, "/emby/webhooks/test", "static:WebhooksTest"},
+		{http.MethodGet, "/emby/webhooks/sample", "static:WebhooksSample"},
+		{http.MethodDelete, "/emby/webhooks/movies", "whdel:movies"},
+		{http.MethodDelete, "/emby/webhooks/sync", "whdel:sync"},
+		{http.MethodGet, "/emby/parties/info", "static:PartiesInfo"},
+		{http.MethodGet, "/emby/parties/messages", "static:PartiesMessages"},
+		{http.MethodPost, "/emby/parties/leave", "static:PartiesLeave"},
+		{http.MethodGet, "/emby/parties/movies", "party:movies"},
+		{http.MethodPost, "/emby/parties/info/join", "partyjoin:info"},
+		{http.MethodGet, "/emby/scheduledtasks/sync", "task:sync"},
+		{http.MethodPost, "/emby/scheduledtasks/sync/triggers", "triggers:sync"},
+		{http.MethodPost, "/emby/scheduledtasks/running/sync", "run:sync"},
+		{http.MethodPost, "/emby/scheduledtasks/running/sync/delete", "stop:sync"},
+	}
+
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != http.StatusOK || rec.Body.String() != tc.want {
+			t.Errorf("%s %s: got status=%d body=%q, want 200 %q", tc.method, tc.path, rec.Code, rec.Body.String(), tc.want)
+		}
+	}
+}

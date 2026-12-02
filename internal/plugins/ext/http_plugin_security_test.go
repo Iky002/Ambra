@@ -187,3 +187,162 @@ func TestHTTPPluginNoLoopbackRuntimeConfigureSubtitlesNotifierAndWasmSkip(t *tes
 		t.Fatalf("unexpected DefaultConfig: %+v", defCfg)
 	}
 }
+
+func TestHTTPPluginResolveStreamNoLoopbackAndSubtitleVariants(t *testing.T) {
+	ctx := context.Background()
+	streamTarget := "http://127.0.0.1:8096/System/Info"
+	subSearchMode := "wrapped_subtitles"
+	subDownloadMode := "base64_field"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/resolve":
+			_ = json.NewEncoder(w).Encode(plugins.StreamResolveResult{
+				URL:   streamTarget,
+				Is302: true,
+			})
+		case "/search_subtitles":
+			switch subSearchMode {
+			case "wrapped_subtitles":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"subtitles": []plugins.RemoteSubtitleInfo{{ID: "s1", Name: "WrappedSub.srt"}},
+				})
+			case "wrapped_results":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"results": []plugins.RemoteSubtitleInfo{{ID: "s2", Name: "WrappedRes.srt"}},
+				})
+			case "bad_array":
+				_, _ = w.Write([]byte(`[{corrupt`))
+			default:
+				_, _ = w.Write([]byte(`{corrupt`))
+			}
+		case "/download_subtitle":
+			switch subDownloadMode {
+			case "base64_field":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"Language":       "zh-TW",
+					"Format":         "ass",
+					"content_base64": "SGVsbG8gQXNz", // "Hello Ass"
+				})
+			case "bad_base64":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"content_base64": "%%%not-base64%%%",
+				})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"Language": "en",
+					"Format":   "srt",
+					"Content":  "SGVsbG8gV29ybGQ=", // "Hello World"
+				})
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Default HTTPPlugin (!customClient) blocks loopback stream URLs while allowing RFC1918 LAN stream URLs!
+	hp, err := NewHTTPPlugin(ExternalManifest{
+		ID:       "ext.stream.noloopback",
+		Name:     "NoLoopback Stream",
+		Endpoint: srv.URL,
+		Kinds:    []plugins.Kind{plugins.KindStream, plugins.KindSubtitle},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, loopURL := range []string{
+		"http://127.0.0.1:8096/System/Info",
+		"http://[::1]:8096/System/Info",
+		"http://localhost:8096/System/Info",
+	} {
+		streamTarget = loopURL
+		if res, err := hp.ResolveStream(ctx, "/media/test.strm"); err == nil || res != nil {
+			t.Fatalf("expected ResolveStream to reject loopback stream URL %q, got res=%+v err=%v", loopURL, res, err)
+		}
+	}
+	streamTarget = "http://192.168.1.50:5244/d/movie.mkv"
+	if res, err := hp.ResolveStream(ctx, "/media/lan.strm"); err != nil || res == nil || res.URL != streamTarget {
+		t.Fatalf("expected ResolveStream to allow LAN stream URL, got res=%+v err=%v", res, err)
+	}
+
+	// 2. Even with customClient=true, once runtimeNoLoopback is triggered via Configure, loopback stream URLs remain blocked!
+	hpCustom, err := NewHTTPPlugin(ExternalManifest{
+		ID:       "ext.stream.custom",
+		Name:     "Custom Client Runtime Update",
+		Endpoint: "https://93.184.216.34/old",
+		Kinds:    []plugins.Kind{plugins.KindStream},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hpCustom.SetHTTPClient(&http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       nopReadCloser(`{"URL":"http://127.0.0.1:8096/secret","Is302":true}`),
+			}, nil
+		}),
+	})
+	if err := hpCustom.Configure(map[string]any{"Endpoint": "https://1.1.1.1/new", "TimeoutMs": 2500}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hpCustom.Configure(map[string]any{"TimeoutMs": 3000}); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := hpCustom.ResolveStream(ctx, "/media/test.strm"); err == nil || res != nil {
+		t.Fatalf("expected runtimeNoLoopback to reject 127.0.0.1 stream URL even with customClient, got (%+v, %v)", res, err)
+	}
+
+	// 3. Exercise SearchSubtitles / DownloadSubtitle / Notify branches
+	if hits, err := hp.SearchSubtitles(ctx, plugins.SubtitleSearchQuery{Title: "A"}); err != nil || len(hits) != 1 || hits[0].ID != "s1" {
+		t.Fatalf("wrapped_subtitles failed: %+v %v", hits, err)
+	}
+	subSearchMode = "wrapped_results"
+	if hits, err := hp.SearchSubtitles(ctx, plugins.SubtitleSearchQuery{Title: "A"}); err != nil || len(hits) != 1 || hits[0].ID != "s2" {
+		t.Fatalf("wrapped_results failed: %+v %v", hits, err)
+	}
+	for _, badMode := range []string{"bad_array", "bad_obj"} {
+		subSearchMode = badMode
+		if _, err := hp.SearchSubtitles(ctx, plugins.SubtitleSearchQuery{Title: "A"}); err == nil {
+			t.Fatalf("expected decode error for %s", badMode)
+		}
+	}
+
+	if dl, err := hp.DownloadSubtitle(ctx, "s1"); err != nil || dl.Language != "zh-TW" || dl.Format != "ass" || string(dl.Content) != "Hello Ass" {
+		t.Fatalf("base64_field download failed: %+v %v", dl, err)
+	}
+	subDownloadMode = "bad_base64"
+	if _, err := hp.DownloadSubtitle(ctx, "s1"); err == nil {
+		t.Fatal("expected error for invalid content_base64")
+	}
+	subDownloadMode = "content_upper"
+	if dl, err := hp.DownloadSubtitle(ctx, "s1"); err != nil || dl.Language != "en" || string(dl.Content) != "Hello World" {
+		t.Fatalf("Content upper base64 download failed: %+v %v", dl, err)
+	}
+
+	// Unsupported kind skips cleanly
+	if err := hp.Notify(ctx, plugins.NotificationPayload{Event: "skip"}); err != nil {
+		t.Fatalf("expected non-notifier plugin to skip Notify, got %v", err)
+	}
+	if hits, err := hpCustom.SearchSubtitles(ctx, plugins.SubtitleSearchQuery{Title: "Skip"}); err != nil || hits != nil {
+		t.Fatalf("expected stream-only plugin to skip SearchSubtitles, got %+v %v", hits, err)
+	}
+	if dl, err := hpCustom.DownloadSubtitle(ctx, "skip"); err != nil || dl != nil {
+		t.Fatalf("expected stream-only plugin to skip DownloadSubtitle, got %+v %v", dl, err)
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type stringReadCloser struct{ *bytes.Reader }
+
+func (stringReadCloser) Close() error { return nil }
+
+func nopReadCloser(s string) stringReadCloser {
+	return stringReadCloser{bytes.NewReader([]byte(s))}
+}
+

@@ -149,12 +149,18 @@ func (p *ZimukuProvider) Configure(cfg map[string]any) error {
 	if v, ok := getString(cfg, "user_agent", "UserAgent"); ok && strings.TrimSpace(v) != "" {
 		nextUA = strings.TrimSpace(v)
 	}
-	if v, ok := getString(cfg, "base_url", "BaseURL", "BaseUrl"); ok && strings.TrimSpace(v) != "" {
-		trimmed, err := validateConfigurableBaseURL("zimuku", v, p.baseURL, p.customClient)
-		if err != nil {
-			return err
+	if v, ok := getString(cfg, "base_url", "BaseURL", "BaseUrl"); ok {
+		var trimmed string
+		if strings.TrimSpace(v) == "" {
+			trimmed = zimukuDefaultURL
+		} else {
+			var err error
+			trimmed, err = validateConfigurableBaseURL("zimuku", v, p.baseURL, p.customClient)
+			if err != nil {
+				return err
+			}
 		}
-		if urlHostLower(trimmed) != urlHostLower(p.baseURL) && !hasNewCookie {
+		if baseURLOriginChanged(p.baseURL, trimmed) && !hasNewCookie {
 			nextCookie = ""
 		}
 		nextBaseURL = trimmed
@@ -168,16 +174,18 @@ func (p *ZimukuProvider) Configure(cfg map[string]any) error {
 	return nil
 }
 
-func (p *ZimukuProvider) requestHeaders(snap zimukuSnapshot, referer string) map[string]string {
+func (p *ZimukuProvider) requestHeaders(snap zimukuSnapshot, targetURL, referer string) map[string]string {
 	h := map[string]string{
 		"User-Agent": snap.userAgent,
 		"Accept":     "text/html,application/xhtml+xml,*/*;q=0.8",
 	}
-	if snap.cookie != "" {
-		h["Cookie"] = snap.cookie
-	}
-	if referer != "" {
-		h["Referer"] = referer
+	if isSameOriginNoDowngrade(snap.baseURL, targetURL) {
+		if snap.cookie != "" {
+			h["Cookie"] = snap.cookie
+		}
+		if referer != "" && isSameOriginNoDowngrade(referer, targetURL) {
+			h["Referer"] = referer
+		}
 	}
 	return h
 }
@@ -194,7 +202,7 @@ func (p *ZimukuProvider) SearchSubtitles(ctx context.Context, q plugins.Subtitle
 	}
 
 	searchURL := snap.baseURL + "/search?q=" + url.QueryEscape(keyword)
-	body, resp, err := doBoundedGet(ctx, snap.client, searchURL, p.requestHeaders(snap, snap.baseURL+"/"), maxAPIResponseBytes)
+	body, resp, err := doBoundedGet(ctx, snap.client, searchURL, p.requestHeaders(snap, searchURL, snap.baseURL+"/"), maxAPIResponseBytes)
 	if err != nil {
 		return nil, fmt.Errorf("zimuku: search request failed: %w", err)
 	}
@@ -209,12 +217,12 @@ func (p *ZimukuProvider) SearchSubtitles(ctx context.Context, q plugins.Subtitle
 	epToken := formatEpisodeQueryToken(q)
 	hits := parseZimukuDetailRows(pageHTML, epToken, q.Language)
 	if len(hits) == 0 {
-		// Follow the first /subs/<id>.html subject page if present.
+		// Follow the first /subs/<id>.html subject page if present (same-origin, no scheme downgrade only).
 		if sm := reZimukuSubsAnchor.FindStringSubmatch(pageHTML); len(sm) >= 2 {
 			subsURL, relErr := resolveRelativeURL(searchURL, sm[1])
-			if relErr == nil {
+			if relErr == nil && isSameOriginNoDowngrade(snap.baseURL, subsURL) {
 				if vErr := ValidateDownloadURL(subsURL, snap.customClient); vErr == nil {
-					subBody, subResp, subErr := doBoundedGet(ctx, snap.client, subsURL, p.requestHeaders(snap, searchURL), maxAPIResponseBytes)
+					subBody, subResp, subErr := doBoundedGet(ctx, snap.client, subsURL, p.requestHeaders(snap, subsURL, searchURL), maxAPIResponseBytes)
 					if subErr == nil && subResp.StatusCode >= 200 && subResp.StatusCode < 300 {
 						hits = parseZimukuDetailRows(string(subBody), epToken, q.Language)
 					}
@@ -298,7 +306,7 @@ func (p *ZimukuProvider) DownloadSubtitle(ctx context.Context, subtitleID string
 	detailPageURL := snap.baseURL + "/detail/" + rawID + ".html"
 	dldURL := snap.baseURL + "/dld/" + rawID + ".html"
 
-	dldBody, dldResp, err := doBoundedGet(ctx, snap.client, dldURL, p.requestHeaders(snap, detailPageURL), maxAPIResponseBytes)
+	dldBody, dldResp, err := doBoundedGet(ctx, snap.client, dldURL, p.requestHeaders(snap, dldURL, detailPageURL), maxAPIResponseBytes)
 	if err != nil {
 		return nil, fmt.Errorf("zimuku: fetch dld page failed: %w", err)
 	}
@@ -311,16 +319,16 @@ func (p *ZimukuProvider) DownloadSubtitle(ctx context.Context, subtitleID string
 
 	// Fallback: inspect /detail/<id>.html if /dld/<id>.html was 404 or used an alternate /dld/ slug.
 	if len(dlLinks) == 0 {
-		detBody, detResp, detErr := doBoundedGet(ctx, snap.client, detailPageURL, p.requestHeaders(snap, snap.baseURL+"/"), maxAPIResponseBytes)
+		detBody, detResp, detErr := doBoundedGet(ctx, snap.client, detailPageURL, p.requestHeaders(snap, detailPageURL, snap.baseURL+"/"), maxAPIResponseBytes)
 		if detErr == nil && detResp.StatusCode == http.StatusNotFound && dldResp.StatusCode == http.StatusNotFound {
 			return nil, fmt.Errorf("zimuku: subtitle %q not found: %w", rawID, sqlite.ErrNotFound)
 		}
 		if detErr == nil && detResp.StatusCode >= 200 && detResp.StatusCode < 300 {
 			detHTML := string(detBody)
 			if dm := reZimukuDldLink.FindStringSubmatch(detHTML); len(dm) >= 2 {
-				if altDldURL, rErr := resolveRelativeURL(detailPageURL, dm[1]); rErr == nil && altDldURL != dldURL {
+				if altDldURL, rErr := resolveRelativeURL(detailPageURL, dm[1]); rErr == nil && altDldURL != dldURL && isSameOriginNoDowngrade(snap.baseURL, altDldURL) {
 					if vErr := ValidateDownloadURL(altDldURL, snap.customClient); vErr == nil {
-						altBody, altResp, altErr := doBoundedGet(ctx, snap.client, altDldURL, p.requestHeaders(snap, detailPageURL), maxAPIResponseBytes)
+						altBody, altResp, altErr := doBoundedGet(ctx, snap.client, altDldURL, p.requestHeaders(snap, altDldURL, detailPageURL), maxAPIResponseBytes)
 						if altErr == nil && altResp.StatusCode >= 200 && altResp.StatusCode < 300 {
 							activeReferer = altDldURL
 							dlLinks = extractZimukuDownloadLinks(altDldURL, string(altBody))
@@ -351,7 +359,7 @@ func (p *ZimukuProvider) DownloadSubtitle(ctx context.Context, subtitleID string
 			lastErr = err
 			continue
 		}
-		rawSub, fileResp, dlErr := doBoundedGet(ctx, snap.client, dlURL, p.requestHeaders(snap, activeReferer), maxSubtitleDownloadBytes)
+		rawSub, fileResp, dlErr := doBoundedGet(ctx, snap.client, dlURL, p.requestHeaders(snap, dlURL, activeReferer), maxSubtitleDownloadBytes)
 		if dlErr != nil {
 			lastErr = dlErr
 			continue

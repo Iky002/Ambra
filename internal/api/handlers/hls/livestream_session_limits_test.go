@@ -154,7 +154,9 @@ func TestHLSPlaySessionIsolationParamClampsAndAPIKeyLiveStream(t *testing.T) {
 	h.RegisterRoutes(mux, AuthFuncs{})
 
 	// 1. Parameter clamping and AudioCodec whitelist
-	item := &sqlite.ItemRecord{ID: "item-clamp", Path: filepath.Join(tmp, "demo.mkv")}
+	demoMKV := filepath.Join(tmp, "demo.mkv")
+	_ = os.WriteFile(demoMKV, []byte("MKV"), 0o644)
+	item := &sqlite.ItemRecord{ID: "item-clamp", Path: demoMKV}
 	r := httptest.NewRequest(http.MethodGet, "/Videos/item-clamp/master.m3u8?PlaySessionId=ps1&DeviceId=spoofed&AudioCodec=libevil&VideoBitrate=999999999&AudioBitrate=9999999&TranscodingMaxAudioChannels=32&SegmentLength=1", nil)
 	r = r.WithContext(middleware.WithAuthContext(r.Context(), &middleware.AuthContext{
 		User:   &sqlite.UserRecord{ID: "user-a"},

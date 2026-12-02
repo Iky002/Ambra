@@ -19,6 +19,7 @@ import (
 	"github.com/ambra-media/ambra/internal/core/playback"
 	"github.com/ambra-media/ambra/internal/core/transcode"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
+	"github.com/ambra-media/ambra/internal/pkg/netutil"
 	"github.com/ambra-media/ambra/internal/plugins"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
@@ -64,6 +65,8 @@ func TestV0110_ExtendedPolicySubnetBitrateAndPlaybackInfo(t *testing.T) {
 	cfg := config.Default(tmp)
 	cfg.RemoteClientBitrateLimit = 2_000_000
 	cfg.LocalNetworkSubnets = []string{"", "203.0.113.0/24", "198.51.100.42"}
+	netutil.SetLocalNetworkSubnets(cfg.LocalNetworkSubnets)
+	t.Cleanup(func() { netutil.SetLocalNetworkSubnets(nil) })
 
 	reg := plugins.NewRegistry()
 	var resolveMode string
@@ -381,9 +384,10 @@ func TestV0110_ChapterImageTagAnonymousCoverAndMIMEHelpers(t *testing.T) {
 	polUser := &sqlite.UserRecord{
 		ID: guid.New(), Name: "viewer",
 		Policy: dto.UserPolicy{
-			EnableAllFolders:  false,
-			EnabledFolders:    []string{lib.ID},
-			BlockUnratedItems: []string{"Movie"},
+			EnableAllFolders:   false,
+			EnabledFolders:     []string{lib.ID},
+			BlockUnratedItems:  []string{"Movie"},
+			EnableRemoteAccess: true,
 		},
 	}
 	hAuth := New(libRepo, engine, imgSvc)

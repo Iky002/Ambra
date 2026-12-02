@@ -165,8 +165,8 @@ func (r *Resolver) ResolveStream(_ context.Context, rawPath string) (*plugins.St
 		return nil, nil
 	}
 
-	// Strictly enforce http/https remote URL validation; never allow local file paths or unsafe protocols.
-	if err := netutil.ValidateRemoteURL(target, true); err != nil {
+	// Strictly enforce http/https remote URL validation; never allow local file paths, loopback, or unsafe protocols.
+	if err := netutil.ValidateRemoteURLNoLoopback(target, true); err != nil {
 		return nil, fmt.Errorf("strm: unsafe target url: %w", err)
 	}
 

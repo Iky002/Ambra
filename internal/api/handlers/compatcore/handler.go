@@ -45,7 +45,9 @@ const (
 	maxRateLimitBuckets         = 4096
 	maxSubBucketsPerIP          = 8
 	maxCameraUploadsEntries     = 500
+	maxCameraUploadsPerUser     = 2000
 	maxCameraUploadBytes        = 512 << 20 // 512 MiB
+	maxCameraUploadTotalBytes   = 10 << 30  // 10 GiB
 	maxHomeSectionsEntries      = 500
 	maxSearchedItemsEntries     = 50
 	maxPartyMessageBytes        = 64 << 10
@@ -240,8 +242,6 @@ func (h *Handler) BuildRouter(auth AuthFuncs) http.Handler {
 		pr.Get("/Devices/Info", h.getDeviceInfo)
 		pr.Get("/Devices/Options", h.getDeviceOptions)
 		pr.Post("/Devices/Options", h.postDeviceOptions)
-		pr.Get("/Devices/CameraUploads", h.getDeviceCameraUploads)
-		pr.Post("/Devices/CameraUploads", h.postDeviceCameraUploads)
 
 		// /Parties (delegated to ops when wired, fallback when standalone)
 		pr.Post("/Parties/Leave", h.postPartiesLeave)
@@ -335,6 +335,8 @@ func (h *Handler) BuildRouter(auth AuthFuncs) http.Handler {
 		ar.Post("/BackupRestore/RestoreData", h.postBackupRestoreData)
 
 		// /Devices
+		ar.Get("/Devices/CameraUploads", h.getDeviceCameraUploads)
+		ar.Post("/Devices/CameraUploads", h.postDeviceCameraUploads)
 		ar.Post("/Devices/Delete", h.postDevicesDelete)
 
 		// /Environment

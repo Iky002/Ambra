@@ -1617,4 +1617,216 @@ describe('Demo Mock 引擎 - Serverless 完整闭环测试', () => {
     const guestPlDto = await api.getItem(guestAuth.User.Id, guestPl.Id)
     expect(guestPlDto.ParentId).toBe(guestAuth.User.Id)
   })
+
+  it('H-09 / M-01 / M-09 / L-08: 插件默认 base_url 与协议降级清密钥、LiveTV 非管理员映射 ProviderId 校验、远端字幕与 CameraUploads 仅管理员及多版本 MediaSourceId、AdminOnly 通知隔离与停用字幕源过滤', async () => {
+    await loginAsDemo('admin')
+
+    // ---- 1. H-09: 默认 base_url 注入、空串重置与 HTTPS->HTTP 协议降级清空密钥 ----
+    // 1a) TMDB 默认无 base_url 字段：修改到第三方域名且传 ******** 时必须识别出与默认 https://api.themoviedb.org/3 不同并清空 ApiKey
+    await api.updatePluginConfiguration('ambra.metadata.tmdb', {
+      Enabled: true,
+      Priority: 10,
+      ApiKey: '********',
+      base_url: 'https://tmdb-mirror.example.org/3',
+    })
+    const tmdbAfterHostChange = await api.getPluginConfiguration('ambra.metadata.tmdb')
+    expect(tmdbAfterHostChange.ApiKey || '').toBe('')
+
+    // 在新镜像上配置新密钥，随后传 base_url: '' 重置回官方默认域名 -> 因域名变化再次清空密钥且 base_url 恢复默认
+    await api.updatePluginConfiguration('ambra.metadata.tmdb', {
+      Enabled: true,
+      Priority: 10,
+      ApiKey: 'mirror-only-key',
+      base_url: 'https://tmdb-mirror.example.org/3',
+    })
+    expect((await api.getPluginConfiguration('ambra.metadata.tmdb')).ApiKey).toBe('********')
+
+    await api.updatePluginConfiguration('ambra.metadata.tmdb', {
+      Enabled: true,
+      Priority: 10,
+      ApiKey: '********',
+      base_url: '',
+    })
+    const tmdbReset = await api.getPluginConfiguration('ambra.metadata.tmdb')
+    expect(tmdbReset.base_url).toBe('https://api.themoviedb.org/3')
+    expect(tmdbReset.ApiKey || '').toBe('')
+
+    // 1b) HTTPS -> HTTP 同域名协议降级同样清空未重新输入的密钥
+    await api.updatePluginConfiguration('ambra.builtin.subhd', {
+      enabled: true,
+      Enabled: true,
+      priority: 35,
+      base_url: 'https://subhd.tv',
+      token: 'subhd-https-token',
+      cookie: 'subhd-https-cookie',
+    })
+    expect((await api.getPluginConfiguration('ambra.builtin.subhd')).token).toBe('********')
+
+    await api.updatePluginConfiguration('ambra.builtin.subhd', {
+      enabled: true,
+      Enabled: true,
+      priority: 35,
+      base_url: 'http://subhd.tv',
+      token: '********',
+      cookie: '********',
+    })
+    const subhdDowngraded = await api.getPluginConfiguration('ambra.builtin.subhd')
+    expect(subhdDowngraded.token).toBe('')
+    expect(subhdDowngraded.cookie).toBe('')
+
+    // ---- 2. M-01: ChannelMappingOptions 返回默认 ProviderId；ChannelMappings 仅在单 EPG 源时允许空 ProviderId ----
+    await api.updateUserPolicy('user-demo-guest', {
+      IsAdministrator: false,
+      EnableAllFolders: true,
+      EnabledFolders: [],
+      EnableLiveTvAccess: true,
+      EnableLiveTvManagement: true,
+    })
+    await loginAsDemo('guest')
+
+    // 单 EPG 源时：非管理员 DVR 管理员可不传 providerId 获取映射选项（响应含 ProviderId），且空 ProviderId 保存自动默认
+    const mapOptsSingle = await api.getChannelMappings('')
+    expect(mapOptsSingle.ProviderId).toBe('epg-demo-01')
+    const channels = await api.getLiveTvChannels(10)
+    const firstChId = channels.Items[0].Id
+    const savedSingle = await api.setChannelMapping({
+      ProviderId: '',
+      TunerChannelId: firstChId,
+      ProviderChannelId: 'xmltv-custom-1',
+    })
+    expect(savedSingle.ProviderId).toBe('epg-demo-01')
+
+    // 添加第 2 个 EPG 源后：POST /emby/LiveTv/ChannelMappings 传空 ProviderId 必须抛 400
+    await loginAsDemo('admin')
+    const secondProv = await api.addListingProvider({
+      Type: 'xmltv',
+      Path: 'https://epg.example.com/second.xml',
+    })
+    await loginAsDemo('guest')
+    await expect(
+      api.setChannelMapping({
+        ProviderId: '',
+        TunerChannelId: firstChId,
+        ProviderChannelId: 'xmltv-custom-2',
+      }),
+    ).rejects.toMatchObject({ status: 400 })
+    // 显式携带 ProviderId 则成功
+    const savedExplicit = await api.setChannelMapping({
+      ProviderId: secondProv.Id,
+      TunerChannelId: firstChId,
+      ProviderChannelId: 'xmltv-custom-2',
+    })
+    expect(savedExplicit.ProviderId).toBe(secondProv.Id)
+
+    // ---- 3. M-09: 非管理员禁止访问 RemoteSearch/Subtitles (GET/POST) 与 Devices/CameraUploads；多版本遵循 MediaSourceId ----
+    await expect(api.searchRemoteSubtitles('item-dune-2', 'chi')).rejects.toMatchObject({
+      status: 403,
+    })
+    await expect(api.downloadRemoteSubtitle('item-dune-2', 'sub-1')).rejects.toMatchObject({
+      status: 403,
+    })
+    await expect(embyFetch('/emby/Devices/CameraUploads?DeviceId=dev-1')).rejects.toMatchObject({
+      status: 403,
+    })
+    await expect(
+      embyFetch('/emby/Devices/CameraUploads?DeviceId=dev-1&Name=a.jpg', { method: 'POST' }),
+    ).rejects.toMatchObject({ status: 403 })
+
+    // 管理员合并两个条目生成多版本 MediaSources，验证 ?MediaSourceId= 精准作用于第 2 个版本且未知 MediaSourceId 抛 404
+    const adminAuth = await loginAsDemo('admin')
+    await api.mergeItemVersions(['item-dune-2', 'item-oppenheimer'])
+    const mergedItem = await api.getItem(adminAuth.User.Id, 'item-dune-2')
+    expect((mergedItem.MediaSources || []).length).toBeGreaterThanOrEqual(2)
+    const ms1Id = mergedItem.MediaSources![0].Id
+    const ms2Id = mergedItem.MediaSources![1].Id
+    const ms1SubsBefore = (mergedItem.MediaSources![0].MediaStreams || []).filter(
+      (s) => s.Type === 'Subtitle',
+    ).length
+    const ms2SubsBefore = (mergedItem.MediaSources![1].MediaStreams || []).filter(
+      (s) => s.Type === 'Subtitle',
+    ).length
+
+    await expect(
+      api.uploadSubtitle(
+        'item-dune-2',
+        { Language: 'eng', Format: 'srt', Data: 'MQ==' },
+        'ms-does-not-exist',
+      ),
+    ).rejects.toMatchObject({ status: 404 })
+
+    await api.uploadSubtitle(
+      'item-dune-2',
+      { Language: 'eng', Format: 'srt', Data: 'MQ==' },
+      ms2Id,
+    )
+    await api.downloadRemoteSubtitle('item-dune-2', 'remote-v2-sub', ms2Id)
+
+    const afterAdd = await api.getItem(adminAuth.User.Id, 'item-dune-2')
+    const ms1AfterAdd = afterAdd.MediaSources!.find((m) => m.Id === ms1Id)!
+    const ms2AfterAdd = afterAdd.MediaSources!.find((m) => m.Id === ms2Id)!
+    expect((ms1AfterAdd.MediaStreams || []).filter((s) => s.Type === 'Subtitle')).toHaveLength(
+      ms1SubsBefore,
+    )
+    const ms2SubsAfterAdd = (ms2AfterAdd.MediaStreams || []).filter((s) => s.Type === 'Subtitle')
+    expect(ms2SubsAfterAdd).toHaveLength(ms2SubsBefore + 2)
+
+    // 删除 ms2 新增的最后一条外挂字幕，不影响 ms1
+    const addedSubIdx = ms2SubsAfterAdd[ms2SubsAfterAdd.length - 1].Index
+    await api.deleteSubtitle('item-dune-2', addedSubIdx, ms2Id)
+    const afterDel = await api.getItem(adminAuth.User.Id, 'item-dune-2')
+    expect(
+      (afterDel.MediaSources!.find((m) => m.Id === ms2Id)!.MediaStreams || []).filter(
+        (s) => s.Type === 'Subtitle',
+      ),
+    ).toHaveLength(ms2SubsBefore + 1)
+
+    // ---- 4. L-08: 通知 Url 安全校验、AdminOnly 隔离，以及停用字幕插件严格过滤 ----
+    await expect(
+      api.sendAdminNotification({ Name: 'XSS', Url: 'javascript:alert(1)' }),
+    ).rejects.toMatchObject({ status: 400 })
+    await expect(
+      api.sendAdminNotification({ Name: 'DataURI', Url: 'data:text/html,<h1>x</h1>' }),
+    ).rejects.toMatchObject({ status: 400 })
+    await expect(
+      api.sendAdminNotification({ Name: 'ProtoRel', Url: '//evil.example.com/phish' }),
+    ).rejects.toMatchObject({ status: 400 })
+
+    // 默认无 UserId 的管理端通知 AdminOnly=true（仅管理员可见）；显式 AdminOnly=false 的全站广播所有用户可见
+    const adminOnlyNotif = await api.sendAdminNotification({
+      Name: '仅管理员告警',
+      Url: '/admin',
+      Level: 'Error',
+    })
+    expect(adminOnlyNotif.AdminOnly).toBe(true)
+
+    const publicBroadcast = await api.sendAdminNotification({
+      Name: '全员维护通知',
+      Url: 'https://status.example.com',
+      Level: 'Warning',
+      AdminOnly: false,
+    })
+
+    const adminNotifs = await api.getNotifications(adminAuth.User.Id)
+    expect(adminNotifs.Notifications.some((n) => n.Id === adminOnlyNotif.Id)).toBe(true)
+
+    const guestAuth = await loginAsDemo('guest')
+    const guestNotifs = await api.getNotifications(guestAuth.User.Id)
+    expect(guestNotifs.Notifications.some((n) => n.Id === adminOnlyNotif.Id)).toBe(false)
+    expect(guestNotifs.Notifications.some((n) => n.Id === publicBroadcast.Id)).toBe(true)
+    const guestSummary = await api.getNotificationsSummary(guestAuth.User.Id)
+    expect(guestSummary.MaxUnreadNotificationLevel).toBe('Warning')
+
+    // L-08 远端字幕插件严格过滤：关闭所有 4 个内置在线源时，仅 chinese-variant 启用则返回 1 条示例；全部字幕插件停用则返回 []
+    await loginAsDemo('admin')
+    await api.updatePluginConfiguration('ambra.builtin.subhd', { enabled: false, Enabled: false })
+    const fallbackSubs = await api.searchRemoteSubtitles('item-dune-2', 'chi')
+    expect(fallbackSubs).toHaveLength(1)
+
+    await api.updatePluginConfiguration('ambra.subtitle.chinese-variant', {
+      enabled: false,
+      Enabled: false,
+    })
+    const emptySubs = await api.searchRemoteSubtitles('item-dune-2', 'chi')
+    expect(emptySubs).toEqual([])
+  })
 })

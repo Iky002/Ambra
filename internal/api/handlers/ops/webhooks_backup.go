@@ -19,6 +19,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -43,6 +44,7 @@ const (
 var (
 	sqliteMagicHeader = []byte("SQLite format 3\x00")
 	zipMagicHeader    = []byte("PK\x03\x04")
+	reValidWebhookID  = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 )
 
 type webhookDispatchJob struct {
@@ -237,8 +239,15 @@ func (h *Handler) ensureWebhookWorkersLocked() {
 	}
 }
 
-// Close gracefully shuts down webhook dispatcher workers. It is idempotent and safe to call multiple times.
+// Close gracefully shuts down webhook dispatcher workers and flushes dirty state. It is idempotent and safe to call multiple times.
 func (h *Handler) Close() {
+	h.mu.Lock()
+	if h.partyStateDirty {
+		_ = h.saveStateLocked(context.Background())
+		h.partyStateDirty = false
+	}
+	h.mu.Unlock()
+
 	h.webhookMu.Lock()
 	if h.webhookClosed {
 		h.webhookMu.Unlock()
@@ -474,8 +483,12 @@ func (h *Handler) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("unsafe webhook url: %v", err))
 		return
 	}
+	wh.Id = strings.TrimSpace(wh.Id)
 	if wh.Id == "" {
 		wh.Id = guid.New()
+	} else if !reValidWebhookID.MatchString(wh.Id) {
+		httpx.Error(w, http.StatusBadRequest, "invalid webhook Id")
+		return
 	}
 	if wh.Name == "" {
 		wh.Name = wh.Url
@@ -490,7 +503,8 @@ func (h *Handler) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 	clearSecret := wh.ClearSecret
 	wh.ClearSecret = false
 	for i, existing := range h.state.Webhooks {
-		if existing.Id == wh.Id {
+		if strings.EqualFold(existing.Id, wh.Id) {
+			wh.Id = existing.Id
 			if clearSecret {
 				wh.Secret = ""
 			} else if wh.Secret == "" {
@@ -536,12 +550,16 @@ func (h *Handler) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("Id")
+	if unescaped, err := url.PathUnescape(id); err == nil {
+		id = unescaped
+	}
+	id = strings.TrimSpace(id)
 	h.mu.Lock()
 	for i, wh := range h.state.Webhooks {
-		if wh.Id == id {
+		if strings.EqualFold(strings.TrimSpace(wh.Id), id) {
 			snapshot := cloneOpsState(h.state)
 			h.state.Webhooks = append(h.state.Webhooks[:i], h.state.Webhooks[i+1:]...)
-			err := h.deleteWebhookDBLocked(r.Context(), id)
+			err := h.deleteWebhookDBLocked(r.Context(), wh.Id)
 			if err == nil {
 				err = h.saveStateLocked(r.Context())
 			}
@@ -1198,9 +1216,17 @@ func verifySQLiteHeader(path string) error {
 }
 
 func verifySQLiteIntegrity(ctx context.Context, path string) error {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return fmt.Errorf("resolve backup sqlite path: %w", err)
+	}
+	slashPath := filepath.ToSlash(absPath)
+	if !strings.HasPrefix(slashPath, "/") {
+		slashPath = "/" + slashPath
+	}
 	u := url.URL{
 		Scheme:   "file",
-		Path:     filepath.ToSlash(path),
+		Path:     slashPath,
 		RawQuery: "mode=ro&_pragma=immutable(1)",
 	}
 	db, err := sql.Open("sqlite", u.String())

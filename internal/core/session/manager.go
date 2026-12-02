@@ -223,6 +223,11 @@ func (m *Manager) checkItemAccess(ctx context.Context, user *sqlite.UserRecord, 
 		if err != nil || rec == nil {
 			return ErrItemAccessDenied
 		}
+		if user != nil && strings.EqualFold(rec.Type, "Playlist") {
+			if !libRepo.CanUserViewPlaylist(ctx, user.ID, user.IsAdmin || user.Policy.IsAdministrator, rec) {
+				return ErrItemAccessDenied
+			}
+		}
 	}
 	return nil
 }
@@ -276,6 +281,9 @@ func (m *Manager) CanUserIDAccessItem(ctx context.Context, userID, itemID string
 	if checker == nil && libRepo != nil && user != nil && !user.IsAdmin && !user.Policy.IsAdministrator {
 		rec, err := libRepo.GetItemRecordByID(ctx, normItemID)
 		if err != nil || rec == nil {
+			return false
+		}
+		if strings.EqualFold(rec.Type, "Playlist") && !libRepo.CanUserViewPlaylist(ctx, user.ID, false, rec) {
 			return false
 		}
 		if !UserCanAccessLibrary(ctx, libRepo, user, rec.LibraryID) {
@@ -494,6 +502,9 @@ func (m *Manager) hydrateNowPlayingItem(ctx context.Context, user *sqlite.UserRe
 		return
 	}
 	if user != nil && !user.IsAdmin && !user.Policy.IsAdministrator {
+		if strings.EqualFold(rec.Type, "Playlist") && !libRepo.CanUserViewPlaylist(ctx, user.ID, false, rec) {
+			return
+		}
 		if !UserCanAccessLibrary(ctx, libRepo, user, rec.LibraryID) {
 			return
 		}

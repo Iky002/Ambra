@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -463,28 +462,8 @@ func sanitizeLiveRecAudioCodec(raw string) string {
 	}
 }
 
-func isRemoteLiveTVClientRequest(r *http.Request, cfg *config.Config) bool {
-	if netutil.IsLocalOrLANRequest(r) {
-		return false
-	}
-	if cfg != nil {
-		subnets := cfg.Snapshot().LocalNetworkSubnets
-		if len(subnets) > 0 {
-			if ip, err := netip.ParseAddr(netutil.ClientIP(r)); err == nil {
-				ip = ip.Unmap()
-				for _, raw := range subnets {
-					s := strings.TrimSpace(raw)
-					if pfx, pErr := netip.ParsePrefix(s); pErr == nil && pfx.Contains(ip) {
-						return false
-					}
-					if a, aErr := netip.ParseAddr(s); aErr == nil && a.Unmap() == ip {
-						return false
-					}
-				}
-			}
-		}
-	}
-	return true
+func isRemoteLiveTVClientRequest(r *http.Request, _ *config.Config) bool {
+	return !netutil.IsLocalOrLANRequest(r)
 }
 
 func writeCompatExtForbidden(w http.ResponseWriter, r *http.Request, headOnly bool, msg string) {
@@ -801,12 +780,46 @@ func (h *Handler) serveLiveRecordingDynamicHLS(
 	}
 	segDur = min(max(2, segDur), 15)
 
+	durSec := 0.0
+	srcBitrate := 0
+	if libRepo != nil {
+		if sources, err := libRepo.GetMediaSourcesByItemID(r.Context(), rec.Id); err == nil && len(sources) > 0 {
+			if sources[0].Bitrate > 0 {
+				srcBitrate = sources[0].Bitrate
+			}
+			if sources[0].RuntimeTicks > 0 {
+				durSec = float64(sources[0].RuntimeTicks) / float64(transcode.TicksPerSecond)
+			}
+		}
+		if itemRec, err := libRepo.GetItemRecordByID(r.Context(), rec.Id); err == nil && itemRec != nil {
+			if durSec <= 0 && itemRec.RuntimeTicks != nil && *itemRec.RuntimeTicks > 0 {
+				durSec = float64(*itemRec.RuntimeTicks) / float64(transcode.TicksPerSecond)
+			}
+			if srcBitrate <= 0 && itemRec.FileSize != nil && *itemRec.FileSize > 0 && itemRec.RuntimeTicks != nil && *itemRec.RuntimeTicks > 0 {
+				srcBitrate = int((*itemRec.FileSize * 8 * transcode.TicksPerSecond) / *itemRec.RuntimeTicks)
+			}
+		}
+	}
+	if durSec <= 0 && !rec.StartDate.IsZero() && rec.EndDate.After(rec.StartDate) {
+		durSec = rec.EndDate.Sub(rec.StartDate).Seconds()
+	}
+	if durSec <= 0 {
+		durSec = 60
+	}
+
 	if h.cfg != nil {
 		remoteLimit := h.cfg.Snapshot().RemoteClientBitrateLimit
 		if remoteLimit <= 0 {
 			remoteLimit = h.cfg.RemoteClientBitrateLimit
 		}
 		if remoteLimit > 0 && isRemoteLiveTVClientRequest(r, h.cfg) {
+			if (srcBitrate <= 0 || srcBitrate > remoteLimit) && strings.EqualFold(vCodec, "copy") {
+				if hasAuth && !isAdminCaller && !pol.EnableVideoPlaybackTranscoding {
+					writeCompatExtForbidden(w, r, isHead, "Video playback transcoding is disabled for this user")
+					return
+				}
+				vCodec = "h264"
+			}
 			limit := min(remoteLimit, transcode.MaxVideoBitrate)
 			if audioBR >= limit {
 				audioBR = max(32_000, min(limit/4, 192_000))
@@ -822,19 +835,6 @@ func (h *Handler) serveLiveRecordingDynamicHLS(
 				videoBR = maxAllowedV
 			}
 		}
-	}
-
-	durSec := 0.0
-	if libRepo != nil {
-		if itemRec, err := libRepo.GetItemRecordByID(r.Context(), rec.Id); err == nil && itemRec != nil && itemRec.RuntimeTicks != nil && *itemRec.RuntimeTicks > 0 {
-			durSec = float64(*itemRec.RuntimeTicks) / float64(transcode.TicksPerSecond)
-		}
-	}
-	if durSec <= 0 && !rec.StartDate.IsZero() && rec.EndDate.After(rec.StartDate) {
-		durSec = rec.EndDate.Sub(rec.StartDate).Seconds()
-	}
-	if durSec <= 0 {
-		durSec = 60
 	}
 
 	callerID, _ := h.callerIdentity(r)
@@ -1550,6 +1550,11 @@ func (h *Handler) handleChannelMappingOptions(w http.ResponseWriter, r *http.Req
 	}
 	q := httpx.ParseQuery(r)
 	providerID := strings.TrimSpace(q.Get("ProviderId"))
+	if providerID == "" {
+		if providers := h.snapshotLiveTVListingProviders(r.Context()); len(providers) > 0 {
+			providerID = strings.TrimSpace(providers[0].Id)
+		}
+	}
 
 	channels := h.snapshotLiveTVChannels(r.Context())
 	tunerChannels := make([]map[string]any, 0, len(channels))
@@ -1647,6 +1652,7 @@ func (h *Handler) handleChannelMappingOptions(w http.ResponseWriter, r *http.Req
 	}
 
 	httpx.JSON(w, http.StatusOK, map[string]any{
+		"ProviderId":       providerID,
 		"TunerChannels":    tunerChannels,
 		"ProviderChannels": providerChannels,
 		"Mappings":         mappings,

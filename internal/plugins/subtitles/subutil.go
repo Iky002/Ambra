@@ -52,9 +52,15 @@ var (
 	sensitiveRedirectHeaders = []string{
 		"Authorization",
 		"Proxy-Authorization",
+		"Cookie",
+		"Cookie2",
 		"Api-Key",
 		"X-Api-Key",
-		"Cookie",
+		"trakt-api-key",
+		"X-Emby-Token",
+		"X-MediaBrowser-Token",
+		"X-Emby-Authorization",
+		"Referer",
 	}
 
 	reHTMLTag        = regexp.MustCompile(`(?s)<[^>]*>`)
@@ -66,6 +72,70 @@ var (
 	reEpisodeOnly    = regexp.MustCompile(`(?i)(?:ep?0*(\d{1,4})|第0*(\d{1,4})[集話话]|\[0*(\d{1,4})\])(?:\D|$)`)
 )
 
+type redactedSentinelErr struct {
+	msg      string
+	sentinel error
+}
+
+func (e *redactedSentinelErr) Error() string { return e.msg }
+func (e *redactedSentinelErr) Unwrap() error { return e.sentinel }
+
+func redactSecretError(err error, secrets ...string) error {
+	if err == nil {
+		return nil
+	}
+	orig := err.Error()
+	msg := orig
+	for _, s := range secrets {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if esc := url.QueryEscape(s); esc != "" && esc != s {
+			msg = strings.ReplaceAll(msg, esc, "REDACTED")
+		}
+		msg = strings.ReplaceAll(msg, s, "REDACTED")
+	}
+	if msg == orig {
+		return err
+	}
+	if errors.Is(err, context.Canceled) {
+		return &redactedSentinelErr{msg: msg, sentinel: context.Canceled}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &redactedSentinelErr{msg: msg, sentinel: context.DeadlineExceeded}
+	}
+	return errors.New(msg)
+}
+
+func isSameOriginNoDowngrade(baseRaw, targetRaw string) bool {
+	baseURL, err1 := url.Parse(strings.TrimSpace(baseRaw))
+	targetURL, err2 := url.Parse(strings.TrimSpace(targetRaw))
+	if err1 != nil || err2 != nil || baseURL.Host == "" || targetURL.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(baseURL.Scheme, "http") && !strings.EqualFold(baseURL.Scheme, "https") {
+		return false
+	}
+	if !strings.EqualFold(targetURL.Scheme, "http") && !strings.EqualFold(targetURL.Scheme, "https") {
+		return false
+	}
+	return strings.EqualFold(targetURL.Host, baseURL.Host) &&
+		!(strings.EqualFold(baseURL.Scheme, "https") && !strings.EqualFold(targetURL.Scheme, "https"))
+}
+
+func baseURLOriginChanged(oldRaw, newRaw string) bool {
+	if urlHostLower(oldRaw) != urlHostLower(newRaw) {
+		return true
+	}
+	oldU, err1 := url.Parse(strings.TrimSpace(oldRaw))
+	newU, err2 := url.Parse(strings.TrimSpace(newRaw))
+	if err1 == nil && err2 == nil && strings.EqualFold(oldU.Scheme, "https") && !strings.EqualFold(newU.Scheme, "https") {
+		return true
+	}
+	return false
+}
+
 // newSafeSubtitleClient creates an SSRF-safe HTTP client that blocks private/loopback IPs
 // and strips sensitive credentials when redirected across hosts.
 func newSafeSubtitleClient(timeout time.Duration) *http.Client {
@@ -74,8 +144,9 @@ func newSafeSubtitleClient(timeout time.Duration) *http.Client {
 }
 
 // wrapSubtitleHTTPClient returns a shallow copy of c whose CheckRedirect strips
-// Authorization / Api-Key / Cookie headers on cross-host redirects and validates
-// redirect targets against SSRF when customClient is false.
+// Authorization / Api-Key / Cookie / Referer headers on cross-origin or scheme-downgrade
+// redirects across all hops, blocks cross-origin body redirects, and validates redirect
+// targets against SSRF when customClient is false.
 func wrapSubtitleHTTPClient(c *http.Client, customClient bool) *http.Client {
 	cp := *c
 	prevCheck := c.CheckRedirect
@@ -90,16 +161,32 @@ func wrapSubtitleHTTPClient(c *http.Client, customClient bool) *http.Client {
 		if scheme != "http" && scheme != "https" {
 			return fmt.Errorf("blocked redirect target scheme %q", req.URL.Scheme)
 		}
-		if len(via) > 0 && via[len(via)-1].URL != nil {
-			prev := via[len(via)-1].URL
-			if strings.EqualFold(prev.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http") {
-				return errors.New("blocked redirect downgrade from https to http")
+		crossOriginOrDowngrade := false
+		schemeDowngrade := false
+		for _, hop := range via {
+			if hop == nil || hop.URL == nil {
+				continue
 			}
-			if !strings.EqualFold(prev.Host, req.URL.Host) {
+			if !strings.EqualFold(hop.URL.Host, req.URL.Host) {
+				crossOriginOrDowngrade = true
+			}
+			if strings.EqualFold(hop.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				crossOriginOrDowngrade = true
+				schemeDowngrade = true
+			}
+		}
+		if crossOriginOrDowngrade {
+			if req.Header != nil {
 				for _, hdr := range sensitiveRedirectHeaders {
 					req.Header.Del(hdr)
 				}
 			}
+			if req.Body != nil || req.GetBody != nil {
+				return errors.New("cross-origin redirect with request body denied")
+			}
+		}
+		if schemeDowngrade {
+			return errors.New("blocked redirect downgrade from https to http")
 		}
 		if !customClient {
 			if err := netutil.ValidateRemoteURL(req.URL.String(), false); err != nil {
@@ -844,17 +931,22 @@ func ComputeOpenSubtitlesHash(mediaPath string) (hash string, fileSize int64, ok
 	if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") || strings.EqualFold(filepath.Ext(trimmed), ".strm") {
 		return "", 0, false
 	}
-	fi, err := os.Stat(trimmed)
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() < openSubtitlesMinFileSize {
+	lfi, err := os.Lstat(trimmed)
+	if err != nil || lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() || lfi.Size() < openSubtitlesMinFileSize {
 		return "", 0, false
 	}
-	size := fi.Size()
 
 	f, err := os.Open(trimmed)
 	if err != nil {
 		return "", 0, false
 	}
 	defer f.Close()
+
+	sfi, err := f.Stat()
+	if err != nil || !sfi.Mode().IsRegular() || sfi.Size() < openSubtitlesMinFileSize {
+		return "", 0, false
+	}
+	size := sfi.Size()
 
 	buf := make([]byte, openSubtitlesChunkBytes)
 	if _, err := io.ReadFull(io.NewSectionReader(f, 0, openSubtitlesChunkBytes), buf); err != nil {

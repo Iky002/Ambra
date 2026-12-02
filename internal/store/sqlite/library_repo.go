@@ -242,6 +242,7 @@ type ItemFilter struct {
 	SubtitleCodecs            []string
 	VideoRanges               []string
 	MinCommunityRating        *float64
+	MinPremiereDate           *int64
 	PersonIDs                 []string
 	Persons                   []string
 	Years                     []int
@@ -2354,6 +2355,44 @@ func appendPlaylistVisibilitySQL(alias, viewerUserID string, viewerIsAdmin, publ
 	return clause, []any{normViewer}
 }
 
+// CanUserViewPlaylist reports whether the specified user may view rec when rec is a Playlist.
+// Non-playlist items return true (other library/policy checks govern them).
+func (r *LibraryRepo) CanUserViewPlaylist(ctx context.Context, userID string, isAdmin bool, rec *ItemRecord) bool {
+	if rec == nil {
+		return false
+	}
+	if !strings.EqualFold(rec.Type, "Playlist") {
+		return true
+	}
+	if isAdmin {
+		return true
+	}
+	ownerID := guid.Normalize(strings.TrimSpace(rec.ParentID))
+	if ownerID == "" {
+		return true
+	}
+	normUser := guid.Normalize(strings.TrimSpace(userID))
+	if normUser != "" && strings.EqualFold(ownerID, normUser) {
+		return true
+	}
+	normID := guid.Normalize(rec.ID)
+	if normID != "" && r != nil && r.store != nil && r.store.Reader != nil {
+		var raw string
+		if err := r.store.Reader.QueryRowContext(ctx,
+			`SELECT value_json FROM server_config WHERE key = ?`,
+			"item_visibility_"+normID,
+		).Scan(&raw); err == nil && raw != "" {
+			var vis struct {
+				IsPublic bool `json:"IsPublic"`
+			}
+			if json.Unmarshal([]byte(raw), &vis) == nil && vis.IsPublic {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func sqlIsHDRStreamExpr(streamAlias string) string {
 	return fmt.Sprintf(`(UPPER(TRIM(COALESCE(%s.video_range, ''))) != 'SDR' AND (
 		UPPER(COALESCE(%s.video_range, '')) LIKE '%%HDR%%' OR
@@ -2521,6 +2560,7 @@ func queryItemsCountCacheKey(f ItemFilter) (string, bool) {
 		len(f.SubtitleCodecs) > 0 ||
 		len(f.VideoRanges) > 0 ||
 		f.MinCommunityRating != nil ||
+		f.MinPremiereDate != nil ||
 		len(f.PersonIDs) > 0 ||
 		len(f.Persons) > 0 ||
 		len(f.Years) > 0 ||
@@ -2579,6 +2619,15 @@ func hasCollectionGroupingNarrowingFilter(f ItemFilter) bool {
 		f.IsUnplayed != nil ||
 		f.IsResumable != nil ||
 		f.IsLiked != nil ||
+		len(f.Genres) > 0 ||
+		len(f.GenreIDs) > 0 ||
+		len(f.Studios) > 0 ||
+		len(f.StudioIDs) > 0 ||
+		len(f.Tags) > 0 ||
+		len(f.OfficialRatings) > 0 ||
+		f.MinCommunityRating != nil ||
+		f.MinPremiereDate != nil ||
+		len(f.Containers) > 0 ||
 		len(f.PersonIDs) > 0 ||
 		len(f.Persons) > 0 ||
 		len(f.Years) > 0 ||
@@ -2932,6 +2981,10 @@ func (r *LibraryRepo) QueryItems(ctx context.Context, f ItemFilter) ([]dto.BaseI
 	if f.MinCommunityRating != nil {
 		where = append(where, `i.community_rating IS NOT NULL AND i.community_rating >= ?`)
 		args = append(args, *f.MinCommunityRating)
+	}
+	if f.MinPremiereDate != nil {
+		where = append(where, `i.premiere_date IS NOT NULL AND i.premiere_date >= ?`)
+		args = append(args, *f.MinPremiereDate)
 	}
 
 	if gClause, gArgs := appendSafeStringSetSQL("tx.name", f.Genres, false, false); gClause != "" {

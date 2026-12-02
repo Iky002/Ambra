@@ -191,12 +191,18 @@ func (p *OpenSubtitlesProvider) Configure(cfg map[string]any) error {
 	if v, ok := getString(cfg, "user_agent", "UserAgent"); ok && strings.TrimSpace(v) != "" {
 		nextUA = strings.TrimSpace(v)
 	}
-	if v, ok := getString(cfg, "base_url", "BaseURL", "BaseUrl"); ok && strings.TrimSpace(v) != "" {
-		trimmed, err := validateConfigurableBaseURL("opensubtitles", v, p.baseURL, p.customClient)
-		if err != nil {
-			return err
+	if v, ok := getString(cfg, "base_url", "BaseURL", "BaseUrl"); ok {
+		var trimmed string
+		if strings.TrimSpace(v) == "" {
+			trimmed = openSubtitlesDefaultURL
+		} else {
+			var err error
+			trimmed, err = validateConfigurableBaseURL("opensubtitles", v, p.baseURL, p.customClient)
+			if err != nil {
+				return err
+			}
 		}
-		if urlHostLower(trimmed) != urlHostLower(p.baseURL) {
+		if baseURLOriginChanged(p.baseURL, trimmed) {
 			if !hasNewKey {
 				if nextAPIKey != "" {
 					authChanged = true

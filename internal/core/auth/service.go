@@ -27,6 +27,7 @@ var (
 	ErrUserExists         = errors.New("user already exists")
 	ErrUserNotFound       = errors.New("user not found")
 	ErrInvalidUsername    = errors.New("invalid username")
+	ErrWeakPassword       = errors.New("administrator password cannot be empty")
 )
 
 // ContainsControlChar reports whether s contains any Unicode control character.
@@ -99,7 +100,7 @@ func (s *Service) Config() *config.Config {
 }
 
 // EnsureDefaultAdmin creates an initial administrator user when the users table is empty
-// ONLY if AMBRA_ADMIN_PASS is explicitly set (and AMBRA_SKIP_DEFAULT_ADMIN is not enabled).
+// ONLY if AMBRA_ADMIN_PASS is explicitly set to a non-empty password (and AMBRA_SKIP_DEFAULT_ADMIN is not enabled).
 // Otherwise it skips creation so fresh instances boot directly into the /setup wizard.
 func (s *Service) EnsureDefaultAdmin(ctx context.Context) error {
 	if skip := strings.TrimSpace(os.Getenv("AMBRA_SKIP_DEFAULT_ADMIN")); strings.EqualFold(skip, "true") || skip == "1" {
@@ -115,9 +116,12 @@ func (s *Service) EnsureDefaultAdmin(ctx context.Context) error {
 	}
 
 	password, hasPassEnv := os.LookupEnv("AMBRA_ADMIN_PASS")
-	if !hasPassEnv {
+	if !hasPassEnv || strings.TrimSpace(password) == "" {
 		slog.Info("no users found; complete initial setup via Web UI (/setup) or set AMBRA_ADMIN_PASS for headless bootstrap")
 		return nil
+	}
+	if len(strings.TrimSpace(password)) < 4 {
+		return fmt.Errorf("AMBRA_ADMIN_PASS must be at least 4 characters")
 	}
 
 	username := strings.TrimSpace(os.Getenv("AMBRA_ADMIN_USER"))
@@ -136,6 +140,9 @@ func (s *Service) CreateUser(ctx context.Context, name, password string, isAdmin
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil, ErrInvalidUsername
+	}
+	if isAdmin && strings.TrimSpace(password) == "" {
+		return nil, ErrWeakPassword
 	}
 	if existing, err := s.repo.GetUserByName(ctx, name); err == nil && existing != nil {
 		return nil, ErrUserExists

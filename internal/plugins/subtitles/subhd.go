@@ -161,12 +161,18 @@ func (p *SubHDProvider) Configure(cfg map[string]any) error {
 	if v, ok := getString(cfg, "user_agent", "UserAgent"); ok && strings.TrimSpace(v) != "" {
 		nextUA = strings.TrimSpace(v)
 	}
-	if v, ok := getString(cfg, "base_url", "BaseURL", "BaseUrl"); ok && strings.TrimSpace(v) != "" {
-		trimmed, err := validateConfigurableBaseURL("subhd", v, p.baseURL, p.customClient)
-		if err != nil {
-			return err
+	if v, ok := getString(cfg, "base_url", "BaseURL", "BaseUrl"); ok {
+		var trimmed string
+		if strings.TrimSpace(v) == "" {
+			trimmed = subhdDefaultURL
+		} else {
+			var err error
+			trimmed, err = validateConfigurableBaseURL("subhd", v, p.baseURL, p.customClient)
+			if err != nil {
+				return err
+			}
 		}
-		if urlHostLower(trimmed) != urlHostLower(p.baseURL) {
+		if baseURLOriginChanged(p.baseURL, trimmed) {
 			if !hasNewCookie {
 				nextCookie = ""
 			}
@@ -186,19 +192,21 @@ func (p *SubHDProvider) Configure(cfg map[string]any) error {
 	return nil
 }
 
-func (p *SubHDProvider) requestHeaders(snap subhdSnapshot, referer string) map[string]string {
+func (p *SubHDProvider) requestHeaders(snap subhdSnapshot, targetURL, referer string) map[string]string {
 	h := map[string]string{
 		"User-Agent": snap.userAgent,
 		"Accept":     "text/html,application/json;q=0.9,*/*;q=0.8",
 	}
-	if snap.cookie != "" {
-		h["Cookie"] = snap.cookie
-	}
-	if snap.token != "" {
-		h["Authorization"] = "Bearer " + snap.token
-	}
-	if referer != "" {
-		h["Referer"] = referer
+	if isSameOriginNoDowngrade(snap.baseURL, targetURL) {
+		if snap.cookie != "" {
+			h["Cookie"] = snap.cookie
+		}
+		if snap.token != "" {
+			h["Authorization"] = "Bearer " + snap.token
+		}
+		if referer != "" && isSameOriginNoDowngrade(referer, targetURL) {
+			h["Referer"] = referer
+		}
 	}
 	return h
 }
@@ -215,7 +223,7 @@ func (p *SubHDProvider) SearchSubtitles(ctx context.Context, q plugins.SubtitleS
 	}
 
 	searchURL := snap.baseURL + "/search/" + url.PathEscape(keyword)
-	body, resp, err := doBoundedGet(ctx, snap.client, searchURL, p.requestHeaders(snap, snap.baseURL+"/"), maxAPIResponseBytes)
+	body, resp, err := doBoundedGet(ctx, snap.client, searchURL, p.requestHeaders(snap, searchURL, snap.baseURL+"/"), maxAPIResponseBytes)
 	if err != nil {
 		return nil, fmt.Errorf("subhd: search request failed: %w", err)
 	}
@@ -370,7 +378,7 @@ func (p *SubHDProvider) DownloadSubtitle(ctx context.Context, subtitleID string)
 	}
 
 	detailURL := snap.baseURL + "/a/" + rawID
-	body, resp, err := doBoundedGet(ctx, snap.client, detailURL, p.requestHeaders(snap, snap.baseURL+"/"), maxAPIResponseBytes)
+	body, resp, err := doBoundedGet(ctx, snap.client, detailURL, p.requestHeaders(snap, detailURL, snap.baseURL+"/"), maxAPIResponseBytes)
 	if err != nil {
 		return nil, fmt.Errorf("subhd: detail request failed: %w", err)
 	}
@@ -393,7 +401,7 @@ func (p *SubHDProvider) DownloadSubtitle(ctx context.Context, subtitleID string)
 		return nil, fmt.Errorf("subhd: unsafe download url: %w", err)
 	}
 
-	rawSub, dlResp, err := doBoundedGet(ctx, snap.client, dlURL, p.requestHeaders(snap, detailURL), maxSubtitleDownloadBytes)
+	rawSub, dlResp, err := doBoundedGet(ctx, snap.client, dlURL, p.requestHeaders(snap, dlURL, detailURL), maxSubtitleDownloadBytes)
 	if err != nil {
 		return nil, fmt.Errorf("subhd: download subtitle failed: %w", err)
 	}
@@ -459,11 +467,12 @@ func (p *SubHDProvider) resolveSubHDDownloadURL(ctx context.Context, snap subhdS
 		"sub_id": subID,
 		"dtoken": tm[1],
 	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, snap.baseURL+"/ajax/down_ajax", bytes.NewReader(payload))
+	ajaxURL := snap.baseURL + "/ajax/down_ajax"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ajaxURL, bytes.NewReader(payload))
 	if err != nil {
 		return "", err
 	}
-	for k, v := range p.requestHeaders(snap, detailURL) {
+	for k, v := range p.requestHeaders(snap, ajaxURL, detailURL) {
 		req.Header.Set(k, v)
 	}
 	req.Header.Set("Content-Type", "application/json")
