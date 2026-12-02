@@ -3,6 +3,7 @@ package streaming
 import (
 	"bytes"
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -130,6 +131,22 @@ func TestStreamingSTRMReverseProxyRange(t *testing.T) {
 	}))
 	defer upstream.Close()
 
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadAddr := deadSrv.Listener.Addr().String()
+	deadSrv.Close()
+
+	proxyClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				var d net.Dialer
+				if strings.HasPrefix(addr, "198.51.100.11:") {
+					return d.DialContext(ctx, network, deadAddr)
+				}
+				return d.DialContext(ctx, network, upstream.Listener.Addr().String())
+			},
+		},
+	}
+
 	setup := func(enable302 bool) (*http.ServeMux, string, string) {
 		tmp := t.TempDir()
 		store, err := sqlite.Open(filepath.Join(tmp, "proxy.db"))
@@ -147,10 +164,11 @@ func TestStreamingSTRMReverseProxyRange(t *testing.T) {
 
 		mux := http.NewServeMux()
 		h := New(repo, engine, imgSvc)
+		h.SetProxyClient(proxyClient)
 		h.RegisterRoutes(mux, AuthFuncs{})
 
 		strmPath := filepath.Join(tmp, "remote.strm")
-		if err := os.WriteFile(strmPath, []byte(upstream.URL+"/movie/remote.mp4\n"), 0o644); err != nil {
+		if err := os.WriteFile(strmPath, []byte("http://198.51.100.10:8080/movie/remote.mp4\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		itemID := guid.New()
@@ -231,10 +249,7 @@ func TestStreamingSTRMReverseProxyRange(t *testing.T) {
 	}
 
 	// Case 4: Unreachable upstream -> 502 Bad Gateway
-	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	deadURL := deadSrv.URL + "/dead.mp4"
-	deadSrv.Close()
-	_ = os.WriteFile(strmPath2, []byte(deadURL+"\n"), 0o644)
+	_ = os.WriteFile(strmPath2, []byte("http://198.51.100.11:8080/dead.mp4\n"), 0o644)
 	recDead := httptest.NewRecorder()
 	muxNo302.ServeHTTP(recDead, httptest.NewRequest(http.MethodGet, "/Videos/"+itemID2+"/stream", nil))
 	if recDead.Code != http.StatusBadGateway {

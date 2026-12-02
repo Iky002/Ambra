@@ -166,3 +166,49 @@ func TestRightmostRealIPCFConnectingIPAndCrossHeaderWANRejection(t *testing.T) {
 		}
 	}
 }
+
+func TestClientIPPrefersRealIPAndCFConnectingIPOverSpoofedXFF(t *testing.T) {
+	SetTrustedProxies([]string{"127.0.0.1", "10.0.0.1"})
+	t.Cleanup(func() { SetTrustedProxies(nil) })
+
+	// 1. Nginx configured only with `proxy_set_header X-Real-IP $remote_addr`:
+	// attacker spoofing rotating X-Forwarded-For / Forwarded / CF-Connecting-IP cannot bypass X-Real-IP.
+	reqXRI := httptest.NewRequest(http.MethodPost, "/Users/AuthenticateByName", nil)
+	reqXRI.RemoteAddr = "127.0.0.1:40000"
+	reqXRI.Header.Set("X-Real-IP", "203.0.113.50")
+	reqXRI.Header.Set("X-Forwarded-For", "198.51.100.1")
+	reqXRI.Header.Set("Forwarded", "for=198.51.100.2;proto=https")
+	if got := ClientIP(reqXRI); got != "203.0.113.50" {
+		t.Fatalf("expected X-Real-IP 203.0.113.50 to beat spoofed X-Forwarded-For, got %q", got)
+	}
+
+	// 2. Cloudflare tunnel / edge setting CF-Connecting-IP beats spoofed X-Forwarded-For / Forwarded.
+	reqCF := httptest.NewRequest(http.MethodPost, "/Users/AuthenticateByName", nil)
+	reqCF.RemoteAddr = "127.0.0.1:40001"
+	reqCF.Header.Set("CF-Connecting-IP", "203.0.113.88")
+	reqCF.Header.Set("X-Forwarded-For", "1.2.3.4")
+	reqCF.Header.Set("Forwarded", "for=5.6.7.8;proto=https")
+	if got := ClientIP(reqCF); got != "203.0.113.88" {
+		t.Fatalf("expected CF-Connecting-IP 203.0.113.88 to beat spoofed X-Forwarded-For, got %q", got)
+	}
+
+	// 3. Multi-tier trusted proxy chain (Cloudflare 10.0.0.1 -> Nginx 127.0.0.1):
+	// X-Real-IP is trusted upstream proxy 10.0.0.1, so CF-Connecting-IP / XFF resolves real visitor!
+	reqChainCF := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqChainCF.RemoteAddr = "127.0.0.1:40002"
+	reqChainCF.Header.Set("X-Real-IP", "10.0.0.1")
+	reqChainCF.Header.Set("CF-Connecting-IP", "198.51.100.44")
+	reqChainCF.Header.Set("X-Forwarded-For", "1.1.1.1, 198.51.100.44, 10.0.0.1")
+	if got := ClientIP(reqChainCF); got != "198.51.100.44" {
+		t.Fatalf("expected visitor IP 198.51.100.44 through trusted proxy chain, got %q", got)
+	}
+
+	reqChainXFF := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqChainXFF.RemoteAddr = "127.0.0.1:40003"
+	reqChainXFF.Header.Set("X-Real-IP", "10.0.0.1")
+	reqChainXFF.Header.Set("X-Forwarded-For", "9.9.9.9, 198.51.100.77, 10.0.0.1")
+	if got := ClientIP(reqChainXFF); got != "198.51.100.77" {
+		t.Fatalf("expected rightmost untrusted XFF hop 198.51.100.77 when X-Real-IP is trusted proxy, got %q", got)
+	}
+}
+

@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 
+LC_ALL=C
+export LC_ALL
+
 PROC_CMDLINE="${AMBRA_PROC_CMDLINE:-/proc/1/cmdline}"
 CMDLINE_ADDR=""
 CMDLINE_DATA=""
@@ -53,7 +56,7 @@ RAW_ADDR="${AMBRA_HTTP_ADDR:-}"
 if [ -z "$RAW_ADDR" ] && [ -n "$CMDLINE_ADDR" ]; then
   RAW_ADDR="$CMDLINE_ADDR"
 fi
-if [ -z "$RAW_ADDR" ] && [ -r "$CONFIG_FILE" ]; then
+if [ -z "$RAW_ADDR" ] && [ ! -L "$CONFIG_FILE" ] && [ -f "$CONFIG_FILE" ] && [ -r "$CONFIG_FILE" ]; then
   RAW_ADDR="$(sed -n 's/.*"http_addr"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CONFIG_FILE" 2>/dev/null | sed -n '1p' || true)"
 fi
 if [ -z "$RAW_ADDR" ]; then
@@ -91,7 +94,7 @@ case "$RAW_ADDR" in
 esac
 
 case "$raw_port" in
-  ''|*[!0-9]*)
+  ''|*[!0-9]*|??????*)
     port=8096
     ;;
   *)
@@ -118,4 +121,25 @@ case "$raw_host" in
     ;;
 esac
 
-exec curl -fsS "http://${host}:${port}/System/Ping"
+case "$host" in
+  \[*\])
+    host_inner="${host#\[}"
+    host_inner="${host_inner%\]}"
+    case "$host_inner" in
+      ''|*[!0-9A-Fa-f:.]*)
+        host="127.0.0.1"
+        ;;
+    esac
+    ;;
+  ''|*[!0-9A-Za-z._-]*)
+    host="127.0.0.1"
+    ;;
+esac
+
+case "$port" in
+  ''|*[!0-9]*|??????*)
+    port=8096
+    ;;
+esac
+
+exec curl -g -fsS --max-time 4 "http://${host}:${port}/System/Ping"

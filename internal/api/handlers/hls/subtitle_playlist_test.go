@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -29,6 +30,10 @@ func TestHLSSubtitleTracksAndPlaylistEndpoint(t *testing.T) {
 	mgr := transcode.NewManager(cfg, transcode.WithCapabilities(&transcode.HWCapabilities{}))
 	defer mgr.Close()
 
+	moviePath := filepath.Join(tmp, "movie.mkv")
+	if err := os.WriteFile(moviePath, []byte("fake-mkv"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	itemID := guid.New()
 	msID := guid.New()
 	rt := int64(125_500_000_0) // 125.5s
@@ -38,7 +43,7 @@ func TestHLSSubtitleTracksAndPlaylistEndpoint(t *testing.T) {
 		Type:         "Movie",
 		MediaType:    "Video",
 		Name:         "Subtitled Movie",
-		Path:         filepath.Join(tmp, "movie.mkv"),
+		Path:         moviePath,
 		RuntimeTicks: &rt,
 	}); err != nil {
 		t.Fatal(err)
@@ -47,7 +52,7 @@ func TestHLSSubtitleTracksAndPlaylistEndpoint(t *testing.T) {
 		ID:           msID,
 		ItemID:       itemID,
 		Name:         "movie.mkv",
-		Path:         filepath.Join(tmp, "movie.mkv"),
+		Path:         moviePath,
 		Container:    "mkv",
 		RuntimeTicks: rt,
 		Streams: []sqlite.MediaStreamRecord{

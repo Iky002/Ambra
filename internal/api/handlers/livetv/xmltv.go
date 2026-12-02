@@ -39,6 +39,8 @@ type XMLTVGuide struct {
 const (
 	maxXMLTVDecompressedBytes int64 = 100 << 20 // 100 MiB max decompressed XMLTV stream
 	maxXMLTVProgrammes        int   = 200000
+	maxXMLTVChannels          int   = 20_000
+	maxDisplayNamesPerChannel int   = 16
 )
 
 // ParseXMLTV parses an XMLTV EPG feed from r using streaming XML decoding.
@@ -116,6 +118,15 @@ func parseXMLTVWithLimits(r io.Reader, maxBytes int64, maxProgrammes int) (*XMLT
 		}
 		switch se.Name.Local {
 		case "channel":
+			if len(guide.Channels) >= maxXMLTVChannels {
+				if err := dec.Skip(); err != nil {
+					if limited != nil && limited.N <= 0 {
+						return nil, fmt.Errorf("xmltv decompressed size exceeds %d byte limit", maxBytes)
+					}
+					return nil, fmt.Errorf("decode xmltv channel: %w", err)
+				}
+				continue
+			}
 			var rc rawChannel
 			if err := dec.DecodeElement(&rc, &se); err != nil {
 				if limited != nil && limited.N <= 0 {
@@ -127,10 +138,17 @@ func parseXMLTVWithLimits(r io.Reader, maxBytes int64, maxProgrammes int) (*XMLT
 			if id == "" {
 				continue
 			}
-			names := make([]string, 0, len(rc.DisplayNames))
+			capNames := len(rc.DisplayNames)
+			if capNames > maxDisplayNamesPerChannel {
+				capNames = maxDisplayNamesPerChannel
+			}
+			names := make([]string, 0, capNames)
 			for _, n := range rc.DisplayNames {
 				if trimmed := strings.TrimSpace(n); trimmed != "" {
 					names = append(names, trimmed)
+					if len(names) >= maxDisplayNamesPerChannel {
+						break
+					}
 				}
 			}
 			guide.Channels = append(guide.Channels, XMLTVChannel{

@@ -4,9 +4,10 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { saveAuth } from '../../api/client'
+import { AddToCollectionModal } from '../../components/media/AddToCollectionModal'
 import { AuthProvider, useAuth } from '../../context/AuthContext'
 import { loadPlaybackPrefs } from '../../player/playbackPrefs'
-import { CollectionsPage } from '../CollectionsPage'
+import { canEditPlaylist, CollectionsPage } from '../CollectionsPage'
 import { LibraryPage } from '../LibraryPage'
 import { PlayerPage } from '../PlayerPage'
 import { ProfilePage } from '../ProfilePage'
@@ -491,5 +492,61 @@ describe('Batch 3B Web UI 功能测试 (P1-3 / P1-4 / P1-6 / P2-3)', () => {
     expect(screen.getByRole('button', { name: '删除播放列表' })).toBeInTheDocument()
     expect(screen.getAllByTitle('上移')).toHaveLength(2)
     expect(screen.getAllByTitle('移出列表')).toHaveLength(2)
+  })
+
+  it('M-07: canEditPlaylist 与 AddToCollectionModal 严格按 ParentId 过滤非管理员的播放列表所有权（缺失 ParentId 视为不可编辑）', async () => {
+    // 1. 纯函数校验：缺失 ParentId 对非管理员必须返回 false，仅匹配自身 GUID（忽略连字符大小写）或管理员返回 true
+    expect(canEditPlaylist({ Id: 'pl-orphan', Name: '无主片单', Type: 'Playlist' }, 'u-1', false)).toBe(
+      false,
+    )
+    expect(canEditPlaylist({ Id: 'pl-orphan', Name: '无主片单', Type: 'Playlist' }, 'u-1', true)).toBe(
+      true,
+    )
+    expect(
+      canEditPlaylist(
+        { Id: 'pl-other', Name: '他人片单', Type: 'Playlist', ParentId: 'u-other' },
+        'u-1',
+        false,
+      ),
+    ).toBe(false)
+    expect(
+      canEditPlaylist(
+        { Id: 'pl-mine', Name: '我的片单', Type: 'Playlist', ParentId: 'U1' },
+        'u-1',
+        false,
+      ),
+    ).toBe(true)
+
+    // 2. AddToCollectionModal：普通用户仅展示自身拥有的播放列表，隐藏无 ParentId 或他人拥有的片单
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input)
+      if (url === '/emby/Users/u-1') {
+        return jsonRes({ Id: 'u-1', Name: 'Alice', Policy: { IsAdministrator: false } })
+      }
+      if (url.startsWith('/emby/Users/u-1/Items') && url.includes('IncludeItemTypes=Playlist')) {
+        return jsonRes({
+          Items: [
+            { Id: 'pl-no-parent', Name: '系统遗留无主片单', Type: 'Playlist' },
+            { Id: 'pl-bob', Name: 'Bob 的公开片单', Type: 'Playlist', ParentId: 'u-bob' },
+            { Id: 'pl-alice', Name: 'Alice 的专属片单', Type: 'Playlist', ParentId: 'U1' },
+          ],
+          TotalRecordCount: 3,
+        })
+      }
+      return jsonRes({})
+    })
+
+    renderWithProviders(
+      <AddToCollectionModal
+        open
+        itemIds={['movie-1']}
+        itemLabel="沙丘 2"
+        onClose={() => undefined}
+      />,
+    )
+
+    expect(await screen.findByText('Alice 的专属片单')).toBeInTheDocument()
+    expect(screen.queryByText('系统遗留无主片单')).not.toBeInTheDocument()
+    expect(screen.queryByText('Bob 的公开片单')).not.toBeInTheDocument()
   })
 })

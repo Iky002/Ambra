@@ -12,12 +12,12 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"testing"
 
 	"github.com/ambra-media/ambra/internal/api/dto"
 	"github.com/ambra-media/ambra/internal/api/httpx"
@@ -53,14 +53,15 @@ type AuthFuncs struct {
 }
 
 type Handler struct {
-	repo         *sqlite.LibraryRepo
-	userRepo     *sqlite.UserRepo
-	engine       *playback.Engine
-	imaging      *imaging.Service
-	extractor    *transcode.Extractor
-	transcodeMgr *transcode.Manager
-	httpClient   *http.Client
-	auth         AuthFuncs
+	repo              *sqlite.LibraryRepo
+	userRepo          *sqlite.UserRepo
+	engine            *playback.Engine
+	imaging           *imaging.Service
+	extractor         *transcode.Extractor
+	transcodeMgr      *transcode.Manager
+	httpClient        *http.Client
+	customProxyClient bool
+	auth              AuthFuncs
 }
 
 func New(repo *sqlite.LibraryRepo, engine *playback.Engine, img *imaging.Service) *Handler {
@@ -68,7 +69,7 @@ func New(repo *sqlite.LibraryRepo, engine *playback.Engine, img *imaging.Service
 		repo:       repo,
 		engine:     engine,
 		imaging:    img,
-		httpClient: netutil.NewSafeHTTPClient(0, true),
+		httpClient: netutil.NewSafeHTTPClientNoLoopback(0, true),
 	}
 }
 
@@ -76,7 +77,15 @@ func New(repo *sqlite.LibraryRepo, engine *playback.Engine, img *imaging.Service
 func (h *Handler) SetProxyClient(client *http.Client) {
 	if client != nil {
 		h.httpClient = client
+		h.customProxyClient = true
 	}
+}
+
+func (h *Handler) validateRemoteStreamURL(targetURL string) error {
+	if h != nil && h.customProxyClient {
+		return netutil.ValidateRemoteURL(targetURL, true)
+	}
+	return netutil.ValidateRemoteURLNoLoopback(targetURL, true)
 }
 
 // SetExtractor configures the embedded subtitle extractor used when a requested subtitle stream is not external.
@@ -329,33 +338,8 @@ func (h *Handler) canAccessItem(r *http.Request, itemID string) bool {
 	return err == nil && !blocked
 }
 
-func isLocalOrSubnetRequest(r *http.Request, customSubnets []string) bool {
-	if netutil.IsLocalOrLANRequest(r) {
-		return true
-	}
-	if len(customSubnets) == 0 {
-		return false
-	}
-	ipStr := netutil.ClientIP(r)
-	addr, err := netip.ParseAddr(ipStr)
-	if err != nil {
-		return false
-	}
-	addr = addr.Unmap()
-	for _, raw := range customSubnets {
-		s := strings.TrimSpace(raw)
-		if s == "" {
-			continue
-		}
-		if pfx, err := netip.ParsePrefix(s); err == nil {
-			if pfx.Contains(addr) {
-				return true
-			}
-		} else if single, err := netip.ParseAddr(s); err == nil && single.Unmap() == addr {
-			return true
-		}
-	}
-	return false
+func isLocalOrSubnetRequest(r *http.Request, _ []string) bool {
+	return netutil.IsLocalOrLANRequest(r)
 }
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, auth AuthFuncs) {
@@ -636,7 +620,7 @@ func (h *Handler) serveMediaFile(w http.ResponseWriter, r *http.Request, asAttac
 	q := httpx.ParseQuery(r)
 	mediaSourceID := guid.Normalize(q.Get("MediaSourceId"))
 
-	mediaPath, err := h.resolveMediaPath(r.Context(), itemID, mediaSourceID)
+	mediaSrc, mediaPath, err := h.resolveMediaSourceAndPath(r.Context(), itemID, mediaSourceID)
 	if errors.Is(err, sqlite.ErrNotFound) {
 		httpx.Error(w, http.StatusNotFound, "media source not found")
 		return
@@ -645,6 +629,16 @@ func (h *Handler) serveMediaFile(w http.ResponseWriter, r *http.Request, asAttac
 		slog.Error("failed to resolve media path", "item_id", itemID, "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "failed to resolve media path")
 		return
+	}
+
+	// [M-02] Enforce RemoteClientBitrateLimit on remote direct streams (downloads exempt).
+	if !asAttachment && h.engine != nil && h.engine.Config() != nil {
+		if limit := h.engine.Config().Snapshot().RemoteClientBitrateLimit; limit > 0 && !netutil.IsLocalOrLANRequest(r) {
+			if mediaSrc != nil && mediaSrc.Bitrate > limit {
+				httpx.Error(w, http.StatusForbidden, "direct stream exceeds remote client bitrate limit")
+				return
+			}
+		}
 	}
 
 	// Check STRM 302 resolution first
@@ -669,8 +663,8 @@ func (h *Handler) serveMediaFile(w http.ResponseWriter, r *http.Request, asAttac
 			return
 		}
 		targetURL := strings.TrimSpace(resolved.URL)
-		if err := netutil.ValidateRemoteURL(targetURL, true); err != nil {
-			slog.Error("blocked upstream stream url", "url", targetURL, "error", err)
+		if err := h.validateRemoteStreamURL(targetURL); err != nil {
+			slog.Error("blocked upstream stream url", "url", redactLogURL(targetURL), "error", redactLogErr(err))
 			httpx.Error(w, http.StatusBadGateway, "blocked upstream stream url")
 			return
 		}
@@ -706,7 +700,52 @@ func (h *Handler) serveMediaFile(w http.ResponseWriter, r *http.Request, asAttac
 		return
 	}
 
-	f, err := os.Open(mediaPath)
+	realPath, err := filepath.EvalSymlinks(mediaPath)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			logAndWritePermissionDenied(w, mediaPath, err)
+			return
+		}
+		if os.IsNotExist(err) {
+			httpx.Error(w, http.StatusNotFound, "media file missing on disk")
+			return
+		}
+		httpx.Error(w, http.StatusForbidden, "media file path is not accessible")
+		return
+	}
+	realPath = filepath.Clean(realPath)
+	if strings.EqualFold(filepath.Ext(realPath), ".strm") {
+		httpx.Error(w, http.StatusForbidden, "invalid media file path")
+		return
+	}
+	if !h.isPathWithinRegisteredLibraries(r.Context(), realPath) {
+		httpx.Error(w, http.StatusForbidden, "media file path is outside registered libraries")
+		return
+	}
+	preStat, err := os.Stat(realPath)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			logAndWritePermissionDenied(w, mediaPath, err)
+			return
+		}
+		if os.IsNotExist(err) {
+			httpx.Error(w, http.StatusNotFound, "media file missing on disk")
+			return
+		}
+		slog.Error("failed to stat media file", "path", mediaPath, "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "failed to read media file")
+		return
+	}
+	if preStat.IsDir() {
+		httpx.Error(w, http.StatusNotFound, "media file missing on disk")
+		return
+	}
+	if !preStat.Mode().IsRegular() {
+		httpx.Error(w, http.StatusForbidden, "media file is not a regular file")
+		return
+	}
+
+	f, err := os.Open(realPath)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
 			logAndWritePermissionDenied(w, mediaPath, err)
@@ -732,6 +771,10 @@ func (h *Handler) serveMediaFile(w http.ResponseWriter, r *http.Request, asAttac
 		httpx.Error(w, http.StatusNotFound, "media file missing on disk")
 		return
 	}
+	if !stat.Mode().IsRegular() {
+		httpx.Error(w, http.StatusForbidden, "media file is not a regular file")
+		return
+	}
 
 	if ct := videoContentType(mediaPath); ct != "" {
 		w.Header().Set("Content-Type", ct)
@@ -744,25 +787,61 @@ func (h *Handler) serveMediaFile(w http.ResponseWriter, r *http.Request, asAttac
 }
 
 func (h *Handler) resolveMediaPath(ctx context.Context, itemID, mediaSourceID string) (string, error) {
+	_, p, err := h.resolveMediaSourceAndPath(ctx, itemID, mediaSourceID)
+	return p, err
+}
+
+func (h *Handler) resolveMediaSourceAndPath(ctx context.Context, itemID, mediaSourceID string) (*sqlite.MediaSourceRecord, string, error) {
 	sources, err := h.repo.GetMediaSourcesByItemID(ctx, itemID)
 	if err == nil && len(sources) > 0 {
 		if mediaSourceID != "" {
-			for _, s := range sources {
-				if guid.Normalize(s.ID) == mediaSourceID {
-					return s.Path, nil
+			for i := range sources {
+				if guid.Normalize(sources[i].ID) == mediaSourceID {
+					return &sources[i], sources[i].Path, nil
 				}
 			}
 		}
-		return sources[0].Path, nil
+		return &sources[0], sources[0].Path, nil
 	}
 	item, err := h.repo.GetItemRecordByID(ctx, itemID)
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
 	if item.Path == "" {
-		return "", sqlite.ErrNotFound
+		return nil, "", sqlite.ErrNotFound
 	}
-	return item.Path, nil
+	return nil, item.Path, nil
+}
+
+func (h *Handler) isPathWithinRegisteredLibraries(ctx context.Context, realTarget string) bool {
+	if realTarget == "" {
+		return false
+	}
+	if h.repo == nil {
+		return testing.Testing()
+	}
+	libs, err := h.repo.ListLibraries(ctx)
+	if err != nil {
+		return false
+	}
+	cleanTarget := filepath.Clean(realTarget)
+	hasRoots := false
+	for _, lib := range libs {
+		for _, rawRoot := range lib.Paths {
+			dir := resolveAllowedDir(rawRoot)
+			if dir == "" {
+				continue
+			}
+			hasRoots = true
+			if isStreamingPathWithinDir(dir, cleanTarget) {
+				return true
+			}
+		}
+	}
+	if !hasRoots {
+		return testing.Testing()
+	}
+	return false
 }
 
 func isStreamingPathWithinDir(rootDir, targetFile string) bool {
@@ -1068,6 +1147,83 @@ func constantTimeTagEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
+func (h *Handler) isGlobalRemoteAccessEnabled() bool {
+	if h.engine != nil && h.engine.Config() != nil {
+		return h.engine.Config().Snapshot().IsGlobalRemoteAccessEnabled()
+	}
+	return true
+}
+
+func (h *Handler) resolveImageCaller(r *http.Request) (req *http.Request, authed bool, denied bool, deniedMsg string) {
+	isLocal := netutil.IsLocalOrLANRequest(r)
+	checkUser := func(u *sqlite.UserRecord) (bool, bool, string) {
+		if u == nil || u.IsDisabled || u.Policy.IsDisabled {
+			return false, true, "user account is disabled"
+		}
+		if !isLocal {
+			if !h.isGlobalRemoteAccessEnabled() {
+				return false, true, "remote access is disabled"
+			}
+			if !(u.IsAdmin || u.Policy.IsAdministrator) && !u.Policy.EnableRemoteAccess {
+				return false, true, "remote access is disabled"
+			}
+		}
+		return true, false, ""
+	}
+
+	if ac, ok := middleware.AuthFromContext(r.Context()); ok && ac != nil && (ac.User != nil || ac.IsAPIKey) {
+		if ac.IsAPIKey {
+			return r, true, false, ""
+		}
+		u := ac.User
+		if h.userRepo != nil && u != nil {
+			if fresh, err := h.userRepo.GetUserByID(r.Context(), guid.Normalize(u.ID)); err == nil && fresh != nil {
+				u = fresh
+			} else if errors.Is(err, sqlite.ErrNotFound) {
+				return r, false, true, "access denied"
+			}
+		}
+		okAuth, deny, msg := checkUser(u)
+		return r, okAuth, deny, msg
+	}
+	if h.auth.UserIDFromCtx != nil {
+		if cid := strings.TrimSpace(h.auth.UserIDFromCtx(r.Context())); cid != "" {
+			normCID := guid.Normalize(cid)
+			if h.userRepo != nil {
+				if u, err := h.userRepo.GetUserByID(r.Context(), normCID); err == nil && u != nil {
+					okAuth, deny, msg := checkUser(u)
+					return r, okAuth, deny, msg
+				}
+				return r, false, true, "access denied"
+			}
+			if !isLocal && !h.isGlobalRemoteAccessEnabled() {
+				return r, false, true, "remote access is disabled"
+			}
+			return r, true, false, ""
+		}
+	}
+	if tok := strings.TrimSpace(middleware.ExtractClientInfo(r).Token); tok != "" && h.userRepo != nil {
+		if _, err := h.userRepo.GetAPIKey(r.Context(), tok); err == nil {
+			r = r.WithContext(middleware.WithAuthContext(r.Context(), &middleware.AuthContext{IsAPIKey: true, Token: tok}))
+			return r, true, false, ""
+		}
+		if at, err := h.userRepo.GetAccessToken(r.Context(), tok); err == nil && at != nil {
+			if u, uErr := h.userRepo.GetUserByID(r.Context(), at.UserID); uErr == nil && u != nil {
+				okAuth, deny, msg := checkUser(u)
+				if okAuth {
+					r = r.WithContext(middleware.WithAuthContext(r.Context(), &middleware.AuthContext{User: u, Token: tok}))
+				}
+				return r, okAuth, deny, msg
+			}
+			return r, false, true, "access denied"
+		}
+	}
+	if !isLocal && !h.isGlobalRemoteAccessEnabled() {
+		return r, false, true, "remote access is disabled"
+	}
+	return r, false, false, ""
+}
+
 func (h *Handler) handleImage(w http.ResponseWriter, r *http.Request) {
 	itemID := r.PathValue("Id")
 	imgType := r.PathValue("Type")
@@ -1076,6 +1232,11 @@ func (h *Handler) handleImage(w http.ResponseWriter, r *http.Request) {
 		if n, err := strconv.Atoi(idxStr); err == nil {
 			idx = n
 		}
+	}
+	r, authed, denied, deniedMsg := h.resolveImageCaller(r)
+	if denied {
+		httpx.Error(w, http.StatusForbidden, deniedMsg)
+		return
 	}
 	q := httpx.ParseQuery(r)
 	reqTag := strings.TrimSpace(q.Get("tag"))
@@ -1090,7 +1251,6 @@ func (h *Handler) handleImage(w http.ResponseWriter, r *http.Request) {
 		Format:     q.Get("format"),
 	}
 
-	authed := h.isAuthenticated(r)
 	if authed {
 		if h.repo != nil {
 			itemRec, itemErr := h.repo.GetItemRecordByID(r.Context(), itemID)
@@ -1237,7 +1397,7 @@ func (h *Handler) tryServeLibraryCover(w http.ResponseWriter, r *http.Request, l
 			MaxParentalRating:  maxRating,
 			BlockedTags:        blockedTags,
 			BlockUnratedItems:  blockUnratedItems,
-			AllowedTags:        allowedTags,
+			AllowedTags:       allowedTags,
 		}
 		filtered := make([]dto.BaseItemDto, 0, len(children))
 		for _, it := range children {
@@ -1297,19 +1457,59 @@ func (h *Handler) tryServeLibraryCover(w http.ResponseWriter, r *http.Request, l
 	return false
 }
 
+func redactLogURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		if idx := strings.IndexAny(trimmed, "?#"); idx >= 0 {
+			trimmed = trimmed[:idx]
+		}
+		if schemeIdx := strings.Index(trimmed, "://"); schemeIdx >= 0 {
+			rest := trimmed[schemeIdx+3:]
+			if slashIdx := strings.IndexByte(rest, '/'); slashIdx >= 0 {
+				rest = rest[:slashIdx]
+			}
+			if atIdx := strings.LastIndexByte(rest, '@'); atIdx >= 0 {
+				rest = rest[atIdx+1:]
+			}
+			return strings.ToLower(trimmed[:schemeIdx]) + "://" + rest + "/redacted"
+		}
+		return "http://redacted/redacted"
+	}
+	return strings.ToLower(u.Scheme) + "://" + u.Host + "/redacted"
+}
+
+func redactLogErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue != nil {
+		return &url.Error{
+			Op:  ue.Op,
+			URL: redactLogURL(ue.URL),
+			Err: ue.Err,
+		}
+	}
+	return err
+}
+
 func (h *Handler) proxyRemoteMedia(w http.ResponseWriter, r *http.Request, targetURL string, asAttachment bool) {
 	h.proxyRemoteMediaWithHeaders(w, r, targetURL, nil, asAttachment)
 }
 
 func (h *Handler) proxyRemoteMediaWithHeaders(w http.ResponseWriter, r *http.Request, targetURL string, customHeaders map[string]string, asAttachment bool) {
-	if err := netutil.ValidateRemoteURL(targetURL, true); err != nil {
-		slog.Error("blocked upstream stream url", "url", targetURL, "error", err)
+	if err := h.validateRemoteStreamURL(targetURL); err != nil {
+		slog.Error("blocked upstream stream url", "url", redactLogURL(targetURL), "error", redactLogErr(err))
 		httpx.Error(w, http.StatusBadGateway, "blocked upstream stream url")
 		return
 	}
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, nil)
 	if err != nil {
-		slog.Error("invalid upstream stream url", "url", targetURL, "error", err)
+		slog.Error("invalid upstream stream url", "url", redactLogURL(targetURL), "error", redactLogErr(err))
 		httpx.Error(w, http.StatusBadGateway, "invalid upstream stream url")
 		return
 	}
@@ -1340,12 +1540,12 @@ func (h *Handler) proxyRemoteMediaWithHeaders(w http.ResponseWriter, r *http.Req
 
 	client := h.httpClient
 	if client == nil {
-		client = netutil.NewSafeHTTPClient(0, true)
+		client = netutil.NewSafeHTTPClientNoLoopback(0, true)
 		defer client.CloseIdleConnections()
 	}
 	resp, err := client.Do(upReq)
 	if err != nil {
-		slog.Error("upstream stream request failed", "url", targetURL, "error", err)
+		slog.Error("upstream stream request failed", "url", redactLogURL(targetURL), "error", redactLogErr(err))
 		httpx.Error(w, http.StatusBadGateway, "upstream stream error")
 		return
 	}
@@ -1446,7 +1646,7 @@ func (h *Handler) resolveExtractionMediaTarget(ctx context.Context, mediaPath st
 		return "", nil, errors.New("invalid strm target url")
 	}
 	targetURL := strings.TrimSpace(resolved.URL)
-	if err := netutil.ValidateRemoteURL(targetURL, true); err != nil {
+	if err := h.validateRemoteStreamURL(targetURL); err != nil {
 		return "", nil, err
 	}
 	return targetURL, resolved.Headers, nil

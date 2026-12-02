@@ -3,7 +3,9 @@ import type { MediaStream } from '../../api/types'
 import {
   detectChineseVariant,
   detectSubtitleEngine,
+  formatAudioLabel,
   formatSeconds,
+  formatSubtitleLabel,
   formatTicks,
   getAudioLabel,
   getSubtitleMeta,
@@ -142,7 +144,7 @@ describe('subtitleUtils - 字幕与音轨元信息格式化', () => {
     expect(srtMeta.displayLabel).toBe('chi [SRT]')
   })
 
-  it('正确格式化音轨编码与声道数', () => {
+  it('正确格式化音轨编码与声道数，并支持多语言 locale 化标签', () => {
     expect(
       getAudioLabel({ Type: 'Audio', Index: 1, DisplayTitle: '国语', Codec: 'aac', Channels: 6 }),
     ).toBe('国语 (AAC 5.1)')
@@ -152,6 +154,23 @@ describe('subtitleUtils - 字幕与音轨元信息格式化', () => {
     expect(getAudioLabel({ Type: 'Audio', Index: 2, Codec: 'opus', Channels: 2 })).toBe(
       '音轨 #2 (OPUS 2.0)',
     )
+
+    // en-US 国际化回退与徽章翻译
+    expect(getSubtitleMeta(null, 'en-US')).toEqual({
+      engine: 'none',
+      engineLabel: 'Off',
+      formatBadge: '',
+      displayLabel: 'Subtitles Off',
+    })
+    expect(
+      formatSubtitleLabel(
+        { Type: 'Subtitle', Index: 5, Codec: 'ass', SubVariant: 'bilingual', IsDefault: true },
+        'en-US',
+      ),
+    ).toBe('Subtitle #5 [Bilingual · ASS · Default]')
+    expect(
+      formatAudioLabel({ Type: 'Audio', Index: 2, Codec: 'opus', Channels: 2 }, 'en-US'),
+    ).toBe('Audio #2 (OPUS 2.0)')
   })
 })
 

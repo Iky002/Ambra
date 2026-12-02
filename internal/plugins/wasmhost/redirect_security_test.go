@@ -293,3 +293,99 @@ func TestAuditV0112_RedirectAllowedHostsEnforcementAndWasmNotifier(t *testing.T)
 		t.Fatalf("expected ambra_notify to receive JSON notification envelope, got %+v", loggedMsgs)
 	}
 }
+
+func TestWasmResolveStreamAllowedHostsNoLoopbackAndRedirectHeaderStrip(t *testing.T) {
+	ctx := context.Background()
+	host, err := NewHost(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close(ctx)
+
+	// 1. Production mode (!customHTTP): ResolveStream blocks loopback and private LAN IPs while allowing public IP in AllowedHosts
+	for _, blockedURL := range []string{
+		"http://127.0.0.1:8096/System/Info",
+		"http://[::1]:8096/System/Info",
+		"http://localhost:8096/System/Info",
+		"http://192.168.1.20:8080/video.mp4",
+		"ftp://93.184.216.34/video.mp4",
+	} {
+		outJSON := `{"URL":"` + blockedURL + `","Is302":true}`
+		plug, err := host.LoadModule(
+			ctx,
+			plugins.Manifest{ID: "ext.stream.ssrf", Enabled: true, Kinds: []plugins.Kind{plugins.KindStream}},
+			buildWasiOutputModule(1, outJSON, false, 0),
+			2*time.Second,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := plug.ResolveStream(ctx, "/media/test.strm"); err == nil || res != nil {
+			t.Fatalf("expected ResolveStream to reject unsafe URL %q, got res=%+v err=%v", blockedURL, res, err)
+		}
+	}
+
+	// 2. ResolveStream enforces AllowedHosts when non-empty
+	pubStreamJSON := `{"URL":"https://93.184.216.34/movie.mkv","Is302":true}`
+	disallowedPlug, err := host.LoadModuleWithAllowedHosts(
+		ctx,
+		plugins.Manifest{ID: "ext.stream.hostcheck", Enabled: true, Kinds: []plugins.Kind{plugins.KindStream}},
+		[]string{"cdn.example.com"},
+		buildWasiOutputModule(1, pubStreamJSON, false, 0),
+		2*time.Second,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := disallowedPlug.ResolveStream(ctx, "/media/test.strm"); err == nil || !strings.Contains(err.Error(), "AllowedHosts") {
+		t.Fatalf("expected ResolveStream to reject URL outside AllowedHosts, got res=%+v err=%v", res, err)
+	}
+
+	allowedPlug, err := host.LoadModuleWithAllowedHosts(
+		ctx,
+		plugins.Manifest{ID: "ext.stream.hostok", Enabled: true, Kinds: []plugins.Kind{plugins.KindStream}},
+		[]string{"93.184.216.34"},
+		buildWasiOutputModule(1, pubStreamJSON, false, 0),
+		2*time.Second,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := allowedPlug.ResolveStream(ctx, "/media/test.strm"); err != nil || res == nil || res.URL != "https://93.184.216.34/movie.mkv" {
+		t.Fatalf("expected ResolveStream to allow matching host, got res=%+v err=%v", res, err)
+	}
+
+	// 3. wrapWasmHTTPClient strips sensitive headers & Referer BEFORE calling prevCheck, and denies cross-origin body redirects
+	var sawAtPrevCheck http.Header
+	baseWithPrev := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			sawAtPrevCheck = req.Header.Clone()
+			return nil
+		},
+	}
+	wrapped := wrapWasmHTTPClient(baseWithPrev, true)
+
+	prevReq, _ := http.NewRequest(http.MethodGet, "https://origin.example.com/a", nil)
+	nextReq, _ := http.NewRequest(http.MethodGet, "https://cdn.example.com/b", nil)
+	for _, hdr := range wasmSensitiveRedirectHeaders {
+		nextReq.Header.Set(hdr, "secret-"+hdr)
+	}
+	nextReq.Header.Set("X-Keep", "ok")
+	if err := wrapped.CheckRedirect(nextReq, []*http.Request{prevReq}); err != nil {
+		t.Fatalf("CheckRedirect failed: %v", err)
+	}
+	for _, hdr := range wasmSensitiveRedirectHeaders {
+		if got := sawAtPrevCheck.Get(hdr); got != "" {
+			t.Fatalf("expected %s stripped BEFORE prevCheck ran, got %q", hdr, got)
+		}
+	}
+	if sawAtPrevCheck.Get("X-Keep") != "ok" {
+		t.Fatal("expected non-sensitive header preserved")
+	}
+
+	bodyNextReq, _ := http.NewRequest(http.MethodPost, "https://cdn.example.com/login", strings.NewReader("secret"))
+	if err := wrapped.CheckRedirect(bodyNextReq, []*http.Request{prevReq}); err == nil || !strings.Contains(err.Error(), "cross-origin redirect with request body denied") {
+		t.Fatalf("expected cross-origin body redirect denied in wrapWasmHTTPClient, got %v", err)
+	}
+}
+

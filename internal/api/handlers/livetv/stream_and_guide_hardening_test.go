@@ -3,6 +3,7 @@ package livetv
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"github.com/ambra-media/ambra/internal/api/middleware"
 	"github.com/ambra-media/ambra/internal/config"
 	"github.com/ambra-media/ambra/internal/core/dvr"
+	"github.com/ambra-media/ambra/internal/core/transcode"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
@@ -659,5 +661,345 @@ func TestLiveTVSignedHLSRemoteAccessAndEXTM3UBodySniffing(t *testing.T) {
 		t.Fatalf("expected 403 on remote channel stream when EnableRemoteAccessGlobal=false even for admin, got %d", recAdminRemoteGlobalOff.Code)
 	}
 }
+
+func TestLiveTVXMLTVChannelAndProgramCaps(t *testing.T) {
+	// 1. [H-13] parseXMLTVWithLimits caps channels at maxXMLTVChannels (20,000) and display-names per channel at 16,
+	// while still parsing <programme> elements that follow skipped excess <channel> elements!
+	var sb strings.Builder
+	sb.Grow(1_600_000)
+	sb.WriteString(`<?xml version="1.0" encoding="UTF-8"?><tv>`)
+	sb.WriteString(`<channel id="ch-0">`)
+	for i := 0; i < 25; i++ {
+		fmt.Fprintf(&sb, `<display-name>Name-%d</display-name>`, i)
+	}
+	sb.WriteString(`</channel>`)
+	for i := 1; i < maxXMLTVChannels+50; i++ {
+		fmt.Fprintf(&sb, `<channel id="ch-%d"><display-name>C%d</display-name></channel>`, i, i)
+	}
+	sb.WriteString(`<programme start="20261201120000 +0000" stop="20261201130000 +0000" channel="ch-0"><title>News</title></programme>`)
+	sb.WriteString(`</tv>`)
+
+	guide, err := ParseXMLTV(strings.NewReader(sb.String()))
+	if err != nil {
+		t.Fatalf("ParseXMLTV failed: %v", err)
+	}
+	if len(guide.Channels) != maxXMLTVChannels {
+		t.Fatalf("H-13: expected channels capped at %d, got %d", maxXMLTVChannels, len(guide.Channels))
+	}
+	if len(guide.Channels[0].DisplayNames) != maxDisplayNamesPerChannel {
+		t.Fatalf("H-13: expected display-names capped at %d, got %d", maxDisplayNamesPerChannel, len(guide.Channels[0].DisplayNames))
+	}
+	if len(guide.Programmes) != 1 || guide.Programmes[0].Title != "News" {
+		t.Fatalf("H-13: expected trailing <programme> to still parse after channel cap, got %+v", guide.Programmes)
+	}
+
+	// 2. [H-13] applyXMLTVGuideWithMappingsLocked enforces maxTotalLiveTVPrograms (250,000) on fan-out newPrograms and merged Programs!
+	h := New(nil, config.Default(t.TempDir()))
+	defer h.Close()
+
+	now := time.Now().UTC().Truncate(time.Hour)
+	h.mu.Lock()
+	h.state.Channels = []ChannelInfo{
+		{Id: "c1", Name: "FanCh", TvgId: "epg-fan"},
+		{Id: "c2", Name: "FanCh", TvgId: "epg-fan"},
+		{Id: "c3", Name: "FanCh", TvgId: "epg-fan"},
+		{Id: "c4", Name: "FanCh", TvgId: "epg-fan"},
+		{Id: "c5", Name: "FanCh", TvgId: "epg-fan"},
+		{Id: "c-keep", Name: "OtherCh", TvgId: "epg-other"},
+	}
+	for i := 0; i < 500; i++ {
+		h.state.Programs = append(h.state.Programs, ProgramInfo{
+			Id:        fmt.Sprintf("old-%d", i),
+			ChannelId: "c-keep",
+			Name:      "ExistingShow",
+			StartDate: now,
+			EndDate:   now.Add(time.Hour),
+		})
+	}
+	progs := make([]XMLTVProgramme, 50_010) // 50,010 * 5 channels = 250,050 > maxTotalLiveTVPrograms
+	for i := range progs {
+		progs[i] = XMLTVProgramme{
+			Channel: "epg-fan",
+			Title:   "Show",
+			Start:   now,
+			Stop:    now.Add(30 * time.Minute),
+		}
+	}
+	matched := h.applyXMLTVGuideWithMappingsLocked(&XMLTVGuide{Programmes: progs}, nil)
+	totalGot := len(h.state.Programs)
+	h.mu.Unlock()
+	if len(matched) == 0 || totalGot != maxTotalLiveTVPrograms {
+		t.Fatalf("H-13: expected merged Programs capped at %d, got %d (matched=%d)", maxTotalLiveTVPrograms, totalGot, len(matched))
+	}
+}
+
+func TestLiveTVSignedStreamTokenRevocationAndHelpers(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default(dir)
+	cfg.SimultaneousStreamLimit = 2
+	st, err := sqlite.Open(filepath.Join(dir, "l02.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	userRepo := sqlite.NewUserRepo(st)
+	mgr := transcode.NewManager(cfg, transcode.WithCapabilities(transcode.SoftwareOnlyCapabilities()))
+	defer mgr.Close()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/live.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\nseg0.ts\n")
+		case "/seg0.ts":
+			w.Header().Set("Content-Type", "video/mp2t")
+			_, _ = io.WriteString(w, "TS-BYTES-OK")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	h := New(st, cfg)
+	h.SetUserRepo(userRepo)
+	h.SetTranscodeManager(mgr)
+	h.SetStreamClient(upstream.Client())
+	h.leaseTTL = 40 * time.Millisecond
+	defer h.Close()
+
+	chID := "ch-l02"
+	h.mu.Lock()
+	h.state.Channels = append(h.state.Channels, ChannelInfo{
+		Id:        chID,
+		Name:      "L02 News",
+		StreamUrl: upstream.URL + "/live.m3u8",
+	})
+	h.state.ListingProviders = []ListingProviderInfo{
+		{Id: "lp-active", Type: "xmltv", Path: "http://example.com/epg.xml"},
+	}
+	h.state.ProviderChannels = map[string][]ProviderChannelInfo{
+		"lp-active": {
+			{Id: "epg-1", DisplayNames: []string{"One", "1"}},
+			{Id: "epg-1", DisplayNames: []string{"Dup"}},
+			{Id: "", DisplayNames: []string{"Empty"}},
+		},
+	}
+	h.mu.Unlock()
+
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, AuthFuncs{})
+
+	pol := sqlite.DefaultUserPolicy(false)
+	pol.EnableLiveTvAccess = true
+	pol.EnableMediaPlayback = true
+	pol.EnableRemoteAccess = true
+	viewer := &sqlite.UserRecord{ID: guid.New(), Name: "viewer_l02", Policy: pol, Config: sqlite.DefaultUserConfig()}
+	if err := userRepo.CreateUser(ctx, viewer); err != nil {
+		t.Fatal(err)
+	}
+
+	rawTok := "session-secret-token-alpha"
+	if err := userRepo.CreateAccessToken(ctx, &sqlite.AccessTokenRecord{
+		Token:    rawTok,
+		UserID:   viewer.ID,
+		DeviceID: "dev-l02",
+		AppName:  "AmbraWeb",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wantTH := computeStreamTokenHash(rawTok)
+
+	// 1. [L-02] User session stream embeds &th=<16-hex> in rewritten HLS URLs, succeeds while active, and returns 403 immediately on logout/revocation!
+	reqPlaylist := httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/"+chID+"/Stream", nil)
+	reqPlaylist.RemoteAddr = "192.168.1.20:51000"
+	reqPlaylist = reqPlaylist.WithContext(middleware.WithAuthContext(reqPlaylist.Context(), &middleware.AuthContext{
+		User:  viewer,
+		Token: rawTok,
+	}))
+	recPlaylist := httptest.NewRecorder()
+	mux.ServeHTTP(recPlaylist, reqPlaylist)
+	if recPlaylist.Code != http.StatusOK {
+		t.Fatalf("expected 200 on initial HLS playlist, got %d %s", recPlaylist.Code, recPlaylist.Body.String())
+	}
+	plBody := recPlaylist.Body.String()
+	if !strings.Contains(plBody, "&th="+wantTH) {
+		t.Fatalf("L-02: expected rewritten HLS URLs to carry &th=%s, got:\n%s", wantTH, plBody)
+	}
+
+	var segRel string
+	for _, ln := range strings.Split(plBody, "\n") {
+		if strings.HasPrefix(ln, "Stream?target=") {
+			segRel = "/LiveTv/Channels/" + chID + "/" + strings.TrimSpace(ln)
+			break
+		}
+	}
+	if segRel == "" {
+		t.Fatalf("missing rewritten segment line in:\n%s", plBody)
+	}
+
+	// Unauthenticated HLS player request with signed URL succeeds while token row is active.
+	reqSegOK := httptest.NewRequest(http.MethodGet, segRel, nil)
+	reqSegOK.RemoteAddr = "192.168.1.20:51001"
+	recSegOK := httptest.NewRecorder()
+	mux.ServeHTTP(recSegOK, reqSegOK)
+	if recSegOK.Code != http.StatusOK || recSegOK.Body.String() != "TS-BYTES-OK" {
+		t.Fatalf("L-02: expected 200 on active token signed segment, got %d %q", recSegOK.Code, recSegOK.Body.String())
+	}
+
+	// Tampering or stripping th invalidates HMAC signature -> 403/401 (rejected).
+	tamperedURL := strings.Replace(segRel, "&th="+wantTH, "&th=0000000000000000", 1)
+	reqTamper := httptest.NewRequest(http.MethodGet, tamperedURL, nil)
+	reqTamper.RemoteAddr = "192.168.1.20:51002"
+	recTamper := httptest.NewRecorder()
+	mux.ServeHTTP(recTamper, reqTamper)
+	if recTamper.Code == http.StatusOK {
+		t.Fatal("L-02: expected tampered th to fail HMAC verification")
+	}
+
+	// Revoke session token (logout) -> same previously valid signed segment URL immediately returns 403 Forbidden!
+	if err := userRepo.DeleteAccessToken(ctx, rawTok); err != nil {
+		t.Fatal(err)
+	}
+	reqSegRevoked := httptest.NewRequest(http.MethodGet, segRel, nil)
+	reqSegRevoked.RemoteAddr = "192.168.1.20:51003"
+	recSegRevoked := httptest.NewRecorder()
+	mux.ServeHTTP(recSegRevoked, reqSegRevoked)
+	if recSegRevoked.Code != http.StatusForbidden {
+		t.Fatalf("L-02: expected 403 Forbidden after access_token deletion, got %d %s", recSegRevoked.Code, recSegRevoked.Body.String())
+	}
+
+	// 2. [L-02] API key session (uid == "", IsAPIKey == true, Token != "") also binds &th= and is invalidated when API key is revoked!
+	apiTok := "api-key-secret-beta"
+	if err := userRepo.CreateAPIKey(ctx, &sqlite.APIKeyRecord{Token: apiTok, AppName: "ExternalPlayer"}); err != nil {
+		t.Fatal(err)
+	}
+	reqAPIPL := httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/"+chID+"/Stream", nil)
+	reqAPIPL.RemoteAddr = "192.168.1.21:51010"
+	reqAPIPL = reqAPIPL.WithContext(middleware.WithAuthContext(reqAPIPL.Context(), &middleware.AuthContext{
+		IsAPIKey: true,
+		Token:    apiTok,
+	}))
+	recAPIPL := httptest.NewRecorder()
+	mux.ServeHTTP(recAPIPL, reqAPIPL)
+	if recAPIPL.Code != http.StatusOK {
+		t.Fatalf("expected 200 on API key HLS playlist, got %d", recAPIPL.Code)
+	}
+	var apiSegRel string
+	for _, ln := range strings.Split(recAPIPL.Body.String(), "\n") {
+		if strings.HasPrefix(ln, "Stream?target=") {
+			apiSegRel = "/LiveTv/Channels/" + chID + "/" + strings.TrimSpace(ln)
+			break
+		}
+	}
+	recAPISegOK := httptest.NewRecorder()
+	reqAPISegOK := httptest.NewRequest(http.MethodGet, apiSegRel, nil)
+	reqAPISegOK.RemoteAddr = "192.168.1.21:51011"
+	mux.ServeHTTP(recAPISegOK, reqAPISegOK)
+	if recAPISegOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 on active API key signed segment, got %d", recAPISegOK.Code)
+	}
+	if _, err := st.Writer.ExecContext(ctx, `DELETE FROM api_keys WHERE token = ?`, apiTok); err != nil {
+		t.Fatal(err)
+	}
+	recAPISegRev := httptest.NewRecorder()
+	reqAPISegRev := httptest.NewRequest(http.MethodGet, apiSegRel, nil)
+	reqAPISegRev.RemoteAddr = "192.168.1.21:51012"
+	mux.ServeHTTP(recAPISegRev, reqAPISegRev)
+	if recAPISegRev.Code != http.StatusForbidden {
+		t.Fatalf("L-02: expected 403 after API key revocation, got %d", recAPISegRev.Code)
+	}
+
+	// Wait briefly for short leaseTTL timer to exercise expireStreamLease!
+	time.Sleep(80 * time.Millisecond)
+
+	// 3. Cover helper wrappers & edge branches (storedTokenMatchesStreamHash, signProxyTargetWithIAT, SnapshotProviderChannels, pruneOrphanedChannelMappings, tryAcquireLiveStreamSlot).
+	if computeStreamTokenHash("") != "" {
+		t.Fatal("expected empty token hash for empty input")
+	}
+	if _, ok := normalizeStreamTokenHash("bad-len"); ok {
+		t.Fatal("expected normalizeStreamTokenHash to reject non-16-char input")
+	}
+	if _, ok := normalizeStreamTokenHash("zzzzzzzzzzzzzzzz"); ok {
+		t.Fatal("expected normalizeStreamTokenHash to reject non-hex input")
+	}
+	if !storedTokenMatchesStreamHash("sha256:"+wantTH+"0011223344556677", wantTH) || storedTokenMatchesStreamHash("", wantTH) {
+		t.Fatal("unexpected storedTokenMatchesStreamHash sha256-prefix result")
+	}
+	nowUnix := h.nowUTC().Unix()
+	sigIAT := h.signProxyTargetWithIAT(chID, upstream.URL+"/seg0.ts", true, nowUnix, nowUnix+300)
+	if _, _, ok := h.verifyProxyTargetWithIAT(chID, upstream.URL+"/seg0.ts", true, fmt.Sprintf("%d", nowUnix), fmt.Sprintf("%d", nowUnix+300), sigIAT); !ok {
+		t.Fatal("expected verifyProxyTargetWithIAT to succeed")
+	}
+	sigNoIAT := h.signProxyTargetWithUserAndTH(chID, upstream.URL+"/seg0.ts", true, nowUnix+300, viewer.ID, "")
+	if !h.verifyProxyTargetWithUserAndTH(chID, upstream.URL+"/seg0.ts", true, fmt.Sprintf("%d", nowUnix+300), viewer.ID, "", sigNoIAT) {
+		t.Fatal("expected verifyProxyTargetWithUserAndTH to succeed")
+	}
+	if !h.isSignedStreamUserAllowed(ctx, viewer.ID) || !h.isSignedStreamAllowedForRequest(nil, viewer.ID) {
+		t.Fatal("expected isSignedStreamUserAllowed / isSignedStreamAllowedForRequest true for active viewer")
+	}
+	reqChk := httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/"+chID+"/Stream?target="+url.QueryEscape(upstream.URL+"/seg0.ts")+"&exp="+fmt.Sprintf("%d", nowUnix+300)+"&lan=1&sig="+h.signProxyTarget(chID, upstream.URL+"/seg0.ts", true, nowUnix+300), nil)
+	reqChk.SetPathValue("Id", chID)
+	if !h.hasValidSignedStreamTarget(reqChk) {
+		t.Fatal("expected hasValidSignedStreamTarget true")
+	}
+
+	if pcs := h.SnapshotProviderChannels("lp-active"); len(pcs) != 3 {
+		t.Fatalf("unexpected SnapshotProviderChannels(lp-active): %+v", pcs)
+	}
+	if mergedPCs := h.SnapshotProviderChannels(""); len(mergedPCs) != 1 || mergedPCs[0].Id != "epg-1" {
+		t.Fatalf("unexpected merged SnapshotProviderChannels: %+v", mergedPCs)
+	}
+	if h.SnapshotProviderChannels("missing") != nil {
+		t.Fatal("expected nil SnapshotProviderChannels for unknown provider")
+	}
+
+	reqSlot := httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/"+chID+"/Stream?PlaySessionId=ps-slot-1", nil)
+	reqSlot = reqSlot.WithContext(middleware.WithAuthContext(reqSlot.Context(), &middleware.AuthContext{User: viewer}))
+	relSlot, okSlot := h.tryAcquireLiveStreamSlot(reqSlot, chID)
+	if !okSlot {
+		t.Fatal("expected tryAcquireLiveStreamSlot to succeed")
+	}
+	relSlot()
+
+	// Seed compatext:state with active + orphaned channel_mappings and exercise loadManualChannelMappingsLocked & pruneOrphanedChannelMappings!
+	_, _ = st.Writer.ExecContext(ctx,
+		`INSERT INTO server_config (key, value_json, updated_at) VALUES (?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+		"compatext:state",
+		`{"channel_mappings":{"lp-active":[{"Name":"`+chID+`","Value":"epg-1"},{"Name":"gone-ch","Value":"epg-2"},{"Name":"","Value":""}],"lp-orphan":[{"Name":"`+chID+`","Value":"epg-9"}]}}`,
+		time.Now().UTC().Unix(),
+	)
+	h.mu.Lock()
+	allMappings := h.loadManualChannelMappingsLocked(ctx)
+	h.mu.Unlock()
+	if len(allMappings["epg-1"]) != 1 || allMappings["epg-1"][0] != chID {
+		t.Fatalf("unexpected loadManualChannelMappingsLocked: %+v", allMappings)
+	}
+	h.pruneOrphanedChannelMappings(ctx)
+	var cleanedJSON string
+	_ = st.Reader.QueryRowContext(ctx, `SELECT value_json FROM server_config WHERE key = ?`, "compatext:state").Scan(&cleanedJSON)
+	if strings.Contains(cleanedJSON, "lp-orphan") || strings.Contains(cleanedJSON, "gone-ch") || !strings.Contains(cleanedJSON, "epg-1") {
+		t.Fatalf("pruneOrphanedChannelMappings did not clean stale entries: %s", cleanedJSON)
+	}
+
+	var zeroH Handler
+	c1, cl1 := zeroH.acquireStreamHTTPClient(true)
+	cl1()
+	c2, cl2 := zeroH.acquireStreamHTTPClient(false)
+	cl2()
+	c3, cl3 := zeroH.acquireMetadataHTTPClient(true)
+	cl3()
+	c4, cl4 := zeroH.acquireMetadataHTTPClient(false)
+	cl4()
+	if c1 == nil || c2 == nil || c3 == nil || c4 == nil {
+		t.Fatal("expected non-nil safe fallback HTTP clients")
+	}
+	if err := zeroH.fetchHDHomeRunJSON(ctx, "http://127.0.0.1:8080/discover.json", "TestUA", &map[string]any{}); err == nil {
+		t.Fatal("H-05: expected fetchHDHomeRunJSON to reject loopback URL when no custom client is set")
+	}
+}
+
 
 

@@ -41,7 +41,7 @@ export function FavoritesPage() {
         </div>
         <div>
           <h1 className="text-2xl font-bold text-white">{t('favorites.title')}</h1>
-          <p className="text-xs text-zinc-400">共收藏 {total} 部影片与剧集</p>
+          <p className="text-xs text-zinc-400">{t('favorites.subtitleCount', { count: total })}</p>
         </div>
       </div>
 
@@ -51,7 +51,7 @@ export function FavoritesPage() {
         </div>
       ) : isError ? (
         <QueryErrorState
-          title="无法加载收藏列表"
+          title={t('favorites.loadError')}
           error={error}
           onRetry={() => void refetch()}
           backTo="/"
@@ -78,7 +78,7 @@ export function FavoritesPage() {
               >
                 {isFetching && <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />}
                 <span>
-                  加载更多（已显示 {items.length} / {total}）
+                  {t('favorites.loadMoreCount', { shown: items.length, total })}
                 </span>
               </button>
             </div>

@@ -302,6 +302,10 @@ func (h *Handler) handleItemRefresh(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		// In forced overwrite mode, temporarily clear whole-item LockData (e.g. from local NFO)
 		// while preserving per-field manual LockedFields so non-locked fields & images refresh cleanly.
+		var (
+			wasLocked        bool
+			origLockedFields []string
+		)
 		if (replaceMeta || replaceImages) && h.repo != nil {
 			rec, err := h.repo.GetItemRecordByID(refreshCtx, itemID)
 			if errors.Is(err, sqlite.ErrNotFound) {
@@ -309,21 +313,68 @@ func (h *Handler) handleItemRefresh(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if err == nil && rec != nil && rec.Extra.LockData {
+				wasLocked = true
+				origLockedFields = append([]string(nil), rec.Extra.LockedFields...)
 				rec.Extra.LockData = false
+				if !replaceMeta {
+					rec.Extra.LockedFields = mergeUniqueStrings(rec.Extra.LockedFields, allLockableMetadataFields)
+				}
 				_ = h.repo.UpsertItem(refreshCtx, rec)
 			}
 		}
-		if err := h.scanner.RefreshItem(refreshCtx, itemID, replaceMeta, replaceImages); err != nil {
-			if errors.Is(err, sqlite.ErrNotFound) {
+		refreshErr := h.scanner.RefreshItem(refreshCtx, itemID, replaceMeta, replaceImages)
+		if wasLocked && h.repo != nil {
+			if cur, gErr := h.repo.GetItemRecordByID(refreshCtx, itemID); gErr == nil && cur != nil {
+				cur.Extra.LockData = true
+				if !replaceMeta {
+					cur.Extra.LockedFields = origLockedFields
+				}
+				_ = h.repo.UpsertItem(refreshCtx, cur)
+			}
+		}
+		if refreshErr != nil {
+			if errors.Is(refreshErr, sqlite.ErrNotFound) {
 				httpx.Error(w, http.StatusNotFound, "item not found")
 				return
 			}
-			slog.Error("failed to refresh item", "item_id", itemID, "error", err)
+			slog.Error("failed to refresh item", "item_id", itemID, "error", refreshErr)
 			httpx.Error(w, http.StatusInternalServerError, "failed to refresh item")
 			return
 		}
 	}
 	httpx.NoContent(w)
+}
+
+var allLockableMetadataFields = []string{
+	"Name", "SortName", "OriginalTitle", "Overview", "Taglines",
+	"ProductionYear", "PremiereDate", "CommunityRating", "OfficialRating",
+	"ProviderIds", "Genres", "Studios", "Tags", "Cast", "People",
+}
+
+func mergeUniqueStrings(base, extra []string) []string {
+	out := make([]string, 0, len(base)+len(extra))
+	seen := make(map[string]bool, len(base)+len(extra))
+	for _, s := range append(append([]string(nil), base...), extra...) {
+		k := strings.ToLower(strings.TrimSpace(s))
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, strings.TrimSpace(s))
+	}
+	return out
+}
+
+func isItemFieldLocked(extra *sqlite.ItemExtra, field string) bool {
+	if extra == nil {
+		return false
+	}
+	for _, f := range extra.LockedFields {
+		if strings.EqualFold(strings.TrimSpace(f), field) {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *Handler) handleMetadataReset(w http.ResponseWriter, r *http.Request) {
@@ -708,16 +759,90 @@ func (h *Handler) deleteSingleItemWithDiskCleanup(ctx context.Context, r *http.R
 		}
 	}
 
-	// Clean managed metadata images directory if present under DataDir/metadata/images/<itemID>.
-	if dataDir := h.configDataDir(); dataDir != "" {
-		managedRoot := filepath.Clean(filepath.Join(dataDir, "metadata", "images"))
-		itemImgDir := filepath.Clean(filepath.Join(managedRoot, normID))
-		if rel, relErr := filepath.Rel(managedRoot, itemImgDir); relErr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			_ = os.RemoveAll(itemImgDir)
+	var ownImgPaths []string
+	if h.store != nil && h.store.Reader != nil {
+		if rows, qErr := h.store.Reader.QueryContext(ctx, `SELECT DISTINCT path FROM item_images WHERE item_id = ?`, normID); qErr == nil {
+			for rows.Next() {
+				var p string
+				if rows.Scan(&p) == nil && strings.TrimSpace(p) != "" {
+					ownImgPaths = append(ownImgPaths, strings.TrimSpace(p))
+				}
+			}
+			_ = rows.Close()
 		}
 	}
 
-	return h.repo.DeleteItem(ctx, normID)
+	// Clean managed metadata images directory if present under DataDir/metadata/images/<itemID>,
+	// preserving any files still referenced by split-version sibling items.
+	var managedRoot string
+	if dataDir := h.configDataDir(); dataDir != "" {
+		managedRoot = filepath.Clean(filepath.Join(dataDir, "metadata", "images"))
+		itemImgDir := filepath.Clean(filepath.Join(managedRoot, normID))
+		if rel, relErr := filepath.Rel(managedRoot, itemImgDir); relErr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			sharedCount := 0
+			if h.store != nil && h.store.Reader != nil {
+				likePattern := escapeSQLiteLikePattern(itemImgDir+string(filepath.Separator)) + "%"
+				_ = h.store.Reader.QueryRowContext(ctx,
+					`SELECT COUNT(*) FROM item_images WHERE item_id != ? AND path LIKE ? ESCAPE '\'`,
+					normID, likePattern,
+				).Scan(&sharedCount)
+			}
+			if sharedCount == 0 {
+				_ = os.RemoveAll(itemImgDir)
+			} else {
+				h.removeUnsharedManagedImagesInDir(ctx, normID, itemImgDir)
+			}
+		}
+	}
+
+	delErr := h.repo.DeleteItem(ctx, normID)
+	if delErr == nil && managedRoot != "" {
+		for _, p := range ownImgPaths {
+			cleanImg := filepath.Clean(p)
+			if rel, relErr := filepath.Rel(managedRoot, cleanImg); relErr == nil &&
+				rel != "." && rel != ".." &&
+				!strings.HasPrefix(rel, ".."+string(filepath.Separator)) &&
+				!filepath.IsAbs(rel) &&
+				!h.isManagedImageStillReferenced(ctx, p, cleanImg) {
+				_ = os.Remove(cleanImg)
+				if parentDir := filepath.Dir(cleanImg); parentDir != managedRoot {
+					_ = os.Remove(parentDir)
+				}
+			}
+		}
+	}
+	return delErr
+}
+
+func escapeSQLiteLikePattern(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
+func (h *Handler) removeUnsharedManagedImagesInDir(ctx context.Context, deletingItemID, dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		full := filepath.Clean(filepath.Join(dir, ent.Name()))
+		if ent.IsDir() {
+			h.removeUnsharedManagedImagesInDir(ctx, deletingItemID, full)
+			_ = os.Remove(full)
+			continue
+		}
+		var cnt int
+		if h.store != nil && h.store.Reader != nil {
+			if qErr := h.store.Reader.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM item_images WHERE item_id != ? AND path = ?`,
+				deletingItemID, full,
+			).Scan(&cnt); qErr == nil && cnt > 0 {
+				continue
+			}
+		}
+		_ = os.Remove(full)
+	}
+	_ = os.Remove(dir)
 }
 
 // --- Delete & DeleteInfo ---
@@ -783,15 +908,35 @@ func (h *Handler) handleItemDeleteInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	paths := []string{}
 	if rec, err := h.repo.GetItemRecordByID(r.Context(), itemID); err == nil && rec != nil {
-		if !isAdmin && isVirtualNonDiskItemType(rec.Type) && !strings.EqualFold(rec.Type, "Playlist") {
-			httpx.Error(w, http.StatusForbidden, "access denied")
-			return
+		if !isAdmin {
+			callerID, _ := h.callerIdentity(r)
+			if strings.EqualFold(rec.Type, "Playlist") {
+				if callerID == "" || guid.Normalize(rec.ParentID) != callerID {
+					httpx.Error(w, http.StatusForbidden, "access denied")
+					return
+				}
+			} else if isVirtualNonDiskItemType(rec.Type) || rec.LibraryID == "" {
+				httpx.Error(w, http.StatusForbidden, "access denied")
+				return
+			} else {
+				for _, desc := range h.collectDescendantRecords(r.Context(), rec) {
+					if !h.canAccessItem(r, desc) {
+						httpx.Error(w, http.StatusForbidden, "access denied")
+						return
+					}
+				}
+			}
 		}
 		collected := h.collectItemPhysicalDeletePaths(r.Context(), rec)
 		if len(collected) > 0 {
 			paths = collected
 		} else if !isVirtualNonDiskItemType(rec.Type) && strings.TrimSpace(rec.Path) != "" && h.isPathWithinLibraryRoots(r.Context(), rec.Path) {
 			paths = append(paths, rec.Path)
+		}
+	}
+	if !isAdmin {
+		for i, p := range paths {
+			paths[i] = filepath.Base(p)
 		}
 	}
 	httpx.JSON(w, http.StatusOK, map[string]any{
@@ -1038,18 +1183,32 @@ func (h *Handler) handleRemoteSearchApply(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if res.Name != "" {
-		rec.Name = res.Name
-		rec.SortName = strings.ToLower(res.Name)
+	wasLocked := rec.Extra.LockData
+	origLockedFields := append([]string(nil), rec.Extra.LockedFields...)
+	allMetaLocked := wasLocked && len(origLockedFields) == 0
+
+	if !allMetaLocked {
+		if res.Name != "" && !isItemFieldLocked(&rec.Extra, "Name") {
+			rec.Name = res.Name
+			if !isItemFieldLocked(&rec.Extra, "SortName") {
+				rec.SortName = strings.ToLower(res.Name)
+			}
+		}
+		if res.Overview != "" && !isItemFieldLocked(&rec.Extra, "Overview") {
+			rec.Extra.Overview = res.Overview
+		}
+		if res.ProductionYear != nil && !isItemFieldLocked(&rec.Extra, "ProductionYear") {
+			rec.ProductionYear = res.ProductionYear
+		}
+		if len(res.ProviderIds) > 0 && !isItemFieldLocked(&rec.Extra, "ProviderIds") {
+			rec.Extra.ProviderIDs = res.ProviderIds
+		}
 	}
-	if res.Overview != "" {
-		rec.Extra.Overview = res.Overview
-	}
-	if res.ProductionYear != nil {
-		rec.ProductionYear = res.ProductionYear
-	}
-	if len(res.ProviderIds) > 0 {
-		rec.Extra.ProviderIDs = res.ProviderIds
+	if wasLocked && h.scanner != nil && (!allMetaLocked || replaceAllImages) {
+		rec.Extra.LockData = false
+		if allMetaLocked {
+			rec.Extra.LockedFields = mergeUniqueStrings(rec.Extra.LockedFields, allLockableMetadataFields)
+		}
 	}
 	rec.DateModified = time.Now().Unix()
 	rec.Etag = guid.New()[:16]
@@ -1062,7 +1221,18 @@ func (h *Handler) handleRemoteSearchApply(w http.ResponseWriter, r *http.Request
 	if h.scanner != nil {
 		refreshCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 		defer cancel()
-		_ = h.scanner.RefreshItem(refreshCtx, itemID, true, replaceAllImages)
+		if !allMetaLocked || replaceAllImages {
+			_ = h.scanner.RefreshItem(refreshCtx, itemID, !allMetaLocked, replaceAllImages)
+		}
+		if wasLocked {
+			if cur, gErr := h.repo.GetItemRecordByID(refreshCtx, itemID); gErr == nil && cur != nil {
+				cur.Extra.LockData = true
+				if allMetaLocked {
+					cur.Extra.LockedFields = origLockedFields
+				}
+				_ = h.repo.UpsertItem(refreshCtx, cur)
+			}
+		}
 	}
 	httpx.NoContent(w)
 }
@@ -1491,11 +1661,11 @@ func (h *Handler) handleSimilar(w http.ResponseWriter, r *http.Request) {
 	userID := h.resolveUserID(r, q)
 	allowed := h.allowedLibrariesForRequest(r, userID)
 	pol := h.userExtendedPolicyForRequest(r, userID)
-	limit := q.Int("Limit", 12)
+	limit := clampCompatLimit(q.Int("Limit", 12), 12, 200)
 	needsPostFilter := !pol.IsAdministrator && (len(pol.BlockUnratedItems) > 0 || len(pol.AllowedTags) > 0 || !pol.EnableLiveTvAccess)
 	fetchLimit := limit
-	if needsPostFilter && limit > 0 {
-		fetchLimit = max(limit*4, 100)
+	if needsPostFilter {
+		fetchLimit = min(max(limit*4, 100), 1000)
 	}
 	items, total, err := h.repo.GetSimilarItemsWithPolicy(
 		r.Context(),
@@ -1516,7 +1686,7 @@ func (h *Handler) handleSimilar(w http.ResponseWriter, r *http.Request) {
 	if needsPostFilter {
 		items = h.filterItemsByPolicy(r.Context(), items, pol)
 		total = len(items)
-		if limit > 0 && len(items) > limit {
+		if len(items) > limit {
 			items = items[:limit]
 		}
 	}
@@ -1541,11 +1711,11 @@ func (h *Handler) handleItemInstantMix(w http.ResponseWriter, r *http.Request) {
 	userID := h.resolveUserID(r, q)
 	allowed := h.allowedLibrariesForRequest(r, userID)
 	pol := h.userExtendedPolicyForRequest(r, userID)
-	limit := q.Int("Limit", 50)
+	limit := clampCompatLimit(q.Int("Limit", 50), 50, 300)
 	needsPostFilter := !pol.IsAdministrator && (len(pol.BlockUnratedItems) > 0 || len(pol.AllowedTags) > 0 || !pol.EnableLiveTvAccess)
 	fetchLimit := limit
-	if needsPostFilter && limit > 0 {
-		fetchLimit = max(limit*4, 100)
+	if needsPostFilter {
+		fetchLimit = min(max(limit*4, 200), 1000)
 	}
 	items, total, err := h.repo.GetInstantMixWithPolicy(
 		r.Context(),
@@ -1566,7 +1736,7 @@ func (h *Handler) handleItemInstantMix(w http.ResponseWriter, r *http.Request) {
 	if needsPostFilter {
 		items = h.filterItemsByPolicy(r.Context(), items, pol)
 		total = len(items)
-		if limit > 0 && len(items) > limit {
+		if len(items) > limit {
 			items = items[:limit]
 		}
 	}
@@ -2172,6 +2342,36 @@ func (h *Handler) handleUploadSubtitle(w http.ResponseWriter, r *http.Request) {
 	httpx.NoContent(w)
 }
 
+var errInvalidMediaSource = errors.New("invalid media source")
+
+func unescapeCompatPathParam(raw string) string {
+	if u, err := url.PathUnescape(raw); err == nil {
+		return strings.TrimSpace(u)
+	}
+	return strings.TrimSpace(raw)
+}
+
+func ensureMinimalMediaSourceTx(ctx context.Context, tx *sql.Tx, itemID, mediaPath string) error {
+	cleanPath := strings.TrimSpace(mediaPath)
+	name := itemID
+	protocol := "File"
+	isRemote := 0
+	if cleanPath != "" {
+		if isHTTPURL(cleanPath) {
+			protocol = "Http"
+			isRemote = 1
+		} else if base := filepath.Base(cleanPath); base != "" && base != "." && base != string(filepath.Separator) {
+			name = base
+		}
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO item_media_sources (id, item_id, name, path, protocol, is_remote)
+		VALUES (?, ?, ?, ?, ?, ?)`,
+		itemID, itemID, name, cleanPath, protocol, isRemote,
+	)
+	return err
+}
+
 func (h *Handler) handleDeleteSubtitle(w http.ResponseWriter, r *http.Request) {
 	itemID := guid.Normalize(chi.URLParam(r, "Id"))
 	if !h.canAccessItemID(r, itemID) {
@@ -2190,17 +2390,35 @@ func (h *Handler) handleDeleteSubtitle(w http.ResponseWriter, r *http.Request) {
 
 	q := httpx.ParseQuery(r)
 	mediaSourceID := guid.Normalize(q.Get("MediaSourceId"))
+	if mediaSourceID != "" {
+		var msOwner string
+		msErr := h.store.Reader.QueryRowContext(r.Context(),
+			`SELECT item_id FROM item_media_sources WHERE id = ? AND item_id = ? LIMIT 1`,
+			mediaSourceID, itemID,
+		).Scan(&msOwner)
+		if errors.Is(msErr, sql.ErrNoRows) {
+			httpx.Error(w, http.StatusBadRequest, "invalid media source for item")
+			return
+		}
+		if msErr != nil {
+			slog.Error("internal error in compatmedia item handler", "error", msErr)
+			httpx.Error(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+	}
 
 	var (
-		subPath    sql.NullString
-		isExternal int
+		matchedMSID string
+		subPath     sql.NullString
+		isExternal  int
 	)
 	err = h.store.Reader.QueryRowContext(r.Context(), `
-		SELECT path, is_external FROM item_media_streams
+		SELECT media_source_id, path, is_external FROM item_media_streams
 		WHERE item_id = ? AND stream_index = ? AND LOWER(stream_type) = 'subtitle'
 		  AND (? = '' OR media_source_id = ?)
+		ORDER BY rowid ASC
 		LIMIT 1`, itemID, idx, mediaSourceID, mediaSourceID,
-	).Scan(&subPath, &isExternal)
+	).Scan(&matchedMSID, &subPath, &isExternal)
 	if errors.Is(err, sql.ErrNoRows) {
 		httpx.Error(w, http.StatusNotFound, "subtitle stream not found")
 		return
@@ -2230,9 +2448,8 @@ func (h *Handler) handleDeleteSubtitle(w http.ResponseWriter, r *http.Request) {
 
 	if _, err := h.store.Writer.ExecContext(r.Context(), `
 		DELETE FROM item_media_streams
-		WHERE item_id = ? AND stream_index = ? AND LOWER(stream_type) = 'subtitle' AND is_external = 1
-		  AND (? = '' OR media_source_id = ?)`,
-		itemID, idx, mediaSourceID, mediaSourceID,
+		WHERE item_id = ? AND media_source_id = ? AND stream_index = ? AND LOWER(stream_type) = 'subtitle' AND is_external = 1`,
+		itemID, matchedMSID, idx,
 	); err != nil {
 		slog.Error("failed to delete subtitle stream record", "item_id", itemID, "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "failed to delete subtitle metadata")
@@ -2253,17 +2470,54 @@ func (h *Handler) saveSubtitleBytesAndRegisterStream(
 	data []byte,
 	allowCacheFallback bool,
 ) error {
+	if requestedMSID != "" && h.store != nil {
+		var msPath sql.NullString
+		msErr := h.store.Reader.QueryRowContext(ctx,
+			`SELECT path FROM item_media_sources WHERE id = ? AND item_id = ? LIMIT 1`,
+			requestedMSID, itemID,
+		).Scan(&msPath)
+		if errors.Is(msErr, sql.ErrNoRows) {
+			if requestedMSID == itemID {
+				var existingCount int
+				if cErr := h.store.Reader.QueryRowContext(ctx,
+					`SELECT COUNT(*) FROM item_media_sources WHERE item_id = ?`,
+					itemID,
+				).Scan(&existingCount); cErr != nil {
+					return cErr
+				}
+				if existingCount > 0 {
+					return errInvalidMediaSource
+				}
+			} else {
+				return errInvalidMediaSource
+			}
+		} else if msErr != nil {
+			return msErr
+		} else {
+			if mediaSourceID == "" {
+				mediaSourceID = requestedMSID
+			}
+			if strings.TrimSpace(msPath.String) != "" {
+				mediaPath = strings.TrimSpace(msPath.String)
+			}
+		}
+	}
+
 	lang = sanitizeSubtitleLang(lang)
 	format = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(format)), ".")
 	if !allowedSubtitleFormats[format] {
 		format = "srt"
+	}
+	forcedSuffix := ""
+	if isForced {
+		forcedSuffix = ".forced"
 	}
 
 	var destPath string
 	if strings.TrimSpace(mediaPath) != "" && !isHTTPURL(mediaPath) && !strings.EqualFold(filepath.Ext(mediaPath), ".strm") {
 		videoDir := filepath.Dir(mediaPath)
 		videoBase := strings.TrimSuffix(filepath.Base(mediaPath), filepath.Ext(mediaPath))
-		candidate := filepath.Join(videoDir, fmt.Sprintf("%s.%s.%s", videoBase, lang, format))
+		candidate := filepath.Join(videoDir, fmt.Sprintf("%s.%s%s.%s", videoBase, lang, forcedSuffix, format))
 		if h.isPathWithinLibraryRoots(ctx, candidate) {
 			destPath = candidate
 		} else if !allowCacheFallback {
@@ -2281,7 +2535,7 @@ func (h *Handler) saveSubtitleBytesAndRegisterStream(
 		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 			return err
 		}
-		destPath = filepath.Join(cacheDir, fmt.Sprintf("%s.%s.%s", itemID, lang, format))
+		destPath = filepath.Join(cacheDir, fmt.Sprintf("%s.%s%s.%s", itemID, lang, forcedSuffix, format))
 	}
 
 	tmpPath := destPath + ".tmp." + guid.New()[:8]
@@ -2296,17 +2550,16 @@ func (h *Handler) saveSubtitleBytesAndRegisterStream(
 	if h.store == nil {
 		return nil
 	}
-	if mediaSourceID == "" && requestedMSID != "" {
-		mediaSourceID = requestedMSID
-	}
 	if mediaSourceID == "" {
 		_ = h.store.Reader.QueryRowContext(ctx,
 			`SELECT id FROM item_media_sources WHERE item_id = ? ORDER BY rowid ASC LIMIT 1`,
 			itemID,
 		).Scan(&mediaSourceID)
 	}
+	needsMinimalMS := false
 	if mediaSourceID == "" {
 		mediaSourceID = itemID
+		needsMinimalMS = true
 	}
 
 	cls := scanner.ClassifySubtitle(filepath.Base(destPath), format)
@@ -2324,6 +2577,12 @@ func (h *Handler) saveSubtitleBytesAndRegisterStream(
 		return txErr
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if needsMinimalMS || mediaSourceID == itemID {
+		if err := ensureMinimalMediaSourceTx(ctx, tx, itemID, mediaPath); err != nil {
+			return err
+		}
+	}
 
 	var existingIdx int
 	qErr := tx.QueryRowContext(ctx, `
@@ -2370,8 +2629,8 @@ func (h *Handler) saveSubtitleBytesAndRegisterStream(
 }
 
 func (h *Handler) handleRemoteSearchSubtitles(w http.ResponseWriter, r *http.Request) {
-	itemID := guid.Normalize(chi.URLParam(r, "Id"))
-	language := strings.TrimSpace(chi.URLParam(r, "Language"))
+	itemID := guid.Normalize(unescapeCompatPathParam(chi.URLParam(r, "Id")))
+	language := unescapeCompatPathParam(chi.URLParam(r, "Language"))
 	if h.repo != nil && itemID != "" {
 		rec, err := h.repo.GetItemRecordByID(r.Context(), itemID)
 		if errors.Is(err, sqlite.ErrNotFound) {
@@ -2396,6 +2655,18 @@ func (h *Handler) handleRemoteSearchSubtitles(w http.ResponseWriter, r *http.Req
 			httpx.JSON(w, http.StatusOK, []plugins.RemoteSubtitleInfo{})
 			return
 		}
+		rawPath := strings.TrimSpace(h.resolveMediaSourcePath(r.Context(), rec.ID, ""))
+		safeMediaPath := ""
+		if rawPath != "" && !isHTTPURL(rawPath) && !strings.EqualFold(filepath.Ext(rawPath), ".strm") {
+			if realPath, evalErr := filepath.EvalSymlinks(rawPath); evalErr == nil {
+				realPath = filepath.Clean(realPath)
+				if h.isPathWithinLibraryRoots(r.Context(), realPath) {
+					if fi, stErr := os.Stat(realPath); stErr == nil && fi.Mode().IsRegular() {
+						safeMediaPath = realPath
+					}
+				}
+			}
+		}
 		sq := plugins.SubtitleSearchQuery{
 			ItemID:        rec.ID,
 			ItemType:      rec.Type,
@@ -2403,7 +2674,7 @@ func (h *Handler) handleRemoteSearchSubtitles(w http.ResponseWriter, r *http.Req
 			OriginalTitle: rec.OriginalTitle,
 			Language:      language,
 			ProviderIDs:   rec.Extra.ProviderIDs,
-			MediaPath:     h.resolveMediaSourcePath(r.Context(), rec.ID, ""),
+			MediaPath:     safeMediaPath,
 		}
 		if rec.ProductionYear != nil {
 			sq.Year = *rec.ProductionYear
@@ -2426,7 +2697,7 @@ func (h *Handler) handleRemoteSearchSubtitles(w http.ResponseWriter, r *http.Req
 				if hit.ProviderName == "" {
 					hit.ProviderName = mf.Name
 				}
-				if hit.ID != "" && !strings.Contains(hit.ID, ":") && mf.ID != "" {
+				if hit.ID != "" && mf.ID != "" && !strings.HasPrefix(strings.ToLower(hit.ID), strings.ToLower(mf.ID)+":") {
 					hit.ID = mf.ID + ":" + hit.ID
 				}
 				out = append(out, hit)
@@ -2453,12 +2724,27 @@ func (h *Handler) downloadSubtitleFromRegistry(ctx context.Context, subtitleID s
 		for _, sp := range providers {
 			mf := sp.Manifest()
 			if strings.EqualFold(mf.ID, provPrefix) || strings.EqualFold(mf.Name, provPrefix) {
-				if res, err := sp.DownloadSubtitle(ctx, rawSubID); err == nil && res != nil {
+				res, err := sp.DownloadSubtitle(ctx, rawSubID)
+				if err == nil && res != nil {
 					return res, nil
-				} else if err != nil {
+				}
+				if err != nil {
 					return nil, err
 				}
+				return nil, sqlite.ErrNotFound
 			}
+		}
+		isKnownPrefix := strings.HasPrefix(strings.ToLower(provPrefix), "ambra.builtin.")
+		if !isKnownPrefix {
+			for _, mf := range h.registry.List() {
+				if strings.EqualFold(mf.ID, provPrefix) || strings.EqualFold(mf.Name, provPrefix) {
+					isKnownPrefix = true
+					break
+				}
+			}
+		}
+		if isKnownPrefix {
+			return nil, sqlite.ErrNotFound
 		}
 	}
 	var lastErr error
@@ -2467,7 +2753,7 @@ func (h *Handler) downloadSubtitleFromRegistry(ctx context.Context, subtitleID s
 		if err == nil && res != nil {
 			return res, nil
 		}
-		if err != nil {
+		if err != nil && !errors.Is(err, sqlite.ErrNotFound) {
 			lastErr = err
 		}
 	}
@@ -2478,8 +2764,8 @@ func (h *Handler) downloadSubtitleFromRegistry(ctx context.Context, subtitleID s
 }
 
 func (h *Handler) handleDownloadRemoteSubtitle(w http.ResponseWriter, r *http.Request) {
-	itemID := guid.Normalize(chi.URLParam(r, "Id"))
-	subtitleID := strings.TrimSpace(chi.URLParam(r, "SubtitleId"))
+	itemID := guid.Normalize(unescapeCompatPathParam(chi.URLParam(r, "Id")))
+	subtitleID := unescapeCompatPathParam(chi.URLParam(r, "SubtitleId"))
 	if h.registry == nil || len(h.registry.SubtitleProviders()) == 0 {
 		httpx.NoContent(w)
 		return
@@ -2528,8 +2814,20 @@ func (h *Handler) handleDownloadRemoteSubtitle(w http.ResponseWriter, r *http.Re
 
 	q := httpx.ParseQuery(r)
 	reqMSID := guid.Normalize(q.Get("MediaSourceId"))
+	isForced := false
+	if b := q.Bool("IsForced"); b != nil && *b {
+		isForced = true
+	}
 	mediaPath := h.resolveMediaSourcePath(r.Context(), itemID, reqMSID)
-	if err := h.saveSubtitleBytesAndRegisterStream(r.Context(), itemID, reqMSID, "", mediaPath, dlRes.Language, format, false, dlRes.Content, true); err != nil {
+	if err := h.saveSubtitleBytesAndRegisterStream(r.Context(), itemID, reqMSID, "", mediaPath, dlRes.Language, format, isForced, dlRes.Content, true); err != nil {
+		if errors.Is(err, errInvalidMediaSource) {
+			httpx.Error(w, http.StatusBadRequest, "invalid media source for item")
+			return
+		}
+		if errors.Is(err, errDeleteForbidden) {
+			httpx.Error(w, http.StatusForbidden, "target subtitle path is outside configured library roots")
+			return
+		}
 		slog.Error("failed to persist downloaded subtitle", "item_id", itemID, "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "failed to save subtitle")
 		return
@@ -2540,10 +2838,18 @@ func (h *Handler) handleDownloadRemoteSubtitle(w http.ResponseWriter, r *http.Re
 func (h *Handler) handleProviderSubtitleDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
-	subID := strings.TrimSpace(chi.URLParam(r, "Id"))
+	subID := unescapeCompatPathParam(chi.URLParam(r, "Id"))
 	if subID != "" && h.registry != nil && len(h.registry.SubtitleProviders()) > 0 {
 		if dlRes, err := h.downloadSubtitleFromRegistry(r.Context(), subID); err == nil && dlRes != nil && len(dlRes.Content) > 0 && len(dlRes.Content) <= maxSubtitleUploadBytes {
-			w.Header().Set("Content-Type", subtitleContentType(dlRes.Format))
+			format := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(dlRes.Format)), ".")
+			if format == "" {
+				format = "srt"
+			}
+			if !allowedSubtitleFormats[format] {
+				httpx.Error(w, http.StatusBadRequest, "unsupported subtitle format")
+				return
+			}
+			w.Header().Set("Content-Type", subtitleContentType(format))
 			w.Header().Set("Cache-Control", "private, max-age=3600")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(dlRes.Content)

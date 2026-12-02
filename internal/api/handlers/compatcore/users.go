@@ -1850,15 +1850,24 @@ func (h *Handler) hiddenPrivatePlaylistIDs(r *http.Request) []string {
 	if err != nil {
 		return nil
 	}
-	defer rows.Close()
-	var hidden []string
+	type plRow struct {
+		id       string
+		parentID string
+	}
+	var playlists []plRow
 	for rows.Next() {
-		var id, parentID string
-		if err := rows.Scan(&id, &parentID); err != nil {
+		var row plRow
+		if err := rows.Scan(&row.id, &row.parentID); err != nil {
 			continue
 		}
-		if !h.canViewPlaylist(r, id, parentID) {
-			hidden = append(hidden, id)
+		playlists = append(playlists, row)
+	}
+	_ = rows.Close()
+
+	var hidden []string
+	for _, row := range playlists {
+		if !h.canViewPlaylist(r, row.id, row.parentID) {
+			hidden = append(hidden, row.id)
 		}
 	}
 	return hidden

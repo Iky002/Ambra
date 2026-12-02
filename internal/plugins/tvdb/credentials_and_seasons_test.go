@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ambra-media/ambra/internal/plugins"
@@ -294,3 +295,139 @@ func TestAuditV0112_TMDBAndTVDBSatisfyImageProviderInRegistry(t *testing.T) {
 		t.Fatalf("expected fallback primary image for movie without artworks list, got (%+v, %v)", movieHits, err)
 	}
 }
+
+func TestTVDBSnapshotEpochIsolationEmptyResetDowngradeAndImageBranches(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Concurrent Configure changing base_url mid-flight MUST NOT leak origin1's JWT to origin2!
+	var origin2AuthHeader atomic.Value
+	loginReturned := make(chan struct{})
+	proceedAfterReconfig := make(chan struct{})
+
+	origin2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/login" {
+			_, _ = w.Write([]byte(`{"status":"success","data":{"token":"origin2-jwt"}}`))
+			return
+		}
+		origin2AuthHeader.Store(r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte(`{"status":"success","data":{"id":10,"name":"Origin2 Series"}}`))
+	}))
+	defer origin2Srv.Close()
+
+	origin1Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login":
+			_, _ = w.Write([]byte(`{"status":"success","data":{"token":"origin1-secret-jwt"}}`))
+			close(loginReturned)
+			<-proceedAfterReconfig
+		case "/series/10/extended":
+			if r.Header.Get("Authorization") != "Bearer origin1-secret-jwt" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":"success","data":{"id":10,"name":"Origin1 Series"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer origin1Srv.Close()
+
+	p := New()
+	p.SetHTTPClient(&http.Client{})
+	if err := p.Configure(map[string]any{
+		"enabled":  true,
+		"api_key":  "origin1-key",
+		"pin":      "origin1-pin",
+		"base_url": origin1Srv.URL,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		res, err := p.FetchMetadata(ctx, plugins.MediaQuery{
+			ItemType:    "Series",
+			ProviderIDs: map[string]string{"Tvdb": "10"},
+		})
+		if err != nil {
+			done <- err
+			return
+		}
+		if res == nil || res.Name != "Origin1 Series" {
+			done <- context.Canceled
+			return
+		}
+		done <- nil
+	}()
+
+	<-loginReturned
+	// Reconfigure to origin2 while origin1's FetchMetadata is between /login and /series/10/extended!
+	if err := p.Configure(map[string]any{
+		"base_url": origin2Srv.URL,
+		"api_key":  "origin2-key",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	close(proceedAfterReconfig)
+	if err := <-done; err != nil {
+		t.Fatalf("in-flight FetchMetadata on origin1 failed: %v", err)
+	}
+	if got := origin2AuthHeader.Load(); got != nil {
+		t.Fatalf("origin2 was unexpectedly contacted during origin1 request with auth=%v", got)
+	}
+
+	// Next request on origin2 must acquire origin2-jwt and NEVER send origin1-secret-jwt!
+	if _, err := p.FetchMetadata(ctx, plugins.MediaQuery{
+		ItemType:    "Series",
+		ProviderIDs: map[string]string{"Tvdb": "10"},
+	}); err != nil {
+		t.Fatalf("origin2 FetchMetadata failed: %v", err)
+	}
+	if got, _ := origin2AuthHeader.Load().(string); got != "Bearer origin2-jwt" {
+		t.Fatalf("expected Bearer origin2-jwt on origin2, got %q", got)
+	}
+
+	// 2. HTTPS -> HTTP downgrade clears api_key & pin; empty base_url resets to defaultBaseURL and clears custom mirror credentials
+	if err := p.Configure(map[string]any{
+		"base_url": "https://93.184.216.34/v4",
+		"api_key":  "k-sec",
+		"pin":      "p-sec",
+		"priority": int64(33),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defCfg := p.DefaultConfig()
+	if defCfg["api_key"] != "k-sec" || defCfg["pin"] != "p-sec" || defCfg["priority"] != 33 {
+		t.Fatalf("unexpected DefaultConfig: %+v", defCfg)
+	}
+	if err := p.Configure(map[string]any{"base_url": "http://93.184.216.34/v4"}); err != nil {
+		t.Fatal(err)
+	}
+	if snap := p.snapshot(); snap.apiKey != "" || snap.pin != "" {
+		t.Fatalf("expected api_key & pin cleared on https->http downgrade, got %+v", snap)
+	}
+	_ = p.Configure(map[string]any{"api_key": "k-mirror", "pin": "p-mirror"})
+	if err := p.Configure(map[string]any{"base_url": ""}); err != nil {
+		t.Fatal(err)
+	}
+	if snap := p.snapshot(); snap.baseURL != defaultBaseURL || snap.apiKey != "" || snap.pin != "" {
+		t.Fatalf("expected reset to defaultBaseURL and cleared mirror credentials, got %+v", snap)
+	}
+
+	// 3. Exercise mapTVDBArtworkType & FetchImages branches (disabled, unsupported type, empty title, search fallback)
+	if mapTVDBArtworkType(1) != "Banner" || mapTVDBArtworkType(11) != "Thumb" || mapTVDBArtworkType(999) != "" {
+		t.Fatal("unexpected mapTVDBArtworkType mapping")
+	}
+	_ = p.Configure(map[string]any{"enabled": false, "api_key": "k", "base_url": origin2Srv.URL})
+	if hits, err := p.FetchImages(ctx, plugins.MediaQuery{ItemType: "Series", Title: "X"}); err != nil || hits != nil {
+		t.Fatalf("expected nil when disabled, got %+v %v", hits, err)
+	}
+	_ = p.Configure(map[string]any{"enabled": true})
+	if hits, err := p.FetchImages(ctx, plugins.MediaQuery{ItemType: "Audio"}); err != nil || hits != nil {
+		t.Fatalf("expected nil for unsupported ItemType, got %+v %v", hits, err)
+	}
+	if hits, err := p.FetchImages(ctx, plugins.MediaQuery{ItemType: "Movie"}); err != nil || hits != nil {
+		t.Fatalf("expected nil for empty title & providerIDs, got %+v %v", hits, err)
+	}
+}
+

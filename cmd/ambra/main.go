@@ -32,18 +32,26 @@ func main() {
 }
 
 func run() int {
-	dataDir := flag.String("data", "./data", "Ambra data directory")
-	httpAddr := flag.String("addr", "", "HTTP listen address (overrides config, e.g. :8096)")
-	webDir := flag.String("web", "", "External web UI directory (overrides embedded web UI)")
-	showVersion := flag.Bool("version", false, "Print Ambra version and exit")
-	flag.Parse()
+	return runWithArgs(os.Args[1:], os.Stdout)
+}
+
+func runWithArgs(args []string, stdout io.Writer) int {
+	fs := flag.NewFlagSet("ambra", flag.ContinueOnError)
+	fs.SetOutput(stdout)
+	dataDir := fs.String("data", "./data", "Ambra data directory")
+	httpAddr := fs.String("addr", "", "HTTP listen address (overrides config, e.g. :8096)")
+	webDir := fs.String("web", "", "External web UI directory (overrides embedded web UI)")
+	showVersion := fs.Bool("version", false, "Print Ambra version and exit")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
 
 	if *showVersion {
-		fmt.Printf("Ambra %s (Emby compat %s)\n", config.AmbraVersion, config.ServerVersion)
+		fmt.Fprintf(stdout, "Ambra %s (Emby compat %s)\n", config.AmbraVersion, config.ServerVersion)
 		return 0
 	}
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger := slog.New(slog.NewTextHandler(stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -183,11 +191,32 @@ func validatePendingDBRestoreFile(restoreDBPath string) (present bool, valid boo
 func isExecutablePathConfigKey(k string) bool {
 	switch strings.ToLower(strings.TrimSpace(k)) {
 	case "ffmpeg_path", "ffprobe_path", "ffmpegpath", "ffprobepath",
-		"web_dir", "webdir", "data_dir", "datadir":
+		"web_dir", "webdir", "data_dir", "datadir",
+		"http_addr", "httpaddr",
+		"trusted_proxies", "trustedproxies",
+		"local_network_subnets", "localnetworksubnets",
+		"allowed_origins", "allowedorigins":
 		return true
 	default:
 		return false
 	}
+}
+
+func extractNonEmptyStringSlice(v any) []string {
+	arr, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(arr))
+	for _, item := range arr {
+		if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+			out = append(out, s)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func sanitizeRestoredConfigJSON(raw []byte, existingCfgPath string) ([]byte, bool) {
@@ -198,7 +227,7 @@ func sanitizeRestoredConfigJSON(raw []byte, existingCfgPath string) ([]byte, boo
 	if err := json.Unmarshal(raw, &cfgMap); err != nil || cfgMap == nil {
 		return nil, false
 	}
-	// Security (M-03 / H-02): Strip any host executable or directory paths from restored backup config.
+	// Security (M-03 / H-02 / M-10): Strip any host executable, directory, bind, or network trust fields from restored backup config.
 	for k := range cfgMap {
 		if isExecutablePathConfigKey(k) {
 			delete(cfgMap, k)
@@ -208,21 +237,43 @@ func sanitizeRestoredConfigJSON(raw []byte, existingCfgPath string) ([]byte, boo
 		if existingRaw, rErr := os.ReadFile(existingCfgPath); rErr == nil {
 			var existingMap map[string]any
 			if json.Unmarshal(existingRaw, &existingMap) == nil && existingMap != nil {
-				var keepFFmpeg, keepFFprobe, keepWebDir, keepDataDir string
+				var keepFFmpeg, keepFFprobe, keepWebDir, keepDataDir, keepHTTPAddr string
+				var keepTrustedProxies, keepLocalSubnets, keepAllowedOrigins []string
 				for k, v := range existingMap {
-					s, ok := v.(string)
-					if !ok || strings.TrimSpace(s) == "" {
-						continue
-					}
-					switch strings.ToLower(strings.TrimSpace(k)) {
+					normKey := strings.ToLower(strings.TrimSpace(k))
+					switch normKey {
 					case "ffmpeg_path", "ffmpegpath":
-						keepFFmpeg = s
+						if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+							keepFFmpeg = s
+						}
 					case "ffprobe_path", "ffprobepath":
-						keepFFprobe = s
+						if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+							keepFFprobe = s
+						}
 					case "web_dir", "webdir":
-						keepWebDir = s
+						if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+							keepWebDir = s
+						}
 					case "data_dir", "datadir":
-						keepDataDir = s
+						if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+							keepDataDir = s
+						}
+					case "http_addr", "httpaddr":
+						if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+							keepHTTPAddr = s
+						}
+					case "trusted_proxies", "trustedproxies":
+						if list := extractNonEmptyStringSlice(v); len(list) > 0 {
+							keepTrustedProxies = list
+						}
+					case "local_network_subnets", "localnetworksubnets":
+						if list := extractNonEmptyStringSlice(v); len(list) > 0 {
+							keepLocalSubnets = list
+						}
+					case "allowed_origins", "allowedorigins":
+						if list := extractNonEmptyStringSlice(v); len(list) > 0 {
+							keepAllowedOrigins = list
+						}
 					}
 				}
 				if keepFFmpeg != "" {
@@ -236,6 +287,18 @@ func sanitizeRestoredConfigJSON(raw []byte, existingCfgPath string) ([]byte, boo
 				}
 				if keepDataDir != "" {
 					cfgMap["data_dir"] = keepDataDir
+				}
+				if keepHTTPAddr != "" {
+					cfgMap["http_addr"] = keepHTTPAddr
+				}
+				if len(keepTrustedProxies) > 0 {
+					cfgMap["trusted_proxies"] = keepTrustedProxies
+				}
+				if len(keepLocalSubnets) > 0 {
+					cfgMap["local_network_subnets"] = keepLocalSubnets
+				}
+				if len(keepAllowedOrigins) > 0 {
+					cfgMap["allowed_origins"] = keepAllowedOrigins
 				}
 			}
 		}

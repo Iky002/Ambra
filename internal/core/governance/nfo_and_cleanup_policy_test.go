@@ -571,3 +571,38 @@ func TestAuditV0112_NFOLibraryBoundaryAndCleanupOrphansExtrasAndCountCache(t *te
 		t.Fatalf("expected count cache invalidated after CleanupOrphans (Movie=1, Trailer=0), got %+v", afterCounts)
 	}
 }
+
+func TestValidateNFODirRejectsEmptyLibraryRootsOutsideTestMode(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := sqlite.Open(filepath.Join(tmp, "gov_nfo_roots.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	svc, err := NewService(Options{Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	mediaDir := filepath.Join(tmp, "movies")
+	if err := os.MkdirAll(mediaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default under go test: isolated DB with 0 libraries permits NFO target validation.
+	if err := svc.verifyWithinRegisteredLibraryRoots(ctx, "lib-none", mediaDir); err != nil {
+		t.Fatalf("expected nil in test mode with 0 libraries, got %v", err)
+	}
+
+	// Simulate production process (isTestingProcess() == false): 0 registered libraries MUST fail closed.
+	orig := isTestingProcess
+	isTestingProcess = func() bool { return false }
+	defer func() { isTestingProcess = orig }()
+
+	err = svc.verifyWithinRegisteredLibraryRoots(ctx, "lib-none", mediaDir)
+	if !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument when no library roots exist in production mode, got %v", err)
+	}
+}

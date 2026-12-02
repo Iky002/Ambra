@@ -16,6 +16,7 @@ import (
 	"github.com/ambra-media/ambra/internal/api/ws"
 	"github.com/ambra-media/ambra/internal/pkg/eventbus"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
+	"github.com/ambra-media/ambra/internal/pkg/netutil"
 )
 
 const (
@@ -30,7 +31,14 @@ const (
 	partyJoinFailWindow     = 10 * time.Minute
 	maxPartyFailBuckets     = 4096
 	maxPartyMessagesPerRoom = 100
-	maxPartyMessageBytes    = 64 << 10
+	maxPartyMessageBytes    = 2048
+	partyMsgRateLimit       = 20
+	partyMsgRateWindow      = 10 * time.Second
+	partyStateRateLimit     = 30
+	partyStateRateWindow    = 10 * time.Second
+	partyIdleTTL            = 12 * time.Hour
+	partyStatePersistWindow = 30 * time.Second
+	maxPartyRateBuckets     = 4096
 )
 
 type partyFailWindow struct {
@@ -293,7 +301,138 @@ func (h *Handler) pushPartyUpdatedWS(r *http.Request, members []string, eventPar
 	})
 }
 
+func partyLastActivity(p Party) time.Time {
+	last := p.DateCreated
+	if p.State.UpdatedAt.After(last) {
+		last = p.State.UpdatedAt
+	}
+	if n := len(p.Messages); n > 0 {
+		if msgAt := p.Messages[n-1].SentAt; msgAt.After(last) {
+			last = msgAt
+		}
+	}
+	return last
+}
+
+func (h *Handler) hasExpiredPartiesLocked(now time.Time) bool {
+	for _, p := range h.state.Parties {
+		last := partyLastActivity(p)
+		if !last.IsZero() && now.Sub(last) > partyIdleTTL {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Handler) pruneIdlePartiesLocked(ctx context.Context, now time.Time) bool {
+	if len(h.state.Parties) == 0 {
+		return false
+	}
+	pruned := false
+	kept := h.state.Parties[:0]
+	for _, p := range h.state.Parties {
+		last := partyLastActivity(p)
+		if !last.IsZero() && now.Sub(last) > partyIdleTTL {
+			pruned = true
+			if h.partyLastPersisted != nil {
+				delete(h.partyLastPersisted, p.Id)
+			}
+			continue
+		}
+		kept = append(kept, p)
+	}
+	if pruned {
+		h.state.Parties = kept
+		_ = h.saveStateLocked(ctx)
+	}
+	return pruned
+}
+
+func (h *Handler) ensureIdlePartiesPruned(ctx context.Context, now time.Time) {
+	h.mu.RLock()
+	expired := h.hasExpiredPartiesLocked(now)
+	h.mu.RUnlock()
+	if !expired {
+		return
+	}
+	h.mu.Lock()
+	h.pruneIdlePartiesLocked(ctx, now)
+	h.mu.Unlock()
+}
+
+func (h *Handler) countUserPartiesLocked(userID string) int {
+	norm := guid.Normalize(userID)
+	if norm == "" {
+		return 0
+	}
+	count := 0
+	for _, p := range h.state.Parties {
+		if guid.Normalize(p.HostUserId) == norm || isPartyMember(p.Members, norm) {
+			count++
+		}
+	}
+	return count
+}
+
+func (h *Handler) selectNextHostLocked(partyID string, kept []string) (string, bool) {
+	for _, cand := range kept {
+		normCand := guid.Normalize(cand)
+		if normCand == "" {
+			continue
+		}
+		otherRooms := 0
+		for _, p := range h.state.Parties {
+			if p.Id == partyID {
+				continue
+			}
+			if guid.Normalize(p.HostUserId) == normCand || isPartyMember(p.Members, normCand) {
+				otherRooms++
+			}
+		}
+		if otherRooms+1 <= maxPartiesPerUser {
+			return cand, true
+		}
+	}
+	return "", false
+}
+
+func (h *Handler) checkPartyRateLimitLocked(bucketsPtr *map[string][]time.Time, key string, now time.Time, window time.Duration, limit int) bool {
+	if key == "" {
+		return true
+	}
+	if *bucketsPtr == nil {
+		*bucketsPtr = make(map[string][]time.Time)
+	}
+	buckets := *bucketsPtr
+	cutoff := now.Add(-window)
+	for k, ts := range buckets {
+		kept := ts[:0]
+		for _, t := range ts {
+			if t.After(cutoff) {
+				kept = append(kept, t)
+			}
+		}
+		if len(kept) == 0 {
+			delete(buckets, k)
+		} else {
+			buckets[k] = kept
+		}
+	}
+	if len(buckets[key]) >= limit {
+		return false
+	}
+	if _, exists := buckets[key]; !exists && len(buckets) >= maxPartyRateBuckets {
+		for k := range buckets {
+			delete(buckets, k)
+			break
+		}
+	}
+	buckets[key] = append(buckets[key], now)
+	return true
+}
+
 func (h *Handler) handleListParties(w http.ResponseWriter, r *http.Request) {
+	h.ensureIdlePartiesPruned(r.Context(), h.now())
 	callerID, isAdmin, hasAuth := callerAuth(r)
 	h.mu.RLock()
 	snapshot := make([]Party, len(h.state.Parties))
@@ -323,6 +462,7 @@ func (h *Handler) HandleGetCurrentPartyInfo(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *Handler) handleGetCurrentPartyInfo(w http.ResponseWriter, r *http.Request) {
+	h.ensureIdlePartiesPruned(r.Context(), h.now())
 	callerID, isAdmin, hasAuth := callerAuth(r)
 	userID := h.resolveUserID(r, httpx.ParseQuery(r).Get("UserId"))
 	if callerID == "" {
@@ -362,6 +502,7 @@ func (h *Handler) HandleListPartyMessages(w http.ResponseWriter, r *http.Request
 }
 
 func (h *Handler) handleListPartyMessages(w http.ResponseWriter, r *http.Request) {
+	h.ensureIdlePartiesPruned(r.Context(), h.now())
 	q := httpx.ParseQuery(r)
 	partyID := strings.TrimSpace(q.Get("PartyId"))
 	startIndex := q.Int("StartIndex", 0)
@@ -462,8 +603,16 @@ func (h *Handler) handlePostPartyMessage(w http.ResponseWriter, r *http.Request)
 		callerID = userID
 	}
 	userName := callerUserName(r)
+	rateKey := userID
+	if rateKey == "" {
+		if ip := strings.TrimSpace(netutil.ClientIP(r)); ip != "" {
+			rateKey = "ip:" + ip
+		}
+	}
+	now := h.now()
 
 	h.mu.Lock()
+	h.pruneIdlePartiesLocked(r.Context(), now)
 	targetIdx := -1
 	for i := len(h.state.Parties) - 1; i >= 0; i-- {
 		p := &h.state.Parties[i]
@@ -500,6 +649,11 @@ func (h *Handler) handlePostPartyMessage(w http.ResponseWriter, r *http.Request)
 		httpx.NoContent(w)
 		return
 	}
+	if !h.checkPartyRateLimitLocked(&h.partyMsgRates, rateKey, now, partyMsgRateWindow, partyMsgRateLimit) {
+		h.mu.Unlock()
+		httpx.Error(w, http.StatusTooManyRequests, "too many party messages")
+		return
+	}
 
 	msg := PartyMessage{
 		Id:       guid.New(),
@@ -507,13 +661,14 @@ func (h *Handler) handlePostPartyMessage(w http.ResponseWriter, r *http.Request)
 		UserId:   userID,
 		UserName: userName,
 		Text:     text,
-		SentAt:   time.Now().UTC(),
+		SentAt:   now,
 	}
 	snapshot := cloneOpsState(h.state)
 	p.Messages = append(p.Messages, msg)
 	if len(p.Messages) > maxPartyMessagesPerRoom {
 		p.Messages = append([]PartyMessage(nil), p.Messages[len(p.Messages)-maxPartyMessagesPerRoom:]...)
 	}
+	p.State.UpdatedAt = now
 	members := append([]string(nil), p.Members...)
 	err := h.saveStateLocked(r.Context())
 	if err != nil {
@@ -565,6 +720,7 @@ func (h *Handler) handleLeaveCurrentParty(w http.ResponseWriter, r *http.Request
 	}
 
 	h.mu.Lock()
+	h.pruneIdlePartiesLocked(r.Context(), h.now())
 	snapshot := cloneOpsState(h.state)
 	changed := false
 	var notifyLists []struct {
@@ -589,11 +745,21 @@ func (h *Handler) handleLeaveCurrentParty(w http.ResponseWriter, r *http.Request
 			}
 		}
 		if len(kept) == 0 {
+			if h.partyLastPersisted != nil {
+				delete(h.partyLastPersisted, p.Id)
+			}
 			continue
 		}
 		p.Members = kept
 		if guid.Normalize(p.HostUserId) == userID {
-			p.HostUserId = kept[0]
+			nextHost, ok := h.selectNextHostLocked(p.Id, kept)
+			if !ok {
+				if h.partyLastPersisted != nil {
+					delete(h.partyLastPersisted, p.Id)
+				}
+				continue
+			}
+			p.HostUserId = nextHost
 		}
 		nextParties = append(nextParties, p)
 		notifyLists = append(notifyLists, struct {
@@ -654,7 +820,6 @@ func (h *Handler) handleCreateParty(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "PositionTicks must be non-negative")
 		return
 	}
-	_, isAdmin, _ := callerAuth(r)
 	hostID := h.resolveUserID(r, req.HostUserId)
 	if itemID != "" && !h.canAccessPartyItem(r, hostID, itemID) {
 		httpx.Error(w, http.StatusForbidden, "access to party item denied")
@@ -671,7 +836,7 @@ func (h *Handler) handleCreateParty(w http.ResponseWriter, r *http.Request) {
 		isPublic = false
 	}
 
-	now := time.Now().UTC()
+	now := h.now()
 	party := Party{
 		Id:         guid.New(),
 		Name:       name,
@@ -690,23 +855,16 @@ func (h *Handler) handleCreateParty(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.mu.Lock()
+	h.pruneIdlePartiesLocked(r.Context(), now)
 	if len(h.state.Parties) >= maxParties {
 		h.mu.Unlock()
 		httpx.Error(w, http.StatusTooManyRequests, "maximum number of active watch parties reached")
 		return
 	}
-	if !isAdmin && hostID != "" {
-		ownedCount := 0
-		for _, existing := range h.state.Parties {
-			if guid.Normalize(existing.HostUserId) == hostID {
-				ownedCount++
-			}
-		}
-		if ownedCount >= maxPartiesPerUser {
-			h.mu.Unlock()
-			httpx.Error(w, http.StatusTooManyRequests, "maximum number of active watch parties per user reached")
-			return
-		}
+	if hostID != "" && h.countUserPartiesLocked(hostID) >= maxPartiesPerUser {
+		h.mu.Unlock()
+		httpx.Error(w, http.StatusTooManyRequests, "maximum number of active watch parties per user reached")
+		return
 	}
 	snapshot := cloneOpsState(h.state)
 	h.state.Parties = append(h.state.Parties, party)
@@ -724,6 +882,7 @@ func (h *Handler) handleCreateParty(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleGetParty(w http.ResponseWriter, r *http.Request) {
+	h.ensureIdlePartiesPruned(r.Context(), h.now())
 	id := r.PathValue("Id")
 	callerID, isAdmin, hasAuth := callerAuth(r)
 	h.mu.RLock()
@@ -765,6 +924,9 @@ func (h *Handler) handleDeleteParty(w http.ResponseWriter, r *http.Request) {
 			}
 			snapshot := cloneOpsState(h.state)
 			h.state.Parties = append(h.state.Parties[:i], h.state.Parties[i+1:]...)
+			if h.partyLastPersisted != nil {
+				delete(h.partyLastPersisted, id)
+			}
 			err := h.saveStateLocked(r.Context())
 			if err != nil {
 				h.state = snapshot
@@ -822,9 +984,10 @@ func (h *Handler) handleJoinParty(w http.ResponseWriter, r *http.Request) {
 	callerID, isAdmin, hasAuth := callerAuth(r)
 	failKey := userID + ":" + id
 	missingKey := userID + ":__missing__"
-	now := time.Now().UTC()
+	now := h.now()
 
 	h.mu.Lock()
+	h.pruneIdlePartiesLocked(r.Context(), now)
 	for k, fw := range h.partyJoinFails {
 		if !now.Before(fw.resetAt) {
 			delete(h.partyJoinFails, k)
@@ -900,8 +1063,14 @@ func (h *Handler) handleJoinParty(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if !exists {
+				if guid.Normalize(p.HostUserId) != userID && h.countUserPartiesLocked(userID) >= maxPartiesPerUser {
+					h.mu.Unlock()
+					httpx.Error(w, http.StatusTooManyRequests, "maximum number of active watch parties per user reached")
+					return
+				}
 				snapshot := cloneOpsState(h.state)
 				p.Members = append(p.Members, userID)
+				p.State.UpdatedAt = now
 				if err := h.saveStateLocked(r.Context()); err != nil {
 					h.state = snapshot
 					h.mu.Unlock()
@@ -953,6 +1122,7 @@ func (h *Handler) handleLeaveParty(w http.ResponseWriter, r *http.Request) {
 	callerID, isAdmin, hasAuth := callerAuth(r)
 
 	h.mu.Lock()
+	h.pruneIdlePartiesLocked(r.Context(), h.now())
 	for i := range h.state.Parties {
 		if h.state.Parties[i].Id == id {
 			p := &h.state.Parties[i]
@@ -978,13 +1148,23 @@ func (h *Handler) handleLeaveParty(w http.ResponseWriter, r *http.Request) {
 			}
 			var eventParty *Party
 			var notifyMembers []string
-			if len(kept) == 0 {
+			closeRoom := len(kept) == 0
+			nextHost := h.state.Parties[i].HostUserId
+			if !closeRoom && guid.Normalize(p.HostUserId) == userID {
+				var ok bool
+				nextHost, ok = h.selectNextHostLocked(id, kept)
+				if !ok {
+					closeRoom = true
+				}
+			}
+			if closeRoom {
 				h.state.Parties = append(h.state.Parties[:i], h.state.Parties[i+1:]...)
+				if h.partyLastPersisted != nil {
+					delete(h.partyLastPersisted, id)
+				}
 			} else {
 				h.state.Parties[i].Members = kept
-				if guid.Normalize(p.HostUserId) == userID {
-					h.state.Parties[i].HostUserId = kept[0]
-				}
+				h.state.Parties[i].HostUserId = nextHost
 				ep := sanitizePartyForEvent(h.state.Parties[i])
 				eventParty = &ep
 				notifyMembers = append([]string(nil), kept...)
@@ -1046,8 +1226,16 @@ func (h *Handler) handleUpdatePartyState(w http.ResponseWriter, r *http.Request)
 		httpx.Error(w, http.StatusForbidden, "access to party item denied")
 		return
 	}
+	rateKey := callerID
+	if rateKey == "" {
+		if ip := strings.TrimSpace(netutil.ClientIP(r)); ip != "" {
+			rateKey = "ip:" + ip
+		}
+	}
+	now := h.now()
 
 	h.mu.Lock()
+	h.pruneIdlePartiesLocked(r.Context(), now)
 	for i := range h.state.Parties {
 		if h.state.Parties[i].Id == id {
 			p := &h.state.Parties[i]
@@ -1056,8 +1244,14 @@ func (h *Handler) handleUpdatePartyState(w http.ResponseWriter, r *http.Request)
 				httpx.Error(w, http.StatusForbidden, "only party members, host, or an administrator can update party state")
 				return
 			}
+			if !h.checkPartyRateLimitLocked(&h.partyStateRates, rateKey, now, partyStateRateWindow, partyStateRateLimit) {
+				h.mu.Unlock()
+				httpx.Error(w, http.StatusTooManyRequests, "too many party state updates")
+				return
+			}
 			snapshot := cloneOpsState(h.state)
 			st := &p.State
+			prevItemID := st.ItemId
 			if itemID != "" {
 				st.ItemId = itemID
 			}
@@ -1070,16 +1264,27 @@ func (h *Handler) handleUpdatePartyState(w http.ResponseWriter, r *http.Request)
 			if req.PlaybackRate != nil {
 				st.PlaybackRate = *req.PlaybackRate
 			}
-			st.UpdatedAt = time.Now().UTC()
+			st.UpdatedAt = now
 			stateCopy := *st
 			respParty := sanitizePartyForCaller(*p, callerID, isAdmin, hasAuth)
 			eventParty := sanitizePartyForEvent(*p)
 			members := append([]string(nil), p.Members...)
-			if err := h.saveStateLocked(r.Context()); err != nil {
-				h.state = snapshot
-				h.mu.Unlock()
-				httpx.Error(w, http.StatusInternalServerError, "failed to persist party state")
-				return
+
+			if h.partyLastPersisted == nil {
+				h.partyLastPersisted = make(map[string]time.Time)
+			}
+			lastSaved := h.partyLastPersisted[p.Id]
+			itemChanged := itemID != "" && itemID != prevItemID
+			if itemChanged || lastSaved.IsZero() || now.Sub(lastSaved) >= partyStatePersistWindow {
+				if err := h.saveStateLocked(r.Context()); err != nil {
+					h.state = snapshot
+					h.mu.Unlock()
+					httpx.Error(w, http.StatusInternalServerError, "failed to persist party state")
+					return
+				}
+				h.partyLastPersisted[p.Id] = now
+			} else {
+				h.partyStateDirty = true
 			}
 			h.mu.Unlock()
 

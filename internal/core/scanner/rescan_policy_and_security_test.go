@@ -2,12 +2,15 @@ package scanner
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -886,3 +889,119 @@ func TestAuditV0107_ScannerAdditionalBranchCoverage(t *testing.T) {
 	defer waitCancel()
 	sc.WaitIdle(waitCtx)
 }
+
+func TestScannerPruneEscapingSymlinkAndFIFOAndProbeURLRedaction(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix symlinks and fifos required")
+	}
+	root := t.TempDir()
+	libDir := filepath.Join(root, "movies")
+	outsideDir := filepath.Join(root, "outside")
+	_ = os.MkdirAll(libDir, 0o755)
+	_ = os.MkdirAll(outsideDir, 0o755)
+
+	store, err := sqlite.Open(filepath.Join(root, "prune_sec.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	repo := sqlite.NewLibraryRepo(store)
+	cfg := config.Default(root)
+	sc := New(repo, plugins.NewRegistry(), eventbus.New(), cfg)
+	sc.SetSymlinkPolicy(SymlinkFollowDirect)
+	sc.SetProber(NewDisabledProber())
+
+	lib, err := repo.CreateLibrary(ctx, "Movies", "movies", []string{libDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. [H-06] Initial valid files indexed, then replaced on disk by escaping symlink and FIFO -> pruned by full scan and ScanPath!
+	vidA := filepath.Join(libDir, "Alpha (2024).mkv")
+	vidB := filepath.Join(libDir, "Beta (2024).mkv")
+	vidC := filepath.Join(libDir, "Gamma (2024).mkv")
+	for _, p := range []string{vidA, vidB, vidC} {
+		if err := os.WriteFile(p, []byte("regular-video"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := sc.ScanLibrary(ctx, lib.ID); err != nil {
+		t.Fatalf("initial ScanLibrary failed: %v", err)
+	}
+	pathsBefore, _ := repo.ListLibraryItemPaths(ctx, lib.ID)
+	if len(pathsBefore) != 3 {
+		t.Fatalf("expected 3 indexed items initially, got %d (%v)", len(pathsBefore), pathsBefore)
+	}
+
+	outsideSecret := filepath.Join(outsideDir, "secret.mkv")
+	_ = os.WriteFile(outsideSecret, []byte("secret"), 0o644)
+
+	// Replace vidA with symlink escaping libDir and vidB with FIFO; run ScanLibrary -> both pruned!
+	_ = os.Remove(vidA)
+	if err := os.Symlink(outsideSecret, vidA); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(vidB)
+	hasFIFO := syscall.Mkfifo(vidB, 0o600) == nil
+
+	if _, err := sc.ScanLibrary(ctx, lib.ID); err != nil {
+		t.Fatalf("rescan ScanLibrary failed: %v", err)
+	}
+	pathsMid, _ := repo.ListLibraryItemPaths(ctx, lib.ID)
+	if _, exists := pathsMid[vidA]; exists {
+		t.Fatal("H-06: expected escaping symlink item vidA to be pruned during ScanLibrary")
+	}
+	if hasFIFO {
+		if _, exists := pathsMid[vidB]; exists {
+			t.Fatal("H-06: expected non-regular FIFO item vidB to be pruned during ScanLibrary")
+		}
+	}
+	if _, exists := pathsMid[vidC]; !exists {
+		t.Fatal("expected untouched regular file vidC to remain indexed")
+	}
+
+	// Replace vidC with escaping symlink and invoke incremental ScanPath(lib.ID, vidC) -> returns error AND prunes vidC from DB!
+	_ = os.Remove(vidC)
+	if err := os.Symlink(outsideSecret, vidC); err != nil {
+		t.Fatal(err)
+	}
+	if _, spErr := sc.ScanPath(ctx, lib.ID, vidC); spErr == nil {
+		t.Fatal("H-06: expected ScanPath to return error when target symlink escapes library root")
+	}
+	pathsAfter, _ := repo.ListLibraryItemPaths(ctx, lib.ID)
+	if _, exists := pathsAfter[vidC]; exists {
+		t.Fatal("H-06: expected ScanPath to prune existing DB item when symlink escapes library root")
+	}
+
+	// 2. [L-01] Probe error strings redact userinfo credentials and query tokens from remote URLs.
+	if got := redactProbeTarget("/local/movie.mkv"); got != "/local/movie.mkv" {
+		t.Fatalf("expected local path untouched by redactProbeTarget, got %q", got)
+	}
+	if got := redactProbeTarget("http://alice:supersecret@127.0.0.1:8096/stream.mkv?api_key=tok999#frag"); got != "http://127.0.0.1:8096/redacted" {
+		t.Fatalf("L-01: unexpected redactProbeTarget: %q", got)
+	}
+	if got := redactProbeTarget("https://bob:pw@bad host/live?token=abc"); got != "https://bad host/redacted" {
+		t.Fatalf("L-01: unexpected malformed URL redactProbeTarget: %q", got)
+	}
+	if redactProbeErr(nil) != nil {
+		t.Fatal("expected nil redactProbeErr(nil)")
+	}
+	wrappedUE := &url.Error{Op: "Get", URL: "https://u:p@example.com/v.mkv?sig=123", Err: errors.New("dial error")}
+	if s := redactProbeErr(wrappedUE).Error(); strings.Contains(s, "u:p") || strings.Contains(s, "sig=123") || !strings.Contains(s, "https://example.com/redacted") {
+		t.Fatalf("L-01: redactProbeErr leaked sensitive URL parts: %q", s)
+	}
+
+	failProbeSh := filepath.Join(root, "fail-ffprobe.sh")
+	_ = os.WriteFile(failProbeSh, []byte("#!/bin/sh\nexit 1\n"), 0o755)
+	prober := NewProber(failProbeSh)
+	_, pErr := prober.Probe(ctx, "http://viewer:mysecretpw@127.0.0.1:8096/Items/1/stream?api_key=secretkey")
+	if pErr == nil {
+		t.Fatal("expected Probe on loopback URL to fail")
+	}
+	if strings.Contains(pErr.Error(), "mysecretpw") || strings.Contains(pErr.Error(), "secretkey") || !strings.Contains(pErr.Error(), "http://127.0.0.1:8096/redacted") {
+		t.Fatalf("L-01: Probe error leaked credentials/query: %q", pErr.Error())
+	}
+}
+

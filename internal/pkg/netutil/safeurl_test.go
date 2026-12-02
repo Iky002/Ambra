@@ -388,3 +388,91 @@ func TestCrossHostnameRedirectSSRFBlocking(t *testing.T) {
 	}
 }
 
+func TestMultiHopRedirectAuthRefererStripAndBodyGuard(t *testing.T) {
+	var finalHeaders http.Header
+	var sameOriginPostBody string
+
+	hop2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hop2-next" {
+			http.Redirect(w, r, "/final", http.StatusFound)
+			return
+		}
+		finalHeaders = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hop2Srv.Close()
+
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/multi-hop":
+			http.Redirect(w, r, hop2Srv.URL+"/hop2-next", http.StatusFound)
+		case "/post-307-cross":
+			http.Redirect(w, r, hop2Srv.URL+"/final", http.StatusTemporaryRedirect)
+		case "/post-308-cross":
+			http.Redirect(w, r, hop2Srv.URL+"/final", http.StatusPermanentRedirect)
+		case "/post-307-same":
+			http.Redirect(w, r, "/post-dest", http.StatusTemporaryRedirect)
+		case "/post-dest":
+			buf := make([]byte, 64)
+			n, _ := r.Body.Read(buf)
+			sameOriginPostBody = string(buf[:n])
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer originSrv.Close()
+
+	client := NewSafeHTTPClient(5*time.Second, true)
+
+	// 1. Multi-hop redirect (origin -> hop2Srv/hop2-next -> hop2Srv/final) strips all sensitive headers + Referer across all hops
+	req, err := http.NewRequest(http.MethodGet, originSrv.URL+"/multi-hop", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hdr := range sensitiveRedirectHeaders {
+		req.Header.Set(hdr, "secret-"+hdr)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("multi-hop redirect failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	for _, hdr := range sensitiveRedirectHeaders {
+		if got := finalHeaders.Get(hdr); got != "" {
+			t.Fatalf("expected %s stripped after multi-hop cross-origin redirect, got %q", hdr, got)
+		}
+	}
+
+	// 2. 307 / 308 cross-origin redirect with POST body MUST be rejected
+	for _, path := range []string{"/post-307-cross", "/post-308-cross"} {
+		postReq, _ := http.NewRequest(http.MethodPost, originSrv.URL+path, strings.NewReader(`{"password":"secret"}`))
+		if r, err := client.Do(postReq); err == nil {
+			_ = r.Body.Close()
+			t.Fatalf("expected cross-origin body redirect on %s to be denied", path)
+		} else if !strings.Contains(err.Error(), "cross-origin redirect with request body denied") {
+			t.Fatalf("expected cross-origin body denial error on %s, got %v", path, err)
+		}
+	}
+
+	// 3. Same-origin 307 redirect with POST body remains allowed
+	sameReq, _ := http.NewRequest(http.MethodPost, originSrv.URL+"/post-307-same", strings.NewReader(`{"ok":true}`))
+	sameResp, err := client.Do(sameReq)
+	if err != nil {
+		t.Fatalf("expected same-origin 307 redirect to succeed, got %v", err)
+	}
+	_ = sameResp.Body.Close()
+	if sameOriginPostBody != `{"ok":true}` {
+		t.Fatalf("expected preserved body on same-origin 307 redirect, got %q", sameOriginPostBody)
+	}
+
+	// 4. Multi-hop scheme downgrade (https -> https -> http) is blocked even if immediate prev was http
+	hopHTTPS, _ := http.NewRequest(http.MethodGet, "https://93.184.216.34/a", nil)
+	hopHTTP, _ := http.NewRequest(http.MethodGet, "http://93.184.216.34/b", nil)
+	nextHTTP, _ := http.NewRequest(http.MethodGet, "http://93.184.216.34/c", nil)
+	if err := client.CheckRedirect(nextHTTP, []*http.Request{hopHTTPS, hopHTTP}); err == nil || !strings.Contains(err.Error(), "downgrade") {
+		t.Fatalf("expected multi-hop https->http downgrade to be blocked, got %v", err)
+	}
+}
+
+

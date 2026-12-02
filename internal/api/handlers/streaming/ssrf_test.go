@@ -50,6 +50,9 @@ func TestStreamingSTRMSSRFBlocking(t *testing.T) {
 		{"cloud metadata ip", "http://169.254.169.254/latest/meta-data/"},
 		{"ipv6 link-local", "http://[fe80::1]/secret"},
 		{"unspecified 0.0.0.0", "http://0.0.0.0:8096/secret"},
+		{"loopback ipv4", "http://127.0.0.1:8096/secret"},
+		{"loopback ipv6", "http://[::1]:8096/secret"},
+		{"loopback localhost", "http://localhost:8096/secret"},
 		{"redirect to metadata", redirector.URL + "/movie.mp4"},
 	}
 

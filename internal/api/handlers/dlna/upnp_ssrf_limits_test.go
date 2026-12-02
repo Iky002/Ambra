@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/ambra-media/ambra/internal/config"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/plugins"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
@@ -322,3 +325,153 @@ func TestDLNAV0109AuditM21M22M28(t *testing.T) {
 		t.Fatal("M-28: failed delete profile was not rolled back")
 	}
 }
+
+func TestDLNAGENAHostPortSubscriberMatchAndLoopbackSSRF(t *testing.T) {
+	tmp := t.TempDir()
+	libDir := filepath.Join(tmp, "media")
+	_ = os.MkdirAll(libDir, 0o755)
+
+	cfg := config.Default(tmp)
+	cfg.EnableDLNA = true
+	cfg.ServerID = "srv-m04"
+	store, err := sqlite.Open(filepath.Join(tmp, "dlna_m04.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	libRepo := sqlite.NewLibraryRepo(store)
+	lib, err := libRepo.CreateLibrary(ctx, "Movies", "movies", []string{libDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Fresh handler WITHOUT SetProxyClient so default no-loopback SSRF guard is active!
+	h := New(cfg, libRepo, store)
+	srvID := "srv-m04"
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, AuthFuncs{})
+
+	// 1. [H-05] Default DLNA handler blocks loopback .strm target (403) and loopback HTTP transcode proxy (502).
+	loopStrm := filepath.Join(libDir, "loop.strm")
+	_ = os.WriteFile(loopStrm, []byte("http://127.0.0.1:8080/secret.mp4\n"), 0o644)
+	loopItem := &sqlite.ItemRecord{ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video", Name: "Loop", Path: loopStrm, IsStrm: true}
+	_ = libRepo.UpsertItem(ctx, loopItem)
+
+	exp := time.Now().UTC().Add(time.Hour).Unix()
+	sig := h.signStreamToken(loopItem.ID, exp)
+	reqLoop := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/Dlna/%s/stream/%s?exp=%d&sig=%s", srvID, loopItem.ID, exp, sig), nil)
+	reqLoop.RemoteAddr = "192.168.1.50:40000"
+	recLoop := httptest.NewRecorder()
+	mux.ServeHTTP(recLoop, reqLoop)
+	if recLoop.Code != http.StatusForbidden {
+		t.Fatalf("H-05: expected 403 on loopback .strm without custom proxy client, got %d", recLoop.Code)
+	}
+
+	recTransLoop := httptest.NewRecorder()
+	reqTransLoop := httptest.NewRequest(http.MethodGet, "/Dlna/"+srvID+"/transcode/"+loopItem.ID, nil)
+	reqTransLoop.RemoteAddr = "192.168.1.50:40001"
+	h.streamDLNATranscode(recTransLoop, reqTransLoop, loopItem, "http://127.0.0.1:8080/secret.mp4", nil)
+	if recTransLoop.Code != http.StatusBadGateway {
+		t.Fatalf("H-05: expected 502 on loopback HTTP input in streamDLNATranscode, got %d", recTransLoop.Code)
+	}
+
+	// 2. [H-06] FIFO non-regular file rejected promptly before os.Open without blocking.
+	fifoMedia := filepath.Join(libDir, "pipe.mp4")
+	if syscall.Mkfifo(fifoMedia, 0o600) == nil {
+		fifoItem := &sqlite.ItemRecord{ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video", Name: "FIFO", Path: fifoMedia}
+		_ = libRepo.UpsertItem(ctx, fifoItem)
+		sigF := h.signStreamToken(fifoItem.ID, exp)
+		done := make(chan int, 1)
+		go func() {
+			r := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/Dlna/%s/stream/%s?exp=%d&sig=%s", srvID, fifoItem.ID, exp, sigF), nil)
+			r.RemoteAddr = "192.168.1.50:40002"
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, r)
+			done <- w.Code
+		}()
+		select {
+		case code := <-done:
+			if code != http.StatusNotFound {
+				t.Fatalf("H-06: expected 404 on FIFO media file before os.Open, got %d", code)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("H-06: handleDLNAStream blocked on FIFO media file")
+		}
+	}
+
+	// 3. [M-04] UPnP GENA SUBSCRIBE rejects DNS hostnames, ports < 1024, non-LAN IPs, and cross-host subscriber IP mismatches!
+	trySubscribe := func(remoteAddr, callback string) int {
+		r := httptest.NewRequest("SUBSCRIBE", "/Dlna/"+srvID+"/contentdirectory/events", nil)
+		r.RemoteAddr = remoteAddr
+		r.Header.Set("CALLBACK", callback)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		return w.Code
+	}
+	for _, tc := range []struct {
+		name       string
+		remoteAddr string
+		callback   string
+	}{
+		{"dns hostname", "192.168.1.50:55000", "<http://printer.local:8080/upnp/cb>"},
+		{"privileged port < 1024", "192.168.1.50:55000", "<http://192.168.1.50:80/upnp/cb>"},
+		{"missing explicit port", "192.168.1.50:55000", "<http://192.168.1.50/upnp/cb>"},
+		{"public ip", "192.168.1.50:55000", "<http://198.51.100.10:8080/upnp/cb>"},
+		{"loopback ip", "127.0.0.1:55000", "<http://127.0.0.1:8080/upnp/cb>"},
+		{"cross-host LAN SSRF mismatch", "192.168.1.99:55000", "<http://192.168.1.50:8080/upnp/cb>"},
+	} {
+		if code := trySubscribe(tc.remoteAddr, tc.callback); code != http.StatusPreconditionFailed {
+			t.Fatalf("M-04 (%s): expected 412 Precondition Failed, got %d", tc.name, code)
+		}
+	}
+	// Matching LAN IP literal + unprivileged port >= 1024 succeeds (200 OK).
+	if code := trySubscribe("192.168.1.50:55000", "<http://192.168.1.50:8080/upnp/cb>"); code != http.StatusOK {
+		t.Fatalf("M-04: expected 200 OK on matching LAN subscriber IP + port >= 1024, got %d", code)
+	}
+
+	// Configured LocalNetworkSubnets restricts GENA callbacks and BumpSystemUpdate re-validates active subscriptions.
+	cfg.LocalNetworkSubnets = []string{"192.168.50.0/24", "192.168.60.5"}
+	if code := trySubscribe("192.168.1.50:55000", "<http://192.168.1.50:8080/upnp/cb>"); code != http.StatusPreconditionFailed {
+		t.Fatalf("M-04: expected 412 when subscriber/callback is outside configured LocalNetworkSubnets, got %d", code)
+	}
+	if code := trySubscribe("192.168.60.5:55000", "<http://192.168.60.5:8080/upnp/cb>"); code != http.StatusOK {
+		t.Fatalf("M-04: expected 200 when subscriber/callback matches single-IP LocalNetworkSubnets entry, got %d", code)
+	}
+
+	// 4. newCallbackClient DialContext & helper edge cases (verifyStreamToken, parseCallbackURLsForHandler, policy helpers).
+	cbClient := newDLNALANCallbackClient(200 * time.Millisecond)
+	for _, badTarget := range []string{
+		"http://192.168.50.10:80/cb",
+		"http://printer.local:8080/cb",
+		"http://127.0.0.1:8080/cb",
+		"http://198.51.100.10:8080/cb",
+	} {
+		reqCB, _ := http.NewRequestWithContext(ctx, "NOTIFY", badTarget, nil)
+		if resp, dErr := cbClient.Do(reqCB); dErr == nil {
+			_ = resp.Body.Close()
+			t.Fatalf("expected callback dialer to reject %s", badTarget)
+		}
+	}
+	if !h.verifyStreamToken(loopItem.ID, fmt.Sprintf("%d", exp), sig) {
+		t.Fatal("expected verifyStreamToken true for valid signature")
+	}
+	if _, ok := h.parseCallbackURLsForHandler("<http://192.168.50.10:9000/cb>"); !ok {
+		t.Fatal("expected parseCallbackURLsForHandler true for subnet-matching IP")
+	}
+	if _, ok := h.parseCallbackURLsForSubscriber("<http://192.168.50.10:9000/cb>", netip.Addr{}); ok {
+		t.Fatal("expected parseCallbackURLsForSubscriber false for invalid subscriberAddr")
+	}
+	pol := sqlite.DefaultUserPolicy(false)
+	pol.EnableAllFolders = false
+	pol.EnabledFolders = []string{lib.ID}
+	if !h.isLibraryAllowedByPolicy(lib.ID, &pol) || h.isLibraryAllowedByPolicy(guid.New(), &pol) {
+		t.Fatal("unexpected isLibraryAllowedByPolicy result")
+	}
+	hNilRepo := New(cfg, nil, nil)
+	if !hNilRepo.isLibraryAllowedByPolicyCtx(ctx, lib.ID, &pol) || hNilRepo.isLibraryAllowedByPolicyCtx(ctx, guid.New(), &pol) {
+		t.Fatal("unexpected isLibraryAllowedByPolicyCtx fallback result")
+	}
+}
+

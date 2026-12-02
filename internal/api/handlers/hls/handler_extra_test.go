@@ -65,6 +65,8 @@ func TestHLSHandlerExtraBranches(t *testing.T) {
 	// - itemNoMS with item.RuntimeTicks only (no MediaSources)
 	strmFile := filepath.Join(tmp, "remote.strm")
 	_ = os.WriteFile(strmFile, []byte("# comment\n\nhttps://93.184.216.34/live.mkv\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(tmp, "b.mkv"), []byte("MKV-B"), 0o644)
+	_ = os.WriteFile(filepath.Join(tmp, "c.mkv"), []byte("MKV-C"), 0o644)
 
 	itemA := guid.New()
 	ms1 := guid.New()

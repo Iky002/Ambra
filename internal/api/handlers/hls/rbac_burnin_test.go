@@ -33,16 +33,25 @@ func TestHLSRBACAndLiveStreamOwnership(t *testing.T) {
 	mgr := transcode.NewManager(cfg, transcode.WithCapabilities(transcode.SoftwareOnlyCapabilities()))
 	defer mgr.Close()
 
-	libAllowed, _ := repo.CreateLibrary(ctx, "Allowed", "movies", []string{filepath.Join(tmp, "a")})
-	libForbidden, _ := repo.CreateLibrary(ctx, "Forbidden", "movies", []string{filepath.Join(tmp, "b")})
+	dirA := filepath.Join(tmp, "a")
+	dirB := filepath.Join(tmp, "b")
+	_ = os.MkdirAll(dirA, 0o755)
+	_ = os.MkdirAll(dirB, 0o755)
+	libAllowed, _ := repo.CreateLibrary(ctx, "Allowed", "movies", []string{dirA})
+	libForbidden, _ := repo.CreateLibrary(ctx, "Forbidden", "movies", []string{dirB})
+
+	allowedPath := filepath.Join(dirA, "a.mkv")
+	forbiddenPath := filepath.Join(dirB, "b.mkv")
+	_ = os.WriteFile(allowedPath, []byte("MKV-A"), 0o644)
+	_ = os.WriteFile(forbiddenPath, []byte("MKV-B"), 0o644)
 
 	allowedItem := &sqlite.ItemRecord{
 		ID: guid.New(), LibraryID: libAllowed.ID, ParentID: libAllowed.ID,
-		Type: "Movie", MediaType: "Video", Name: "AllowedMovie", Path: filepath.Join(tmp, "a.mkv"),
+		Type: "Movie", MediaType: "Video", Name: "AllowedMovie", Path: allowedPath,
 	}
 	forbiddenItem := &sqlite.ItemRecord{
 		ID: guid.New(), LibraryID: libForbidden.ID, ParentID: libForbidden.ID,
-		Type: "Movie", MediaType: "Video", Name: "SecretMovie", Path: filepath.Join(tmp, "b.mkv"),
+		Type: "Movie", MediaType: "Video", Name: "SecretMovie", Path: forbiddenPath,
 	}
 	_ = repo.UpsertItem(ctx, allowedItem)
 	_ = repo.UpsertItem(ctx, forbiddenItem)
@@ -166,13 +175,20 @@ func TestHLSRBACAndLiveStreamOwnership(t *testing.T) {
 }
 
 func TestBuildSessionParamsSubtitleBurnIn(t *testing.T) {
+	tmp := t.TempDir()
+	vidFile := filepath.Join(tmp, "movie.mkv")
+	assFile := filepath.Join(tmp, "movie.zh.ass")
+	_ = os.WriteFile(vidFile, []byte("MKV"), 0o644)
+	_ = os.WriteFile(assFile, []byte("[Script Info]\n"), 0o644)
+	realAss, _ := filepath.EvalSymlinks(assFile)
+
 	h := New(nil, nil, nil)
-	item := &sqlite.ItemRecord{ID: "item1", Path: "/media/movie.mkv"}
+	item := &sqlite.ItemRecord{ID: "item1", Path: vidFile}
 	src := &sqlite.MediaSourceRecord{
 		ID:   "ms1",
-		Path: "/media/movie.mkv",
+		Path: vidFile,
 		Streams: []sqlite.MediaStreamRecord{
-			{StreamIndex: 3, StreamType: "Subtitle", Codec: "ass", IsExternal: true, Path: "/media/movie.zh.ass"},
+			{StreamIndex: 3, StreamType: "Subtitle", Codec: "ass", IsExternal: true, Path: assFile},
 			{StreamIndex: 4, StreamType: "Subtitle", Codec: "pgssub", IsExternal: false},
 		},
 	}
@@ -188,7 +204,7 @@ func TestBuildSessionParamsSubtitleBurnIn(t *testing.T) {
 	if p.SubtitleStreamIndex == nil || *p.SubtitleStreamIndex != 3 {
 		t.Fatalf("SubtitleStreamIndex = %v, want 3", p.SubtitleStreamIndex)
 	}
-	if p.SubtitleMethod != "Encode" || p.SubtitleCodec != "ass" || p.SubtitlePath != "/media/movie.zh.ass" {
+	if p.SubtitleMethod != "Encode" || p.SubtitleCodec != "ass" || p.SubtitlePath != filepath.Clean(realAss) {
 		t.Fatalf("unexpected subtitle params: %+v", p)
 	}
 
@@ -200,16 +216,22 @@ func TestBuildSessionParamsSubtitleBurnIn(t *testing.T) {
 }
 
 func TestBuildSessionParamsSubtitleRelativeIndexAndBitrate(t *testing.T) {
+	tmp := t.TempDir()
+	vidFile := filepath.Join(tmp, "movie.mkv")
+	srtFile := filepath.Join(tmp, "movie.en.srt")
+	_ = os.WriteFile(vidFile, []byte("MKV"), 0o644)
+	_ = os.WriteFile(srtFile, []byte("1\n00:00:01,000 --> 00:00:02,000\nHi\n"), 0o644)
+
 	h := New(nil, nil, nil)
-	item := &sqlite.ItemRecord{ID: "item1", Path: "/media/movie.mkv"}
+	item := &sqlite.ItemRecord{ID: "item1", Path: vidFile}
 	src := &sqlite.MediaSourceRecord{
 		ID:   "ms1",
-		Path: "/media/movie.mkv",
+		Path: vidFile,
 		Streams: []sqlite.MediaStreamRecord{
 			{StreamIndex: 0, StreamType: "Video", Codec: "h264"},
 			{StreamIndex: 1, StreamType: "Audio", Codec: "aac"},
 			{StreamIndex: 2, StreamType: "Audio", Codec: "ac3"},
-			{StreamIndex: 3, StreamType: "Subtitle", Codec: "srt", IsExternal: true, Path: "/media/movie.en.srt"},
+			{StreamIndex: 3, StreamType: "Subtitle", Codec: "srt", IsExternal: true, Path: srtFile},
 			{StreamIndex: 4, StreamType: "Subtitle", Codec: "srt", IsExternal: false},
 			{StreamIndex: 5, StreamType: "Subtitle", Codec: "ass", IsExternal: false},
 		},
@@ -245,6 +267,9 @@ func TestReadFirstLineURLBlocksMetadataAndLinkLocal(t *testing.T) {
 		"http://[::ffff:169.254.169.254]/latest/meta-data/",
 		"http://metadata.google.internal/computeMetadata/v1/",
 		"http://METADATA.GOOGLE.INTERNAL./computeMetadata/v1/",
+		"http://127.0.0.1:8096/secret",
+		"http://[::1]:8096/secret",
+		"http://localhost:8096/secret",
 	}
 	for _, u := range blocked {
 		p := filepath.Join(tmp, "blocked.strm")
@@ -290,6 +315,7 @@ func TestHLSParentalControlEnforcement(t *testing.T) {
 		Path: filepath.Join(tmp, "nsfw.mkv"),
 	}
 	for _, it := range []*sqlite.ItemRecord{pgItem, rItem, nsfwItem} {
+		_ = os.WriteFile(it.Path, []byte("MKV"), 0o644)
 		_ = repo.UpsertItem(ctx, it)
 	}
 	_ = repo.ReplaceItemTaxonomies(ctx, nsfwItem.ID, "tag", []string{"NSFW"})

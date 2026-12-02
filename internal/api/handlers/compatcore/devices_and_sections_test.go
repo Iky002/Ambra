@@ -295,13 +295,15 @@ func TestCompatCoreV097HardeningDevicesSessionsAndSystemOps(t *testing.T) {
 		return rec
 	}
 
-	// 1. GET /Devices/Options & GET/POST /Devices/CameraUploads enforce canAccessDevice
+	// 1. GET /Devices/Options enforces canAccessDevice & GET/POST /Devices/CameraUploads require admin even for own device
 	for _, tc := range []struct{ method, path string }{
 		{http.MethodGet, "/Devices/Options?Id=admin-dev"},
 		{http.MethodGet, "/Devices/CameraUploads?DeviceId=admin-dev"},
 		{http.MethodPost, "/Devices/CameraUploads?DeviceId=admin-dev&Id=f1&Name=a.jpg"},
+		{http.MethodGet, "/Devices/CameraUploads?DeviceId=guest-dev"},
+		{http.MethodPost, "/Devices/CameraUploads?DeviceId=guest-dev&Id=f1&Name=a.jpg"},
 	} {
-		if rec := doAuthReq(guestAuth.AccessToken, tc.method, tc.path, ""); rec.Code != http.StatusForbidden {
+		if rec := doAuthReq(guestAuth.AccessToken, tc.method, tc.path, "img"); rec.Code != http.StatusForbidden {
 			t.Fatalf("guest %s %s expected 403, got %d", tc.method, tc.path, rec.Code)
 		}
 	}

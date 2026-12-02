@@ -329,4 +329,82 @@ describe('LiveTV Channel & EPG Mapping Scale (3000 x 3000) & Combobox Interactio
       )
     })
   })
+
+  it('M-01: 非管理员但具备 EnableLiveTvManagement 权限的用户在 LiveTvPage 中不调用管理员专属 getListingProviders，直接通过 ChannelMappingOptions 返回的 ProviderId 加载并保存 EPG 映射', async () => {
+    saveAuth({
+      accessToken: 'tok-dvr-operator',
+      userId: 'user-dvr-op',
+      serverId: 'srv-1',
+      userName: 'dvr_op',
+      isAdmin: false,
+      deviceId: 'dev-dvr-op',
+    })
+    vi.spyOn(api, 'getUser').mockResolvedValue({
+      Id: 'user-dvr-op',
+      Name: 'dvr_op',
+      ServerId: 'srv-1',
+      Policy: {
+        IsAdministrator: false,
+        EnableLiveTvAccess: true,
+        EnableLiveTvManagement: true,
+      },
+    })
+    vi.spyOn(Hls, 'isSupported').mockReturnValue(false)
+
+    const getChannelsSpy = vi.spyOn(api, 'getLiveTvChannels').mockResolvedValue({
+      Items: [{ Id: 'ch-cctv5', Name: 'CCTV-5 体育', Number: '5' }],
+      TotalRecordCount: 1,
+    })
+    vi.spyOn(api, 'getLiveTvPrograms').mockResolvedValue({ Items: [], TotalRecordCount: 0 })
+    vi.spyOn(api, 'getLiveTvTimers').mockResolvedValue({ Items: [], TotalRecordCount: 0 })
+    vi.spyOn(api, 'getSeriesTimers').mockResolvedValue({ Items: [], TotalRecordCount: 0 })
+
+    // 若误调管理员专属 ListingProviders 将直接抛出 403
+    const listingProvSpy = vi
+      .spyOn(api, 'getListingProviders')
+      .mockRejectedValue(Object.assign(new Error('403 Forbidden'), { status: 403 }))
+
+    const getMappingsSpy = vi.spyOn(api, 'getChannelMappings').mockResolvedValue({
+      TunerChannels: [{ Id: 'ch-cctv5', Name: 'CCTV-5 体育', Number: '5' }],
+      ProviderChannels: [{ Id: 'xmltv-cctv5', Name: 'CCTV5 高清 EPG' }],
+      Mappings: [],
+      ProviderId: 'epg-auto-default',
+      ProviderName: 'epg-auto-default',
+    })
+    const setMappingSpy = vi.spyOn(api, 'setChannelMapping').mockResolvedValue({
+      ProviderId: 'epg-auto-default',
+      TunerChannelId: 'ch-cctv5',
+      ProviderChannelId: 'xmltv-cctv5',
+    })
+
+    renderWithProviders(<LiveTvPage />)
+
+    await waitFor(() => {
+      expect(getChannelsSpy).toHaveBeenCalledWith(5000)
+    })
+
+    fireEvent.click(await screen.findByRole('tab', { name: '频道映射' }))
+    await screen.findByTestId('livetv-mapping-row-ch-cctv5')
+
+    expect(listingProvSpy).not.toHaveBeenCalled()
+    expect(getMappingsSpy).toHaveBeenCalledWith('')
+
+    const mapInput = screen.getByTestId('livetv-mapping-select-ch-cctv5') as HTMLInputElement
+    fireEvent.focus(mapInput)
+    const dropdown = await screen.findByTestId('livetv-mapping-dropdown-ch-cctv5')
+    fireEvent.click(within(dropdown).getByRole('option', { name: /CCTV5 高清 EPG/ }))
+    expect(mapInput.value).toBe('xmltv-cctv5')
+
+    const saveBtn = screen.getByTestId('livetv-save-mapping-ch-cctv5')
+    expect(saveBtn).not.toBeDisabled()
+    fireEvent.click(saveBtn)
+
+    await waitFor(() => {
+      expect(setMappingSpy).toHaveBeenCalledWith({
+        ProviderId: 'epg-auto-default',
+        TunerChannelId: 'ch-cctv5',
+        ProviderChannelId: 'xmltv-cctv5',
+      })
+    })
+  })
 })

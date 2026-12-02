@@ -7,12 +7,17 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/argon2"
 )
 
 const (
+	// MaxPasswordBytes bounds plaintext password inputs before Argon2id derivation.
+	MaxPasswordBytes = 1024
+
 	argonMemory      uint32 = 64 * 1024
 	argonIterations  uint32 = 3
 	argonParallelism uint8  = 2
@@ -29,16 +34,52 @@ const (
 	maxArgonHashLen     int    = 1024
 )
 
+var (
+	ErrPasswordTooLong = errors.New("password exceeds maximum length")
+	ErrAuthBusy        = errors.New("authentication service busy")
+
+	argonSem     = make(chan struct{}, max(4, runtime.NumCPU()))
+	argonSemWait = 15 * time.Second
+)
+
+func acquireArgonSlot() bool {
+	select {
+	case argonSem <- struct{}{}:
+		return true
+	default:
+	}
+	timer := time.NewTimer(argonSemWait)
+	defer timer.Stop()
+	select {
+	case argonSem <- struct{}{}:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func releaseArgonSlot() {
+	<-argonSem
+}
+
 // HashPassword hashes a password using Argon2id.
 // Empty password is allowed for local Emby users and stored as an empty string.
 func HashPassword(password string) (string, error) {
 	if password == "" {
 		return "", nil
 	}
+	if len(password) > MaxPasswordBytes {
+		return "", ErrPasswordTooLong
+	}
 	salt := make([]byte, argonSaltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return "", fmt.Errorf("generate salt: %w", err)
 	}
+	if !acquireArgonSlot() {
+		return "", ErrAuthBusy
+	}
+	defer releaseArgonSlot()
+
 	hash := argon2.IDKey([]byte(password), salt, argonIterations, argonMemory, argonParallelism, argonKeyLen)
 	b64Salt := base64.RawStdEncoding.EncodeToString(salt)
 	b64Hash := base64.RawStdEncoding.EncodeToString(hash)
@@ -54,6 +95,9 @@ func VerifyPassword(password, encodedHash string) (bool, error) {
 	}
 	if password == "" {
 		dummyPasswordWork("")
+		return false, nil
+	}
+	if len(password) > MaxPasswordBytes {
 		return false, nil
 	}
 	parts := strings.Split(encodedHash, "$")
@@ -92,6 +136,11 @@ func VerifyPassword(password, encodedHash string) (bool, error) {
 		return false, errors.New("invalid argon2id hash length")
 	}
 
+	if !acquireArgonSlot() {
+		return false, nil
+	}
+	defer releaseArgonSlot()
+
 	computed := argon2.IDKey([]byte(password), salt, uint32(iterations), uint32(memory), uint8(parallelism), uint32(len(expectedHash)))
 	return subtle.ConstantTimeCompare(computed, expectedHash) == 1, nil
 }
@@ -104,7 +153,13 @@ func DummyPasswordWork(password string) {
 	pw := password
 	if pw == "" {
 		pw = "ambra-dummy-password"
+	} else if len(pw) > MaxPasswordBytes {
+		pw = pw[:MaxPasswordBytes]
 	}
+	if !acquireArgonSlot() {
+		return
+	}
+	defer releaseArgonSlot()
 	_ = argon2.IDKey([]byte(pw), dummyTimingSalt, argonIterations, argonMemory, argonParallelism, argonKeyLen)
 }
 

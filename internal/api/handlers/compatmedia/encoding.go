@@ -789,6 +789,16 @@ func (h *Handler) handleUpdateVirtualFolderOptions(w http.ResponseWriter, r *htt
 
 // --- /Artists, /Genres, /MusicGenres, /GameGenres, /Persons, /Studios ---
 
+func clampCompatLimit(raw, defaultLimit, maxLimit int) int {
+	if raw <= 0 {
+		return defaultLimit
+	}
+	if raw > maxLimit {
+		return maxLimit
+	}
+	return raw
+}
+
 func (h *Handler) handleListArtists(albumArtistsOnly bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		q := httpx.ParseQuery(r)
@@ -803,6 +813,8 @@ func (h *Handler) handleListArtists(albumArtistsOnly bool) http.HandlerFunc {
 		if !albumArtistsOnly {
 			types = append(types, "Artist")
 		}
+		startIndex := max(0, q.Int("StartIndex", 0))
+		limit := clampCompatLimit(q.Int("Limit", 0), 100, 1000)
 		items, total, err := h.repo.QueryItems(r.Context(), sqlite.ItemFilter{
 			ServerID:          h.serverID(),
 			UserID:            userID,
@@ -817,8 +829,8 @@ func (h *Handler) handleListArtists(albumArtistsOnly bool) http.HandlerFunc {
 			SearchTerm:        q.Get("SearchTerm"),
 			SortBy:            q.List("SortBy"),
 			SortOrder:         q.Get("SortOrder"),
-			StartIndex:        q.Int("StartIndex", 0),
-			Limit:             q.Int("Limit", 0),
+			StartIndex:        startIndex,
+			Limit:             limit,
 			Fields:            q.List("Fields"),
 		})
 		if err != nil {
@@ -854,6 +866,7 @@ func (h *Handler) handleArtistPrefixes(w http.ResponseWriter, r *http.Request) {
 		AllowedTags:       pol.AllowedTags,
 		Recursive:         true,
 		IncludeItemTypes:  []string{"MusicArtist", "Artist"},
+		Limit:             5000,
 	})
 	if err != nil {
 		slog.Error("internal error in compatmedia encoding handler", "error", err)
@@ -893,7 +906,7 @@ func (h *Handler) handleInstantMixByQuery(w http.ResponseWriter, r *http.Request
 	userID := h.resolveUserID(r, q)
 	allowed := h.allowedLibrariesForRequest(r, userID)
 	pol := h.userExtendedPolicyForRequest(r, userID)
-	limit := q.Int("Limit", 50)
+	limit := clampCompatLimit(q.Int("Limit", 50), 50, 300)
 	fields := q.List("Fields")
 
 	if seedID := q.Get("Id"); seedID != "" {
@@ -903,8 +916,8 @@ func (h *Handler) handleInstantMixByQuery(w http.ResponseWriter, r *http.Request
 		}
 		needPostFilter := !pol.IsAdministrator && (len(pol.BlockUnratedItems) > 0 || len(pol.AllowedTags) > 0 || !pol.EnableLiveTvAccess)
 		fetchLimit := limit
-		if needPostFilter && fetchLimit > 0 {
-			fetchLimit = max(fetchLimit*4, 200)
+		if needPostFilter {
+			fetchLimit = min(max(fetchLimit*4, 200), 1000)
 		}
 		items, total, err := h.repo.GetInstantMixWithPolicy(
 			r.Context(),
@@ -925,7 +938,7 @@ func (h *Handler) handleInstantMixByQuery(w http.ResponseWriter, r *http.Request
 		if needPostFilter {
 			items = h.filterItemsByPolicy(r.Context(), items, pol)
 			total = len(items)
-			if limit > 0 && len(items) > limit {
+			if len(items) > limit {
 				items = items[:limit]
 			}
 		}
@@ -949,6 +962,25 @@ func (h *Handler) handleInstantMixByQuery(w http.ResponseWriter, r *http.Request
 		targetArtistNames := make(map[string]bool)
 		if reqName != "" {
 			targetArtistNames[strings.ToLower(reqName)] = true
+			if h.store != nil {
+				rows, qErr := h.store.Reader.QueryContext(r.Context(),
+					`SELECT id FROM items WHERE LOWER(type) IN ('musicartist','artist') AND LOWER(name) = LOWER(?) LIMIT 64`, reqName)
+				if qErr == nil {
+					var namedIDs []string
+					for rows.Next() {
+						var id string
+						if rows.Scan(&id) == nil {
+							namedIDs = append(namedIDs, id)
+						}
+					}
+					rows.Close()
+					for _, id := range namedIDs {
+						if rec, err := h.repo.GetItemRecordByID(r.Context(), id); err == nil && rec != nil && h.canAccessItem(r, rec) {
+							targetArtistIDs[guid.Normalize(id)] = true
+						}
+					}
+				}
+			}
 		}
 		for _, rawID := range artistIDs {
 			aid := guid.Normalize(rawID)
@@ -968,26 +1000,91 @@ func (h *Handler) handleInstantMixByQuery(w http.ResponseWriter, r *http.Request
 			}
 		}
 
-		ancestorMatchedIDs := make(map[string]bool)
-		if h.store != nil && len(targetArtistIDs) > 0 {
+		candidateCap := min(max(limit*4, 300), 1200)
+		candidateSet := make(map[string]bool)
+		if h.store != nil {
 			for aid := range targetArtistIDs {
 				rows, qErr := h.store.Reader.QueryContext(r.Context(),
-					`SELECT descendant_id FROM item_ancestors WHERE ancestor_id = ?`, aid)
-				if qErr == nil {
-					for rows.Next() {
-						var did string
-						if err := rows.Scan(&did); err == nil {
-							ancestorMatchedIDs[guid.Normalize(did)] = true
-						}
-					}
-					rows.Close()
+					`SELECT descendant_id FROM item_ancestors WHERE ancestor_id = ? LIMIT ?`, aid, candidateCap)
+				if qErr != nil {
+					slog.Error("internal error in compatmedia encoding handler", "error", qErr)
+					httpx.Error(w, http.StatusInternalServerError, "internal server error")
+					return
 				}
+				for rows.Next() {
+					var did string
+					if err := rows.Scan(&did); err == nil {
+						candidateSet[guid.Normalize(did)] = true
+					}
+				}
+				rows.Close()
+				pRows, pErr := h.store.Reader.QueryContext(r.Context(),
+					`SELECT id FROM items WHERE LOWER(type) = 'audio' AND parent_id = ? LIMIT ?`, aid, candidateCap)
+				if pErr != nil {
+					slog.Error("internal error in compatmedia encoding handler", "error", pErr)
+					httpx.Error(w, http.StatusInternalServerError, "internal server error")
+					return
+				}
+				for pRows.Next() {
+					var did string
+					if err := pRows.Scan(&did); err == nil {
+						candidateSet[guid.Normalize(did)] = true
+					}
+				}
+				pRows.Close()
+			}
+			for aName := range targetArtistNames {
+				if len(candidateSet) >= candidateCap {
+					break
+				}
+				nRows, nErr := h.store.Reader.QueryContext(r.Context(), `
+					SELECT i.id FROM items i
+					WHERE LOWER(i.type) = 'audio'
+					  AND (
+						LOWER(TRIM(COALESCE(CASE WHEN json_valid(i.extra_json) = 1 THEN json_extract(i.extra_json, '$.AlbumArtist') ELSE '' END, ''))) = ?
+						OR EXISTS (
+							SELECT 1 FROM json_each(
+								CASE WHEN json_valid(i.extra_json) = 1 AND json_type(i.extra_json, '$.Artists') = 'array'
+									THEN json_extract(i.extra_json, '$.Artists')
+									ELSE '[]'
+								END
+							) je WHERE LOWER(TRIM(je.value)) = ?
+						)
+					  )
+					LIMIT ?`, aName, aName, candidateCap)
+				if nErr != nil {
+					slog.Error("internal error in compatmedia encoding handler", "error", nErr)
+					httpx.Error(w, http.StatusInternalServerError, "internal server error")
+					return
+				}
+				for nRows.Next() {
+					var did string
+					if err := nRows.Scan(&did); err == nil {
+						candidateSet[guid.Normalize(did)] = true
+					}
+				}
+				nRows.Close()
+			}
+			if len(candidateSet) == 0 {
+				httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{
+					Items:            []dto.BaseItemDto{},
+					TotalRecordCount: 0,
+				})
+				return
+			}
+		}
+
+		candidateIDs := make([]string, 0, len(candidateSet))
+		for cid := range candidateSet {
+			if cid != "" {
+				candidateIDs = append(candidateIDs, cid)
 			}
 		}
 
 		allAudio, _, err := h.repo.QueryItems(r.Context(), sqlite.ItemFilter{
 			ServerID:          h.serverID(),
 			UserID:            userID,
+			IDs:               candidateIDs,
 			AllowedLibraryIDs: allowed,
 			MaxParentalRating: pol.MaxParentalRating,
 			BlockedTags:       pol.BlockedTags,
@@ -996,6 +1093,7 @@ func (h *Handler) handleInstantMixByQuery(w http.ResponseWriter, r *http.Request
 			Recursive:         true,
 			IncludeItemTypes:  []string{"Audio"},
 			SortBy:            []string{"Random"},
+			Limit:             limit,
 			Fields:            fields,
 		})
 		if err != nil {
@@ -1005,7 +1103,7 @@ func (h *Handler) handleInstantMixByQuery(w http.ResponseWriter, r *http.Request
 		}
 		matched := make([]dto.BaseItemDto, 0, len(allAudio))
 		for _, it := range allAudio {
-			ok := ancestorMatchedIDs[guid.Normalize(it.Id)] || targetArtistIDs[guid.Normalize(it.ParentId)]
+			ok := candidateSet[guid.Normalize(it.Id)] || targetArtistIDs[guid.Normalize(it.ParentId)]
 			if !ok && it.AlbumArtist != "" && targetArtistNames[strings.ToLower(strings.TrimSpace(it.AlbumArtist))] {
 				ok = true
 			}
@@ -1022,7 +1120,7 @@ func (h *Handler) handleInstantMixByQuery(w http.ResponseWriter, r *http.Request
 			}
 		}
 		total := len(matched)
-		if limit > 0 && len(matched) > limit {
+		if len(matched) > limit {
 			matched = matched[:limit]
 		}
 		h.sanitizeItemsPathsForCaller(r, matched)
@@ -1055,29 +1153,72 @@ func (h *Handler) handleInstantMixByQuery(w http.ResponseWriter, r *http.Request
 			}
 		}
 
+		candidateCap := min(max(limit*4, 300), 1200)
 		matchedItemIDs := make(map[string]bool)
 		if h.store != nil {
-			rows, qErr := h.store.Reader.QueryContext(r.Context(), `
-				SELECT it.item_id, tx.id, tx.name
-				FROM item_taxonomies it
-				JOIN taxonomies tx ON tx.id = it.taxonomy_id
-				WHERE LOWER(tx.kind) IN ('genre', 'musicgenre')`)
-			if qErr == nil {
+			for gid := range targetGenreIDs {
+				rows, qErr := h.store.Reader.QueryContext(r.Context(), `
+					SELECT it.item_id
+					FROM item_taxonomies it
+					JOIN taxonomies tx ON tx.id = it.taxonomy_id
+					WHERE LOWER(tx.kind) IN ('genre', 'musicgenre') AND tx.id = ?
+					LIMIT ?`, gid, candidateCap)
+				if qErr != nil {
+					slog.Error("internal error in compatmedia encoding handler", "error", qErr)
+					httpx.Error(w, http.StatusInternalServerError, "internal server error")
+					return
+				}
 				for rows.Next() {
-					var iid, tid, tname string
-					if err := rows.Scan(&iid, &tid, &tname); err == nil {
-						if targetGenreIDs[guid.Normalize(tid)] || targetGenreNames[strings.ToLower(strings.TrimSpace(tname))] {
-							matchedItemIDs[guid.Normalize(iid)] = true
-						}
+					var iid string
+					if rows.Scan(&iid) == nil {
+						matchedItemIDs[guid.Normalize(iid)] = true
 					}
 				}
 				rows.Close()
+			}
+			for gName := range targetGenreNames {
+				if len(matchedItemIDs) >= candidateCap {
+					break
+				}
+				rows, qErr := h.store.Reader.QueryContext(r.Context(), `
+					SELECT it.item_id
+					FROM item_taxonomies it
+					JOIN taxonomies tx ON tx.id = it.taxonomy_id
+					WHERE LOWER(tx.kind) IN ('genre', 'musicgenre') AND LOWER(TRIM(tx.name)) = ?
+					LIMIT ?`, gName, candidateCap)
+				if qErr != nil {
+					slog.Error("internal error in compatmedia encoding handler", "error", qErr)
+					httpx.Error(w, http.StatusInternalServerError, "internal server error")
+					return
+				}
+				for rows.Next() {
+					var iid string
+					if rows.Scan(&iid) == nil {
+						matchedItemIDs[guid.Normalize(iid)] = true
+					}
+				}
+				rows.Close()
+			}
+			if len(matchedItemIDs) == 0 {
+				httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{
+					Items:            []dto.BaseItemDto{},
+					TotalRecordCount: 0,
+				})
+				return
+			}
+		}
+
+		candidateIDs := make([]string, 0, len(matchedItemIDs))
+		for iid := range matchedItemIDs {
+			if iid != "" {
+				candidateIDs = append(candidateIDs, iid)
 			}
 		}
 
 		allAudio, _, err := h.repo.QueryItems(r.Context(), sqlite.ItemFilter{
 			ServerID:          h.serverID(),
 			UserID:            userID,
+			IDs:               candidateIDs,
 			AllowedLibraryIDs: allowed,
 			MaxParentalRating: pol.MaxParentalRating,
 			BlockedTags:       pol.BlockedTags,
@@ -1086,6 +1227,7 @@ func (h *Handler) handleInstantMixByQuery(w http.ResponseWriter, r *http.Request
 			Recursive:         true,
 			IncludeItemTypes:  []string{"Audio"},
 			SortBy:            []string{"Random"},
+			Limit:             limit,
 			Fields:            append(append([]string(nil), fields...), "Genres"),
 		})
 		if err != nil {
@@ -1109,7 +1251,7 @@ func (h *Handler) handleInstantMixByQuery(w http.ResponseWriter, r *http.Request
 			}
 		}
 		total := len(matched)
-		if limit > 0 && len(matched) > limit {
+		if len(matched) > limit {
 			matched = matched[:limit]
 		}
 		h.sanitizeItemsPathsForCaller(r, matched)
@@ -1171,12 +1313,15 @@ func (h *Handler) isTaxonomyAccessibleByPolicy(r *http.Request, taxonomyID strin
 	if err != nil {
 		return false
 	}
-	defer rows.Close()
+	var itemIDs []string
 	for rows.Next() {
 		var iid string
-		if err := rows.Scan(&iid); err != nil {
-			continue
+		if err := rows.Scan(&iid); err == nil {
+			itemIDs = append(itemIDs, iid)
 		}
+	}
+	_ = rows.Close()
+	for _, iid := range itemIDs {
 		rec, recErr := h.repo.GetItemRecordByID(r.Context(), iid)
 		if recErr != nil || rec == nil {
 			continue
@@ -1286,12 +1431,15 @@ func (h *Handler) isPersonAccessibleByPolicy(r *http.Request, personID string, a
 	if err != nil {
 		return false
 	}
-	defer rows.Close()
+	var itemIDs []string
 	for rows.Next() {
 		var iid string
-		if err := rows.Scan(&iid); err != nil {
-			continue
+		if err := rows.Scan(&iid); err == nil {
+			itemIDs = append(itemIDs, iid)
 		}
+	}
+	_ = rows.Close()
+	for _, iid := range itemIDs {
 		rec, recErr := h.repo.GetItemRecordByID(r.Context(), iid)
 		if recErr != nil || rec == nil {
 			continue
@@ -1376,6 +1524,8 @@ func (h *Handler) handlePersonCredits(w http.ResponseWriter, r *http.Request) {
 		viewerIsAdmin = true
 	}
 	personID := guid.Normalize(chi.URLParam(r, "Id"))
+	startIndex := max(0, q.Int("StartIndex", 0))
+	limit := clampCompatLimit(q.Int("Limit", 0), 100, 1000)
 	items, total, err := h.repo.QueryItems(r.Context(), sqlite.ItemFilter{
 		ServerID:              h.serverID(),
 		UserID:                userID,
@@ -1389,8 +1539,8 @@ func (h *Handler) handlePersonCredits(w http.ResponseWriter, r *http.Request) {
 		AllowedTags:           pol.AllowedTags,
 		Recursive:             true,
 		PersonIDs:             []string{personID},
-		StartIndex:            q.Int("StartIndex", 0),
-		Limit:                 q.Int("Limit", 0),
+		StartIndex:            startIndex,
+		Limit:                 limit,
 		Fields:                q.List("Fields"),
 	})
 	if err != nil {
@@ -1416,12 +1566,12 @@ func (h *Handler) handleAudioBooksNextUp(w http.ResponseWriter, r *http.Request)
 	userID := h.resolveUserID(r, q)
 	allowed := h.allowedLibrariesForRequest(r, userID)
 	pol := h.userExtendedPolicyForRequest(r, userID)
-	startIdx := q.Int("StartIndex", 0)
-	limit := q.Int("Limit", 20)
+	startIdx := max(0, q.Int("StartIndex", 0))
+	limit := clampCompatLimit(q.Int("Limit", 20), 20, 200)
 	needPostFilter := !pol.IsAdministrator && (len(pol.BlockUnratedItems) > 0 || len(pol.AllowedTags) > 0 || !pol.EnableLiveTvAccess)
 	fetchStart, fetchLimit := startIdx, limit
 	if needPostFilter {
-		fetchStart, fetchLimit = 0, 0
+		fetchStart, fetchLimit = 0, min(max((startIdx+limit)*4, 100), 1000)
 	}
 	items, total, err := h.repo.GetResumeItemsWithPolicy(
 		r.Context(),
@@ -1449,7 +1599,7 @@ func (h *Handler) handleAudioBooksNextUp(w http.ResponseWriter, r *http.Request)
 		} else if startIdx > 0 {
 			items = items[startIdx:]
 		}
-		if limit > 0 && len(items) > limit {
+		if len(items) > limit {
 			items = items[:limit]
 		}
 	}
@@ -1480,8 +1630,8 @@ func (h *Handler) handleChannelLatestItems(w http.ResponseWriter, r *http.Reques
 	userID := h.resolveUserID(r, q)
 	allowed := h.allowedLibrariesForRequest(r, userID)
 	pol := h.userExtendedPolicyForRequest(r, userID)
-	startIndex := q.Int("StartIndex", 0)
-	limit := q.Int("Limit", 20)
+	startIndex := max(0, q.Int("StartIndex", 0))
+	limit := clampCompatLimit(q.Int("Limit", 20), 20, 200)
 	fields := q.List("Fields")
 
 	if len(channelIDs) == 1 {
@@ -1515,6 +1665,7 @@ func (h *Handler) handleChannelLatestItems(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	perLimit := clampCompatLimit(startIndex+limit, 20, 200)
 	seen := make(map[string]bool)
 	merged := make([]dto.BaseItemDto, 0)
 	for _, cid := range channelIDs {
@@ -1531,6 +1682,7 @@ func (h *Handler) handleChannelLatestItems(w http.ResponseWriter, r *http.Reques
 			IncludeItemTypes:  []string{"ChannelVideoItem", "ChannelAudioItem", "Video", "Audio"},
 			SortBy:            []string{"DateCreated"},
 			SortOrder:         "Descending",
+			Limit:             perLimit,
 			Fields:            fields,
 		})
 		if err != nil {
@@ -1564,7 +1716,7 @@ func (h *Handler) handleChannelLatestItems(w http.ResponseWriter, r *http.Reques
 	} else if startIndex > 0 {
 		merged = merged[startIndex:]
 	}
-	if limit > 0 && len(merged) > limit {
+	if len(merged) > limit {
 		merged = merged[:limit]
 	}
 	h.sanitizeItemsPathsForCaller(r, merged)
@@ -1617,7 +1769,7 @@ func (h *Handler) handleCollectionProviderItems(w http.ResponseWriter, r *http.R
 			return
 		}
 	}
-	startIndex := q.Int("StartIndex", 0)
+	startIndex := max(0, q.Int("StartIndex", 0))
 	limit := q.Int("Limit", 0)
 	needFilter := h.isNonAdminCaller(r) || allowed != nil || hasPolicyItemRestriction(pol)
 
@@ -1828,8 +1980,11 @@ func (h *Handler) handleShowsUpcoming(w http.ResponseWriter, r *http.Request) {
 	userID := h.resolveUserID(r, q)
 	allowed := h.allowedLibrariesForRequest(r, userID)
 	pol := h.userExtendedPolicyForRequest(r, userID)
-	startIndex := q.Int("StartIndex", 0)
-	limit := q.Int("Limit", 20)
+	startIndex := max(0, q.Int("StartIndex", 0))
+	limit := clampCompatLimit(q.Int("Limit", 50), 50, 500)
+	now := time.Now().UTC()
+	minPremiere := now.Unix()
+	sqlLimit := min(max(startIndex+limit*4, 500), 2000)
 
 	items, _, err := h.repo.QueryItems(r.Context(), sqlite.ItemFilter{
 		ServerID:          h.serverID(),
@@ -1840,10 +1995,12 @@ func (h *Handler) handleShowsUpcoming(w http.ResponseWriter, r *http.Request) {
 		BlockedTags:       pol.BlockedTags,
 		BlockUnratedItems: pol.BlockUnratedItems,
 		AllowedTags:       pol.AllowedTags,
+		MinPremiereDate:   &minPremiere,
 		Recursive:         true,
 		IncludeItemTypes:  []string{"Episode"},
 		SortBy:            []string{"PremiereDate", "DateCreated"},
 		SortOrder:         "Ascending",
+		Limit:             sqlLimit,
 		Fields:            q.List("Fields"),
 	})
 	if err != nil {
@@ -1851,8 +2008,7 @@ func (h *Handler) handleShowsUpcoming(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
-	now := time.Now().UTC()
-	upcoming := make([]dto.BaseItemDto, 0)
+	upcoming := make([]dto.BaseItemDto, 0, len(items))
 	for _, it := range items {
 		if it.PremiereDate != nil && !it.PremiereDate.Before(now) {
 			upcoming = append(upcoming, it)
@@ -1864,7 +2020,7 @@ func (h *Handler) handleShowsUpcoming(w http.ResponseWriter, r *http.Request) {
 	} else if startIndex > 0 {
 		upcoming = upcoming[startIndex:]
 	}
-	if limit > 0 && len(upcoming) > limit {
+	if len(upcoming) > limit {
 		upcoming = upcoming[:limit]
 	}
 	h.sanitizeItemsPathsForCaller(r, upcoming)

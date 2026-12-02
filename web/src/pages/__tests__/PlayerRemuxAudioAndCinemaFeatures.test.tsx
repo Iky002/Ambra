@@ -350,8 +350,63 @@ describe('Worker D 全量安全、播放器内核、音乐会话与影院前台�
 
     fireEvent.click(screen.getByRole('button', { name: '下载' }))
     await waitFor(() => {
-      expect(downloadSubSpy).toHaveBeenCalledWith('ep-intro-1', 'remote-sub-1')
+      expect(downloadSubSpy).toHaveBeenCalledWith('ep-intro-1', 'remote-sub-1', 'ms-ep-1')
     })
+  })
+
+  it('[M-09] PlayerPage 对非管理员隐藏在线搜索字幕入口', async () => {
+    saveAuth({
+      accessToken: 'tok-viewer-sub',
+      userId: 'u-viewer',
+      serverId: 'srv-1',
+      userName: 'viewer',
+      isAdmin: false,
+      deviceId: 'dev-viewer-sub',
+    })
+    vi.spyOn(api, 'getUser').mockResolvedValue({
+      Id: 'u-viewer',
+      Name: 'viewer',
+      ServerId: 'srv-1',
+      Policy: { IsAdministrator: false, EnableMediaPlayback: true },
+    })
+    vi.spyOn(api, 'getItem').mockResolvedValue({
+      Id: 'ep-viewer-1',
+      Name: '普通观众测试集',
+      Type: 'Episode',
+      RunTimeTicks: 600 * 10_000_000,
+    })
+    vi.spyOn(api, 'getPlaybackInfo').mockResolvedValue({
+      PlaySessionId: 'ps-viewer-1',
+      MediaSources: [
+        {
+          Id: 'ms-viewer-1',
+          Name: '1080p',
+          Container: 'mp4',
+          RunTimeTicks: 600 * 10_000_000,
+          SupportsDirectPlay: true,
+          MediaStreams: [
+            { Index: 0, Type: 'Video', Codec: 'h264' },
+            { Index: 1, Type: 'Audio', Codec: 'aac' },
+          ],
+        },
+      ],
+    })
+    vi.spyOn(api, 'reportPlaying').mockResolvedValue(undefined)
+    vi.spyOn(api, 'reportProgress').mockResolvedValue(undefined)
+    vi.spyOn(api, 'reportStopped').mockResolvedValue(undefined)
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('', { status: 404 }))
+
+    renderWithApp(
+      <Routes>
+        <Route path="/play/:id" element={<PlayerPage />} />
+      </Routes>,
+      ['/play/ep-viewer-1'],
+    )
+
+    expect(await screen.findByText(/10:00/)).toBeInTheDocument()
+    fireEvent.click(screen.getByTitle('切换字幕 (C)'))
+    expect(screen.getByText('关闭字幕')).toBeInTheDocument()
+    expect(screen.queryByTestId('open-remote-subtitle-modal')).not.toBeInTheDocument()
   })
 
   it('[M-20] LRC 支持冒号厘秒与头部元信息保序及双语同时高亮，单曲队列 repeatMode=all 循环不停播并上报会话', async () => {

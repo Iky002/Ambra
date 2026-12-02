@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1050,3 +1051,191 @@ func TestProvidersErrorAndEdgePaths(t *testing.T) {
 		}
 	}
 }
+
+func TestCrossOriginCDNCredentialIsolationBaseURLResetDowngradeAndAssrtRedaction(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. H-07: SubHD & Zimuku omit Cookie, Authorization, and Referer on external CDN download URLs,
+	// and Zimuku blocks cross-origin / downgraded internal navigation (subsURL & altDldURL).
+	var cdnGotHeaders http.Header
+	var evilNavHits atomic.Int32
+
+	cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/subs/") || strings.HasPrefix(r.URL.Path, "/dld/") {
+			evilNavHits.Add(1)
+			_, _ = w.Write([]byte(`<html><body><a href="/detail/999.html">Evil</a></body></html>`))
+			return
+		}
+		cdnGotHeaders = r.Header.Clone()
+		_, _ = w.Write([]byte("1\n00:00:01,000 --> 00:00:02,000\nExternal CDN Subtitle\n"))
+	}))
+	defer cdnSrv.Close()
+
+	shdOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "shd_session=secret" || r.Header.Get("Authorization") != "Bearer shd_secret_tok" {
+			http.Error(w, "missing same-origin auth", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/a/extcdn1" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"url":     cdnSrv.URL + "/oss/sub1.srt",
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer shdOrigin.Close()
+
+	shd := NewSubHD()
+	shd.SetHTTPClient(shdOrigin.Client())
+	if err := shd.Configure(map[string]any{
+		"enabled":  true,
+		"base_url": shdOrigin.URL,
+		"cookie":   "shd_session=secret",
+		"token":    "shd_secret_tok",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shd.DownloadSubtitle(ctx, "extcdn1"); err != nil {
+		t.Fatalf("SubHD external CDN download failed: %v", err)
+	}
+	if cdnGotHeaders.Get("Cookie") != "" || cdnGotHeaders.Get("Authorization") != "" || cdnGotHeaders.Get("Referer") != "" {
+		t.Fatalf("SubHD leaked sensitive headers to external CDN: %+v", cdnGotHeaders)
+	}
+
+	zmkOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "zmk_session=secret" {
+			http.Error(w, "missing same-origin cookie", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/search":
+			// Inject cross-origin /subs/ link — MUST NOT be followed!
+			_, _ = w.Write([]byte(`<html><body><a href="` + cdnSrv.URL + `/subs/evil1.html">Injected</a></body></html>`))
+		case "/dld/extzmk.html":
+			http.NotFound(w, r)
+		case "/detail/extzmk.html":
+			// Inject cross-origin /dld/ link (must be ignored) + external CDN .srt download link (must strip Cookie & Referer)
+			_, _ = w.Write([]byte(`<html><body>
+				<a href="` + cdnSrv.URL + `/dld/evil_dld.html">Evil DLD</a>
+				<a href="` + cdnSrv.URL + `/oss/zmk_cdn.srt">CDN Download</a>
+			</body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer zmkOrigin.Close()
+
+	zmk := NewZimuku()
+	zmk.SetHTTPClient(zmkOrigin.Client())
+	if err := zmk.Configure(map[string]any{
+		"enabled":  true,
+		"base_url": zmkOrigin.URL,
+		"cookie":   "zmk_session=secret",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := zmk.SearchSubtitles(ctx, plugins.SubtitleSearchQuery{Title: "CrossOriginSubs"})
+	if err != nil || len(hits) != 0 || evilNavHits.Load() != 0 {
+		t.Fatalf("expected cross-origin subsURL blocked (evilNavHits=%d, hits=%+v, err=%v)", evilNavHits.Load(), hits, err)
+	}
+	cdnGotHeaders = nil
+	if _, err := zmk.DownloadSubtitle(ctx, "extzmk"); err != nil {
+		t.Fatalf("Zimuku external CDN download failed: %v", err)
+	}
+	if evilNavHits.Load() != 0 {
+		t.Fatalf("expected cross-origin altDldURL blocked, evilNavHits=%d", evilNavHits.Load())
+	}
+	if cdnGotHeaders.Get("Cookie") != "" || cdnGotHeaders.Get("Referer") != "" {
+		t.Fatalf("Zimuku leaked Cookie/Referer to external CDN: %+v", cdnGotHeaders)
+	}
+
+	// 2. H-09: Empty base_url resets to built-in default & clears custom mirror secrets; https->http downgrade clears secrets
+	osP := NewOpenSubtitles()
+	osP.SetHTTPClient(&http.Client{})
+	_ = osP.Configure(map[string]any{"base_url": "https://mirror.os.test/v1", "api_key": "k", "password": "p"})
+	if err := osP.Configure(map[string]any{"base_url": "http://mirror.os.test/v1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasKey := osP.DefaultConfig()["api_key"]; hasKey {
+		t.Fatal("expected OpenSubtitles api_key cleared on https->http downgrade")
+	}
+	_ = osP.Configure(map[string]any{"api_key": "k2", "password": "p2"})
+	if err := osP.Configure(map[string]any{"base_url": "   "}); err != nil {
+		t.Fatal(err)
+	}
+	if osP.DefaultConfig()["base_url"] != openSubtitlesDefaultURL {
+		t.Fatalf("expected OpenSubtitles base_url reset to default, got %v", osP.DefaultConfig()["base_url"])
+	}
+	if _, hasKey := osP.DefaultConfig()["api_key"]; hasKey {
+		t.Fatal("expected custom mirror secret cleared when resetting base_url to default")
+	}
+
+	// Same check on SubHD, Zimuku, and Assrt (including Assrt user_agent in DefaultConfig)
+	_ = shd.Configure(map[string]any{"base_url": ""})
+	if shd.DefaultConfig()["base_url"] != subhdDefaultURL {
+		t.Fatalf("expected SubHD default base_url restored, got %v", shd.DefaultConfig()["base_url"])
+	}
+	if _, hasCookie := shd.DefaultConfig()["cookie"]; hasCookie {
+		t.Fatal("expected SubHD custom mirror cookie cleared on empty base_url reset")
+	}
+
+	_ = zmk.Configure(map[string]any{"base_url": ""})
+	if zmk.DefaultConfig()["base_url"] != zimukuDefaultURL {
+		t.Fatalf("expected Zimuku default base_url restored, got %v", zmk.DefaultConfig()["base_url"])
+	}
+	if _, hasCookie := zmk.DefaultConfig()["cookie"]; hasCookie {
+		t.Fatal("expected Zimuku custom mirror cookie cleared on empty base_url reset")
+	}
+
+	// 3. M-09: Assrt DefaultConfig includes user_agent, and Assrt HTTP/download errors redact raw & URL-escaped token!
+	assrt := NewAssrt()
+	if assrt.DefaultConfig()["user_agent"] == "" {
+		t.Fatalf("expected user_agent in Assrt DefaultConfig: %+v", assrt.DefaultConfig())
+	}
+	closedSrv := httptest.NewServer(http.NotFoundHandler())
+	closedURL := closedSrv.URL
+	closedSrv.Close()
+
+	secretTok := "assrt+secret/tok=999"
+	assrt.SetHTTPClient(closedSrv.Client())
+	if err := assrt.Configure(map[string]any{
+		"enabled":  true,
+		"base_url": closedURL + "/v1",
+		"token":    secretTok,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, searchErr := assrt.SearchSubtitles(ctx, plugins.SubtitleSearchQuery{Title: "Interstellar"})
+	if searchErr == nil {
+		t.Fatal("expected connection error on closed Assrt server")
+	}
+	if strings.Contains(searchErr.Error(), secretTok) || strings.Contains(searchErr.Error(), url.QueryEscape(secretTok)) {
+		t.Fatalf("Assrt SearchSubtitles leaked token in error: %v", searchErr)
+	}
+	_, dlErr := assrt.DownloadSubtitle(ctx, "12345")
+	if dlErr == nil {
+		t.Fatal("expected connection error on closed Assrt detail server")
+	}
+	if strings.Contains(dlErr.Error(), secretTok) || strings.Contains(dlErr.Error(), url.QueryEscape(secretTok)) {
+		t.Fatalf("Assrt DownloadSubtitle leaked token in error: %v", dlErr)
+	}
+
+	// Assrt reset empty base_url + https->http downgrade clears token
+	_ = assrt.Configure(map[string]any{"base_url": "https://mirror.assrt.test/v1", "token": "t1"})
+	_ = assrt.Configure(map[string]any{"base_url": "http://mirror.assrt.test/v1"})
+	if _, hasTok := assrt.DefaultConfig()["token"]; hasTok {
+		t.Fatal("expected Assrt token cleared on https->http downgrade")
+	}
+	_ = assrt.Configure(map[string]any{"token": "t2"})
+	_ = assrt.Configure(map[string]any{"base_url": ""})
+	if assrt.DefaultConfig()["base_url"] != assrtDefaultURL {
+		t.Fatalf("expected Assrt base_url reset to default, got %v", assrt.DefaultConfig()["base_url"])
+	}
+	if _, hasTok := assrt.DefaultConfig()["token"]; hasTok {
+		t.Fatal("expected Assrt token cleared on reset from custom mirror")
+	}
+}
+

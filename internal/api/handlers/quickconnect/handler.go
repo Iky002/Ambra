@@ -159,6 +159,7 @@ func (h *Handler) countPendingForIPLocked(ip string) int {
 }
 
 func (h *Handler) handleInitiate(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	if !h.isEnabled() {
 		httpx.Error(w, http.StatusForbidden, "quickconnect is disabled")
 		return
@@ -259,6 +260,7 @@ func (h *Handler) handleInitiate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	if !h.isEnabled() {
 		httpx.Error(w, http.StatusForbidden, "quickconnect is disabled")
 		return
@@ -290,6 +292,7 @@ func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleAuthorize(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	if !h.isEnabled() {
 		httpx.Error(w, http.StatusForbidden, "quickconnect is disabled")
 		return
@@ -403,6 +406,7 @@ func (h *Handler) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	if !h.isEnabled() {
 		httpx.Error(w, http.StatusForbidden, "quickconnect is disabled")
 		return

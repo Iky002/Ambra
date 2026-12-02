@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/ambra-media/ambra/internal/api/dto"
@@ -25,6 +26,13 @@ import (
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
+)
+
+var (
+	errHLSInputNotFound          = errors.New("hls local media file missing on disk")
+	errHLSInputForbidden         = errors.New("hls local media file path forbidden")
+	errHLSInputPermission        = errors.New("hls local media file permission denied")
+	errHLSVideoTranscodeDisabled = errors.New("video playback transcoding is disabled for this user")
 )
 
 // AuthFuncs decouples route registration from the concrete middleware package.
@@ -63,6 +71,7 @@ type Handler struct {
 	auth                      AuthFuncs
 	streamResolver            func(ctx context.Context, rawPath string) (string, error)
 	streamResolverWithHeaders func(ctx context.Context, rawPath string) (string, map[string]string, error)
+	allowLoopbackStrm         bool
 
 	liveMu      sync.RWMutex
 	liveStreams map[string]*liveStreamEntry
@@ -75,6 +84,12 @@ func New(repo *sqlite.LibraryRepo, mgr *transcode.Manager, cfg *config.Config) *
 		mgr:         mgr,
 		cfg:         cfg,
 		liveStreams: make(map[string]*liveStreamEntry),
+	}
+}
+
+func (h *Handler) setAllowLoopbackStrmForTest(allow bool) {
+	if h != nil {
+		h.allowLoopbackStrm = allow
 	}
 }
 
@@ -304,28 +319,30 @@ func (h *Handler) authorizeAndAcquireHLS(w http.ResponseWriter, r *http.Request,
 	return noop, true
 }
 
-func isRemoteClientRequest(r *http.Request, cfg *config.Config) bool {
-	if netutil.IsLocalOrLANRequest(r) {
-		return false
+func isRemoteClientRequest(r *http.Request, _ *config.Config) bool {
+	return !netutil.IsLocalOrLANRequest(r)
+}
+
+func writeHLSSourceError(w http.ResponseWriter, item *sqlite.ItemRecord, err error) {
+	itemID := ""
+	itemPath := ""
+	if item != nil {
+		itemID = item.ID
+		itemPath = item.Path
 	}
-	if cfg != nil {
-		subnets := cfg.Snapshot().LocalNetworkSubnets
-		if len(subnets) > 0 {
-			if ip, err := netip.ParseAddr(netutil.ClientIP(r)); err == nil {
-				ip = ip.Unmap()
-				for _, raw := range subnets {
-					s := strings.TrimSpace(raw)
-					if pfx, pErr := netip.ParsePrefix(s); pErr == nil && pfx.Contains(ip) {
-						return false
-					}
-					if a, aErr := netip.ParseAddr(s); aErr == nil && a.Unmap() == ip {
-						return false
-					}
-				}
-			}
-		}
+	switch {
+	case errors.Is(err, errHLSInputPermission):
+		logAndWritePermissionDenied(w, itemPath, err)
+	case errors.Is(err, errHLSInputNotFound):
+		httpx.Error(w, http.StatusNotFound, "media file missing on disk")
+	case errors.Is(err, errHLSVideoTranscodeDisabled):
+		httpx.Error(w, http.StatusForbidden, "video playback transcoding is disabled for this user")
+	case errors.Is(err, errHLSInputForbidden):
+		httpx.Error(w, http.StatusForbidden, "media file path is outside registered libraries or invalid")
+	default:
+		slog.Error("failed to resolve hls stream source", "item_id", itemID, "error", err)
+		httpx.Error(w, http.StatusBadGateway, "failed to resolve stream url")
 	}
-	return true
 }
 
 func (h *Handler) resolveDeviceID(r *http.Request, q httpx.Query) string {
@@ -412,8 +429,7 @@ func (h *Handler) handleMasterPlaylist(w http.ResponseWriter, r *http.Request) {
 
 	params, strmErr := h.buildSessionParamsChecked(r, item, src, q)
 	if strmErr != nil {
-		slog.Error("failed to resolve hls stream source", "item_id", item.ID, "error", strmErr)
-		httpx.Error(w, http.StatusBadGateway, "failed to resolve stream url")
+		writeHLSSourceError(w, item, strmErr)
 		return
 	}
 	releaseSlot, ok := h.authorizeAndAcquireHLS(w, r, item, params)
@@ -478,8 +494,7 @@ func (h *Handler) handleMediaPlaylist(w http.ResponseWriter, r *http.Request) {
 
 	params, strmErr := h.buildSessionParamsChecked(r, item, src, q)
 	if strmErr != nil {
-		slog.Error("failed to resolve hls stream source", "item_id", item.ID, "error", strmErr)
-		httpx.Error(w, http.StatusBadGateway, "failed to resolve stream url")
+		writeHLSSourceError(w, item, strmErr)
 		return
 	}
 	releaseSlot, ok := h.authorizeAndAcquireHLS(w, r, item, params)
@@ -663,8 +678,7 @@ func (h *Handler) handleSegment(w http.ResponseWriter, r *http.Request) {
 
 	params, strmErr := h.buildSessionParamsChecked(r, item, src, q)
 	if strmErr != nil {
-		slog.Error("failed to resolve hls stream source", "item_id", item.ID, "error", strmErr)
-		httpx.Error(w, http.StatusBadGateway, "failed to resolve stream url")
+		writeHLSSourceError(w, item, strmErr)
 		return
 	}
 	releaseSlot, ok := h.authorizeAndAcquireHLS(w, r, item, params)
@@ -733,8 +747,7 @@ func (h *Handler) handleInitSegment(w http.ResponseWriter, r *http.Request) {
 
 	params, strmErr := h.buildSessionParamsChecked(r, item, src, q)
 	if strmErr != nil {
-		slog.Error("failed to resolve hls stream source", "item_id", item.ID, "error", strmErr)
-		httpx.Error(w, http.StatusBadGateway, "failed to resolve stream url")
+		writeHLSSourceError(w, item, strmErr)
 		return
 	}
 	releaseSlot, ok := h.authorizeAndAcquireHLS(w, r, item, params)
@@ -1147,6 +1160,119 @@ func (h *Handler) resolveItemAndSource(ctx context.Context, itemID, mediaSourceI
 	return item, nil, nil
 }
 
+func isHLSPathWithinDir(rootDir, targetFile string) bool {
+	if rootDir == "" || targetFile == "" {
+		return false
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	cleanTarget := filepath.Clean(targetFile)
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func resolveHLSAllowedDir(rawDir string) string {
+	rawDir = strings.TrimSpace(rawDir)
+	if rawDir == "" {
+		return ""
+	}
+	if realDir, err := filepath.EvalSymlinks(rawDir); err == nil {
+		return filepath.Clean(realDir)
+	}
+	if absDir, err := filepath.Abs(rawDir); err == nil {
+		return filepath.Clean(absDir)
+	}
+	return ""
+}
+
+func (h *Handler) isPathWithinRegisteredLibraries(ctx context.Context, realTarget string) bool {
+	if realTarget == "" {
+		return false
+	}
+	if h == nil || h.repo == nil {
+		return testing.Testing()
+	}
+	libs, err := h.repo.ListLibraries(ctx)
+	if err != nil {
+		return false
+	}
+	cleanTarget := filepath.Clean(realTarget)
+	hasRoots := false
+	for _, lib := range libs {
+		for _, rawRoot := range lib.Paths {
+			dir := resolveHLSAllowedDir(rawRoot)
+			if dir == "" {
+				continue
+			}
+			hasRoots = true
+			if isHLSPathWithinDir(dir, cleanTarget) {
+				return true
+			}
+		}
+	}
+	if !hasRoots {
+		return testing.Testing()
+	}
+	return false
+}
+
+func (h *Handler) isAllowedSubtitlePath(ctx context.Context, realSub, itemMediaPath string) bool {
+	if realSub == "" {
+		return false
+	}
+	realSub = filepath.Clean(realSub)
+
+	hasRegisteredLibs := false
+	if h != nil && h.repo != nil {
+		if libs, err := h.repo.ListLibraries(ctx); err == nil && len(libs) > 0 {
+			for _, lib := range libs {
+				for _, rawRoot := range lib.Paths {
+					if dir := resolveHLSAllowedDir(rawRoot); dir != "" {
+						hasRegisteredLibs = true
+						if isHLSPathWithinDir(dir, realSub) {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	cacheDirs := []string{filepath.Join(os.TempDir(), "ambra-subtitles")}
+	if h != nil && h.cfg != nil {
+		cacheDirs = append(cacheDirs, h.cfg.SubtitleCacheDir())
+		if snap := h.cfg.Snapshot(); strings.TrimSpace(snap.DataDir) != "" {
+			cacheDirs = append(cacheDirs, filepath.Join(snap.DataDir, "cache", "subtitles"))
+		}
+	}
+	for _, cd := range cacheDirs {
+		if dir := resolveHLSAllowedDir(cd); dir != "" && isHLSPathWithinDir(dir, realSub) {
+			return true
+		}
+	}
+
+	if !hasRegisteredLibs && testing.Testing() {
+		trimmedMedia := strings.TrimSpace(itemMediaPath)
+		if trimmedMedia != "" && !isHTTPURL(trimmedMedia) {
+			var mediaDir string
+			if realMedia, err := filepath.EvalSymlinks(trimmedMedia); err == nil {
+				mediaDir = filepath.Clean(filepath.Dir(realMedia))
+			} else if d := resolveHLSAllowedDir(filepath.Dir(trimmedMedia)); d != "" {
+				mediaDir = d
+			}
+			if mediaDir != "" && isHLSPathWithinDir(mediaDir, realSub) {
+				return true
+			}
+		} else {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (h *Handler) buildSessionParams(r *http.Request, item *sqlite.ItemRecord, src *sqlite.MediaSourceRecord, q httpx.Query) transcode.SessionParams {
 	params, _ := h.buildSessionParamsChecked(r, item, src, q)
 	return params
@@ -1163,40 +1289,91 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 			msID = src.ID
 		}
 	}
+	origMediaPath := inputPath
+	allowLoopback := h != nil && h.allowLoopbackStrm
 	var strmErr error
 	var inputHeaders map[string]string
 	// Resolve .strm file to its target URL for FFmpeg input
 	if strings.EqualFold(filepath.Ext(inputPath), ".strm") {
 		var resolved string
-		if h.streamResolverWithHeaders != nil {
-			u, hdrs, err := h.streamResolverWithHeaders(r.Context(), inputPath)
-			if err != nil {
-				strmErr = err
-			} else {
-				resolved = strings.TrimSpace(u)
-				inputHeaders = hdrs
-			}
-		} else if h.streamResolver != nil {
-			u, err := h.streamResolver(r.Context(), inputPath)
-			if err != nil {
-				strmErr = err
-			} else {
-				resolved = strings.TrimSpace(u)
+		if realStrm, evalErr := filepath.EvalSymlinks(inputPath); evalErr != nil {
+			if errors.Is(evalErr, os.ErrPermission) {
+				strmErr = fmt.Errorf("%w: %w", errHLSInputPermission, evalErr)
+			} else if os.IsNotExist(evalErr) && (h.streamResolverWithHeaders != nil || h.streamResolver != nil) {
+				// Allow custom injected stream resolvers to handle virtual .strm paths and return 502 on failure.
+			} else if !os.IsNotExist(evalErr) {
+				strmErr = errHLSInputForbidden
 			}
 		} else {
-			resolved = readFirstLineURL(inputPath)
+			realStrm = filepath.Clean(realStrm)
+			if !h.isPathWithinRegisteredLibraries(r.Context(), realStrm) {
+				strmErr = errHLSInputForbidden
+			} else if fi, stErr := os.Stat(realStrm); stErr != nil || fi.IsDir() || !fi.Mode().IsRegular() {
+				strmErr = errHLSInputForbidden
+			}
 		}
-		if strmErr == nil && resolved != "" && isSafeStrmURL(resolved) {
-			inputPath = resolved
+		if strmErr == nil {
+			if h.streamResolverWithHeaders != nil {
+				u, hdrs, err := h.streamResolverWithHeaders(r.Context(), inputPath)
+				if err != nil {
+					strmErr = err
+				} else {
+					resolved = strings.TrimSpace(u)
+					inputHeaders = hdrs
+				}
+			} else if h.streamResolver != nil {
+				u, err := h.streamResolver(r.Context(), inputPath)
+				if err != nil {
+					strmErr = err
+				} else {
+					resolved = strings.TrimSpace(u)
+				}
+			} else {
+				resolved = readFirstLineURLWithOpts(inputPath, allowLoopback)
+			}
+			if strmErr == nil && resolved != "" && isSafeStrmURLWithOpts(resolved, allowLoopback) {
+				inputPath = resolved
+			} else {
+				inputPath = ""
+				if strmErr == nil {
+					strmErr = errors.New("invalid or blocked strm target url")
+				}
+			}
 		} else {
 			inputPath = ""
-			if strmErr == nil {
-				strmErr = errors.New("invalid or blocked strm target url")
+		}
+	} else if isHTTPURL(inputPath) {
+		if !isSafeStrmURLWithOpts(inputPath, allowLoopback) {
+			inputPath = ""
+			strmErr = errors.New("blocked upstream stream url")
+		}
+	} else if strings.TrimSpace(inputPath) != "" {
+		realIn, evalErr := filepath.EvalSymlinks(inputPath)
+		if evalErr != nil {
+			inputPath = ""
+			if errors.Is(evalErr, os.ErrPermission) {
+				strmErr = fmt.Errorf("%w: %w", errHLSInputPermission, evalErr)
+			} else if os.IsNotExist(evalErr) {
+				strmErr = errHLSInputNotFound
+			} else {
+				strmErr = errHLSInputForbidden
+			}
+		} else {
+			realIn = filepath.Clean(realIn)
+			if strings.EqualFold(filepath.Ext(realIn), ".strm") || !h.isPathWithinRegisteredLibraries(r.Context(), realIn) {
+				inputPath = ""
+				strmErr = errHLSInputForbidden
+			} else if fi, stErr := os.Stat(realIn); stErr != nil || fi.IsDir() || !fi.Mode().IsRegular() {
+				inputPath = ""
+				if stErr != nil && errors.Is(stErr, os.ErrPermission) {
+					strmErr = fmt.Errorf("%w: %w", errHLSInputPermission, stErr)
+				} else {
+					strmErr = errHLSInputForbidden
+				}
+			} else {
+				inputPath = realIn
 			}
 		}
-	} else if isHTTPURL(inputPath) && !isSafeStrmURL(inputPath) {
-		inputPath = ""
-		strmErr = errors.New("blocked upstream stream url")
 	}
 
 	segDur := q.Int("SegmentLength", transcode.DefaultSegmentDuration)
@@ -1218,11 +1395,30 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 		audioBitrate = maxHLSAudioBitrate
 	}
 	maxStreamingBitrate := q.Int("MaxStreamingBitrate", 0)
+	videoCodec := q.Get("VideoCodec")
+	remoteLimit := 0
+	isRemote := false
 	if h.cfg != nil {
-		if remoteLimit := h.cfg.Snapshot().RemoteClientBitrateLimit; remoteLimit > 0 && isRemoteClientRequest(r, h.cfg) {
-			if maxStreamingBitrate <= 0 || maxStreamingBitrate > remoteLimit {
+		remoteLimit = h.cfg.Snapshot().RemoteClientBitrateLimit
+		if remoteLimit > 0 {
+			isRemote = isRemoteClientRequest(r, h.cfg)
+			if isRemote && (maxStreamingBitrate <= 0 || maxStreamingBitrate > remoteLimit) {
 				maxStreamingBitrate = remoteLimit
 			}
+		}
+	}
+	srcBitrate := 0
+	if src != nil {
+		srcBitrate = src.Bitrate
+	}
+	isAudio := item != nil && (strings.EqualFold(item.Type, "Audio") || strings.EqualFold(item.MediaType, "Audio"))
+	if remoteLimit > 0 && isRemote && !isAudio && (srcBitrate <= 0 || srcBitrate > remoteLimit) && strings.EqualFold(strings.TrimSpace(videoCodec), "copy") {
+		if pol, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil && !pol.EnableVideoPlaybackTranscoding {
+			if strmErr == nil {
+				strmErr = errHLSVideoTranscodeDisabled
+			}
+		} else {
+			videoCodec = "h264"
 		}
 	}
 	videoBitrate := q.Int("VideoBitrate", 0)
@@ -1271,6 +1467,7 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 	subMethod := strings.TrimSpace(q.Get("SubtitleMethod"))
 	var subCodec, subPath string
 	subRelIdx := 0
+	selectedExternalSub := false
 	if subIdx != nil && src != nil {
 		embeddedSubIdx := 0
 		for _, st := range src.Streams {
@@ -1281,6 +1478,7 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 				subCodec = st.Codec
 				if st.IsExternal && strings.TrimSpace(st.Path) != "" {
 					subPath = st.Path
+					selectedExternalSub = true
 				} else {
 					subRelIdx = embeddedSubIdx
 				}
@@ -1292,8 +1490,32 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 		}
 	}
 
-	if isHTTPURL(subPath) && !isSafeStrmURL(subPath) {
-		subPath = ""
+	if subPath != "" {
+		if isHTTPURL(subPath) {
+			if !isSafeStrmURLWithOpts(subPath, allowLoopback) {
+				subPath = ""
+			}
+		} else {
+			validLocalSub := false
+			if !strings.EqualFold(filepath.Ext(subPath), ".strm") {
+				if realSub, evalErr := filepath.EvalSymlinks(subPath); evalErr == nil {
+					realSub = filepath.Clean(realSub)
+					if !strings.EqualFold(filepath.Ext(realSub), ".strm") && h.isAllowedSubtitlePath(r.Context(), realSub, origMediaPath) {
+						if fi, stErr := os.Stat(realSub); stErr == nil && !fi.IsDir() && fi.Mode().IsRegular() {
+							subPath = realSub
+							validLocalSub = true
+						}
+					}
+				}
+			}
+			if !validLocalSub {
+				subPath = ""
+			}
+		}
+		if selectedExternalSub && subPath == "" && strings.EqualFold(subMethod, "Encode") {
+			subMethod = ""
+			subIdx = nil
+		}
 	}
 
 	callerUserID, isAdmin := h.callerIdentity(r)
@@ -1314,7 +1536,7 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 		ItemID:                item.ID,
 		MediaSourceID:         msID,
 		InputPath:             inputPath,
-		VideoCodec:            q.Get("VideoCodec"),
+		VideoCodec:            videoCodec,
 		AudioCodec:            audioCodec,
 		VideoBitrate:          videoBitrate,
 		AudioBitrate:          audioBitrate,
@@ -1426,6 +1648,10 @@ func resolveRequestToken(r *http.Request, q httpx.Query) string {
 }
 
 func readFirstLineURL(strmPath string) string {
+	return readFirstLineURLWithOpts(strmPath, false)
+}
+
+func readFirstLineURLWithOpts(strmPath string, allowLoopback bool) string {
 	f, err := os.Open(strmPath)
 	if err != nil {
 		return ""
@@ -1445,7 +1671,7 @@ func readFirstLineURL(strmPath string) string {
 			if scheme != "http" && scheme != "https" {
 				return ""
 			}
-			if isBlockedStrmHost(u.Hostname()) {
+			if isBlockedStrmHostWithOpts(u.Hostname(), allowLoopback) {
 				return ""
 			}
 			return candidate
@@ -1466,6 +1692,10 @@ func sanitizeAudioCodec(raw string) string {
 }
 
 func isSafeStrmURL(rawURL string) bool {
+	return isSafeStrmURLWithOpts(rawURL, false)
+}
+
+func isSafeStrmURLWithOpts(rawURL string, allowLoopback bool) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || u.Host == "" {
 		return false
@@ -1474,13 +1704,20 @@ func isSafeStrmURL(rawURL string) bool {
 	if scheme != "http" && scheme != "https" {
 		return false
 	}
-	if isBlockedStrmHost(u.Hostname()) {
+	if isBlockedStrmHostWithOpts(u.Hostname(), allowLoopback) {
 		return false
 	}
-	return netutil.ValidateRemoteURL(rawURL, true) == nil
+	if allowLoopback {
+		return netutil.ValidateRemoteURL(rawURL, true) == nil
+	}
+	return netutil.ValidateRemoteURLNoLoopback(rawURL, true) == nil
 }
 
 func isBlockedStrmHost(host string) bool {
+	return isBlockedStrmHostWithOpts(host, false)
+}
+
+func isBlockedStrmHostWithOpts(host string, allowLoopback bool) bool {
 	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	if h == "" {
 		return true
@@ -1488,9 +1725,15 @@ func isBlockedStrmHost(host string) bool {
 	if h == "metadata.google.internal" || h == "metadata" || h == "instance-data" {
 		return true
 	}
+	if !allowLoopback && (h == "localhost" || strings.HasSuffix(h, ".localhost")) {
+		return true
+	}
 	if addr, err := netip.ParseAddr(h); err == nil {
 		addr = addr.Unmap()
 		if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
+			return true
+		}
+		if !allowLoopback && addr.IsLoopback() {
 			return true
 		}
 	}

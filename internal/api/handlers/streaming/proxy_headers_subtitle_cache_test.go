@@ -3,6 +3,7 @@ package streaming
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -121,6 +122,14 @@ func TestStreamingV0104PathSanitizeProxyHeadersAndPrivateSubtitleCache(t *testin
 		}
 	}))
 	defer evilUp.Close()
+	h.SetProxyClient(&http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, network, evilUp.Listener.Addr().String())
+			},
+		},
+	})
 
 	for _, tc := range []struct {
 		path   string
@@ -131,7 +140,7 @@ func TestStreamingV0104PathSanitizeProxyHeadersAndPrivateSubtitleCache(t *testin
 		{"/good.mp4", "video/mp4"},
 	} {
 		strmFile := filepath.Join(tmp, guid.New()+".strm")
-		_ = os.WriteFile(strmFile, []byte(evilUp.URL+tc.path+"\n"), 0o644)
+		_ = os.WriteFile(strmFile, []byte("http://198.51.100.20:8080"+tc.path+"\n"), 0o644)
 		sid := guid.New()
 		_ = repo.UpsertItem(ctx, &sqlite.ItemRecord{
 			ID: sid, LibraryID: lib.ID, ParentID: lib.ID,

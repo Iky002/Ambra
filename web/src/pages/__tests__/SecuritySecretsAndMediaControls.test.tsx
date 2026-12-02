@@ -530,7 +530,100 @@ describe('Stream 5 (v0.10.4): Audit Remediation Comprehensive Tests', () => {
     expect(screen.getByRole('button', { name: /创建并继续/ })).toBeDisabled()
   })
 
-  it('ItemDetailPage: 外挂字幕上传校验允许的扩展名与 20MB 体积上限', async () => {
+  it('ItemDetailPage: 外挂字幕上传校验允许的文本扩展名（排除 .sup）与 5MB 体积上限，且对非管理员隐藏在线搜字幕并按版本透传 MediaSourceId', async () => {
+    saveAuth({
+      accessToken: 'tok-viewer',
+      userId: 'u-viewer',
+      serverId: 'srv-1',
+      userName: 'viewer',
+      isAdmin: false,
+      deviceId: 'dev-viewer',
+    })
+
+    const multiVersionMovie = {
+      Id: 'movie-sub-val',
+      Name: '字幕校验测试片',
+      Type: 'Movie',
+      MediaType: 'Video',
+      MediaSources: [
+        {
+          Id: 'src-sub-1',
+          Name: '1080p',
+          Container: 'mkv',
+          MediaStreams: [{ Index: 0, Type: 'Video', Codec: 'h264' }],
+        },
+        {
+          Id: 'src-sub-2',
+          Name: '4K HDR',
+          Container: 'mkv',
+          MediaStreams: [
+            { Index: 0, Type: 'Video', Codec: 'hevc' },
+            {
+              Index: 4,
+              Type: 'Subtitle',
+              Codec: 'srt',
+              Language: 'chi',
+              DisplayTitle: '4K 外挂中字',
+              IsExternal: true,
+            },
+          ],
+        },
+      ],
+      UserData: { Played: false, IsFavorite: false, PlaybackPositionTicks: 0, PlayCount: 0 },
+    }
+
+    const uploadSpy = vi.spyOn(api, 'uploadSubtitle').mockResolvedValue(undefined)
+    const deleteSpy = vi.spyOn(api, 'deleteSubtitle').mockResolvedValue(undefined)
+    const searchRemoteSpy = vi.spyOn(api, 'searchRemoteSubtitles').mockResolvedValue([
+      {
+        Id: 'rem-4k-1',
+        Name: 'Movie.4K.chi.srt',
+        ProviderName: 'SubHD',
+        Format: 'srt',
+      },
+    ])
+    const downloadRemoteSpy = vi.spyOn(api, 'downloadRemoteSubtitle').mockResolvedValue(undefined)
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input)
+      if (url === '/emby/Users/u-viewer') {
+        return jsonRes({ Id: 'u-viewer', Name: 'viewer', Policy: { IsAdministrator: false } })
+      }
+      if (url === '/emby/Users/u-admin') {
+        return jsonRes({ Id: 'u-admin', Name: 'admin', Policy: { IsAdministrator: true } })
+      }
+      if (
+        url === '/emby/Users/u-viewer/Items/movie-sub-val' ||
+        url === '/emby/Users/u-admin/Items/movie-sub-val'
+      ) {
+        return jsonRes(multiVersionMovie)
+      }
+      return jsonRes({ Items: [], TotalRecordCount: 0 })
+    })
+
+    // 1. 非管理员不应看到「在线搜索字幕」与「管理字幕」按钮
+    const { unmount } = render(
+      <QueryClientProvider client={createQc()}>
+        <I18nProvider initialLocale="zh-CN">
+          <AuthProvider>
+            <AudioPlayerProvider>
+              <MemoryRouter initialEntries={['/item/movie-sub-val']}>
+                <Routes>
+                  <Route path="/item/:id" element={<ItemDetailPage />} />
+                </Routes>
+              </MemoryRouter>
+            </AudioPlayerProvider>
+          </AuthProvider>
+        </I18nProvider>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('字幕校验测试片')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /在线搜索/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '管理字幕' })).not.toBeInTheDocument()
+    unmount()
+
+    // 2. 切换管理员：切换到第 2 个媒体版本 (src-sub-2)，校验扩展名 / 5MB 上限及 MediaSourceId 透传
     saveAuth({
       accessToken: 'tok-admin',
       userId: 'u-admin',
@@ -538,32 +631,6 @@ describe('Stream 5 (v0.10.4): Audit Remediation Comprehensive Tests', () => {
       userName: 'admin',
       isAdmin: true,
       deviceId: 'dev-admin',
-    })
-
-    const uploadSpy = vi.spyOn(api, 'uploadSubtitle').mockResolvedValue(undefined)
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = String(input)
-      if (url === '/emby/Users/u-admin') {
-        return jsonRes({ Id: 'u-admin', Name: 'admin', Policy: { IsAdministrator: true } })
-      }
-      if (url === '/emby/Users/u-admin/Items/movie-sub-val') {
-        return jsonRes({
-          Id: 'movie-sub-val',
-          Name: '字幕校验测试片',
-          Type: 'Movie',
-          MediaType: 'Video',
-          MediaSources: [
-            {
-              Id: 'src-sub-1',
-              Name: '1080p',
-              Container: 'mkv',
-              MediaStreams: [{ Index: 0, Type: 'Video', Codec: 'h264' }],
-            },
-          ],
-          UserData: { Played: false, IsFavorite: false, PlaybackPositionTicks: 0, PlayCount: 0 },
-        })
-      }
-      return jsonRes({ Items: [], TotalRecordCount: 0 })
     })
 
     render(
@@ -582,19 +649,61 @@ describe('Stream 5 (v0.10.4): Audit Remediation Comprehensive Tests', () => {
       </QueryClientProvider>,
     )
 
+    const versionSelect = (await screen.findByLabelText(/版本/)) as HTMLSelectElement
+    fireEvent.change(versionSelect, { target: { value: 'src-sub-2' } })
+
     fireEvent.click(await screen.findByRole('button', { name: '管理字幕' }))
     const fileInput = (await screen.findByLabelText('选择字幕文件')) as HTMLInputElement
+    expect(fileInput.getAttribute('accept')).toBe('.srt,.vtt,.ass,.ssa,.sub')
 
-    // 1. 非法扩展名 (.exe) 被拦截
-    const badFile = new File(['MZ...'], 'malware.exe', { type: 'application/octet-stream' })
-    fireEvent.change(fileInput, { target: { files: [badFile] } })
-    expect(await screen.findByText(/仅支持上传 \.srt \/ \.vtt \/ \.ass \/ \.ssa \/ \.sub \/ \.sup/)).toBeInTheDocument()
+    // 非法扩展名 (.exe 与二进制 .sup) 均被拦截
+    const badExe = new File(['MZ...'], 'malware.exe', { type: 'application/octet-stream' })
+    fireEvent.change(fileInput, { target: { files: [badExe] } })
+    expect(
+      await screen.findByText('仅支持上传 .srt / .vtt / .ass / .ssa / .sub 格式的字幕文件'),
+    ).toBeInTheDocument()
 
-    // 2. 超过 20MB 体积被拦截
+    const badSup = new File(['PG...'], 'bluray.sup', { type: 'application/octet-stream' })
+    fireEvent.change(fileInput, { target: { files: [badSup] } })
+    expect(
+      await screen.findByText('仅支持上传 .srt / .vtt / .ass / .ssa / .sub 格式的字幕文件'),
+    ).toBeInTheDocument()
+
+    // 超过 5MB 体积被拦截
     const hugeFile = new File(['x'], 'oversize.srt', { type: 'text/plain' })
-    Object.defineProperty(hugeFile, 'size', { value: 21 * 1024 * 1024 })
+    Object.defineProperty(hugeFile, 'size', { value: 6 * 1024 * 1024 })
     fireEvent.change(fileInput, { target: { files: [hugeFile] } })
-    expect(await screen.findByText(/不超过 20 MB/)).toBeInTheDocument()
+    expect(await screen.findByText(/不超过 5 MB/)).toBeInTheDocument()
     expect(uploadSpy).not.toHaveBeenCalled()
+
+    // 删除第 2 个版本外挂字幕携带 src-sub-2
+    fireEvent.click(screen.getByRole('button', { name: '删除' }))
+    await waitFor(() => {
+      expect(deleteSpy).toHaveBeenCalledWith('movie-sub-val', 4, 'src-sub-2')
+    })
+
+    // 合法文本字幕上传携带 src-sub-2
+    const validFile = new File(['1\n00:00:01,000 --> 00:00:02,000\nOK\n'], 'ok.srt', {
+      type: 'text/plain',
+    })
+    fireEvent.change(fileInput, { target: { files: [validFile] } })
+    fireEvent.click(screen.getByRole('button', { name: '上传字幕' }))
+    await waitFor(() => {
+      expect(uploadSpy).toHaveBeenCalledWith(
+        'movie-sub-val',
+        expect.objectContaining({ Format: 'srt' }),
+        'src-sub-2',
+      )
+    })
+
+    // 在线搜索下载外挂字幕同样携带 src-sub-2
+    fireEvent.click(screen.getByRole('button', { name: '关闭' }))
+    fireEvent.click(screen.getByRole('button', { name: /在线搜索/ }))
+    expect(await screen.findByText('Movie.4K.chi.srt')).toBeInTheDocument()
+    expect(searchRemoteSpy).toHaveBeenCalledWith('movie-sub-val', 'chi')
+    fireEvent.click(screen.getByRole('button', { name: '下载' }))
+    await waitFor(() => {
+      expect(downloadRemoteSpy).toHaveBeenCalledWith('movie-sub-val', 'rem-4k-1', 'src-sub-2')
+    })
   })
 })

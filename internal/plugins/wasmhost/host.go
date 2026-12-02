@@ -150,6 +150,20 @@ type Host struct {
 	closed     bool
 }
 
+var wasmSensitiveRedirectHeaders = []string{
+	"Authorization",
+	"Proxy-Authorization",
+	"Cookie",
+	"Cookie2",
+	"Api-Key",
+	"X-Api-Key",
+	"trakt-api-key",
+	"X-Emby-Token",
+	"X-MediaBrowser-Token",
+	"X-Emby-Authorization",
+	"Referer",
+}
+
 func wrapWasmHTTPClient(base *http.Client, customHTTP bool) *http.Client {
 	if base == nil {
 		base = netutil.NewSafeHTTPClientNoLoopback(10*time.Second, false)
@@ -177,15 +191,35 @@ func wrapWasmHTTPClient(base *http.Client, customHTTP bool) *http.Client {
 				return fmt.Errorf("%w: %v", errRedirectHostForbidden, err)
 			}
 		}
+		crossOriginOrDowngrade := false
+		schemeDowngrade := false
+		for _, hop := range via {
+			if hop == nil || hop.URL == nil {
+				continue
+			}
+			if !strings.EqualFold(hop.URL.Host, req.URL.Host) {
+				crossOriginOrDowngrade = true
+			}
+			if strings.EqualFold(hop.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				crossOriginOrDowngrade = true
+				schemeDowngrade = true
+			}
+		}
+		if crossOriginOrDowngrade {
+			if req.Header != nil {
+				for _, hdr := range wasmSensitiveRedirectHeaders {
+					req.Header.Del(hdr)
+				}
+			}
+			if req.Body != nil || req.GetBody != nil {
+				return errors.New("cross-origin redirect with request body denied")
+			}
+		}
+		if schemeDowngrade {
+			return errors.New("blocked redirect downgrade from https to http")
+		}
 		if prevCheck != nil {
 			return prevCheck(req, via)
-		}
-		if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
-			req.Header.Del("Authorization")
-			req.Header.Del("Cookie")
-			req.Header.Del("Proxy-Authorization")
-			req.Header.Del("X-Emby-Token")
-			req.Header.Del("X-MediaBrowser-Token")
 		}
 		return nil
 	}
@@ -765,8 +799,24 @@ func (p *WasmPlugin) ResolveStream(ctx context.Context, rawPath string) (*plugin
 		return nil, fmt.Errorf("wasmhost: decode stream result from %q: %w", p.manifest.ID, err)
 	}
 	if u := strings.TrimSpace(res.URL); u != "" {
-		if err := netutil.ValidateRemoteURL(u, true); err != nil {
-			return nil, fmt.Errorf("wasmhost: plugin %q returned unsafe stream url: %w", p.manifest.ID, err)
+		parsed, err := url.Parse(u)
+		if err != nil || (!strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https")) || parsed.Hostname() == "" {
+			return nil, fmt.Errorf("wasmhost: plugin %q returned unsafe stream url: invalid url", p.manifest.ID)
+		}
+		if len(p.allowedHosts) > 0 && !matchAllowedHost(parsed.Hostname(), p.allowedHosts) {
+			return nil, fmt.Errorf("wasmhost: plugin %q returned stream url host %q not in AllowedHosts", p.manifest.ID, parsed.Hostname())
+		}
+		p.host.mu.RLock()
+		customHTTP := p.host.customHTTP
+		p.host.mu.RUnlock()
+		if !customHTTP {
+			if err := netutil.ValidateRemoteURLNoLoopback(u, false); err != nil {
+				return nil, fmt.Errorf("wasmhost: plugin %q returned unsafe stream url: %w", p.manifest.ID, err)
+			}
+		} else {
+			if err := netutil.ValidateRemoteURL(u, true); err != nil {
+				return nil, fmt.Errorf("wasmhost: plugin %q returned unsafe stream url: %w", p.manifest.ID, err)
+			}
 		}
 		res.URL = u
 	}

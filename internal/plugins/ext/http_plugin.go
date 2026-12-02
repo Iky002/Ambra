@@ -305,8 +305,17 @@ func (p *HTTPPlugin) ResolveStream(ctx context.Context, rawPath string) (*plugin
 	if resolvedURL == "" {
 		return nil, nil
 	}
-	if err := netutil.ValidateRemoteURL(resolvedURL, true); err != nil {
-		return nil, fmt.Errorf("plugin %s returned unsafe stream url: %w", p.id, err)
+	p.mu.RLock()
+	noLoopback := p.runtimeNoLoopback || !p.customClient
+	p.mu.RUnlock()
+	var valErr error
+	if noLoopback {
+		valErr = netutil.ValidateRemoteURLNoLoopback(resolvedURL, true)
+	} else {
+		valErr = netutil.ValidateRemoteURL(resolvedURL, true)
+	}
+	if valErr != nil {
+		return nil, fmt.Errorf("plugin %s returned unsafe stream url: %w", p.id, valErr)
 	}
 	out.URL = resolvedURL
 	return &out, nil

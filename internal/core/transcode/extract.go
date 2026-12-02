@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,6 +38,10 @@ func protocolWhitelistForInput(mediaPath string) string {
 }
 
 func resolveMediaInputPath(mediaPath string) (string, error) {
+	return resolveMediaInputPathWithClient(mediaPath, nil)
+}
+
+func resolveMediaInputPathWithClient(mediaPath string, client *http.Client) (string, error) {
 	p := strings.TrimSpace(mediaPath)
 	if p == "" {
 		return "", fmt.Errorf("media path is empty")
@@ -45,7 +50,13 @@ func resolveMediaInputPath(mediaPath string) (string, error) {
 		return "", fmt.Errorf("media path contains forbidden control characters")
 	}
 	if isHTTPInput(p) {
-		if err := netutil.ValidateRemoteURL(p, true); err != nil {
+		var err error
+		if client != nil {
+			err = netutil.ValidateRemoteURL(p, true)
+		} else {
+			err = netutil.ValidateRemoteURLNoLoopback(p, true)
+		}
+		if err != nil {
 			return "", fmt.Errorf("invalid media url: %w", err)
 		}
 		return p, nil
@@ -63,7 +74,15 @@ type Extractor struct {
 	cfg         *config.Config
 	ffmpegPath  string
 	ffprobePath string
+	httpClient  *http.Client
 	sf          singleflight.Group
+}
+
+// SetHTTPClient overrides the HTTP client used for remote loopback proxy fetches (primarily for unit tests).
+func (e *Extractor) SetHTTPClient(client *http.Client) {
+	if e != nil && client != nil {
+		e.httpClient = client
+	}
 }
 
 // NewExtractor creates an Extractor backed by the given config.
@@ -97,13 +116,19 @@ func (e *Extractor) SubtitleCachePath(itemID, mediaSourceID string, streamIndex 
 }
 
 func startExtractorInputProxy(mediaPath string, headers map[string]string) (string, func(), error) {
+	return startExtractorInputProxyWithClient(mediaPath, headers, nil)
+}
+
+func startExtractorInputProxyWithClient(mediaPath string, headers map[string]string, client *http.Client) (string, func(), error) {
 	if !isHTTPInput(mediaPath) {
 		return mediaPath, func() {}, nil
 	}
 	proxy, err := StartLoopbackStreamProxy(LoopbackProxyOptions{
-		TargetURL:       mediaPath,
-		Headers:         headers,
-		AllowPrivateLAN: true,
+		TargetURL:        mediaPath,
+		Headers:          headers,
+		AllowPrivateLAN:  true,
+		DisallowLoopback: client == nil,
+		Client:           client,
 	})
 	if err != nil {
 		return "", nil, err
@@ -120,7 +145,7 @@ func (e *Extractor) ExtractSubtitle(ctx context.Context, mediaPath, itemID, medi
 // ExtractSubtitleWithHeaders extracts an embedded subtitle track, routing remote HTTP(S) inputs
 // through a pinned-IP loopback stream proxy with optional upstream headers.
 func (e *Extractor) ExtractSubtitleWithHeaders(ctx context.Context, mediaPath string, headers map[string]string, itemID, mediaSourceID string, streamIndex int, targetExt string) (string, error) {
-	resolvedMedia, err := resolveMediaInputPath(mediaPath)
+	resolvedMedia, err := resolveMediaInputPathWithClient(mediaPath, e.httpClient)
 	if err != nil {
 		return "", err
 	}
@@ -150,7 +175,7 @@ func (e *Extractor) ExtractSubtitleWithHeaders(ctx context.Context, mediaPath st
 		runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultExtractTimeout)
 		defer cancel()
 
-		ffInput, closeProxy, proxyErr := startExtractorInputProxy(resolvedMedia, headers)
+		ffInput, closeProxy, proxyErr := startExtractorInputProxyWithClient(resolvedMedia, headers, e.httpClient)
 		if proxyErr != nil {
 			return "", proxyErr
 		}
@@ -220,7 +245,7 @@ func (e *Extractor) ExtractFonts(ctx context.Context, mediaPath, itemID, mediaSo
 // ExtractFontsWithHeaders extracts embedded font attachments while forwarding optional upstream HTTP headers
 // (e.g. from StreamResolver for .strm cloud storage containers) via LoopbackStreamProxy.
 func (e *Extractor) ExtractFontsWithHeaders(ctx context.Context, mediaPath string, headers map[string]string, itemID, mediaSourceID string) ([]string, error) {
-	resolvedMedia, err := resolveMediaInputPath(mediaPath)
+	resolvedMedia, err := resolveMediaInputPathWithClient(mediaPath, e.httpClient)
 	if err != nil {
 		return nil, err
 	}
@@ -253,7 +278,7 @@ func (e *Extractor) ExtractFontsWithHeaders(ctx context.Context, mediaPath strin
 		runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultExtractTimeout)
 		defer cancel()
 
-		ffInput, closeProxy, proxyErr := startExtractorInputProxy(resolvedMedia, headers)
+		ffInput, closeProxy, proxyErr := startExtractorInputProxyWithClient(resolvedMedia, headers, e.httpClient)
 		if proxyErr != nil {
 			return nil, proxyErr
 		}
@@ -480,7 +505,7 @@ func (e *Extractor) ChapterThumbnailCachePath(itemID string, chapterIdx int) str
 // <ChapterCacheDir>/<itemID>/chapter_<idx>.jpg using singleflight deduplication,
 // atomic temp-file rename, and a 15-second FFmpeg timeout.
 func (e *Extractor) ExtractChapterThumbnail(ctx context.Context, mediaPath, itemID string, chapterIdx int, startTicks int64) (string, error) {
-	resolvedMedia, err := resolveMediaInputPath(mediaPath)
+	resolvedMedia, err := resolveMediaInputPathWithClient(mediaPath, e.httpClient)
 	if err != nil {
 		return "", err
 	}
@@ -516,7 +541,7 @@ func (e *Extractor) ExtractChapterThumbnail(ctx context.Context, mediaPath, item
 		runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 
-		ffInput, closeProxy, proxyErr := startExtractorInputProxy(resolvedMedia, nil)
+		ffInput, closeProxy, proxyErr := startExtractorInputProxyWithClient(resolvedMedia, nil, e.httpClient)
 		if proxyErr != nil {
 			return "", proxyErr
 		}

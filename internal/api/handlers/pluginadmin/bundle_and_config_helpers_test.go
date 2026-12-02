@@ -85,8 +85,8 @@ func TestPluginAdminCovV0112_HelperFunctionsAndSliceMerge(t *testing.T) {
 		},
 		"title": "Demo",
 	})
-	if len(cleared) != 2 {
-		t.Fatalf("expected 2 top-level cleared keys, got %v", cleared)
+	if len(cleared) != 3 {
+		t.Fatalf("expected 3 cleared keys (including nested), got %v", cleared)
 	}
 	nestedCleaned, _ := cleaned["nested"].(map[string]any)
 	if _, exists := nestedCleaned["auth_token"]; exists || nestedCleaned["safe_flag"] != true {
@@ -253,3 +253,125 @@ func TestPluginAdminCovV0112_BundleMatchUninstallAndApplySavedConfigs(t *testing
 		t.Fatalf("expected nil when pluginsDir is a regular file, got %v", err)
 	}
 }
+
+func TestSeedDefaultURLSchemeDowngradeSliceStripAndCaseInsensitiveApply(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. seedDefaultURLHostKeys keeps non-empty default URL when prev[k] is "" or whitespace (including nested maps)
+	seeded := seedDefaultURLHostKeys(
+		map[string]any{
+			"base_url": "https://api.themoviedb.org/3",
+			"nested":   map[string]any{"endpoint": "https://sub.example.com/v1"},
+		},
+		map[string]any{
+			"BaseUrl": "   ",
+			"nested":  map[string]any{"endpoint": ""},
+			"api_key": "keep-secret",
+		},
+	)
+	if seeded["base_url"] != "https://api.themoviedb.org/3" {
+		t.Fatalf("expected non-empty default base_url preserved over blank prev BaseUrl, got %+v", seeded)
+	}
+	if seeded["nested"].(map[string]any)["endpoint"] != "https://sub.example.com/v1" {
+		t.Fatalf("expected nested default endpoint preserved over blank prev endpoint, got %+v", seeded["nested"])
+	}
+
+	// 2. configURLHostChanged detects https -> http scheme downgrade even on identical host
+	if !configURLHostChanged(seeded, map[string]any{"base_url": "http://api.themoviedb.org/3"}) {
+		t.Fatal("expected https -> http scheme downgrade to be detected by configURLHostChanged")
+	}
+	if configURLHostChanged(seeded, map[string]any{"base_url": "https://api.themoviedb.org/3/alt"}) {
+		t.Fatal("expected same-host https path change NOT to trigger configURLHostChanged")
+	}
+	if !configURLHostChanged(seeded, map[string]any{"nested": map[string]any{"endpoint": "http://sub.example.com/v1"}}) {
+		t.Fatal("expected nested https -> http downgrade to trigger configURLHostChanged")
+	}
+
+	// 3. stripSensitiveKeys recurses into []any slices (maps & nested slices) and propagates nested cleared key names
+	cleaned, cleared := stripSensitiveKeys(map[string]any{
+		"providers": []any{
+			map[string]any{"name": "p1", "api_token": "tok-1"},
+			[]any{map[string]any{"secret_key": "sk-2"}},
+			"plain-elem",
+		},
+	})
+	if len(cleared) != 2 {
+		t.Fatalf("expected 2 cleared keys from nested slices, got %v", cleared)
+	}
+	provs := cleaned["providers"].([]any)
+	if _, exists := provs[0].(map[string]any)["api_token"]; exists {
+		t.Fatalf("expected api_token stripped inside slice map: %+v", provs[0])
+	}
+	if _, exists := provs[1].([]any)[0].(map[string]any)["secret_key"]; exists {
+		t.Fatalf("expected secret_key stripped inside nested slice map: %+v", provs[1])
+	}
+
+	// 4. mergePluginSlice converts literal "********" in newly added map & slice elements to ""!
+	mergedWithNewItems := mergePluginConfig(
+		map[string]any{
+			"providers": []any{
+				map[string]any{"name": "existing", "api_token": "real-tok"},
+			},
+			"secret_matrix": []any{
+				[]any{"real-cell"},
+			},
+		},
+		map[string]any{
+			"providers": []any{
+				map[string]any{"name": "existing", "api_token": maskedSecret},
+				map[string]any{"name": "newly-added", "api_token": maskedSecret},
+			},
+			"secret_matrix": []any{
+				[]any{maskedSecret},
+				[]any{maskedSecret},
+			},
+		},
+	)
+	gotProvs := mergedWithNewItems["providers"].([]any)
+	if gotProvs[0].(map[string]any)["api_token"] != "real-tok" {
+		t.Fatalf("expected existing item secret preserved, got %+v", gotProvs[0])
+	}
+	if gotProvs[1].(map[string]any)["api_token"] != "" {
+		t.Fatalf("expected newly added map item masked placeholder to become \"\", got %#v", gotProvs[1].(map[string]any)["api_token"])
+	}
+	gotMatrix := mergedWithNewItems["secret_matrix"].([]any)
+	if gotMatrix[0].([]any)[0] != "real-cell" || gotMatrix[1].([]any)[0] != "" {
+		t.Fatalf("expected newly added nested slice masked placeholder to become \"\", got %+v", gotMatrix)
+	}
+
+	// 5. ApplySavedConfigs applies case-mismatched server_config keys via canonical Manifest().ID and triggers SetOnConfigSavedWithIncoming
+	st, err := sqlite.Open(filepath.Join(t.TempDir(), "case_apply.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := plugins.NewRegistry()
+	plug := &covFilteringPlugin{id: "ext.canonical.id", builtIn: false, enabled: false}
+	reg.Register(plug)
+
+	_, err = st.Writer.ExecContext(ctx,
+		`INSERT INTO server_config (key, value_json, updated_at) VALUES (?, ?, 1)`,
+		"plugin:EXT.CANONICAL.ID", `{"enabled":true,"legacy_user_token":"drop","custom":"applied"}`,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := New(reg, st)
+	var gotIncomingPlugin string
+	h.SetOnConfigSavedWithIncoming(func(pluginID string, saved, incoming map[string]any) {
+		gotIncomingPlugin = pluginID
+	})
+	if err := h.ApplySavedConfigs(ctx); err != nil {
+		t.Fatalf("ApplySavedConfigs failed: %v", err)
+	}
+	if !plug.Manifest().Enabled || plug.cfg["custom"] != "applied" {
+		t.Fatalf("expected case-mismatched server_config applied to plugin, got enabled=%v cfg=%+v", plug.Manifest().Enabled, plug.cfg)
+	}
+	h.notifyConfigSaved("ext.canonical.id", map[string]any{"enabled": true}, map[string]any{"enabled": true})
+	if gotIncomingPlugin != "ext.canonical.id" {
+		t.Fatalf("expected SetOnConfigSavedWithIncoming invoked with ext.canonical.id, got %q", gotIncomingPlugin)
+	}
+}
+

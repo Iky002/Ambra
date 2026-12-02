@@ -178,7 +178,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	}
 
 	sessionMgr := session.NewManager(userRepo, cfg, bus)
-	sessionMgr.SetItemAccessChecker(buildSessionItemAccessChecker(libRepo))
+	sessionMgr.SetItemAccessChecker(buildSessionItemAccessChecker(libRepo, userRepo))
 	authMW := middleware.NewAuth(authSvc, sessionMgr)
 	authMW.SetConfig(cfg)
 	wsHub := ws.NewHub(authSvc, sessionMgr, bus)
@@ -591,7 +591,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	})
 	opsH := ops.New(store, cfg, userRepo, bus)
 	opsH.SetWSHub(wsHub)
-	opsH.SetItemAccessChecker(buildSessionItemAccessChecker(libRepo))
+	opsH.SetItemAccessChecker(buildSessionItemAccessChecker(libRepo, userRepo))
 	opsH.SetAuthDeps(authSvc, sessionMgr)
 	opsH.RegisterRoutes(mediaMux, ops.AuthFuncs{
 		RequireAuth:   authMW.RequireAuth,
@@ -1074,9 +1074,13 @@ func dispatchMuxAndCompat(mux *http.ServeMux, routers ...http.Handler) http.Hand
 			return
 		}
 		// 2. Match against chi compat routers with clean route context
+		matchPath := r.URL.Path
+		if r.URL.RawPath != "" {
+			matchPath = r.URL.RawPath
+		}
 		for _, cr := range chiRouters {
 			rctx := chi.NewRouteContext()
-			if cr.Match(rctx, r.Method, r.URL.Path) {
+			if cr.Match(rctx, r.Method, matchPath) {
 				cr.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, rctx)))
 				return
 			}
@@ -1095,7 +1099,29 @@ func setWebSecurityHeaders(w http.ResponseWriter) {
 	h.Set("Content-Security-Policy", webContentSecurityPolicy)
 }
 
-func buildSessionItemAccessChecker(libRepo *sqlite.LibraryRepo) func(ctx context.Context, user *sqlite.UserRecord, itemID string) bool {
+func isPlaylistVisibleToUser(ctx context.Context, userRepo *sqlite.UserRepo, rec *sqlite.ItemRecord, userID string) bool {
+	ownerID := strings.TrimSpace(rec.ParentID)
+	if ownerID != "" && strings.EqualFold(guid.Normalize(ownerID), guid.Normalize(userID)) {
+		return true
+	}
+	if userRepo == nil {
+		return false
+	}
+	raw, err := userRepo.GetServerConfig(ctx, "item_visibility_"+guid.Normalize(rec.ID))
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return false
+	}
+	var vis struct {
+		IsPublic bool `json:"IsPublic"`
+	}
+	return json.Unmarshal([]byte(raw), &vis) == nil && vis.IsPublic
+}
+
+func buildSessionItemAccessChecker(libRepo *sqlite.LibraryRepo, userRepos ...*sqlite.UserRepo) func(ctx context.Context, user *sqlite.UserRecord, itemID string) bool {
+	var userRepo *sqlite.UserRepo
+	if len(userRepos) > 0 {
+		userRepo = userRepos[0]
+	}
 	return func(ctx context.Context, user *sqlite.UserRecord, itemID string) bool {
 		if libRepo == nil || itemID == "" {
 			return true
@@ -1107,6 +1133,9 @@ func buildSessionItemAccessChecker(libRepo *sqlite.LibraryRepo) func(ctx context
 		if user == nil || user.IsAdmin || user.Policy.IsAdministrator {
 			return true
 		}
+		if strings.EqualFold(rec.Type, "Playlist") && !isPlaylistVisibleToUser(ctx, userRepo, rec, user.ID) {
+			return false
+		}
 		if !session.UserCanAccessLibrary(ctx, libRepo, user, rec.LibraryID) {
 			return false
 		}
@@ -1116,7 +1145,7 @@ func buildSessionItemAccessChecker(libRepo *sqlite.LibraryRepo) func(ctx context
 }
 
 func buildWSLibraryChangeFilter(userRepo *sqlite.UserRepo, libRepo *sqlite.LibraryRepo) func(ctx context.Context, userID string, payload any) (any, bool) {
-	itemChecker := buildSessionItemAccessChecker(libRepo)
+	itemChecker := buildSessionItemAccessChecker(libRepo, userRepo)
 	return func(ctx context.Context, userID string, payload any) (any, bool) {
 		if userRepo == nil || userID == "" {
 			return nil, false
@@ -1157,6 +1186,16 @@ func buildWSLibraryChangeFilter(userRepo *sqlite.UserRepo, libRepo *sqlite.Libra
 			return nil, false
 		}
 
+		singleItemID := ""
+		if v, ok := m["ItemId"].(string); ok && strings.TrimSpace(v) != "" {
+			singleItemID = strings.TrimSpace(v)
+		} else if v, ok := m["item_id"].(string); ok && strings.TrimSpace(v) != "" {
+			singleItemID = strings.TrimSpace(v)
+		}
+		if singleItemID != "" && !itemChecker(ctx, user, singleItemID) {
+			return nil, false
+		}
+
 		hasContentPolicy := user.Policy.MaxParentalRating != nil ||
 			len(user.Policy.BlockedTags) > 0 ||
 			len(user.Policy.BlockUnratedItems) > 0 ||
@@ -1191,7 +1230,7 @@ func buildWSLibraryChangeFilter(userRepo *sqlite.UserRepo, libRepo *sqlite.Libra
 			hasIDLists = true
 			canKnowLibraryScope := libID != "" || user.Policy.EnableAllFolders
 			if len(rawRemoved) > 0 && canKnowLibraryScope {
-				if !hasContentPolicy {
+				if !hasContentPolicy && !strings.EqualFold(libID, "playlists") {
 					filteredLists["ItemsRemoved"] = append([]string(nil), rawRemoved...)
 					anyVisibleID = true
 				} else {

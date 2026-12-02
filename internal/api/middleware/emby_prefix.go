@@ -479,6 +479,16 @@ func isDynamicSegment(parts []string, idx int) bool {
 		case "plugins":
 			seg := strings.ToLower(parts[2])
 			return seg != "securityinfo" && seg != "registrationrecords"
+		case "webhooks":
+			seg := strings.ToLower(parts[2])
+			return len(parts) > 3 || (seg != "test" && seg != "sample")
+		case "parties":
+			seg := strings.ToLower(parts[2])
+			return len(parts) > 3 || (seg != "info" && seg != "messages" && seg != "leave")
+		case "scheduledtasks":
+			return !(len(parts) >= 4 && strings.EqualFold(parts[2], "running") && !strings.EqualFold(parts[3], "triggers"))
+		case "items":
+			return len(parts) > 4 && strings.EqualFold(parts[3], "remotesearch") && strings.EqualFold(parts[4], "subtitles")
 		}
 	case 3:
 		p2 := strings.ToLower(parts[2])
@@ -491,6 +501,9 @@ func isDynamicSegment(parts []string, idx int) bool {
 		if p1 == "packages" && (p2 == "installed" || p2 == "installing") {
 			return true
 		}
+		if p1 == "scheduledtasks" && p2 == "running" {
+			return !strings.EqualFold(parts[3], "triggers")
+		}
 		if p1 == "system" && p2 == "configuration" {
 			return strings.ToLower(parts[3]) != "partial"
 		}
@@ -500,6 +513,13 @@ func isDynamicSegment(parts []string, idx int) bool {
 		}
 	case 4:
 		if p1 == "users" && strings.ToLower(parts[3]) == "typedsettings" {
+			return true
+		}
+		if p1 == "items" && strings.EqualFold(parts[2], "remotesearch") && strings.EqualFold(parts[3], "apply") {
+			return true
+		}
+	case 5, 6:
+		if p1 == "items" && strings.EqualFold(parts[3], "remotesearch") && strings.EqualFold(parts[4], "subtitles") {
 			return true
 		}
 	}
