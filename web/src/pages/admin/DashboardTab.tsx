@@ -559,7 +559,7 @@ export function DashboardTab() {
               <StatusTile
                 label={t('admin.dashboard.tileVersion')}
                 value={
-                  sysInfo?.AmbraVersion || (sysInfo?.Version ? `v${sysInfo.Version}` : 'v0.15.0')
+                  sysInfo?.AmbraVersion || (sysInfo?.Version ? `v${sysInfo.Version}` : 'v0.16.0')
                 }
                 sub={
                   updateInfo?.CheckedAt || updateInfo?.LastCheckedAt
