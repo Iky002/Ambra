@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/ambra-media/ambra/internal/api/dto"
@@ -37,6 +38,27 @@ type DirectPlayProfile struct {
 	Type       string `json:"Type"`
 }
 
+type ProfileCondition struct {
+	Condition  string `json:"Condition"` // Equals / NotEquals / LessThanEqual / GreaterThanEqual / EqualsAny
+	Property   string `json:"Property"`  // VideoBitDepth / VideoProfile / VideoLevel / VideoRangeType / AudioChannels / Width / Height
+	Value      string `json:"Value"`
+	IsRequired bool   `json:"IsRequired"`
+}
+
+type CodecProfile struct {
+	Type            string             `json:"Type"` // Video / VideoAudio / Audio
+	Codec           string             `json:"Codec"`
+	Container       string             `json:"Container"`
+	Conditions      []ProfileCondition `json:"Conditions"`
+	ApplyConditions []ProfileCondition `json:"ApplyConditions,omitempty"`
+}
+
+type ContainerProfile struct {
+	Type       string             `json:"Type"` // Video / Audio
+	Container  string             `json:"Container"`
+	Conditions []ProfileCondition `json:"Conditions"`
+}
+
 type SubtitleProfile struct {
 	Format string `json:"Format"`
 	Method string `json:"Method"` // External / Embed / Encode / Hls / Drop
@@ -55,6 +77,8 @@ type DeviceProfile struct {
 	MaxStreamingBitrate int                  `json:"MaxStreamingBitrate"`
 	SupportsClientWASM  bool                 `json:"SupportsClientWasm"`
 	DirectPlayProfiles  []DirectPlayProfile  `json:"DirectPlayProfiles"`
+	CodecProfiles       []CodecProfile       `json:"CodecProfiles"`
+	ContainerProfiles   []ContainerProfile   `json:"ContainerProfiles"`
 	SubtitleProfiles    []SubtitleProfile    `json:"SubtitleProfiles"`
 	TranscodingProfiles []TranscodingProfile `json:"TranscodingProfiles"`
 }
@@ -244,15 +268,20 @@ func (e *Engine) decideOne(
 	ApplyTrackSelection(&msDTO, userCfg, userData, serverDefaultLang)
 	isAudio := strings.EqualFold(item.Type, "Audio") || strings.EqualFold(item.MediaType, "Audio")
 
-	// Extract primary video/audio/subtitle codecs using unified default track selection
+	// Extract primary video/audio/subtitle streams & codecs using unified default track selection
 	var videoCodec, audioCodec string
 	var selectedAudioCodec, defaultAudioCodec, firstAudioCodec string
+	var videoStream *dto.MediaStream
+	var selectedAudioStream, defaultAudioStream, firstAudioStream *dto.MediaStream
 	var videoWidth, videoHeight int
 	var selectedSub *dto.MediaStream
 	for i := range msDTO.MediaStreams {
 		st := &msDTO.MediaStreams[i]
 		switch st.Type {
 		case "Video":
+			if videoStream == nil {
+				videoStream = st
+			}
 			if videoCodec == "" {
 				videoCodec = strings.ToLower(st.Codec)
 			}
@@ -266,12 +295,15 @@ func (e *Engine) decideOne(
 			codecLower := strings.ToLower(st.Codec)
 			if firstAudioCodec == "" {
 				firstAudioCodec = codecLower
+				firstAudioStream = st
 			}
 			if req.AudioStreamIndex != nil && st.Index == *req.AudioStreamIndex {
 				selectedAudioCodec = codecLower
+				selectedAudioStream = st
 			}
 			if msDTO.DefaultAudioStreamIndex != nil && st.Index == *msDTO.DefaultAudioStreamIndex {
 				defaultAudioCodec = codecLower
+				defaultAudioStream = st
 			}
 		case "Subtitle":
 			if req.SubtitleStreamIndex != nil {
@@ -283,12 +315,16 @@ func (e *Engine) decideOne(
 			}
 		}
 	}
+	var audioStream *dto.MediaStream
 	if selectedAudioCodec != "" {
 		audioCodec = selectedAudioCodec
+		audioStream = selectedAudioStream
 	} else if defaultAudioCodec != "" {
 		audioCodec = defaultAudioCodec
+		audioStream = defaultAudioStream
 	} else {
 		audioCodec = firstAudioCodec
+		audioStream = firstAudioStream
 	}
 
 	// Assign subtitle delivery method and DeliveryUrl for every subtitle stream
@@ -341,7 +377,10 @@ func (e *Engine) decideOne(
 	bitrateOK := maxBitrate <= 0 || src.Bitrate <= 0 || src.Bitrate <= maxBitrate
 
 	if isAudio {
-		audioDirectPlayOK := checkAudioProfileCompatibility(effectiveContainer, audioCodec, req.DeviceProfile)
+		audioDirectPlayOK, audioReasons := checkAudioProfileCompatibility(effectiveContainer, audioCodec, audioStream, req.DeviceProfile)
+		if !bitrateOK {
+			audioReasons = appendUniqueReason(audioReasons, "ContainerBitrateExceedsLimit")
+		}
 		if allowDirectPlay && bitrateOK && audioDirectPlayOK {
 			if canSTRM302 {
 				msDTO.Protocol = "Http"
@@ -385,10 +424,17 @@ func (e *Engine) decideOne(
 				Reason:        "Transcoding disabled by request",
 			}
 		}
+		if len(audioReasons) == 0 {
+			audioReasons = appendUniqueReason(audioReasons, "DirectPlayError")
+		}
+		tcSubProto, tcContainer, _, tcAudioCodec := selectTranscodingProfile(req.DeviceProfile, "Audio")
 		msDTO.SupportsDirectPlay = false
 		msDTO.SupportsDirectStream = false
 		msDTO.SupportsTranscoding = true
-		audioTC := fmt.Sprintf("/Audio/%s/universal?MediaSourceId=%s&AudioCodec=aac&PlaySessionId=%s", item.ID, msDTO.Id, sessionID)
+		msDTO.TranscodingSubProtocol = tcSubProto
+		msDTO.TranscodingContainer = tcContainer
+		msDTO.TranscodeReasons = audioReasons
+		audioTC := fmt.Sprintf("/Audio/%s/universal?MediaSourceId=%s&AudioCodec=%s&PlaySessionId=%s", item.ID, msDTO.Id, tcAudioCodec, sessionID)
 		if maxBitrate > 0 {
 			audioTC += fmt.Sprintf("&MaxStreamingBitrate=%d", maxBitrate)
 		}
@@ -403,13 +449,19 @@ func (e *Engine) decideOne(
 		}
 	}
 
-	directPlayOK, videoOK := checkProfileCompatibility(effectiveContainer, videoCodec, audioCodec, req.DeviceProfile)
+	directPlayOK, videoOK, transcodeReasons := checkProfileCompatibility(effectiveContainer, videoCodec, audioCodec, videoStream, audioStream, req.DeviceProfile)
+	if !bitrateOK {
+		transcodeReasons = appendUniqueReason(transcodeReasons, "ContainerBitrateExceedsLimit")
+	}
 	resOK := true
 	if req.MaxWidth > 0 && videoWidth > req.MaxWidth {
 		resOK = false
 	}
 	if req.MaxHeight > 0 && videoHeight > req.MaxHeight {
 		resOK = false
+	}
+	if subtitleNeedsBurnIn {
+		transcodeReasons = appendUniqueReason(transcodeReasons, "SubtitleCodecNotSupported")
 	}
 	wasmOK := supportsClientWASM(req.DeviceProfile)
 
@@ -468,12 +520,20 @@ func (e *Engine) decideOne(
 		}
 	}
 
+	if len(transcodeReasons) == 0 {
+		transcodeReasons = appendUniqueReason(transcodeReasons, "DirectPlayError")
+	}
+	tcSubProto, tcContainer, tcVideoCodec, tcAudioCodec := selectTranscodingProfile(req.DeviceProfile, "Video")
+
 	// Tier 4: Server DirectStream (video codec compatible, remux container or transcode audio only)
 	if allowDirectStream && bitrateOK && resOK && videoOK && !subtitleNeedsBurnIn {
 		msDTO.SupportsDirectPlay = false
 		msDTO.SupportsDirectStream = true
 		msDTO.SupportsTranscoding = allowTranscoding
-		baseURL := fmt.Sprintf("/Videos/%s/master.m3u8?MediaSourceId=%s&PlaySessionId=%s&VideoCodec=copy&AudioCodec=aac", item.ID, msDTO.Id, sessionID)
+		msDTO.TranscodingSubProtocol = tcSubProto
+		msDTO.TranscodingContainer = tcContainer
+		msDTO.TranscodeReasons = transcodeReasons
+		baseURL := fmt.Sprintf("/Videos/%s/master.m3u8?MediaSourceId=%s&PlaySessionId=%s&VideoCodec=copy&AudioCodec=%s", item.ID, msDTO.Id, sessionID, tcAudioCodec)
 		msDTO.TranscodingUrl = appendTranscodeQueryParams(baseURL, req, msDTO.DefaultAudioStreamIndex, maxBitrate)
 		return msDTO, DecisionDetail{
 			MediaSourceID: msDTO.Id,
@@ -497,7 +557,10 @@ func (e *Engine) decideOne(
 	msDTO.SupportsDirectPlay = false
 	msDTO.SupportsDirectStream = false
 	msDTO.SupportsTranscoding = true
-	baseURL := fmt.Sprintf("/Videos/%s/master.m3u8?MediaSourceId=%s&PlaySessionId=%s&VideoCodec=h264&AudioCodec=aac", item.ID, msDTO.Id, sessionID)
+	msDTO.TranscodingSubProtocol = tcSubProto
+	msDTO.TranscodingContainer = tcContainer
+	msDTO.TranscodeReasons = transcodeReasons
+	baseURL := fmt.Sprintf("/Videos/%s/master.m3u8?MediaSourceId=%s&PlaySessionId=%s&VideoCodec=%s&AudioCodec=%s", item.ID, msDTO.Id, sessionID, tcVideoCodec, tcAudioCodec)
 	transcodingURL := appendTranscodeQueryParams(baseURL, req, msDTO.DefaultAudioStreamIndex, maxBitrate)
 	if subtitleNeedsBurnIn && selectedSub != nil {
 		transcodingURL += fmt.Sprintf("&SubtitleStreamIndex=%d&SubtitleMethod=Encode", selectedSub.Index)
@@ -569,50 +632,384 @@ func appendTranscodeQueryParams(baseURL string, req PlaybackInfoRequest, default
 	return out
 }
 
-func checkAudioProfileCompatibility(container, audioCodec string, profile *DeviceProfile) bool {
-	if profile == nil || len(profile.DirectPlayProfiles) == 0 {
-		return true
+func appendUniqueReason(reasons []string, reason string) []string {
+	if reason == "" {
+		return reasons
+	}
+	for _, r := range reasons {
+		if r == reason {
+			return reasons
+		}
+	}
+	return append(reasons, reason)
+}
+
+func firstCSVToken(csv string) string {
+	for _, part := range strings.Split(csv, ",") {
+		p := strings.TrimSpace(part)
+		if p != "" && p != "*" {
+			return strings.ToLower(p)
+		}
+	}
+	return ""
+}
+
+func selectTranscodingProfile(profile *DeviceProfile, mediaType string) (subProtocol, container, videoCodec, audioCodec string) {
+	subProtocol = "hls"
+	container = "ts"
+	videoCodec = "h264"
+	audioCodec = "aac"
+	if profile == nil || len(profile.TranscodingProfiles) == 0 {
+		return subProtocol, container, videoCodec, audioCodec
+	}
+	for _, tp := range profile.TranscodingProfiles {
+		if tp.Type != "" && !strings.EqualFold(tp.Type, mediaType) {
+			continue
+		}
+		if p := strings.ToLower(strings.TrimSpace(tp.Protocol)); p != "" {
+			subProtocol = p
+		}
+		if rawC := strings.ToLower(strings.TrimSpace(tp.Container)); rawC != "" {
+			if strings.Contains(rawC, "fmp4") || strings.Contains(rawC, "mp4") {
+				container = "mp4"
+			} else if tok := firstCSVToken(rawC); tok != "" {
+				container = tok
+			}
+		}
+		if vc := firstCSVToken(tp.VideoCodec); vc != "" {
+			videoCodec = vc
+		}
+		if ac := firstCSVToken(tp.AudioCodec); ac != "" {
+			audioCodec = ac
+		}
+		break
+	}
+	return subProtocol, container, videoCodec, audioCodec
+}
+
+func checkAudioProfileCompatibility(container, audioCodec string, audioSt *dto.MediaStream, profile *DeviceProfile) (bool, []string) {
+	if profile == nil {
+		return true, nil
 	}
 	container = strings.ToLower(container)
 	audioCodec = strings.ToLower(audioCodec)
 
-	for _, dp := range profile.DirectPlayProfiles {
-		if dp.Type != "" && !strings.EqualFold(dp.Type, "Audio") {
-			continue
+	var reasons []string
+	dpOK := true
+	if len(profile.DirectPlayProfiles) > 0 {
+		dpOK = false
+		anyContainerMatch := false
+		anyAudioMatch := false
+		for _, dp := range profile.DirectPlayProfiles {
+			if dp.Type != "" && !strings.EqualFold(dp.Type, "Audio") {
+				continue
+			}
+			cMatch := dp.Container == "" || csvContains(dp.Container, container)
+			aMatch := dp.AudioCodec == "" || audioCodec == "" || csvContains(dp.AudioCodec, audioCodec)
+			if cMatch {
+				anyContainerMatch = true
+			}
+			if aMatch {
+				anyAudioMatch = true
+			}
+			if cMatch && aMatch {
+				dpOK = true
+				break
+			}
 		}
-		cMatch := dp.Container == "" || csvContains(dp.Container, container)
-		aMatch := dp.AudioCodec == "" || audioCodec == "" || csvContains(dp.AudioCodec, audioCodec)
-		if cMatch && aMatch {
-			return true
+		if !dpOK {
+			if !anyContainerMatch {
+				reasons = appendUniqueReason(reasons, "ContainerNotSupported")
+			}
+			if !anyAudioMatch {
+				reasons = appendUniqueReason(reasons, "AudioCodecNotSupported")
+			}
 		}
 	}
-	return false
+
+	containerOK, cReasons := evaluateContainerProfiles("Audio", container, nil, audioSt, profile.ContainerProfiles)
+	for _, r := range cReasons {
+		reasons = appendUniqueReason(reasons, r)
+	}
+	_, audioCodecOK, acReasons := evaluateCodecProfiles("Audio", container, "", audioCodec, nil, audioSt, profile.CodecProfiles)
+	for _, r := range acReasons {
+		reasons = appendUniqueReason(reasons, r)
+	}
+
+	return dpOK && containerOK && audioCodecOK, reasons
 }
 
-func checkProfileCompatibility(container, videoCodec, audioCodec string, profile *DeviceProfile) (directPlayOK, videoOK bool) {
-	if profile == nil || len(profile.DirectPlayProfiles) == 0 {
+func checkProfileCompatibility(container, videoCodec, audioCodec string, videoSt, audioSt *dto.MediaStream, profile *DeviceProfile) (directPlayOK, videoOK bool, reasons []string) {
+	if profile == nil {
 		// No DeviceProfile provided -> trust client can DirectPlay
-		return true, true
+		return true, true, nil
 	}
 	container = strings.ToLower(container)
 	videoCodec = strings.ToLower(videoCodec)
 	audioCodec = strings.ToLower(audioCodec)
 
-	for _, dp := range profile.DirectPlayProfiles {
-		if dp.Type != "" && !strings.EqualFold(dp.Type, "Video") {
-			continue
+	dpDirectPlayOK := true
+	dpVideoOK := true
+	if len(profile.DirectPlayProfiles) > 0 {
+		dpDirectPlayOK = false
+		dpVideoOK = false
+		anyContainerMatch := false
+		anyVideoMatch := false
+		anyAudioMatch := false
+		for _, dp := range profile.DirectPlayProfiles {
+			if dp.Type != "" && !strings.EqualFold(dp.Type, "Video") {
+				continue
+			}
+			cMatch := dp.Container == "" || csvContains(dp.Container, container)
+			vMatch := dp.VideoCodec == "" || videoCodec == "" || csvContains(dp.VideoCodec, videoCodec)
+			aMatch := dp.AudioCodec == "" || audioCodec == "" || csvContains(dp.AudioCodec, audioCodec)
+			if cMatch {
+				anyContainerMatch = true
+			}
+			if vMatch {
+				anyVideoMatch = true
+				dpVideoOK = true
+			}
+			if aMatch {
+				anyAudioMatch = true
+			}
+			if cMatch && vMatch && aMatch {
+				dpDirectPlayOK = true
+				dpVideoOK = true
+				break
+			}
 		}
-		cMatch := dp.Container == "" || csvContains(dp.Container, container)
-		vMatch := dp.VideoCodec == "" || videoCodec == "" || csvContains(dp.VideoCodec, videoCodec)
-		aMatch := dp.AudioCodec == "" || audioCodec == "" || csvContains(dp.AudioCodec, audioCodec)
-		if cMatch && vMatch && aMatch {
-			return true, true
-		}
-		if vMatch {
-			videoOK = true
+		if !dpDirectPlayOK {
+			if !anyContainerMatch {
+				reasons = appendUniqueReason(reasons, "ContainerNotSupported")
+			}
+			if !anyVideoMatch {
+				reasons = appendUniqueReason(reasons, "VideoCodecNotSupported")
+			}
+			if !anyAudioMatch {
+				reasons = appendUniqueReason(reasons, "AudioCodecNotSupported")
+			}
 		}
 	}
-	return false, videoOK
+
+	containerOK, cReasons := evaluateContainerProfiles("Video", container, videoSt, audioSt, profile.ContainerProfiles)
+	for _, r := range cReasons {
+		reasons = appendUniqueReason(reasons, r)
+	}
+
+	videoCodecOK, audioCodecOK, codecReasons := evaluateCodecProfiles("Video", container, videoCodec, audioCodec, videoSt, audioSt, profile.CodecProfiles)
+	for _, r := range codecReasons {
+		reasons = appendUniqueReason(reasons, r)
+	}
+
+	directPlayOK = dpDirectPlayOK && containerOK && videoCodecOK && audioCodecOK
+	videoOK = dpVideoOK && videoCodecOK
+	return directPlayOK, videoOK, reasons
+}
+
+func evaluateContainerProfiles(mediaType, container string, videoSt, audioSt *dto.MediaStream, profiles []ContainerProfile) (bool, []string) {
+	if len(profiles) == 0 {
+		return true, nil
+	}
+	ok := true
+	var reasons []string
+	for _, cp := range profiles {
+		if cp.Type != "" && !strings.EqualFold(cp.Type, mediaType) {
+			continue
+		}
+		if cp.Container != "" && !csvContains(cp.Container, container) {
+			continue
+		}
+		condOK, condReasons := evaluateProfileConditions(cp.Conditions, videoSt, audioSt)
+		if !condOK {
+			ok = false
+			reasons = appendUniqueReason(reasons, "ContainerNotSupported")
+			for _, r := range condReasons {
+				reasons = appendUniqueReason(reasons, r)
+			}
+		}
+	}
+	return ok, reasons
+}
+
+func evaluateCodecProfiles(mediaType, container, videoCodec, audioCodec string, videoSt, audioSt *dto.MediaStream, profiles []CodecProfile) (videoOK, audioOK bool, reasons []string) {
+	videoOK = true
+	audioOK = true
+	if len(profiles) == 0 {
+		return true, true, nil
+	}
+	for _, cp := range profiles {
+		if cp.Container != "" && !csvContains(cp.Container, container) {
+			continue
+		}
+		if len(cp.ApplyConditions) > 0 {
+			applies, _ := evaluateProfileConditions(cp.ApplyConditions, videoSt, audioSt)
+			if !applies {
+				continue
+			}
+		}
+		cpType := strings.ToLower(strings.TrimSpace(cp.Type))
+		switch cpType {
+		case "video":
+			if !strings.EqualFold(mediaType, "Video") {
+				continue
+			}
+			if cp.Codec != "" && videoCodec != "" && !csvContains(cp.Codec, videoCodec) {
+				continue
+			}
+			condOK, condReasons := evaluateProfileConditions(cp.Conditions, videoSt, audioSt)
+			if !condOK {
+				videoOK = false
+				for _, r := range condReasons {
+					reasons = appendUniqueReason(reasons, r)
+				}
+			}
+		case "videoaudio", "audio":
+			if cp.Codec != "" && audioCodec != "" && !csvContains(cp.Codec, audioCodec) {
+				continue
+			}
+			condOK, condReasons := evaluateProfileConditions(cp.Conditions, videoSt, audioSt)
+			if !condOK {
+				audioOK = false
+				for _, r := range condReasons {
+					reasons = appendUniqueReason(reasons, r)
+				}
+			}
+		}
+	}
+	return videoOK, audioOK, reasons
+}
+
+func evaluateProfileConditions(conds []ProfileCondition, videoSt, audioSt *dto.MediaStream) (bool, []string) {
+	allOK := true
+	var reasons []string
+	for _, cond := range conds {
+		propKey := strings.ToLower(strings.TrimSpace(cond.Property))
+		actualStr, actualNum, isNum, present := extractStreamProperty(propKey, videoSt, audioSt)
+		if !present {
+			if cond.IsRequired {
+				allOK = false
+				reasons = appendUniqueReason(reasons, reasonForConditionProperty(propKey))
+			}
+			continue
+		}
+		if !matchProfileCondition(cond.Condition, cond.Value, actualStr, actualNum, isNum) {
+			allOK = false
+			reasons = appendUniqueReason(reasons, reasonForConditionProperty(propKey))
+		}
+	}
+	return allOK, reasons
+}
+
+func extractStreamProperty(propKey string, videoSt, audioSt *dto.MediaStream) (strVal string, numVal float64, isNum, present bool) {
+	switch propKey {
+	case "videobitdepth":
+		if videoSt != nil && videoSt.BitDepth > 0 {
+			return strconv.Itoa(videoSt.BitDepth), float64(videoSt.BitDepth), true, true
+		}
+	case "videoprofile":
+		if videoSt != nil && strings.TrimSpace(videoSt.Profile) != "" {
+			return strings.TrimSpace(videoSt.Profile), 0, false, true
+		}
+	case "videolevel":
+		if videoSt != nil && videoSt.Level != nil {
+			return strconv.FormatFloat(*videoSt.Level, 'f', -1, 64), *videoSt.Level, true, true
+		}
+	case "videorangetype":
+		if videoSt != nil {
+			if vrt := strings.TrimSpace(videoSt.VideoRangeType); vrt != "" {
+				return vrt, 0, false, true
+			}
+			if vr := strings.TrimSpace(videoSt.VideoRange); vr != "" {
+				switch strings.ToLower(vr) {
+				case "dolbyvision", "dovi":
+					return "DOVI", 0, false, true
+				default:
+					return vr, 0, false, true
+				}
+			}
+		}
+	case "audiochannels":
+		if audioSt != nil && audioSt.Channels > 0 {
+			return strconv.Itoa(audioSt.Channels), float64(audioSt.Channels), true, true
+		}
+	case "width":
+		if videoSt != nil && videoSt.Width > 0 {
+			return strconv.Itoa(videoSt.Width), float64(videoSt.Width), true, true
+		}
+	case "height":
+		if videoSt != nil && videoSt.Height > 0 {
+			return strconv.Itoa(videoSt.Height), float64(videoSt.Height), true, true
+		}
+	}
+	return "", 0, false, false
+}
+
+func matchProfileCondition(op, expectedRaw, actualStr string, actualNum float64, isNum bool) bool {
+	opLower := strings.ToLower(strings.TrimSpace(op))
+	expected := strings.TrimSpace(expectedRaw)
+	switch opLower {
+	case "equals", "equalsany":
+		if strings.ContainsAny(expected, "|,") {
+			for _, tok := range strings.FieldsFunc(expected, func(r rune) bool { return r == '|' || r == ',' }) {
+				if matchEquals(strings.TrimSpace(tok), actualStr, actualNum, isNum) {
+					return true
+				}
+			}
+			return false
+		}
+		return matchEquals(expected, actualStr, actualNum, isNum)
+	case "notequals":
+		if strings.ContainsAny(expected, "|,") {
+			for _, tok := range strings.FieldsFunc(expected, func(r rune) bool { return r == '|' || r == ',' }) {
+				if matchEquals(strings.TrimSpace(tok), actualStr, actualNum, isNum) {
+					return false
+				}
+			}
+			return true
+		}
+		return !matchEquals(expected, actualStr, actualNum, isNum)
+	case "lessthanequal":
+		expNum, err := strconv.ParseFloat(expected, 64)
+		if !isNum || err != nil {
+			return false
+		}
+		return actualNum <= expNum
+	case "greaterthanequal":
+		expNum, err := strconv.ParseFloat(expected, 64)
+		if !isNum || err != nil {
+			return false
+		}
+		return actualNum >= expNum
+	default:
+		return true
+	}
+}
+
+func matchEquals(expected, actualStr string, actualNum float64, isNum bool) bool {
+	if isNum {
+		if expNum, err := strconv.ParseFloat(expected, 64); err == nil {
+			return actualNum == expNum
+		}
+	}
+	return strings.EqualFold(expected, actualStr)
+}
+
+func reasonForConditionProperty(propKey string) string {
+	switch propKey {
+	case "videobitdepth":
+		return "VideoBitDepthNotSupported"
+	case "videoprofile":
+		return "VideoProfileNotSupported"
+	case "videolevel":
+		return "VideoLevelNotSupported"
+	case "videorangetype":
+		return "VideoRangeTypeNotSupported"
+	case "audiochannels":
+		return "AudioChannelsNotSupported"
+	default:
+		return "DirectPlayError"
+	}
 }
 
 func isNativeNonWebClient(lowerName string) bool {

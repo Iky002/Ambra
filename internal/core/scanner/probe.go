@@ -53,23 +53,31 @@ func (l *limitedProbeBuffer) Write(p []byte) (int, error) {
 
 // ProbedStream holds normalized metadata for a single embedded stream discovered by ffprobe.
 type ProbedStream struct {
-	Index        int
-	StreamType   string // Video / Audio / Subtitle
-	Codec        string
-	Language     string
-	SubVariant   string // chs / cht / bilingual / ""
-	DisplayTitle string
-	Title        string
-	Width        int
-	Height       int
-	VideoRange   string // DolbyVision / HDR10 / HLG / SDR
-	AudioLayout  string // atmos / 7.1 / 5.1 / stereo / mono / ...
-	Channels     int
-	SampleRate   int
-	Bitrate      int
-	IsDefault    bool
-	IsForced     bool
-	IsExternal   bool
+	Index              int
+	StreamType         string // Video / Audio / Subtitle
+	Codec              string
+	Language           string
+	SubVariant         string // chs / cht / bilingual / ""
+	DisplayTitle       string
+	Title              string
+	Width              int
+	Height             int
+	VideoRange         string // DolbyVision / HDR10 / HLG / SDR
+	VideoRangeType     string // DOVI / DOVIWithHDR10 / HDR10Plus / HDR10 / HLG / SDR
+	BitDepth           int
+	Profile            string
+	Level              *float64
+	AverageFrameRate   *float64
+	AspectRatio        string
+	AudioLayout        string // atmos / 7.1 / 5.1 / stereo / mono / ...
+	ChannelLayout      string
+	AudioSpatialFormat string // DolbyAtmos / ""
+	Channels           int
+	SampleRate         int
+	Bitrate            int
+	IsDefault          bool
+	IsForced           bool
+	IsExternal         bool
 }
 
 // ProbedChapter holds a normalized video chapter discovered by ffprobe.
@@ -284,27 +292,35 @@ type ffprobeFormat struct {
 }
 
 type ffprobeStream struct {
-	Index          int               `json:"index"`
-	CodecType      string            `json:"codec_type"`
-	CodecName      string            `json:"codec_name"`
-	Profile        string            `json:"profile"`
-	Width          int               `json:"width"`
-	Height         int               `json:"height"`
-	ColorTransfer  string            `json:"color_transfer"`
-	ColorPrimaries string            `json:"color_primaries"`
-	ColorSpace     string            `json:"color_space"`
-	Channels       int               `json:"channels"`
-	ChannelLayout  string            `json:"channel_layout"`
-	SampleRate     string            `json:"sample_rate"`
-	BitRate        string            `json:"bit_rate"`
-	Duration       string            `json:"duration"`
-	Disposition    map[string]int    `json:"disposition"`
-	Tags           map[string]string `json:"tags"`
-	SideDataList   []ffprobeSideData `json:"side_data_list"`
+	Index              int               `json:"index"`
+	CodecType          string            `json:"codec_type"`
+	CodecName          string            `json:"codec_name"`
+	Profile            string            `json:"profile"`
+	Level              int               `json:"level"`
+	PixFmt             string            `json:"pix_fmt"`
+	BitsPerRawSample   string            `json:"bits_per_raw_sample"`
+	AvgFrameRate       string            `json:"avg_frame_rate"`
+	RFrameRate         string            `json:"r_frame_rate"`
+	DisplayAspectRatio string            `json:"display_aspect_ratio"`
+	Width              int               `json:"width"`
+	Height             int               `json:"height"`
+	ColorTransfer      string            `json:"color_transfer"`
+	ColorPrimaries     string            `json:"color_primaries"`
+	ColorSpace         string            `json:"color_space"`
+	Channels           int               `json:"channels"`
+	ChannelLayout      string            `json:"channel_layout"`
+	SampleRate         string            `json:"sample_rate"`
+	BitRate            string            `json:"bit_rate"`
+	Duration           string            `json:"duration"`
+	Disposition        map[string]int    `json:"disposition"`
+	Tags               map[string]string `json:"tags"`
+	SideDataList       []ffprobeSideData `json:"side_data_list"`
 }
 
 type ffprobeSideData struct {
-	SideDataType string `json:"side_data_type"`
+	SideDataType              string `json:"side_data_type"`
+	DVProfile                 int    `json:"dv_profile"`
+	DVBlSignalCompatibilityID int    `json:"dv_bl_signal_compatibility_id"`
 }
 
 // ParseFFprobeJSON parses the JSON output of `ffprobe -show_format -show_streams`.
@@ -357,19 +373,31 @@ func ParseFFprobeJSON(raw []byte) (*ProbeResult, error) {
 				continue
 			}
 			vRange := detectVideoRange(st)
+			vRangeType := detectVideoRangeType(st)
 			br := parseStreamBitrate(st)
+			var lvl *float64
+			if st.Level > 0 {
+				v := float64(st.Level)
+				lvl = &v
+			}
 			res.Streams = append(res.Streams, ProbedStream{
-				Index:        st.Index,
-				StreamType:   "Video",
-				Codec:        codec,
-				Title:        tagValue(st.Tags, "title"),
-				DisplayTitle: buildVideoDisplayTitle(st.Height, codec, vRange),
-				Width:        st.Width,
-				Height:       st.Height,
-				VideoRange:   vRange,
-				Bitrate:      br,
-				IsDefault:    st.Disposition["default"] == 1,
-				IsExternal:   false,
+				Index:            st.Index,
+				StreamType:       "Video",
+				Codec:            codec,
+				Title:            tagValue(st.Tags, "title"),
+				DisplayTitle:     buildVideoDisplayTitle(st.Height, codec, vRange),
+				Width:            st.Width,
+				Height:           st.Height,
+				VideoRange:       vRange,
+				VideoRangeType:   vRangeType,
+				BitDepth:         detectBitDepth(st),
+				Profile:          strings.TrimSpace(st.Profile),
+				Level:            lvl,
+				AverageFrameRate: parseProbeFrameRate(st.AvgFrameRate, st.RFrameRate),
+				AspectRatio:      detectAspectRatio(st.DisplayAspectRatio, st.Width, st.Height),
+				Bitrate:          br,
+				IsDefault:        st.Disposition["default"] == 1,
+				IsExternal:       false,
 			})
 
 		case "audio":
@@ -379,21 +407,29 @@ func ParseFFprobeJSON(raw []byte) (*ProbeResult, error) {
 			}
 			title := tagValue(st.Tags, "title")
 			layout := detectAudioLayout(st, title)
+			chLayout := detectAudioChannelLayout(st)
+			spatialFmt := ""
+			if strings.EqualFold(layout, "atmos") {
+				spatialFmt = "DolbyAtmos"
+			}
 			sr, _ := strconv.Atoi(strings.TrimSpace(st.SampleRate))
 			br := parseStreamBitrate(st)
 			res.Streams = append(res.Streams, ProbedStream{
-				Index:        st.Index,
-				StreamType:   "Audio",
-				Codec:        codec,
-				Language:     lang,
-				Title:        title,
-				DisplayTitle: buildAudioDisplayTitle(lang, title, codec, layout),
-				AudioLayout:  layout,
-				Channels:     st.Channels,
-				SampleRate:   sr,
-				Bitrate:      br,
-				IsDefault:    st.Disposition["default"] == 1,
-				IsExternal:   false,
+				Index:              st.Index,
+				StreamType:         "Audio",
+				Codec:              codec,
+				Language:           lang,
+				Title:              title,
+				DisplayTitle:       buildAudioDisplayTitle(lang, title, codec, layout),
+				Profile:            strings.TrimSpace(st.Profile),
+				AudioLayout:        layout,
+				ChannelLayout:      chLayout,
+				AudioSpatialFormat: spatialFmt,
+				Channels:           st.Channels,
+				SampleRate:         sr,
+				Bitrate:            br,
+				IsDefault:          st.Disposition["default"] == 1,
+				IsExternal:         false,
 			})
 
 		case "subtitle":
@@ -492,6 +528,127 @@ func detectVideoRange(st ffprobeStream) string {
 		return "HLG"
 	default:
 		return "SDR"
+	}
+}
+
+func detectVideoRangeType(st ffprobeStream) string {
+	hasHDR10Plus := false
+	for _, sd := range st.SideDataList {
+		t := strings.ToLower(sd.SideDataType)
+		if strings.Contains(t, "dovi") || strings.Contains(t, "dolby vision") {
+			if sd.DVProfile == 5 {
+				return "DOVI"
+			}
+			if sd.DVProfile == 7 || sd.DVProfile == 8 || sd.DVBlSignalCompatibilityID == 1 {
+				return "DOVIWithHDR10"
+			}
+			return "DOVI"
+		}
+		if strings.Contains(t, "smpte2094") || strings.Contains(t, "hdr10+") || strings.Contains(t, "hdr10plus") {
+			hasHDR10Plus = true
+		}
+	}
+	if hasHDR10Plus {
+		return "HDR10Plus"
+	}
+	switch strings.ToLower(strings.TrimSpace(st.ColorTransfer)) {
+	case "smpte2084":
+		return "HDR10"
+	case "arib-std-b67":
+		return "HLG"
+	default:
+		return "SDR"
+	}
+}
+
+func detectBitDepth(st ffprobeStream) int {
+	if n, err := strconv.Atoi(strings.TrimSpace(st.BitsPerRawSample)); err == nil && n > 0 {
+		return n
+	}
+	pf := strings.ToLower(strings.TrimSpace(st.PixFmt))
+	switch {
+	case strings.Contains(pf, "12le"), strings.Contains(pf, "12be"), strings.Contains(pf, "p12"):
+		return 12
+	case strings.Contains(pf, "10le"), strings.Contains(pf, "10be"), strings.Contains(pf, "p010"), strings.Contains(pf, "p10"):
+		return 10
+	}
+	if strings.Contains(strings.ToLower(st.Profile), "10") {
+		return 10
+	}
+	if pf != "" {
+		return 8
+	}
+	return 0
+}
+
+func parseProbeFrameRate(avg, r string) *float64 {
+	for _, raw := range []string{avg, r} {
+		s := strings.TrimSpace(raw)
+		if s == "" || s == "0/0" || s == "N/A" {
+			continue
+		}
+		if numStr, denStr, ok := strings.Cut(s, "/"); ok {
+			num, err1 := strconv.ParseFloat(strings.TrimSpace(numStr), 64)
+			den, err2 := strconv.ParseFloat(strings.TrimSpace(denStr), 64)
+			if err1 == nil && err2 == nil && num > 0 && den > 0 {
+				v := num / den
+				return &v
+			}
+			continue
+		}
+		if v, err := strconv.ParseFloat(s, 64); err == nil && v > 0 {
+			return &v
+		}
+	}
+	return nil
+}
+
+func detectAspectRatio(dar string, w, h int) string {
+	d := strings.TrimSpace(dar)
+	if d != "" && d != "0:1" && !strings.EqualFold(d, "N/A") {
+		return d
+	}
+	if w > 0 && h > 0 {
+		g := gcdInt(w, h)
+		if g > 0 {
+			return fmt.Sprintf("%d:%d", w/g, h/g)
+		}
+	}
+	return ""
+}
+
+func gcdInt(a, b int) int {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
+}
+
+func detectAudioChannelLayout(st ffprobeStream) string {
+	cl := strings.ToLower(strings.TrimSpace(st.ChannelLayout))
+	switch {
+	case strings.Contains(cl, "7.1"):
+		return "7.1"
+	case strings.Contains(cl, "5.1"):
+		return "5.1"
+	case cl == "stereo":
+		return "stereo"
+	case cl == "mono":
+		return "mono"
+	case cl != "":
+		return cl
+	}
+	switch st.Channels {
+	case 8:
+		return "7.1"
+	case 6:
+		return "5.1"
+	case 2:
+		return "stereo"
+	case 1:
+		return "mono"
+	default:
+		return ""
 	}
 }
 

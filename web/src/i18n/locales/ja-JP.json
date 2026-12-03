@@ -2093,5 +2093,11 @@
   "subtitleMeta.variantBilingual": "二言語",
   "subtitleMeta.variantChsCht": "簡体・繁体",
   "subtitleMeta.variantChs": "簡体字",
-  "subtitleMeta.variantCht": "繁体字"
+  "subtitleMeta.variantCht": "繁体字",
+  "admin.plugins.strmLoopbackHostsLabel": "許可するローカルクラウドプロキシホスト",
+  "admin.plugins.strmLoopbackHostsPlaceholder": "127.0.0.1:5244\nlocalhost:19798",
+  "admin.plugins.strmLoopbackHostsHint": "カンマまたは改行区切りで入力。同居する Alist / OpenList / CloudDrive2 のローカルプロキシを SSRF 保護から許可します。",
+  "player.statsTranscodeReasons": "トランスコード理由",
+  "player.statsDroppedFrames": "ドロップ / 総フレーム数",
+  "player.skipCredits": "エンディングをスキップ"
 }

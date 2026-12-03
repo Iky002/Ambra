@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,18 +21,38 @@ import (
 	"github.com/ambra-media/ambra/internal/core/budget"
 	"github.com/ambra-media/ambra/internal/pkg/eventbus"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
+	"github.com/ambra-media/ambra/internal/pkg/ticks"
 	"github.com/ambra-media/ambra/internal/plugins"
+	"github.com/ambra-media/ambra/internal/plugins/nfo"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
 
+const maxLibraryChangedIDs = 500
+
 // ScanStats summarizes the result of a library scan.
 type ScanStats struct {
-	LibraryID    string
-	ItemsAdded   int
-	ItemsUpdated int
-	ItemsDeleted int
-	ItemsSkipped int
-	Errors       int
+	LibraryID      string
+	ItemsAdded     int
+	ItemsUpdated   int
+	ItemsDeleted   int
+	ItemsSkipped   int
+	Errors         int
+	AddedItemIDs   []string
+	UpdatedItemIDs []string
+	RemovedItemIDs []string
+}
+
+func appendCappedUniqueID(dst []string, id string) []string {
+	id = strings.TrimSpace(id)
+	if id == "" || len(dst) >= maxLibraryChangedIDs {
+		return dst
+	}
+	for _, existing := range dst {
+		if existing == id {
+			return dst
+		}
+	}
+	return append(dst, id)
 }
 
 // Scanner performs incremental media library scanning, metadata merging, and FTS5 indexing.
@@ -1288,9 +1310,13 @@ func (s *Scanner) maybeBuildSeasonEnrichTask(
 }
 
 func (s *Scanner) probeMedia(ctx context.Context, mediaPath string, isStrm bool) *ProbeResult {
-	// Never probe .strm files during scan to avoid triggering cloud-drive rate limits or bans.
+	// Never run network ffprobe on .strm files during scan to avoid triggering cloud-drive rate limits or bans.
+	// Instead, read local sidecar <stem>.nfo <fileinfo><streamdetails> or <stem>-mediainfo.json / <stem>.mediainfo.json.
+	if isStrm {
+		return loadStrmSidecarProbe(mediaPath)
+	}
 	prober := s.getProber()
-	if isStrm || !prober.IsEnabled() {
+	if !prober.IsEnabled() {
 		return nil
 	}
 	res, err := prober.Probe(ctx, mediaPath)
@@ -1309,6 +1335,9 @@ func (s *Scanner) buildMediaSourceInRoot(libRoot string, item *sqlite.ItemRecord
 	proto := "File"
 	if isStrm {
 		proto = "Http"
+		if probeRes == nil {
+			probeRes = loadStrmSidecarProbe(mediaPath)
+		}
 	}
 
 	var streams []sqlite.MediaStreamRecord
@@ -1317,35 +1346,50 @@ func (s *Scanner) buildMediaSourceInRoot(libRoot string, item *sqlite.ItemRecord
 
 	if probeRes != nil && len(probeRes.Streams) > 0 {
 		runtimeTicks = probeRes.RuntimeTicks
+		if runtimeTicks > 0 && item != nil && (item.RuntimeTicks == nil || *item.RuntimeTicks == 0) {
+			rt := runtimeTicks
+			item.RuntimeTicks = &rt
+		}
 		bitrate = probeRes.Bitrate
 		if size == 0 && probeRes.Size > 0 {
 			size = probeRes.Size
 		}
-		if container == "" && probeRes.Container != "" {
+		if (container == "" || strings.EqualFold(container, "strm")) && probeRes.Container != "" {
 			container = probeRes.Container
 		}
 		streams = make([]sqlite.MediaStreamRecord, 0, len(probeRes.Streams))
 		for _, ps := range probeRes.Streams {
+			audioLayout := ps.AudioLayout
+			if audioLayout == "" {
+				audioLayout = ps.ChannelLayout
+			}
 			streams = append(streams, sqlite.MediaStreamRecord{
-				MediaSourceID: msID,
-				ItemID:        item.ID,
-				StreamIndex:   ps.Index,
-				StreamType:    ps.StreamType,
-				Codec:         ps.Codec,
-				Language:      ps.Language,
-				SubVariant:    ps.SubVariant,
-				DisplayTitle:  ps.DisplayTitle,
-				Title:         ps.Title,
-				Width:         ps.Width,
-				Height:        ps.Height,
-				VideoRange:    ps.VideoRange,
-				AudioLayout:   ps.AudioLayout,
-				Channels:      ps.Channels,
-				SampleRate:    ps.SampleRate,
-				Bitrate:       ps.Bitrate,
-				IsDefault:     ps.IsDefault,
-				IsForced:      ps.IsForced,
-				IsExternal:    false,
+				MediaSourceID:      msID,
+				ItemID:             item.ID,
+				StreamIndex:        ps.Index,
+				StreamType:         ps.StreamType,
+				Codec:              ps.Codec,
+				Language:           ps.Language,
+				SubVariant:         ps.SubVariant,
+				DisplayTitle:       ps.DisplayTitle,
+				Title:              ps.Title,
+				Width:              ps.Width,
+				Height:             ps.Height,
+				VideoRange:         ps.VideoRange,
+				VideoRangeType:     ps.VideoRangeType,
+				BitDepth:           ps.BitDepth,
+				Profile:            ps.Profile,
+				Level:              ps.Level,
+				AverageFrameRate:   ps.AverageFrameRate,
+				AspectRatio:        ps.AspectRatio,
+				AudioLayout:        audioLayout,
+				AudioSpatialFormat: ps.AudioSpatialFormat,
+				Channels:           ps.Channels,
+				SampleRate:         ps.SampleRate,
+				Bitrate:            ps.Bitrate,
+				IsDefault:          ps.IsDefault,
+				IsForced:           ps.IsForced,
+				IsExternal:         false,
 			})
 		}
 	} else if strings.EqualFold(item.MediaType, "Audio") || strings.EqualFold(item.Type, "Audio") {
@@ -2156,4 +2200,417 @@ func (s *Scanner) language() string {
 func computeEtag(path string, size, mtime int64) string {
 	h := sha1.Sum([]byte(fmt.Sprintf("%s|%d|%d", path, size, mtime)))
 	return hex.EncodeToString(h[:8])
+}
+
+const maxSidecarMediaInfoBytes = 2 << 20 // 2 MiB
+
+// loadStrmSidecarProbe inspects local sidecar metadata for a .strm file without performing
+// any network ffprobe calls:
+//  1. <stem>.nfo (<fileinfo><streamdetails>)
+//  2. <stem>-mediainfo.json or <stem>.mediainfo.json (MediaInfo media.track or flat MoviePilot/Symedia JSON)
+func loadStrmSidecarProbe(mediaPath string) *ProbeResult {
+	stem := strings.TrimSuffix(mediaPath, filepath.Ext(mediaPath))
+	if sd, err := nfo.ParseNFOStreamDetails(stem + ".nfo"); err == nil && sd != nil {
+		if res := probeFromNFOStreamDetails(sd); res != nil {
+			return res
+		}
+	}
+	for _, candidate := range []string{stem + "-mediainfo.json", stem + ".mediainfo.json"} {
+		data, err := readLimitedRegularFile(candidate, maxSidecarMediaInfoBytes)
+		if err != nil {
+			continue
+		}
+		if res := probeFromMediaInfoJSON(data); res != nil {
+			return res
+		}
+	}
+	return nil
+}
+
+func readLimitedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() > maxBytes {
+		return nil, errors.New("not a regular file within size limit")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errors.New("file exceeds size limit")
+	}
+	return data, nil
+}
+
+func normalizeSidecarVideoRange(raw string) (videoRange, videoRangeType string) {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	switch {
+	case low == "" || low == "sdr":
+		return "SDR", "SDR"
+	case strings.Contains(low, "doviwithhdr10") || strings.Contains(low, "dvhe.07") || strings.Contains(low, "dvhe.08") || (strings.Contains(low, "dolby") && strings.Contains(low, "hdr10")):
+		return "DolbyVision", "DOVIWithHDR10"
+	case strings.Contains(low, "dolby") || strings.Contains(low, "dovi") || low == "dv":
+		return "DolbyVision", "DOVI"
+	case strings.Contains(low, "hdr10+") || strings.Contains(low, "hdr10plus"):
+		return "HDR10", "HDR10Plus"
+	case strings.Contains(low, "hlg"):
+		return "HLG", "HLG"
+	case strings.Contains(low, "hdr"):
+		return "HDR10", "HDR10"
+	default:
+		return "SDR", "SDR"
+	}
+}
+
+func normalizeSidecarCodec(raw string) string {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	switch low {
+	case "hevc", "h265", "h.265", "x265":
+		return "hevc"
+	case "avc", "h264", "h.264", "x264":
+		return "h264"
+	case "av1":
+		return "av1"
+	case "e-ac-3", "eac-3", "eac3", "ec-3", "ddp", "dd+":
+		return "eac3"
+	case "ac-3", "ac3", "dd":
+		return "ac3"
+	case "truehd", "mlp fba":
+		return "truehd"
+	case "dts-hd", "dts":
+		return "dts"
+	default:
+		return low
+	}
+}
+
+func layoutFromChannels(ch int) string {
+	switch ch {
+	case 8:
+		return "7.1"
+	case 6:
+		return "5.1"
+	case 2:
+		return "stereo"
+	case 1:
+		return "mono"
+	default:
+		if ch > 0 {
+			return fmt.Sprintf("%dch", ch)
+		}
+		return ""
+	}
+}
+
+func probeFromNFOStreamDetails(sd *nfo.NFOStreamDetails) *ProbeResult {
+	if sd == nil {
+		return nil
+	}
+	res := &ProbeResult{}
+	idx := 0
+	var maxDur float64
+	for i, v := range sd.Videos {
+		if v.DurationInSeconds > maxDur {
+			maxDur = v.DurationInSeconds
+		}
+		codec := normalizeSidecarCodec(v.Codec)
+		if codec == "" {
+			codec = "h264"
+		}
+		vr, vrt := normalizeSidecarVideoRange(v.HDRType)
+		res.Streams = append(res.Streams, ProbedStream{
+			Index:          idx,
+			StreamType:     "Video",
+			Codec:          codec,
+			Width:          v.Width,
+			Height:         v.Height,
+			AspectRatio:    v.Aspect,
+			BitDepth:       v.BitDepth,
+			VideoRange:     vr,
+			VideoRangeType: vrt,
+			DisplayTitle:   buildVideoDisplayTitle(v.Height, codec, vr),
+			IsDefault:      i == 0,
+		})
+		idx++
+	}
+	for i, a := range sd.Audios {
+		codec := normalizeSidecarCodec(a.Codec)
+		if codec == "" {
+			codec = "aac"
+		}
+		lang := a.Language
+		if lang == "" {
+			lang = "und"
+		}
+		layout := layoutFromChannels(a.Channels)
+		spatial := ""
+		if strings.Contains(strings.ToLower(a.Codec), "atmos") {
+			spatial = "DolbyAtmos"
+			layout = "atmos"
+		}
+		res.Streams = append(res.Streams, ProbedStream{
+			Index:              idx,
+			StreamType:         "Audio",
+			Codec:              codec,
+			Language:           lang,
+			Channels:           a.Channels,
+			AudioLayout:        layout,
+			ChannelLayout:      layoutFromChannels(a.Channels),
+			AudioSpatialFormat: spatial,
+			DisplayTitle:       buildAudioDisplayTitle(lang, "", codec, layout),
+			IsDefault:          i == 0,
+		})
+		idx++
+	}
+	for _, s := range sd.Subtitles {
+		lang := s.Language
+		if lang == "" {
+			lang = "und"
+		}
+		codec := s.Codec
+		if codec == "" {
+			codec = "srt"
+		}
+		res.Streams = append(res.Streams, ProbedStream{
+			Index:        idx,
+			StreamType:   "Subtitle",
+			Codec:        codec,
+			Language:     lang,
+			DisplayTitle: strings.ToUpper(lang),
+		})
+		idx++
+	}
+	if maxDur > 0 {
+		res.RuntimeTicks = ticks.FromSeconds(maxDur)
+	}
+	if len(res.Streams) == 0 {
+		return nil
+	}
+	return res
+}
+
+func jsonFlexString(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if raw, ok := m[k]; ok && raw != nil {
+			switch v := raw.(type) {
+			case string:
+				if s := strings.TrimSpace(v); s != "" {
+					return s
+				}
+			case float64:
+				return strconv.FormatFloat(v, 'f', -1, 64)
+			}
+		}
+	}
+	return ""
+}
+
+func jsonFlexFloat(m map[string]any, keys ...string) float64 {
+	s := jsonFlexString(m, keys...)
+	if s == "" {
+		return 0
+	}
+	v, _ := strconv.ParseFloat(s, 64)
+	return v
+}
+
+func jsonFlexInt(m map[string]any, keys ...string) int {
+	return int(jsonFlexFloat(m, keys...))
+}
+
+func probeFromMediaInfoJSON(data []byte) *ProbeResult {
+	var root map[string]any
+	if err := json.Unmarshal(data, &root); err != nil || len(root) == 0 {
+		return nil
+	}
+	// Format 1: standard MediaInfo JSON (`{"media": {"track": [...]}}`)
+	if mediaObj, ok := root["media"].(map[string]any); ok {
+		if tracksRaw, ok := mediaObj["track"].([]any); ok && len(tracksRaw) > 0 {
+			res := &ProbeResult{}
+			idx := 0
+			var maxDur float64
+			vCount, aCount := 0, 0
+			for _, item := range tracksRaw {
+				tr, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				tType := strings.ToLower(jsonFlexString(tr, "@type", "type"))
+				if dur := jsonFlexFloat(tr, "Duration", "duration"); dur > maxDur {
+					maxDur = dur
+				}
+				switch tType {
+				case "general":
+					if fmtName := jsonFlexString(tr, "Format", "format"); fmtName != "" {
+						res.Container = normalizeProbeContainer(fmtName)
+					}
+					if sz := int64(jsonFlexFloat(tr, "FileSize", "file_size")); sz > 0 {
+						res.Size = sz
+					}
+					if br := jsonFlexInt(tr, "OverallBitRate", "overall_bit_rate"); br > 0 {
+						res.Bitrate = br
+					}
+				case "video":
+					codec := normalizeSidecarCodec(jsonFlexString(tr, "Format", "CodecID", "codec"))
+					if codec == "" {
+						codec = "h264"
+					}
+					w := jsonFlexInt(tr, "Width", "width")
+					h := jsonFlexInt(tr, "Height", "height")
+					bd := jsonFlexInt(tr, "BitDepth", "bit_depth")
+					dar := jsonFlexString(tr, "DisplayAspectRatio_String", "DisplayAspectRatio")
+					var fps *float64
+					if f := jsonFlexFloat(tr, "FrameRate", "frame_rate"); f > 0 {
+						fps = &f
+					}
+					hdrHint := strings.TrimSpace(jsonFlexString(tr, "HDR_Format", "HDR_Format_Commercial", "hdr_format") + " " + jsonFlexString(tr, "HDR_Format_Profile"))
+					vr, vrt := normalizeSidecarVideoRange(hdrHint)
+					res.Streams = append(res.Streams, ProbedStream{
+						Index:            idx,
+						StreamType:       "Video",
+						Codec:            codec,
+						Width:            w,
+						Height:           h,
+						BitDepth:         bd,
+						Profile:          jsonFlexString(tr, "Format_Profile"),
+						AverageFrameRate: fps,
+						AspectRatio:      detectAspectRatio(dar, w, h),
+						VideoRange:       vr,
+						VideoRangeType:   vrt,
+						Bitrate:          jsonFlexInt(tr, "BitRate", "bit_rate"),
+						DisplayTitle:     buildVideoDisplayTitle(h, codec, vr),
+						IsDefault:        vCount == 0,
+					})
+					vCount++
+					idx++
+				case "audio":
+					codec := normalizeSidecarCodec(jsonFlexString(tr, "Format", "CodecID", "codec"))
+					if codec == "" {
+						codec = "aac"
+					}
+					ch := jsonFlexInt(tr, "Channels", "channels")
+					lang := strings.ToLower(jsonFlexString(tr, "Language", "language"))
+					if lang == "" {
+						lang = "und"
+					}
+					commercial := strings.ToLower(jsonFlexString(tr, "Format_Commercial_IfAny", "Format_AdditionalFeatures", "Title"))
+					chLayout := layoutFromChannels(ch)
+					layout := chLayout
+					spatial := ""
+					if strings.Contains(commercial, "atmos") {
+						layout = "atmos"
+						spatial = "DolbyAtmos"
+					}
+					res.Streams = append(res.Streams, ProbedStream{
+						Index:              idx,
+						StreamType:         "Audio",
+						Codec:              codec,
+						Language:           lang,
+						Channels:           ch,
+						SampleRate:         jsonFlexInt(tr, "SamplingRate", "sample_rate"),
+						Bitrate:            jsonFlexInt(tr, "BitRate", "bit_rate"),
+						AudioLayout:        layout,
+						ChannelLayout:      chLayout,
+						AudioSpatialFormat: spatial,
+						DisplayTitle:       buildAudioDisplayTitle(lang, "", codec, layout),
+						IsDefault:          aCount == 0,
+					})
+					aCount++
+					idx++
+				case "text":
+					lang := strings.ToLower(jsonFlexString(tr, "Language", "language"))
+					if lang == "" {
+						lang = "und"
+					}
+					codec := strings.ToLower(jsonFlexString(tr, "Format", "codec"))
+					if codec == "" {
+						codec = "srt"
+					}
+					res.Streams = append(res.Streams, ProbedStream{
+						Index:        idx,
+						StreamType:   "Subtitle",
+						Codec:        codec,
+						Language:     lang,
+						DisplayTitle: strings.ToUpper(lang),
+					})
+					idx++
+				}
+			}
+			if maxDur > 0 {
+				res.RuntimeTicks = ticks.FromSeconds(maxDur)
+			}
+			if len(res.Streams) > 0 {
+				return res
+			}
+		}
+	}
+
+	// Format 2: flat MoviePilot / Symedia JSON ({duration, width, height, video_codec, audio_codec, video_range, channels, audio_layout})
+	dur := jsonFlexFloat(root, "duration", "Duration")
+	w := jsonFlexInt(root, "width", "Width")
+	h := jsonFlexInt(root, "height", "Height")
+	vCodec := normalizeSidecarCodec(jsonFlexString(root, "video_codec", "VideoCodec"))
+	aCodec := normalizeSidecarCodec(jsonFlexString(root, "audio_codec", "AudioCodec"))
+	vRangeRaw := jsonFlexString(root, "video_range", "VideoRange", "hdr_type")
+	ch := jsonFlexInt(root, "channels", "Channels")
+	aLayoutRaw := strings.ToLower(jsonFlexString(root, "audio_layout", "AudioLayout"))
+
+	if dur <= 0 && w <= 0 && h <= 0 && vCodec == "" && aCodec == "" {
+		return nil
+	}
+	res := &ProbeResult{}
+	if dur > 0 {
+		res.RuntimeTicks = ticks.FromSeconds(dur)
+	}
+	if vCodec == "" {
+		vCodec = "h264"
+	}
+	vr, vrt := normalizeSidecarVideoRange(vRangeRaw)
+	res.Streams = append(res.Streams, ProbedStream{
+		Index:          0,
+		StreamType:     "Video",
+		Codec:          vCodec,
+		Width:          w,
+		Height:         h,
+		AspectRatio:    detectAspectRatio("", w, h),
+		VideoRange:     vr,
+		VideoRangeType: vrt,
+		DisplayTitle:   buildVideoDisplayTitle(h, vCodec, vr),
+		IsDefault:      true,
+	})
+	if aCodec == "" {
+		aCodec = "aac"
+	}
+	if ch == 0 {
+		ch = 2
+	}
+	layout := aLayoutRaw
+	if layout == "" {
+		layout = layoutFromChannels(ch)
+	}
+	spatial := ""
+	if strings.Contains(layout, "atmos") {
+		spatial = "DolbyAtmos"
+	}
+	res.Streams = append(res.Streams, ProbedStream{
+		Index:              1,
+		StreamType:         "Audio",
+		Codec:              aCodec,
+		Language:           "und",
+		Channels:           ch,
+		AudioLayout:        layout,
+		ChannelLayout:      layoutFromChannels(ch),
+		AudioSpatialFormat: spatial,
+		DisplayTitle:       buildAudioDisplayTitle("und", "", aCodec, layout),
+		IsDefault:          true,
+	})
+	return res
 }

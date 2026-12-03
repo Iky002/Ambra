@@ -19,7 +19,7 @@ FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS go-builder
 
 ARG TARGETOS
 ARG TARGETARCH
-ARG AMBRA_VERSION=v0.13.1
+ARG AMBRA_VERSION=v0.14.0
 
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -79,7 +79,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     ffmpeg \
+    fonts-noto-cjk \
+    mesa-va-drivers \
     tzdata \
+    && if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
+        apt-get install -y --no-install-recommends intel-media-va-driver; \
+    fi \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 1000 -r ambra \
     && useradd -u 1000 -r -g ambra -d /app -s /usr/sbin/nologin ambra \

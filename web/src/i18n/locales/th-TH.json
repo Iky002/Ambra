@@ -2093,5 +2093,11 @@
   "subtitleMeta.variantBilingual": "สองภาษา",
   "subtitleMeta.variantChsCht": "จีนตัวย่อ/ตัวเต็ม",
   "subtitleMeta.variantChs": "จีนตัวย่อ",
-  "subtitleMeta.variantCht": "จีนตัวเต็ม"
+  "subtitleMeta.variantCht": "จีนตัวเต็ม",
+  "admin.plugins.strmLoopbackHostsLabel": "โฮสต์พร็อกซีคลาวด์ภายในเครื่องที่อนุญาต",
+  "admin.plugins.strmLoopbackHostsPlaceholder": "127.0.0.1:5244\nlocalhost:19798",
+  "admin.plugins.strmLoopbackHostsHint": "คั่นด้วยเครื่องหมายจุลภาคหรือขึ้นบรรทัดใหม่ เพื่ออนุญาตพร็อกซี Alist / OpenList / CloudDrive2 บนเครื่องเดียวกันผ่านการป้องกัน SSRF",
+  "player.statsTranscodeReasons": "เหตุผลการแปลงรหัส",
+  "player.statsDroppedFrames": "เฟรมที่ตก / เฟรมทั้งหมด",
+  "player.skipCredits": "ข้ามเครดิตท้ายเรื่อง"
 }

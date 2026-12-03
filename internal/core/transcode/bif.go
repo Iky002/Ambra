@@ -55,7 +55,7 @@ func (e *Extractor) BifCachePath(itemID string, width int) string {
 
 // FindExistingBIF looks up an already-available BIF file without triggering any extraction.
 // Search order:
-//  1. Sidecar BIF next to a local media file (<base>-<width>-10.bif, <base>-320-10.bif, <base>.bif)
+//  1. Sidecar BIF next to a local media or .strm file (<base>-<width>-10.bif, <base>-320-10.bif, <base>.bif)
 //  2. Cached BIF at <BifCacheDir>/<itemID>/index_<width>.bif
 //  3. Cached default-width BIF at <BifCacheDir>/<itemID>/index_320.bif
 func (e *Extractor) FindExistingBIF(mediaPath, itemID string, width int) string {
@@ -63,7 +63,7 @@ func (e *Extractor) FindExistingBIF(mediaPath, itemID string, width int) string 
 		width = DefaultBIFWidth
 	}
 	trimmedMedia := strings.TrimSpace(mediaPath)
-	if trimmedMedia != "" && !isHTTPInput(trimmedMedia) && !strings.EqualFold(filepath.Ext(trimmedMedia), ".strm") {
+	if trimmedMedia != "" && !isHTTPInput(trimmedMedia) {
 		base := strings.TrimSuffix(trimmedMedia, filepath.Ext(trimmedMedia))
 		sidecars := []string{
 			fmt.Sprintf("%s-%d-10.bif", base, width),
@@ -165,6 +165,7 @@ func (e *Extractor) generateBIF(ctx context.Context, mediaPath, itemID string, w
 			"-loglevel", "error",
 			"-y",
 			"-protocol_whitelist", localProtocolWhitelist,
+			"-skip_frame", "nokey",
 			"-i", resolvedMedia,
 			"-an",
 			"-sn",

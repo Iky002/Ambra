@@ -326,6 +326,120 @@ describe('Stream 3: PlayerPage Emby Parity & Bug Fixes', () => {
       })
     }
   })
+
+  it('Stats for Nerds 展示 TranscodeReasons 与丢帧统计，支持 IntroStart / CreditsStart 跳过按钮与 0.1s 单片字幕偏移', async () => {
+    const user = userEvent.setup()
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input)
+      if (url === '/emby/Users/u-1') {
+        return jsonRes({ Id: 'u-1', Name: 'Tester', Policy: { IsAdministrator: true } })
+      }
+      if (url === '/emby/Users/u-1/Items/ep-markers-1') {
+        return jsonRes({
+          Id: 'ep-markers-1',
+          Name: '第 1 集',
+          Type: 'Episode',
+          SeriesId: 'series-markers-1',
+          SeasonId: 'season-markers-1',
+          RunTimeTicks: 15_000_000_000, // 1500s
+          Chapters: [
+            { Name: 'Scene 1', StartPositionTicks: 100_000_000, MarkerType: 'IntroStart' }, // 10s
+            { Name: 'Main Story', StartPositionTicks: 900_000_000, MarkerType: 'IntroEnd' }, // 90s
+            { Name: 'Closing', StartPositionTicks: 14_000_000_000, MarkerType: 'CreditsStart' }, // 1400s
+          ],
+        })
+      }
+      if (url.includes('/Shows/series-markers-1/Episodes')) {
+        return jsonRes({
+          Items: [
+            { Id: 'ep-markers-1', Name: '第 1 集', Type: 'Episode', IndexNumber: 1 },
+            { Id: 'ep-markers-2', Name: '第 2 集', Type: 'Episode', IndexNumber: 2 },
+          ],
+          TotalRecordCount: 2,
+        })
+      }
+      if (url.startsWith('/emby/Items/ep-markers-1/PlaybackInfo')) {
+        return jsonRes({
+          PlaySessionId: 'sess-markers-1',
+          MediaSources: [
+            {
+              Id: 'src-markers-1',
+              Container: 'mp4',
+              SupportsDirectPlay: true,
+              SupportsTranscoding: true,
+              TranscodingUrl: '/emby/Videos/ep-markers-1/master.m3u8?MediaSourceId=src-markers-1',
+              TranscodeReasons: ['VideoCodecNotSupported', 'AudioCodecNotSupported'],
+              DefaultAudioStreamIndex: 1,
+              MediaStreams: [
+                { Index: 0, Type: 'Video', Codec: 'h264', Width: 1920, Height: 1080 },
+                { Index: 1, Type: 'Audio', Codec: 'aac', Channels: 2, Language: 'eng' },
+              ],
+            },
+          ],
+        })
+      }
+      if (url.startsWith('/emby/Sessions/Playing')) {
+        return emptyRes(204)
+      }
+      return jsonRes({})
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <AuthProvider>
+          <AudioPlayerProvider>
+            <MemoryRouter initialEntries={['/play/ep-markers-1']}>
+              <Routes>
+                <Route path="/play/:id" element={<PlayerPage />} />
+                <Route path="/item/:id" element={<LocationProbe />} />
+              </Routes>
+            </MemoryRouter>
+          </AudioPlayerProvider>
+        </AuthProvider>
+      </QueryClientProvider>,
+    )
+
+    const video = container.querySelector('video') as HTMLVideoElement
+    Object.defineProperty(video, 'getVideoPlaybackQuality', {
+      configurable: true,
+      value: () => ({
+        droppedVideoFrames: 4,
+        totalVideoFrames: 240,
+        corruptedVideoFrames: 0,
+        creationTime: 0,
+      }),
+    })
+
+    await waitFor(() => {
+      expect(screen.getByText('第 1 集')).toBeInTheDocument()
+    })
+
+    // 1) 打开 Stats for Nerds，验证 TranscodeReasons 与丢帧统计展示
+    fireEvent.keyDown(window, { key: 'i' })
+    expect(await screen.findByText('VideoCodecNotSupported, AudioCodecNotSupported')).toBeInTheDocument()
+    expect(screen.getByText('4 / 240')).toBeInTheDocument()
+
+    // 2) MarkerType: 'IntroStart' 触发跳过片头按钮（即使章节名不含 Intro）
+    video.currentTime = 30
+    fireEvent.timeUpdate(video)
+    const skipIntroBtn = await screen.findByTestId('skip-intro-button')
+    await user.click(skipIntroBtn)
+    expect(video.currentTime).toBe(90)
+
+    // 3) MarkerType: 'CreditsStart' 触发跳过片尾按钮
+    video.currentTime = 1420
+    fireEvent.timeUpdate(video)
+    const skipCreditsBtn = await screen.findByTestId('skip-credits-btn')
+    expect(skipCreditsBtn).toBeInTheDocument()
+
+    // 4) 字幕微调支持 ±0.1s 精度并按影片独立保存
+    await user.click(screen.getByRole('button', { name: '字幕微调' }))
+    await user.click(await screen.findByRole('button', { name: '+0.1s' }))
+    expect(screen.getAllByText('+0.1s').length).toBeGreaterThanOrEqual(1)
+    expect(localStorage.getItem('ambra_subtitle_item_offsets:u-1')).toContain('ep-markers-1')
+  })
 })
 
 describe('Stream 3: ItemDetailPage Emby Parity (Media Info / Chapters / Subtitles / Cascade)', () => {

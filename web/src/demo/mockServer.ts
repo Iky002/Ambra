@@ -1033,7 +1033,7 @@ function createInitialDemoNotifications(): DemoNotificationRecord[] {
     {
       Id: 'notif-demo-01',
       Date: new Date(now - 15 * 60_000).toISOString(),
-      Name: '欢迎体验 Ambra v0.13.1',
+      Name: '欢迎体验 Ambra v0.14.0',
       Description: '已上线应用内通知中心、家长控制分级过滤与 Quick Connect 设备授权码登录。',
       Level: 'Normal',
       readByUsers: new Set(),
@@ -1863,6 +1863,9 @@ function syncStrmPluginFromServerConfig(): void {
     enabled,
     Enable302: enabled,
     enable_302: enabled,
+    allowed_loopback_hosts: Array.isArray(prev.allowed_loopback_hosts)
+      ? prev.allowed_loopback_hosts
+      : [],
   })
   const plugin = store.plugins.find((p) => p.Id === 'ambra.stream.strm302')
   if (plugin) {
@@ -3677,7 +3680,7 @@ export async function demoFetch<T>(
           UserId: sessionUserId,
           UserName: caller.user?.Name || sessionUserId,
           Client: 'Ambra Web',
-          ApplicationVersion: '0.13.1',
+          ApplicationVersion: '0.14.0',
           DeviceName: 'Web Browser (Demo)',
           DeviceId: `dev-web-${sessionUserId}`,
           LastActivityDate: new Date().toISOString(),
@@ -4890,6 +4893,16 @@ export async function demoFetch<T>(
         if (strmEnabled !== undefined) {
           demoServerConfig.EnableSTRM302 = strmEnabled
         }
+        const rawLoopback = nextCfg.allowed_loopback_hosts ?? nextCfg.AllowedLoopbackHosts
+        if (Array.isArray(rawLoopback)) {
+          nextCfg.allowed_loopback_hosts = rawLoopback
+            .map((h) => (typeof h === 'string' ? h.trim() : ''))
+            .filter(Boolean)
+        } else if (!Array.isArray(nextCfg.allowed_loopback_hosts)) {
+          nextCfg.allowed_loopback_hosts = []
+        }
+        delete nextCfg.AllowedLoopbackHosts
+        store.pluginConfigs.set(canonicalId, nextCfg)
       }
       return undefined as T
     }
@@ -6891,7 +6904,7 @@ export async function demoFetch<T>(
       DeviceId: 'dev-demo-web-01',
       DeviceName: 'Ambra Web Demo',
       AppName: 'Ambra Web',
-      AppVersion: '0.13.1',
+      AppVersion: '0.14.0',
       DateAdded: new Date().toISOString(),
     }
     demoQuickConnectSessions.set(secret, session)

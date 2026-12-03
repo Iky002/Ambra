@@ -553,6 +553,13 @@ func (h *Handler) handleQueryItems(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	minDateLastSaved := parseQueryTimestamp(q.Get("MinDateLastSaved"))
+	if forUser := parseQueryTimestamp(q.Get("MinDateLastSavedForUser")); forUser != nil {
+		if minDateLastSaved == nil || *forUser > *minDateLastSaved {
+			minDateLastSaved = forUser
+		}
+	}
+
 	splitMulti := func(vals []string) []string {
 		if len(vals) == 0 {
 			return nil
@@ -628,6 +635,7 @@ func (h *Handler) handleQueryItems(w http.ResponseWriter, r *http.Request) {
 		SubtitleCodecs:            subtitleCodecs,
 		VideoRanges:               videoRanges,
 		MinCommunityRating:        minCommunityRating,
+		MinDateLastSaved:          minDateLastSaved,
 		PersonIDs:                 q.List("PersonIds"),
 		Persons:                   q.List("Person"),
 		Years:                     years,
@@ -708,14 +716,22 @@ func (h *Handler) handleResumeItems(w http.ResponseWriter, r *http.Request) {
 	userPol := h.userPolicyForRequest(r, userID)
 	reqStart := max(0, q.Int("StartIndex", 0))
 	reqLimit := clampQueryLimit(q.Int("Limit", 20), 20, maxQueryItemsLimit)
+	mediaTypes := parsePipeOrCommaList(q.List("MediaTypes"))
+
+	queryStart := reqStart
+	queryLimit := reqLimit
+	if len(mediaTypes) > 0 {
+		queryStart = 0
+		queryLimit = maxQueryItemsLimit
+	}
 	items, total, err := h.repo.GetResumeItemsWithUserPolicy(
 		r.Context(),
 		h.serverID(),
 		userID,
 		q.Get("ParentId"),
 		q.List("IncludeItemTypes"),
-		reqStart,
-		reqLimit,
+		queryStart,
+		queryLimit,
 		q.List("Fields"),
 		allowed,
 		userPol,
@@ -724,6 +740,16 @@ func (h *Handler) handleResumeItems(w http.ResponseWriter, r *http.Request) {
 		slog.Error("internal error in library handler", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal server error")
 		return
+	}
+	if len(mediaTypes) > 0 {
+		filtered := filterItemsByMediaTypes(items, mediaTypes)
+		total = len(filtered)
+		if reqStart >= len(filtered) {
+			items = []dto.BaseItemDto{}
+		} else {
+			end := min(len(filtered), reqStart+reqLimit)
+			items = filtered[reqStart:end]
+		}
 	}
 	h.sanitizeItemsPathsForCaller(r, items)
 	httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{
@@ -1162,15 +1188,62 @@ func (h *Handler) handleNextUp(w http.ResponseWriter, r *http.Request) {
 	}
 	userID := h.resolveUserID(r, q)
 	userPol := h.userPolicyForRequest(r, userID)
+	reqStart := max(0, q.Int("StartIndex", 0))
 	reqLimit := clampQueryLimit(q.Int("Limit", 20), 20, maxQueryItemsLimit)
+	allowed := h.allowedLibrariesForRequest(r, userID)
+	seriesID := strings.TrimSpace(q.Get("SeriesId"))
+
+	if parentID := guid.Normalize(q.Get("ParentId")); parentID != "" {
+		if lib, libErr := h.repo.GetLibrary(r.Context(), parentID); libErr == nil && lib != nil {
+			if allowed != nil && !isLibraryAllowed(parentID, allowed) {
+				httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{Items: []dto.BaseItemDto{}, TotalRecordCount: 0})
+				return
+			}
+			allowed = []string{parentID}
+		} else if rec, recErr := h.repo.GetItemRecordByID(r.Context(), parentID); recErr == nil && rec != nil {
+			if allowed != nil && rec.LibraryID != "" && !isLibraryAllowed(rec.LibraryID, allowed) {
+				httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{Items: []dto.BaseItemDto{}, TotalRecordCount: 0})
+				return
+			}
+			switch {
+			case strings.EqualFold(rec.Type, "Series"):
+				if seriesID == "" {
+					seriesID = rec.ID
+				} else if guid.Normalize(seriesID) != guid.Normalize(rec.ID) {
+					httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{Items: []dto.BaseItemDto{}, TotalRecordCount: 0})
+					return
+				}
+			case strings.EqualFold(rec.Type, "Season") && rec.SeriesID != "":
+				if seriesID == "" {
+					seriesID = rec.SeriesID
+				} else if guid.Normalize(seriesID) != guid.Normalize(rec.SeriesID) {
+					httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{Items: []dto.BaseItemDto{}, TotalRecordCount: 0})
+					return
+				}
+			case rec.LibraryID != "":
+				allowed = []string{rec.LibraryID}
+			default:
+				httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{Items: []dto.BaseItemDto{}, TotalRecordCount: 0})
+				return
+			}
+		} else {
+			httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{Items: []dto.BaseItemDto{}, TotalRecordCount: 0})
+			return
+		}
+	}
+
+	fetchLimit := reqLimit
+	if reqStart > 0 {
+		fetchLimit = min(reqStart+reqLimit, maxQueryItemsLimit)
+	}
 	items, total, err := h.repo.GetNextUpEpisodesWithUserPolicy(
 		r.Context(),
 		h.serverID(),
 		userID,
-		q.Get("SeriesId"),
-		reqLimit,
+		seriesID,
+		fetchLimit,
 		q.List("Fields"),
-		h.allowedLibrariesForRequest(r, userID),
+		allowed,
 		userPol,
 	)
 	if err != nil {
@@ -1178,11 +1251,98 @@ func (h *Handler) handleNextUp(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
+	if reqStart > 0 {
+		if reqStart >= len(items) {
+			items = []dto.BaseItemDto{}
+		} else {
+			end := min(len(items), reqStart+reqLimit)
+			items = items[reqStart:end]
+		}
+	}
 	h.sanitizeItemsPathsForCaller(r, items)
 	httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{
 		Items:            items,
 		TotalRecordCount: total,
 	})
+}
+
+func parseQueryTimestamp(raw string) *int64 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05.9999999",
+		"2006-01-02T15:04:05",
+		"2006-01-02",
+	} {
+		if t, err := time.Parse(layout, s); err == nil {
+			v := t.Unix()
+			return &v
+		}
+	}
+	if v, err := strconv.ParseInt(s, 10, 64); err == nil && v >= 0 {
+		return &v
+	}
+	return nil
+}
+
+func parsePipeOrCommaList(vals []string) []string {
+	if len(vals) == 0 {
+		return nil
+	}
+	var out []string
+	for _, v := range vals {
+		for _, part := range strings.Split(v, "|") {
+			if p := strings.TrimSpace(part); p != "" {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+func filterItemsByMediaTypes(items []dto.BaseItemDto, mediaTypes []string) []dto.BaseItemDto {
+	if len(mediaTypes) == 0 {
+		return items
+	}
+	allowed := make(map[string]struct{}, len(mediaTypes))
+	for _, mt := range mediaTypes {
+		if k := strings.ToLower(strings.TrimSpace(mt)); k != "" {
+			allowed[k] = struct{}{}
+		}
+	}
+	if len(allowed) == 0 {
+		return items
+	}
+	out := make([]dto.BaseItemDto, 0, len(items))
+	for _, it := range items {
+		mt := strings.ToLower(strings.TrimSpace(itemEffectiveMediaType(it)))
+		if _, ok := allowed[mt]; ok {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func itemEffectiveMediaType(it dto.BaseItemDto) string {
+	if mt := strings.TrimSpace(it.MediaType); mt != "" {
+		return mt
+	}
+	switch strings.ToLower(strings.TrimSpace(it.Type)) {
+	case "movie", "episode", "video", "musicvideo", "trailer":
+		return "Video"
+	case "audio", "audiobook":
+		return "Audio"
+	case "photo":
+		return "Photo"
+	case "book":
+		return "Book"
+	default:
+		return ""
+	}
 }
 
 func (h *Handler) handleSearchHints(w http.ResponseWriter, r *http.Request) {

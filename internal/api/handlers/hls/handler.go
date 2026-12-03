@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -18,13 +19,17 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/ambra-media/ambra/internal/api/dto"
 	"github.com/ambra-media/ambra/internal/api/httpx"
 	"github.com/ambra-media/ambra/internal/api/middleware"
 	"github.com/ambra-media/ambra/internal/config"
+	"github.com/ambra-media/ambra/internal/core/scanner"
 	"github.com/ambra-media/ambra/internal/core/transcode"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
+	"github.com/ambra-media/ambra/internal/plugins"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
 
@@ -51,7 +56,16 @@ const (
 	maxHLSAudioChannels   = 8
 	minHLSSegmentLength   = 2
 	maxHLSSegmentLength   = 15
+	lazyStrmProbeTimeout  = 8 * time.Second
 )
+
+type strmLoopbackAllowlister interface {
+	IsAllowedLoopbackHost(rawURL string) bool
+}
+
+type strmLoopbackHostLister interface {
+	AllowedLoopbackHosts() []string
+}
 
 type liveStreamEntry struct {
 	LiveStreamID  string
@@ -68,10 +82,13 @@ type Handler struct {
 	userRepo                  *sqlite.UserRepo
 	mgr                       *transcode.Manager
 	cfg                       *config.Config
+	registry                  *plugins.Registry
 	auth                      AuthFuncs
 	streamResolver            func(ctx context.Context, rawPath string) (string, error)
 	streamResolverWithHeaders func(ctx context.Context, rawPath string) (string, map[string]string, error)
 	allowLoopbackStrm         bool
+	probeGroup                singleflight.Group
+	probeFunc                 func(ctx context.Context, targetURL string) (*scanner.ProbeResult, error)
 
 	liveMu      sync.RWMutex
 	liveStreams map[string]*liveStreamEntry
@@ -91,6 +108,41 @@ func (h *Handler) setAllowLoopbackStrmForTest(allow bool) {
 	if h != nil {
 		h.allowLoopbackStrm = allow
 	}
+}
+
+// SetPluginRegistry attaches the plugin registry so STRM loopback allowlists can be consulted.
+func (h *Handler) SetPluginRegistry(reg *plugins.Registry) {
+	h.registry = reg
+}
+
+func (h *Handler) isAllowedStrmLoopback(targetURL string) bool {
+	if h == nil || h.registry == nil {
+		return false
+	}
+	p, ok := h.registry.Get("ambra.builtin.strm")
+	if !ok || p == nil {
+		return false
+	}
+	checker, ok := p.(strmLoopbackAllowlister)
+	if !ok {
+		return false
+	}
+	return checker.IsAllowedLoopbackHost(targetURL)
+}
+
+func (h *Handler) hasStrmLoopbackAllowlist() bool {
+	if h == nil || h.registry == nil {
+		return false
+	}
+	p, ok := h.registry.Get("ambra.builtin.strm")
+	if !ok || p == nil {
+		return false
+	}
+	lister, ok := p.(strmLoopbackHostLister)
+	if !ok {
+		return false
+	}
+	return len(lister.AllowedLoopbackHosts()) > 0
 }
 
 // SetUserRepo attaches a UserRepo for per-user library access control and ownership checks.
@@ -1329,9 +1381,10 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 					resolved = strings.TrimSpace(u)
 				}
 			} else {
-				resolved = readFirstLineURLWithOpts(inputPath, allowLoopback)
+				resolved = readFirstLineURLWithOpts(inputPath, allowLoopback || h.hasStrmLoopbackAllowlist())
 			}
-			if strmErr == nil && resolved != "" && isSafeStrmURLWithOpts(resolved, allowLoopback) {
+			urlAllowLoopback := allowLoopback || h.isAllowedStrmLoopback(resolved)
+			if strmErr == nil && resolved != "" && isSafeStrmURLWithOpts(resolved, urlAllowLoopback) {
 				inputPath = resolved
 			} else {
 				inputPath = ""
@@ -1342,8 +1395,14 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 		} else {
 			inputPath = ""
 		}
+		if strmErr == nil && isHTTPURL(inputPath) && src != nil && resolveRuntimeTicks(item, src) <= 0 {
+			if probedSrc, _ := h.lazyProbeStrmSource(r.Context(), item, src, inputPath); probedSrc != nil {
+				src = probedSrc
+			}
+		}
 	} else if isHTTPURL(inputPath) {
-		if !isSafeStrmURLWithOpts(inputPath, allowLoopback) {
+		urlAllowLoopback := allowLoopback || h.isAllowedStrmLoopback(inputPath)
+		if !isSafeStrmURLWithOpts(inputPath, urlAllowLoopback) {
 			inputPath = ""
 			strmErr = errors.New("blocked upstream stream url")
 		}
@@ -1492,7 +1551,8 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 
 	if subPath != "" {
 		if isHTTPURL(subPath) {
-			if !isSafeStrmURLWithOpts(subPath, allowLoopback) {
+			subAllowLoopback := allowLoopback || h.isAllowedStrmLoopback(subPath)
+			if !isSafeStrmURLWithOpts(subPath, subAllowLoopback) {
 				subPath = ""
 			}
 		} else {
@@ -1541,6 +1601,7 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 		VideoBitrate:          videoBitrate,
 		AudioBitrate:          audioBitrate,
 		AudioChannels:         audioChannels,
+		SourceAudioChannels:   extractSourceAudioChannels(src, audioIdx),
 		MaxWidth:              q.Int("MaxWidth", 0),
 		MaxHeight:             q.Int("MaxHeight", 0),
 		StartTimeTicks:        q.Int64("StartTimeTicks", 0),
@@ -1551,6 +1612,7 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 		SubtitleCodec:         subCodec,
 		SubtitlePath:          subPath,
 		IsHDR:                 extractVideoIsHDR(src),
+		VideoRangeType:        extractVideoRangeType(src),
 		SegmentDuration:       segDur,
 		SegmentContainer:      q.Get("SegmentContainer"),
 		DurationSec:           float64(runtimeTicks) / float64(transcode.TicksPerSecond),
@@ -1581,11 +1643,183 @@ func extractVideoIsHDR(src *sqlite.MediaSourceRecord) bool {
 		return false
 	}
 	for _, st := range src.Streams {
-		if strings.EqualFold(st.StreamType, "Video") && isHDRVideoRange(st.VideoRange) {
+		if strings.EqualFold(st.StreamType, "Video") && (isHDRVideoRange(st.VideoRange) || isHDRVideoRange(st.VideoRangeType)) {
 			return true
 		}
 	}
 	return false
+}
+
+func extractVideoRangeType(src *sqlite.MediaSourceRecord) string {
+	if src == nil {
+		return ""
+	}
+	for _, st := range src.Streams {
+		if !strings.EqualFold(st.StreamType, "Video") {
+			continue
+		}
+		if vrt := strings.TrimSpace(st.VideoRangeType); vrt != "" {
+			return vrt
+		}
+		if vr := strings.TrimSpace(st.VideoRange); vr != "" {
+			return vr
+		}
+	}
+	return ""
+}
+
+func extractSourceAudioChannels(src *sqlite.MediaSourceRecord, audioIdx *int) int {
+	if src == nil {
+		return 0
+	}
+	if audioIdx != nil {
+		for _, st := range src.Streams {
+			if strings.EqualFold(st.StreamType, "Audio") && st.StreamIndex == *audioIdx && st.Channels > 0 {
+				return st.Channels
+			}
+		}
+	}
+	firstChannels := 0
+	for _, st := range src.Streams {
+		if !strings.EqualFold(st.StreamType, "Audio") || st.Channels <= 0 {
+			continue
+		}
+		if st.IsDefault {
+			return st.Channels
+		}
+		if firstChannels == 0 {
+			firstChannels = st.Channels
+		}
+	}
+	return firstChannels
+}
+
+func (h *Handler) lazyProbeStrmSource(ctx context.Context, item *sqlite.ItemRecord, src *sqlite.MediaSourceRecord, resolvedURL string) (*sqlite.MediaSourceRecord, error) {
+	if h == nil || h.repo == nil || item == nil || src == nil || strings.TrimSpace(item.ID) == "" || strings.TrimSpace(resolvedURL) == "" {
+		return nil, nil
+	}
+	val, err, _ := h.probeGroup.Do(item.ID, func() (any, error) {
+		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lazyStrmProbeTimeout)
+		defer cancel()
+
+		var (
+			res *scanner.ProbeResult
+			err error
+		)
+		if h.probeFunc != nil {
+			res, err = h.probeFunc(probeCtx, resolvedURL)
+		} else {
+			ffprobePath := ""
+			if h.cfg != nil {
+				ffprobePath = strings.TrimSpace(h.cfg.Snapshot().FFprobePath)
+			}
+			if ffprobePath == "" {
+				return nil, nil
+			}
+			if _, lpErr := exec.LookPath(ffprobePath); lpErr != nil {
+				return nil, nil
+			}
+			prober := scanner.NewProber(ffprobePath)
+			prober.SetTimeout(lazyStrmProbeTimeout)
+			res, err = prober.Probe(probeCtx, resolvedURL)
+		}
+		if err != nil || res == nil || res.RuntimeTicks <= 0 {
+			return nil, err
+		}
+
+		updated := *src
+		updated.RuntimeTicks = res.RuntimeTicks
+		if res.Bitrate > 0 {
+			updated.Bitrate = res.Bitrate
+		}
+		if c := strings.TrimSpace(res.Container); c != "" {
+			updated.Container = c
+		}
+		if res.Size > 0 {
+			updated.Size = res.Size
+		}
+		if merged := mergeProbedStreams(item.ID, updated.ID, src.Streams, res.Streams); len(merged) > 0 {
+			updated.Streams = merged
+		}
+		if upErr := h.repo.UpsertMediaSourceAndStreams(probeCtx, item.ID, updated); upErr != nil {
+			slog.Warn("hls lazy strm probe failed to persist media source", "item_id", item.ID, "error", upErr)
+			return nil, upErr
+		}
+		if item.RuntimeTicks == nil || *item.RuntimeTicks <= 0 {
+			itemCopy := *item
+			rt := res.RuntimeTicks
+			itemCopy.RuntimeTicks = &rt
+			if strings.TrimSpace(itemCopy.Container) == "" && strings.TrimSpace(updated.Container) != "" {
+				itemCopy.Container = updated.Container
+			}
+			_ = h.repo.UpsertItem(probeCtx, &itemCopy)
+		}
+		return &updated, nil
+	})
+	if err != nil || val == nil {
+		return nil, err
+	}
+	if updated, ok := val.(*sqlite.MediaSourceRecord); ok {
+		return updated, nil
+	}
+	return nil, nil
+}
+
+func mergeProbedStreams(itemID, mediaSourceID string, existing []sqlite.MediaStreamRecord, probed []scanner.ProbedStream) []sqlite.MediaStreamRecord {
+	if len(probed) == 0 {
+		return existing
+	}
+	out := make([]sqlite.MediaStreamRecord, 0, len(probed)+len(existing))
+	maxIdx := -1
+	for _, ps := range probed {
+		if ps.Index > maxIdx {
+			maxIdx = ps.Index
+		}
+		out = append(out, sqlite.MediaStreamRecord{
+			MediaSourceID:      mediaSourceID,
+			ItemID:             itemID,
+			StreamIndex:        ps.Index,
+			StreamType:         ps.StreamType,
+			Codec:              ps.Codec,
+			Language:           ps.Language,
+			SubVariant:         ps.SubVariant,
+			DisplayTitle:       ps.DisplayTitle,
+			Title:              ps.Title,
+			Width:              ps.Width,
+			Height:             ps.Height,
+			VideoRange:         ps.VideoRange,
+			VideoRangeType:     ps.VideoRangeType,
+			BitDepth:           ps.BitDepth,
+			Profile:            ps.Profile,
+			Level:              ps.Level,
+			AverageFrameRate:   ps.AverageFrameRate,
+			AspectRatio:        ps.AspectRatio,
+			AudioLayout:        ps.AudioLayout,
+			AudioSpatialFormat: ps.AudioSpatialFormat,
+			Channels:           ps.Channels,
+			SampleRate:         ps.SampleRate,
+			Bitrate:            ps.Bitrate,
+			IsDefault:          ps.IsDefault,
+			IsForced:           ps.IsForced,
+			IsExternal:         ps.IsExternal,
+		})
+	}
+	for _, st := range existing {
+		if !st.IsExternal || !strings.EqualFold(st.StreamType, "Subtitle") {
+			continue
+		}
+		copySt := st
+		copySt.MediaSourceID = mediaSourceID
+		copySt.ItemID = itemID
+		if copySt.StreamIndex <= maxIdx {
+			maxIdx++
+			copySt.StreamIndex = maxIdx
+		} else {
+			maxIdx = copySt.StreamIndex
+		}
+		out = append(out, copySt)
+	}
+	return out
 }
 
 func resolveRuntimeTicks(item *sqlite.ItemRecord, src *sqlite.MediaSourceRecord) int64 {

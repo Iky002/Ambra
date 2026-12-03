@@ -389,3 +389,143 @@ func parseNFOBool(v string) bool {
 		return false
 	}
 }
+
+// NFOVideoStream holds technical video stream attributes parsed from NFO <fileinfo><streamdetails><video>.
+type NFOVideoStream struct {
+	Codec             string
+	Width             int
+	Height            int
+	Aspect            string
+	DurationInSeconds float64
+	HDRType           string
+	BitDepth          int
+}
+
+// NFOAudioStream holds technical audio stream attributes parsed from NFO <fileinfo><streamdetails><audio>.
+type NFOAudioStream struct {
+	Codec    string
+	Language string
+	Channels int
+}
+
+// NFOSubtitleStream holds subtitle stream attributes parsed from NFO <fileinfo><streamdetails><subtitle>.
+type NFOSubtitleStream struct {
+	Language string
+	Codec    string
+}
+
+// NFOStreamDetails holds parsed <fileinfo><streamdetails> entries from a Kodi/Emby/MoviePilot NFO file.
+type NFOStreamDetails struct {
+	Videos    []NFOVideoStream
+	Audios    []NFOAudioStream
+	Subtitles []NFOSubtitleStream
+}
+
+type xmlFileInfoDoc struct {
+	FileInfo *xmlFileInfo `xml:"fileinfo"`
+}
+
+type xmlFileInfo struct {
+	StreamDetails *xmlStreamDetails `xml:"streamdetails"`
+}
+
+type xmlStreamDetails struct {
+	Videos    []xmlVideoStream    `xml:"video"`
+	Audios    []xmlAudioStream    `xml:"audio"`
+	Subtitles []xmlSubtitleStream `xml:"subtitle"`
+}
+
+type xmlVideoStream struct {
+	Codec             string `xml:"codec"`
+	Width             string `xml:"width"`
+	Height            string `xml:"height"`
+	Aspect            string `xml:"aspect"`
+	DurationInSeconds string `xml:"durationinseconds"`
+	HDRType           string `xml:"hdrtype"`
+	BitDepth          string `xml:"bitdepth"`
+}
+
+type xmlAudioStream struct {
+	Codec    string `xml:"codec"`
+	Language string `xml:"language"`
+	Channels string `xml:"channels"`
+}
+
+type xmlSubtitleStream struct {
+	Language string `xml:"language"`
+	Codec    string `xml:"codec"`
+}
+
+// ParseNFOStreamDetails reads a local NFO file safely (size/symlink/FIFO bounded) and extracts
+// its <fileinfo><streamdetails> block if present. Returns (nil, nil) if the NFO has no streamdetails.
+func ParseNFOStreamDetails(path string) (*NFOStreamDetails, error) {
+	data, err := readLimitedNFO(path)
+	if err != nil {
+		return nil, err
+	}
+	return ParseNFOStreamDetailsBytes(data)
+}
+
+// ParseNFOStreamDetailsBytes parses <fileinfo><streamdetails> from raw NFO XML bytes.
+// Returns (nil, nil) when no <fileinfo><streamdetails> entries exist.
+func ParseNFOStreamDetailsBytes(data []byte) (*NFOStreamDetails, error) {
+	trimmed := strings.TrimPrefix(string(data), "\xef\xbb\xbf")
+	var doc xmlFileInfoDoc
+	if err := xml.Unmarshal([]byte(trimmed), &doc); err != nil {
+		return nil, err
+	}
+	if doc.FileInfo == nil || doc.FileInfo.StreamDetails == nil {
+		return nil, nil
+	}
+	sd := doc.FileInfo.StreamDetails
+	out := &NFOStreamDetails{}
+	for _, v := range sd.Videos {
+		w, _ := strconv.Atoi(strings.TrimSpace(v.Width))
+		h, _ := strconv.Atoi(strings.TrimSpace(v.Height))
+		dur, _ := strconv.ParseFloat(strings.TrimSpace(v.DurationInSeconds), 64)
+		bd, _ := strconv.Atoi(strings.TrimSpace(v.BitDepth))
+		codec := strings.ToLower(strings.TrimSpace(v.Codec))
+		aspect := strings.TrimSpace(v.Aspect)
+		hdr := strings.TrimSpace(v.HDRType)
+		if codec == "" && w <= 0 && h <= 0 && dur <= 0 && hdr == "" {
+			continue
+		}
+		out.Videos = append(out.Videos, NFOVideoStream{
+			Codec:             codec,
+			Width:             w,
+			Height:            h,
+			Aspect:            aspect,
+			DurationInSeconds: dur,
+			HDRType:           hdr,
+			BitDepth:          bd,
+		})
+	}
+	for _, a := range sd.Audios {
+		ch, _ := strconv.Atoi(strings.TrimSpace(a.Channels))
+		codec := strings.ToLower(strings.TrimSpace(a.Codec))
+		lang := strings.ToLower(strings.TrimSpace(a.Language))
+		if codec == "" && ch <= 0 && lang == "" {
+			continue
+		}
+		out.Audios = append(out.Audios, NFOAudioStream{
+			Codec:    codec,
+			Language: lang,
+			Channels: ch,
+		})
+	}
+	for _, s := range sd.Subtitles {
+		lang := strings.ToLower(strings.TrimSpace(s.Language))
+		codec := strings.ToLower(strings.TrimSpace(s.Codec))
+		if lang == "" && codec == "" {
+			continue
+		}
+		out.Subtitles = append(out.Subtitles, NFOSubtitleStream{
+			Language: lang,
+			Codec:    codec,
+		})
+	}
+	if len(out.Videos) == 0 && len(out.Audios) == 0 && len(out.Subtitles) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}

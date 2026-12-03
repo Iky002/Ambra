@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -198,6 +199,9 @@ func (b *phaseABatch) flush(ctx context.Context) error {
 			}
 		}
 		b.stats.ItemsAdded++
+		if item.input.Item != nil {
+			b.stats.AddedItemIDs = appendCappedUniqueID(b.stats.AddedItemIDs, item.input.Item.ID)
+		}
 		if b.trackProgress {
 			b.scanner.recordDiscoveryItem(b.libID, item.displayFileName, true, false, false)
 		}
@@ -515,8 +519,13 @@ func (s *Scanner) pruneDeletedLibraryItems(ctx context.Context, lib *sqlite.Libr
 			continue
 		}
 		if shouldPruneExistingLibraryItem(lib.Paths, p) {
+			var removedID string
+			if existing, findErr := s.repo.FindItemByMediaSourcePath(ctx, lib.ID, p); findErr == nil && existing != nil {
+				removedID = existing.ID
+			}
 			if deleted, delErr := s.repo.DeleteItemByPath(ctx, lib.ID, p); delErr == nil && deleted {
 				stats.ItemsDeleted++
+				stats.RemovedItemIDs = appendCappedUniqueID(stats.RemovedItemIDs, removedID)
 			}
 		}
 	}
@@ -556,16 +565,26 @@ func (s *Scanner) pruneTargetAndPrefix(ctx context.Context, libID, cleanTarget s
 		return
 	}
 	before := stats.ItemsDeleted
+	var targetRemovedID string
+	if existing, findErr := s.repo.FindItemByMediaSourcePath(ctx, libID, cleanTarget); findErr == nil && existing != nil {
+		targetRemovedID = existing.ID
+	}
 	if deleted, err := s.repo.DeleteItemByPath(ctx, libID, cleanTarget); err == nil && deleted {
 		stats.ItemsDeleted++
+		stats.RemovedItemIDs = appendCappedUniqueID(stats.RemovedItemIDs, targetRemovedID)
 	}
 	if itemPaths, listErr := s.repo.ListLibraryItemPaths(ctx, libID); listErr == nil {
 		prefix := cleanTarget + string(filepath.Separator)
 		for p := range itemPaths {
 			cp := filepath.Clean(p)
 			if cp == cleanTarget || strings.HasPrefix(cp, prefix) {
+				var remID string
+				if existing, findErr := s.repo.FindItemByMediaSourcePath(ctx, libID, p); findErr == nil && existing != nil {
+					remID = existing.ID
+				}
 				if ok, _ := s.repo.DeleteItemByPath(ctx, libID, p); ok {
 					stats.ItemsDeleted++
+					stats.RemovedItemIDs = appendCappedUniqueID(stats.RemovedItemIDs, remID)
 				}
 			}
 		}
@@ -652,12 +671,17 @@ func (s *Scanner) ScanPath(ctx context.Context, libraryID, targetPath string) (S
 	if err != nil {
 		if os.IsNotExist(err) {
 			// 1. Try single-path multi-version-safe removal first (promotes remaining version if primary was deleted).
+			var removedID string
+			if existing, findErr := s.repo.FindItemByMediaSourcePath(ctx, lib.ID, cleanTarget); findErr == nil && existing != nil {
+				removedID = existing.ID
+			}
 			deleted, delErr := s.repo.DeleteItemByPath(ctx, lib.ID, cleanTarget)
 			if delErr != nil {
 				return stats, delErr
 			}
 			if deleted {
 				stats.ItemsDeleted++
+				stats.RemovedItemIDs = appendCappedUniqueID(stats.RemovedItemIDs, removedID)
 				s.publishLibraryChanged(ctx, lib.ID, stats, "cleanup")
 				return stats, nil
 			}
@@ -676,8 +700,13 @@ func (s *Scanner) ScanPath(ctx context.Context, libraryID, targetPath string) (S
 				for p := range itemPaths {
 					cp := filepath.Clean(p)
 					if cp == cleanTarget || strings.HasPrefix(cp, prefix) {
+						var remID string
+						if existing, findErr := s.repo.FindItemByMediaSourcePath(ctx, lib.ID, p); findErr == nil && existing != nil {
+							remID = existing.ID
+						}
 						if ok, _ := s.repo.DeleteItemByPath(ctx, lib.ID, p); ok {
 							stats.ItemsDeleted++
+							stats.RemovedItemIDs = appendCappedUniqueID(stats.RemovedItemIDs, remID)
 						}
 					}
 				}
@@ -1040,6 +1069,13 @@ func (s *Scanner) processDiscoveredFileWithProgress(
 	}
 	if changed {
 		stats.ItemsAdded++
+		if len(tasks) > 0 {
+			for _, t := range tasks {
+				stats.AddedItemIDs = appendCappedUniqueID(stats.AddedItemIDs, t.ItemID)
+			}
+		} else if existing, findErr := s.repo.FindItemByMediaSourcePath(ctx, lib.ID, path); findErr == nil && existing != nil {
+			stats.AddedItemIDs = appendCappedUniqueID(stats.AddedItemIDs, existing.ID)
+		}
 		if trackProgress {
 			s.recordDiscoveryItem(lib.ID, filepath.Base(path), true, false, false)
 		}
@@ -1076,26 +1112,34 @@ func (s *Scanner) runPhaseBWithOptions(ctx context.Context, libraryID string, ta
 
 	pool := s.budgetPool()
 	var enriched atomic.Int64
+	var updatedMu sync.Mutex
+	var updatedIDs []string
+	recordUpdatedID := func(id string) {
+		updatedMu.Lock()
+		updatedIDs = appendCappedUniqueID(updatedIDs, id)
+		updatedMu.Unlock()
+	}
 
 	// Wave 1: Series and Movie tasks (populates parent Series TMDB IDs in SQLite).
-	s.runEnrichWave(ctx, libraryID, pool, wave1, &enriched, trackProgress)
+	s.runEnrichWave(ctx, libraryID, pool, wave1, &enriched, recordUpdatedID, trackProgress)
 
 	// Wave 2: Season and Episode tasks (can read parent Series TMDB IDs from SQLite).
 	if ctx.Err() == nil {
-		s.runEnrichWave(ctx, libraryID, pool, wave2, &enriched, trackProgress)
+		s.runEnrichWave(ctx, libraryID, pool, wave2, &enriched, recordUpdatedID, trackProgress)
 	}
 
 	n := int(enriched.Load())
 	if n > 0 {
 		s.publishLibraryChanged(ctx, libraryID, ScanStats{
-			LibraryID:    libraryID,
-			ItemsUpdated: n,
+			LibraryID:      libraryID,
+			ItemsUpdated:   n,
+			UpdatedItemIDs: updatedIDs,
 		}, "enrichment")
 	}
 	return n
 }
 
-func (s *Scanner) runEnrichWave(ctx context.Context, libraryID string, pool *budget.Pool, tasks []enrichTask, enriched *atomic.Int64, trackProgress bool) {
+func (s *Scanner) runEnrichWave(ctx context.Context, libraryID string, pool *budget.Pool, tasks []enrichTask, enriched *atomic.Int64, recordUpdatedID func(string), trackProgress bool) {
 	if len(tasks) == 0 {
 		return
 	}
@@ -1129,6 +1173,9 @@ func (s *Scanner) runEnrichWave(ctx context.Context, libraryID string, pool *bud
 					itemUpdated := s.enrichItemWithProgress(workCtx, task, trackProgress)
 					if itemUpdated {
 						enriched.Add(1)
+						if recordUpdatedID != nil {
+							recordUpdatedID(task.ItemID)
+						}
 					}
 					if trackProgress {
 						s.recordEnrichDone(libraryID, itemUpdated)
@@ -1192,6 +1239,7 @@ func (s *Scanner) enrichItemWithProgress(ctx context.Context, task enrichTask, t
 							Name:               ch.Name,
 						}
 					}
+					ClassifyChapterMarkers(chapters)
 					rec.Extra.Chapters = chapters
 					recDirty = true
 				}
@@ -1508,17 +1556,59 @@ func (s *Scanner) ensureAutoBoxSet(ctx context.Context, movie *sqlite.ItemRecord
 	}
 }
 
+var (
+	reIntroChapter   = regexp.MustCompile(`(?i)(?:^|[\s\-_:\[\(])(?:intro|opening|op)(?:$|[\s\-_:\]\)0-9])|片[头頭]|オープニング`)
+	reCreditsChapter = regexp.MustCompile(`(?i)(?:^|[\s\-_:\[\(])(?:credits|outro|ending|ed)(?:$|[\s\-_:\]\)0-9])|片尾|エンディング`)
+)
+
+// ClassifyChapterMarkers sets Emby MarkerType ("IntroStart", "IntroEnd", "CreditsStart")
+// on chapters matching common multilingual intro/opening and credits/ending naming patterns.
+func ClassifyChapterMarkers(chapters []sqlite.ChapterRecord) {
+	if len(chapters) == 0 {
+		return
+	}
+	for i := range chapters {
+		name := strings.TrimSpace(chapters[i].Name)
+		if name == "" {
+			continue
+		}
+		switch {
+		case reIntroChapter.MatchString(name):
+			chapters[i].MarkerType = "IntroStart"
+		case reCreditsChapter.MatchString(name):
+			chapters[i].MarkerType = "CreditsStart"
+		}
+	}
+	for i := 0; i < len(chapters)-1; i++ {
+		if chapters[i].MarkerType == "IntroStart" && chapters[i+1].MarkerType == "" {
+			chapters[i+1].MarkerType = "IntroEnd"
+		}
+	}
+}
+
 func (s *Scanner) publishLibraryChanged(ctx context.Context, libraryID string, stats ScanStats, phase string) {
 	if s.bus == nil {
 		return
+	}
+	added := stats.AddedItemIDs
+	if added == nil {
+		added = []string{}
+	}
+	updated := stats.UpdatedItemIDs
+	if updated == nil {
+		updated = []string{}
+	}
+	removed := stats.RemovedItemIDs
+	if removed == nil {
+		removed = []string{}
 	}
 	s.bus.Publish(ctx, eventbus.Event{
 		Type: eventbus.EventLibraryChanged,
 		Payload: map[string]any{
 			"LibraryId":    libraryID,
-			"ItemsAdded":   stats.ItemsAdded,
-			"ItemsUpdated": stats.ItemsUpdated,
-			"ItemsDeleted": stats.ItemsDeleted,
+			"ItemsAdded":   added,
+			"ItemsUpdated": updated,
+			"ItemsRemoved": removed,
 			"Phase":        phase,
 		},
 	})

@@ -4,6 +4,53 @@ import wasmUrl from 'jassub/dist/jassub-worker.wasm?url'
 import modernWasmUrl from 'jassub/dist/jassub-worker-modern.wasm?url'
 import fallbackFontUrl from 'jassub/dist/default.woff2?url'
 
+export const SERVER_CJK_FALLBACK_FONT_URL = '/emby/System/Fonts/Fallback'
+export const SERVER_CJK_FALLBACK_FONT_NAME = 'noto sans cjk'
+const FALLBACK_FONT_PROBE_TIMEOUT_MS = 2500
+
+let serverFallbackFontProbePromise: Promise<string | null> | null = null
+
+/**
+ * 探测服务端是否提供内置/托管 CJK 兜底字体（`/emby/System/Fonts/Fallback`）。
+ * 使用模块级缓存 Promise，每个浏览器会话仅探测一次；404/离线/测试环境下静默降级为本地 `liberation sans`。
+ */
+export function probeServerFallbackFont(): Promise<string | null> {
+  if (serverFallbackFontProbePromise) {
+    return serverFallbackFontProbePromise
+  }
+  serverFallbackFontProbePromise = (async () => {
+    if (typeof fetch !== 'function') return null
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+    const timer = controller
+      ? setTimeout(() => {
+          controller.abort()
+        }, FALLBACK_FONT_PROBE_TIMEOUT_MS)
+      : null
+    try {
+      const res = await fetch(SERVER_CJK_FALLBACK_FONT_URL, {
+        method: 'HEAD',
+        signal: controller?.signal,
+      })
+      if (!res || !res.ok || res.status !== 200) return null
+      const ct = (res.headers?.get('content-type') || '').toLowerCase().trim()
+      const isFontContentType =
+        ct.length > 0 &&
+        (ct.startsWith('font/') || ct.includes('font') || ct.startsWith('application/octet-stream'))
+      return isFontContentType ? SERVER_CJK_FALLBACK_FONT_URL : null
+    } catch {
+      return null
+    } finally {
+      if (timer !== null) clearTimeout(timer)
+    }
+  })()
+  return serverFallbackFontProbePromise
+}
+
+/** 仅用于单元测试重置模块级 CJK 字体探测缓存 */
+export function resetServerFallbackFontProbeCache(): void {
+  serverFallbackFontProbePromise = null
+}
+
 export interface AssMountOptions {
   /** MKV 内封字体附件 URL 列表，自动挂载给 libass/JASSUB */
   fonts?: string[]
@@ -87,9 +134,21 @@ export class AssJassubRenderer {
     if (!res.ok) {
       throw new Error(`加载 ASS/SSA 字幕失败 (${res.status})`)
     }
-    const subContent = await res.text()
+    const [subContent, serverCjkFontUrl] = await Promise.all([
+      res.text(),
+      probeServerFallbackFont(),
+    ])
     if (seq !== this.mountSeq || signal.aborted || this.destroyed) {
       return
+    }
+
+    const availableFonts: Record<string, string> = {
+      'liberation sans': fallbackFontUrl,
+    }
+    let fallbackFont = 'liberation sans'
+    if (serverCjkFontUrl) {
+      availableFonts[SERVER_CJK_FALLBACK_FONT_NAME] = serverCjkFontUrl
+      fallbackFont = SERVER_CJK_FALLBACK_FONT_NAME
     }
 
     const jassubOptions: JassubConstructorOptions = {
@@ -101,10 +160,8 @@ export class AssJassubRenderer {
       modernWasmUrl,
       timeOffset: this.timeOffset,
       fonts: attachmentFonts.length > 0 ? attachmentFonts : undefined,
-      fallbackFont: 'liberation sans',
-      availableFonts: {
-        'liberation sans': fallbackFontUrl,
-      },
+      fallbackFont,
+      availableFonts,
       prescaleFactor: 1.0,
       offscreenRender: false,
     }
