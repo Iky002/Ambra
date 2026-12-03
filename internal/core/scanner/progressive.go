@@ -895,6 +895,74 @@ func (s *Scanner) reindexExtraParent(ctx context.Context, lib *sqlite.LibraryRec
 	return true
 }
 
+func findDiscMainFeature(dir string) (string, bool) {
+	base := filepath.Base(dir)
+	switch {
+	case strings.EqualFold(base, "BDMV"):
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return "", false
+		}
+		var streamDir string
+		for _, e := range entries {
+			if e.IsDir() && strings.EqualFold(e.Name(), "STREAM") {
+				streamDir = filepath.Join(dir, e.Name())
+				break
+			}
+		}
+		if streamDir == "" {
+			return "", false
+		}
+		streamEntries, err := os.ReadDir(streamDir)
+		if err != nil {
+			return "", true
+		}
+		var bestPath string
+		var bestSize int64 = -1
+		for _, e := range streamEntries {
+			if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".m2ts") {
+				continue
+			}
+			fi, err := e.Info()
+			if err != nil || !fi.Mode().IsRegular() {
+				continue
+			}
+			if fi.Size() > bestSize {
+				bestSize = fi.Size()
+				bestPath = filepath.Join(streamDir, e.Name())
+			}
+		}
+		return bestPath, true
+
+	case strings.EqualFold(base, "VIDEO_TS"):
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return "", false
+		}
+		var bestPath string
+		var bestSize int64 = -1
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			lower := strings.ToLower(e.Name())
+			if !strings.HasPrefix(lower, "vts_") || !strings.HasSuffix(lower, ".vob") {
+				continue
+			}
+			fi, err := e.Info()
+			if err != nil || !fi.Mode().IsRegular() {
+				continue
+			}
+			if fi.Size() > bestSize {
+				bestSize = fi.Size()
+				bestPath = filepath.Join(dir, e.Name())
+			}
+		}
+		return bestPath, true
+	}
+	return "", false
+}
+
 func (s *Scanner) runPhaseA(ctx context.Context, lib *sqlite.LibraryRecord, roots []string, discovered map[string]struct{}, stats *ScanStats) ([]enrichTask, bool, error) {
 	var allTasks []enrichTask
 	walkHadError := false
@@ -955,6 +1023,21 @@ func (s *Scanner) runPhaseAWithRootAndDepth(ctx context.Context, lib *sqlite.Lib
 		if info.IsDir() {
 			if path != filepath.Clean(walkRoot) && strings.HasPrefix(name, ".") {
 				return filepath.SkipDir
+			}
+			if !strings.EqualFold(lib.CollectionType, "music") {
+				if mainFile, isDiscDir := findDiscMainFeature(path); isDiscDir {
+					if mainFile != "" && isPathWithinRoot(logicalRoot, mainFile) {
+						if discovered != nil {
+							discovered[filepath.Clean(mainFile)] = struct{}{}
+						}
+						itemTasks, err := s.processDiscoveredFileWithProgress(ctx, lib, logicalRoot, mainFile, false, seriesCache, seasonCache, artistCache, albumCache, seenSeriesEnrich, seenSeriesExtras, batch, stats, trackProgress)
+						if err != nil {
+							return err
+						}
+						tasks = append(tasks, itemTasks...)
+					}
+					return filepath.SkipDir
+				}
 			}
 			return nil
 		}

@@ -201,6 +201,59 @@ func (h *Handler) handleSetCodecParameters(w http.ResponseWriter, r *http.Reques
 // --- /Libraries & /Library/* ---
 
 func (h *Handler) handleLibraryAvailableOptions(w http.ResponseWriter, _ *http.Request) {
+	metaFetchers := make([]map[string]any, 0)
+	imageFetchers := make([]map[string]any, 0)
+	subtitleFetchers := make([]map[string]any, 0)
+
+	seenMeta := make(map[string]bool)
+	seenImage := make(map[string]bool)
+	seenSub := make(map[string]bool)
+
+	if h.registry != nil {
+		for _, m := range h.registry.List() {
+			if !m.Enabled {
+				continue
+			}
+			name := strings.TrimSpace(m.Name)
+			if name == "" {
+				continue
+			}
+			lowerName := strings.ToLower(name)
+			lowerID := strings.ToLower(strings.TrimSpace(m.ID))
+			isLocalNFO := lowerID == "local_nfo" || lowerName == "nfo" || strings.Contains(lowerName, "local nfo")
+			for _, k := range m.Kinds {
+				switch strings.ToLower(strings.TrimSpace(string(k))) {
+				case "metadata":
+					if !isLocalNFO && !seenMeta[lowerName] {
+						seenMeta[lowerName] = true
+						metaFetchers = append(metaFetchers, map[string]any{"Name": name, "DefaultEnabled": true})
+					}
+					if !isLocalNFO && !seenImage[lowerName] {
+						seenImage[lowerName] = true
+						imageFetchers = append(imageFetchers, map[string]any{"Name": name, "DefaultEnabled": true})
+					}
+				case "image":
+					if !isLocalNFO && !seenImage[lowerName] {
+						seenImage[lowerName] = true
+						imageFetchers = append(imageFetchers, map[string]any{"Name": name, "DefaultEnabled": true})
+					}
+				case "subtitle":
+					if !seenSub[lowerName] {
+						seenSub[lowerName] = true
+						subtitleFetchers = append(subtitleFetchers, map[string]any{"Name": name, "DefaultEnabled": true})
+					}
+				}
+			}
+		}
+	}
+	if len(metaFetchers) == 0 {
+		metaFetchers = []map[string]any{{"Name": "TheMovieDb", "DefaultEnabled": true}}
+	}
+	if len(imageFetchers) == 0 {
+		imageFetchers = []map[string]any{{"Name": "TheMovieDb", "DefaultEnabled": true}}
+	}
+
+	supportedImages := []string{"Primary", "Backdrop", "Logo", "Thumb", "Banner", "Art", "Disc"}
 	httpx.JSON(w, http.StatusOK, map[string]any{
 		"MetadataSavers": []map[string]any{
 			{"Name": "Nfo", "DefaultEnabled": true},
@@ -208,28 +261,20 @@ func (h *Handler) handleLibraryAvailableOptions(w http.ResponseWriter, _ *http.R
 		"MetadataReaders": []map[string]any{
 			{"Name": "Nfo", "DefaultEnabled": true},
 		},
-		"SubtitleFetchers": []map[string]any{},
+		"SubtitleFetchers": subtitleFetchers,
 		"LyricsFetchers":   []map[string]any{},
 		"TypeOptions": []map[string]any{
 			{
-				"Type": "Movie",
-				"MetadataFetchers": []map[string]any{
-					{"Name": "TheMovieDb", "DefaultEnabled": true},
-				},
-				"ImageFetchers": []map[string]any{
-					{"Name": "TheMovieDb", "DefaultEnabled": true},
-				},
-				"SupportedImageTypes": []string{"Primary", "Backdrop", "Logo", "Thumb"},
+				"Type":                "Movie",
+				"MetadataFetchers":    metaFetchers,
+				"ImageFetchers":       imageFetchers,
+				"SupportedImageTypes": supportedImages,
 			},
 			{
-				"Type": "Series",
-				"MetadataFetchers": []map[string]any{
-					{"Name": "TheMovieDb", "DefaultEnabled": true},
-				},
-				"ImageFetchers": []map[string]any{
-					{"Name": "TheMovieDb", "DefaultEnabled": true},
-				},
-				"SupportedImageTypes": []string{"Primary", "Backdrop", "Logo", "Banner"},
+				"Type":                "Series",
+				"MetadataFetchers":    metaFetchers,
+				"ImageFetchers":       imageFetchers,
+				"SupportedImageTypes": supportedImages,
 			},
 		},
 	})

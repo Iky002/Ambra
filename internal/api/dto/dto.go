@@ -63,6 +63,8 @@ type UserPolicy struct {
 	BlockUnratedItems              []string `json:"BlockUnratedItems,omitempty"`
 	BlockedTags                    []string `json:"BlockedTags"`
 	AllowedTags                    []string `json:"AllowedTags,omitempty"`
+	SimultaneousStreamLimit        int      `json:"SimultaneousStreamLimit,omitempty"`
+	RemoteClientBitrateLimit       int      `json:"RemoteClientBitrateLimit,omitempty"`
 	AuthenticationProviderId       string   `json:"AuthenticationProviderId"`
 }
 

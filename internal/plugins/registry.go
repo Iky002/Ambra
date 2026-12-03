@@ -380,6 +380,12 @@ func normalizeProviderToken(s string) string {
 		return "tmdb"
 	case "thetvdb", "tvdb", "ambra.builtin.tvdb":
 		return "tvdb"
+	case "douban", "豆瓣", "ambra.builtin.douban":
+		return "douban"
+	case "bangumi", "bgm", "番组计划", "ambra.builtin.bangumi":
+		return "bangumi"
+	case "fanart", "fanart.tv", "ambra.builtin.fanart":
+		return "fanart"
 	case "nfo", "localnfo", "ambra.builtin.nfo":
 		return "nfo"
 	default:

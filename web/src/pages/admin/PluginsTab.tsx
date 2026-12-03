@@ -52,6 +52,9 @@ export const DEFAULT_OPENSUBTITLES_BASE_URL = 'https://api.opensubtitles.com/api
 export const DEFAULT_ASSRT_BASE_URL = 'https://api.assrt.net/v1'
 export const DEFAULT_ZIMUKU_BASE_URL = 'https://srtku.com'
 export const DEFAULT_SUBHD_BASE_URL = 'https://subhd.tv'
+export const DEFAULT_DOUBAN_BASE_URL = 'https://frodo.douban.com/api/v2'
+export const DEFAULT_BANGUMI_BASE_URL = 'https://api.bgm.tv/v0'
+export const DEFAULT_FANART_BASE_URL = 'https://webservice.fanart.tv/v3'
 const DEFAULT_TMDB_BASE_URL = 'https://api.themoviedb.org/3'
 const DEFAULT_TVDB_BASE_URL = 'https://api4.thetvdb.com/v4'
 
@@ -128,6 +131,21 @@ export function isZimukuPlugin(p: PluginInfo | null): boolean {
 export function isSubhdPlugin(p: PluginInfo | null): boolean {
   if (!p) return false
   return p.Id === 'ambra.builtin.subhd' || `${p.Id} ${p.Name}`.toLowerCase().includes('subhd')
+}
+
+export function isDoubanPlugin(p: PluginInfo | null): boolean {
+  if (!p) return false
+  return p.Id === 'ambra.builtin.douban' || `${p.Id} ${p.Name}`.toLowerCase().includes('douban')
+}
+
+export function isBangumiPlugin(p: PluginInfo | null): boolean {
+  if (!p) return false
+  return p.Id === 'ambra.builtin.bangumi' || `${p.Id} ${p.Name}`.toLowerCase().includes('bangumi')
+}
+
+export function isFanartPlugin(p: PluginInfo | null): boolean {
+  if (!p) return false
+  return p.Id === 'ambra.builtin.fanart' || `${p.Id} ${p.Name}`.toLowerCase().includes('fanart')
 }
 
 interface SecretInputFieldProps {
@@ -263,6 +281,24 @@ export function PluginsTab() {
   const [subhdCookie, setSubhdCookie] = useState('')
   const [subhdCookieConfigured, setSubhdCookieConfigured] = useState(false)
   const [subhdCookieCleared, setSubhdCookieCleared] = useState(false)
+  const [doubanBaseUrl, setDoubanBaseUrl] = useState(DEFAULT_DOUBAN_BASE_URL)
+  const [doubanApiKey, setDoubanApiKey] = useState('')
+  const [doubanApiKeyConfigured, setDoubanApiKeyConfigured] = useState(false)
+  const [doubanApiKeyCleared, setDoubanApiKeyCleared] = useState(false)
+  const [doubanCookie, setDoubanCookie] = useState('')
+  const [doubanCookieConfigured, setDoubanCookieConfigured] = useState(false)
+  const [doubanCookieCleared, setDoubanCookieCleared] = useState(false)
+  const [bangumiBaseUrl, setBangumiBaseUrl] = useState(DEFAULT_BANGUMI_BASE_URL)
+  const [bangumiAccessToken, setBangumiAccessToken] = useState('')
+  const [bangumiAccessTokenConfigured, setBangumiAccessTokenConfigured] = useState(false)
+  const [bangumiAccessTokenCleared, setBangumiAccessTokenCleared] = useState(false)
+  const [fanartBaseUrl, setFanartBaseUrl] = useState(DEFAULT_FANART_BASE_URL)
+  const [fanartApiKey, setFanartApiKey] = useState('')
+  const [fanartApiKeyConfigured, setFanartApiKeyConfigured] = useState(false)
+  const [fanartApiKeyCleared, setFanartApiKeyCleared] = useState(false)
+  const [fanartClientKey, setFanartClientKey] = useState('')
+  const [fanartClientKeyConfigured, setFanartClientKeyConfigured] = useState(false)
+  const [fanartClientKeyCleared, setFanartClientKeyCleared] = useState(false)
   const [initialBaseUrl, setInitialBaseUrl] = useState('')
   const [enable302, setEnable302] = useState(true)
   const [strmLoopbackHosts, setStrmLoopbackHosts] = useState('')
@@ -297,6 +333,9 @@ export function PluginsTab() {
     if (isAssrtPlugin(p)) return DEFAULT_ASSRT_BASE_URL
     if (isZimukuPlugin(p)) return DEFAULT_ZIMUKU_BASE_URL
     if (isSubhdPlugin(p)) return DEFAULT_SUBHD_BASE_URL
+    if (isDoubanPlugin(p)) return DEFAULT_DOUBAN_BASE_URL
+    if (isBangumiPlugin(p)) return DEFAULT_BANGUMI_BASE_URL
+    if (isFanartPlugin(p)) return DEFAULT_FANART_BASE_URL
     if (isTmdbPlugin(p)) return DEFAULT_TMDB_BASE_URL
     if (isTvdbPlugin(p)) return DEFAULT_TVDB_BASE_URL
     return ''
@@ -351,6 +390,24 @@ export function PluginsTab() {
     setSubhdCookie('')
     setSubhdCookieConfigured(false)
     setSubhdCookieCleared(false)
+    setDoubanBaseUrl(DEFAULT_DOUBAN_BASE_URL)
+    setDoubanApiKey('')
+    setDoubanApiKeyConfigured(false)
+    setDoubanApiKeyCleared(false)
+    setDoubanCookie('')
+    setDoubanCookieConfigured(false)
+    setDoubanCookieCleared(false)
+    setBangumiBaseUrl(DEFAULT_BANGUMI_BASE_URL)
+    setBangumiAccessToken('')
+    setBangumiAccessTokenConfigured(false)
+    setBangumiAccessTokenCleared(false)
+    setFanartBaseUrl(DEFAULT_FANART_BASE_URL)
+    setFanartApiKey('')
+    setFanartApiKeyConfigured(false)
+    setFanartApiKeyCleared(false)
+    setFanartClientKey('')
+    setFanartClientKeyConfigured(false)
+    setFanartClientKeyCleared(false)
     setInitialBaseUrl(resolveDefaultBaseUrl(plugin))
     setEnable302(true)
     setStrmLoopbackHosts('')
@@ -549,6 +606,107 @@ export function PluginsTab() {
           for (const k of SUBTITLE_PROVIDER_CONFIG_KEYS) delete rest[k]
         }
 
+        if (isDoubanPlugin(plugin)) {
+          const baseVal = pickNonEmptyString(cfg, ['base_url', 'BaseURL', 'BaseUrl']).trim()
+          const resolvedBase = baseVal || DEFAULT_DOUBAN_BASE_URL
+          setDoubanBaseUrl(resolvedBase)
+          setInitialBaseUrl(resolvedBase)
+
+          const keyVal = pickNonEmptyString(cfg, ['api_key', 'ApiKey', 'douban_api_key'])
+          if (keyVal === MASKED_PLUGIN_SECRET) {
+            setDoubanApiKey('')
+            setDoubanApiKeyConfigured(true)
+          } else if (keyVal) {
+            setDoubanApiKey(keyVal)
+          }
+
+          const cookieVal = pickNonEmptyString(cfg, ['cookie', 'Cookie'])
+          if (cookieVal === MASKED_PLUGIN_SECRET) {
+            setDoubanCookie('')
+            setDoubanCookieConfigured(true)
+          } else if (cookieVal) {
+            setDoubanCookie(cookieVal)
+          }
+
+          delete rest.base_url
+          delete rest.BaseURL
+          delete rest.BaseUrl
+          delete rest.api_key
+          delete rest.ApiKey
+          delete rest.douban_api_key
+          delete rest.cookie
+          delete rest.Cookie
+        }
+
+        if (isBangumiPlugin(plugin)) {
+          const baseVal = pickNonEmptyString(cfg, ['base_url', 'BaseURL', 'BaseUrl']).trim()
+          const resolvedBase = baseVal || DEFAULT_BANGUMI_BASE_URL
+          setBangumiBaseUrl(resolvedBase)
+          setInitialBaseUrl(resolvedBase)
+
+          const tokenVal = pickNonEmptyString(cfg, [
+            'access_token',
+            'AccessToken',
+            'token',
+            'Token',
+            'api_key',
+            'ApiKey',
+          ])
+          if (tokenVal === MASKED_PLUGIN_SECRET) {
+            setBangumiAccessToken('')
+            setBangumiAccessTokenConfigured(true)
+          } else if (tokenVal) {
+            setBangumiAccessToken(tokenVal)
+          }
+
+          delete rest.base_url
+          delete rest.BaseURL
+          delete rest.BaseUrl
+          delete rest.access_token
+          delete rest.AccessToken
+          delete rest.token
+          delete rest.Token
+          delete rest.api_key
+          delete rest.ApiKey
+        }
+
+        if (isFanartPlugin(plugin)) {
+          const baseVal = pickNonEmptyString(cfg, ['base_url', 'BaseURL', 'BaseUrl']).trim()
+          const resolvedBase = baseVal || DEFAULT_FANART_BASE_URL
+          setFanartBaseUrl(resolvedBase)
+          setInitialBaseUrl(resolvedBase)
+
+          const apiKeyVal = pickNonEmptyString(cfg, ['api_key', 'ApiKey', 'fanart_api_key'])
+          if (apiKeyVal === MASKED_PLUGIN_SECRET) {
+            setFanartApiKey('')
+            setFanartApiKeyConfigured(true)
+          } else if (apiKeyVal) {
+            setFanartApiKey(apiKeyVal)
+          }
+
+          const clientKeyVal = pickNonEmptyString(cfg, [
+            'client_key',
+            'ClientKey',
+            'fanart_client_key',
+          ])
+          if (clientKeyVal === MASKED_PLUGIN_SECRET) {
+            setFanartClientKey('')
+            setFanartClientKeyConfigured(true)
+          } else if (clientKeyVal) {
+            setFanartClientKey(clientKeyVal)
+          }
+
+          delete rest.base_url
+          delete rest.BaseURL
+          delete rest.BaseUrl
+          delete rest.api_key
+          delete rest.ApiKey
+          delete rest.fanart_api_key
+          delete rest.client_key
+          delete rest.ClientKey
+          delete rest.fanart_client_key
+        }
+
         if (isStrmPlugin(plugin)) {
           if (typeof cfg.enable_302 === 'boolean') setEnable302(cfg.enable_302)
           else if (typeof cfg.Enable302 === 'boolean') setEnable302(cfg.Enable302)
@@ -590,7 +748,10 @@ export function PluginsTab() {
           !isOpenSubtitlesPlugin(plugin) &&
           !isAssrtPlugin(plugin) &&
           !isZimukuPlugin(plugin) &&
-          !isSubhdPlugin(plugin)
+          !isSubhdPlugin(plugin) &&
+          !isDoubanPlugin(plugin) &&
+          !isBangumiPlugin(plugin) &&
+          !isFanartPlugin(plugin)
         ) {
           const baseVal = pickNonEmptyString(cfg, ['base_url', 'BaseURL', 'BaseUrl']).trim()
           if (baseVal) setInitialBaseUrl(baseVal)
@@ -630,6 +791,15 @@ export function PluginsTab() {
     }
     if (isSubhdPlugin(editingPlugin)) {
       return subhdBaseUrl.trim() || DEFAULT_SUBHD_BASE_URL
+    }
+    if (isDoubanPlugin(editingPlugin)) {
+      return doubanBaseUrl.trim() || DEFAULT_DOUBAN_BASE_URL
+    }
+    if (isBangumiPlugin(editingPlugin)) {
+      return bangumiBaseUrl.trim() || DEFAULT_BANGUMI_BASE_URL
+    }
+    if (isFanartPlugin(editingPlugin)) {
+      return fanartBaseUrl.trim() || DEFAULT_FANART_BASE_URL
     }
     if (extraJson.trim()) {
       try {
@@ -766,6 +936,43 @@ export function PluginsTab() {
         subhdCookieConfigured,
         subhdCookieCleared || baseUrlOriginChanged,
       )
+    }
+
+    if (isDoubanPlugin(editingPlugin)) {
+      payload.base_url = doubanBaseUrl.trim() || DEFAULT_DOUBAN_BASE_URL
+      payload.api_key = resolveSecretForSubmit(
+        doubanApiKey,
+        doubanApiKeyConfigured,
+        doubanApiKeyCleared || baseUrlOriginChanged,
+      )
+      payload.cookie = resolveSecretForSubmit(
+        doubanCookie,
+        doubanCookieConfigured,
+        doubanCookieCleared || baseUrlOriginChanged,
+      )
+    }
+
+    if (isBangumiPlugin(editingPlugin)) {
+      payload.base_url = bangumiBaseUrl.trim() || DEFAULT_BANGUMI_BASE_URL
+      payload.access_token = resolveSecretForSubmit(
+        bangumiAccessToken,
+        bangumiAccessTokenConfigured,
+        bangumiAccessTokenCleared || baseUrlOriginChanged,
+      )
+    }
+
+    if (isFanartPlugin(editingPlugin)) {
+      payload.api_key = resolveSecretForSubmit(
+        fanartApiKey,
+        fanartApiKeyConfigured,
+        fanartApiKeyCleared || baseUrlOriginChanged,
+      )
+      payload.client_key = resolveSecretForSubmit(
+        fanartClientKey,
+        fanartClientKeyConfigured,
+        fanartClientKeyCleared || baseUrlOriginChanged,
+      )
+      payload.base_url = fanartBaseUrl.trim() || DEFAULT_FANART_BASE_URL
     }
 
     if (isTraktPlugin(editingPlugin)) {
@@ -1525,6 +1732,195 @@ export function PluginsTab() {
                       }}
                       onUndoClear={() => setSubhdCookieCleared(false)}
                     />
+                  </div>
+                )}
+
+                {isDoubanPlugin(editingPlugin) && (
+                  <div className="space-y-3 rounded-xl border border-emerald-500/20 bg-emerald-500/[0.04] p-4">
+                    <p className="text-xs font-semibold text-emerald-300">
+                      {t('admin.plugins.doubanSectionTitle')}
+                    </p>
+                    <p className="text-xs leading-relaxed text-zinc-400">
+                      {t('admin.plugins.doubanHint')}
+                    </p>
+                    <div>
+                      <label
+                        htmlFor="douban-base-url"
+                        className="mb-1.5 block text-xs font-medium text-zinc-400"
+                      >
+                        {t('admin.plugins.apiBaseUrlLabel')}
+                      </label>
+                      <input
+                        id="douban-base-url"
+                        type="url"
+                        autoComplete="off"
+                        value={doubanBaseUrl}
+                        onChange={(e) => setDoubanBaseUrl(e.target.value)}
+                        placeholder={DEFAULT_DOUBAN_BASE_URL}
+                        className="w-full rounded-xl border border-white/10 bg-black/40 px-3.5 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                      />
+                    </div>
+                    <SecretInputField
+                      id="douban-api-key"
+                      label={t('admin.plugins.doubanApiKeyLabel')}
+                      value={doubanApiKey}
+                      configured={doubanApiKeyConfigured}
+                      cleared={doubanApiKeyCleared}
+                      emptyPlaceholder={t('admin.plugins.doubanApiKeyPlaceholder')}
+                      configuredPlaceholder={activeConfiguredPlaceholder}
+                      clearedPlaceholder={t('admin.plugins.apiKeyClearedPlaceholder')}
+                      clearLabel={t('admin.plugins.clearSecret')}
+                      undoClearLabel={t('admin.plugins.undoClearSecret')}
+                      onChange={(val) => {
+                        setDoubanApiKey(val)
+                        if (val.trim()) setDoubanApiKeyCleared(false)
+                      }}
+                      onClear={() => {
+                        setDoubanApiKey('')
+                        setDoubanApiKeyCleared(true)
+                      }}
+                      onUndoClear={() => setDoubanApiKeyCleared(false)}
+                    />
+                    <SecretInputField
+                      id="douban-cookie"
+                      label={t('admin.plugins.cookieOptionalLabel')}
+                      value={doubanCookie}
+                      configured={doubanCookieConfigured}
+                      cleared={doubanCookieCleared}
+                      emptyPlaceholder={t('admin.plugins.cookieOptionalPlaceholder')}
+                      configuredPlaceholder={activeConfiguredPlaceholder}
+                      clearedPlaceholder={t('admin.plugins.apiKeyClearedPlaceholder')}
+                      clearLabel={t('admin.plugins.clearSecret')}
+                      undoClearLabel={t('admin.plugins.undoClearSecret')}
+                      onChange={(val) => {
+                        setDoubanCookie(val)
+                        if (val.trim()) setDoubanCookieCleared(false)
+                      }}
+                      onClear={() => {
+                        setDoubanCookie('')
+                        setDoubanCookieCleared(true)
+                      }}
+                      onUndoClear={() => setDoubanCookieCleared(false)}
+                    />
+                  </div>
+                )}
+
+                {isBangumiPlugin(editingPlugin) && (
+                  <div className="space-y-3 rounded-xl border border-pink-500/20 bg-pink-500/[0.04] p-4">
+                    <p className="text-xs font-semibold text-pink-300">
+                      {t('admin.plugins.bangumiSectionTitle')}
+                    </p>
+                    <p className="text-xs leading-relaxed text-zinc-400">
+                      {t('admin.plugins.bangumiHint')}
+                    </p>
+                    <div>
+                      <label
+                        htmlFor="bangumi-base-url"
+                        className="mb-1.5 block text-xs font-medium text-zinc-400"
+                      >
+                        {t('admin.plugins.apiBaseUrlLabel')}
+                      </label>
+                      <input
+                        id="bangumi-base-url"
+                        type="url"
+                        autoComplete="off"
+                        value={bangumiBaseUrl}
+                        onChange={(e) => setBangumiBaseUrl(e.target.value)}
+                        placeholder={DEFAULT_BANGUMI_BASE_URL}
+                        className="w-full rounded-xl border border-white/10 bg-black/40 px-3.5 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                      />
+                    </div>
+                    <SecretInputField
+                      id="bangumi-access-token"
+                      label={t('admin.plugins.bangumiAccessTokenLabel')}
+                      value={bangumiAccessToken}
+                      configured={bangumiAccessTokenConfigured}
+                      cleared={bangumiAccessTokenCleared}
+                      emptyPlaceholder={t('admin.plugins.bangumiAccessTokenPlaceholder')}
+                      configuredPlaceholder={activeConfiguredPlaceholder}
+                      clearedPlaceholder={t('admin.plugins.apiKeyClearedPlaceholder')}
+                      clearLabel={t('admin.plugins.clearSecret')}
+                      undoClearLabel={t('admin.plugins.undoClearSecret')}
+                      onChange={(val) => {
+                        setBangumiAccessToken(val)
+                        if (val.trim()) setBangumiAccessTokenCleared(false)
+                      }}
+                      onClear={() => {
+                        setBangumiAccessToken('')
+                        setBangumiAccessTokenCleared(true)
+                      }}
+                      onUndoClear={() => setBangumiAccessTokenCleared(false)}
+                    />
+                  </div>
+                )}
+
+                {isFanartPlugin(editingPlugin) && (
+                  <div className="space-y-3 rounded-xl border border-violet-500/20 bg-violet-500/[0.04] p-4">
+                    <p className="text-xs font-semibold text-violet-300">
+                      {t('admin.plugins.fanartSectionTitle')}
+                    </p>
+                    <p className="text-xs leading-relaxed text-zinc-400">
+                      {t('admin.plugins.fanartHint')}
+                    </p>
+                    <SecretInputField
+                      id="fanart-api-key"
+                      label={t('admin.plugins.fanartApiKeyLabel')}
+                      value={fanartApiKey}
+                      configured={fanartApiKeyConfigured}
+                      cleared={fanartApiKeyCleared}
+                      emptyPlaceholder={t('admin.plugins.fanartApiKeyPlaceholder')}
+                      configuredPlaceholder={activeConfiguredPlaceholder}
+                      clearedPlaceholder={t('admin.plugins.apiKeyClearedPlaceholder')}
+                      clearLabel={t('admin.plugins.clearSecret')}
+                      undoClearLabel={t('admin.plugins.undoClearSecret')}
+                      onChange={(val) => {
+                        setFanartApiKey(val)
+                        if (val.trim()) setFanartApiKeyCleared(false)
+                      }}
+                      onClear={() => {
+                        setFanartApiKey('')
+                        setFanartApiKeyCleared(true)
+                      }}
+                      onUndoClear={() => setFanartApiKeyCleared(false)}
+                    />
+                    <SecretInputField
+                      id="fanart-client-key"
+                      label={t('admin.plugins.fanartClientKeyLabel')}
+                      value={fanartClientKey}
+                      configured={fanartClientKeyConfigured}
+                      cleared={fanartClientKeyCleared}
+                      emptyPlaceholder={t('admin.plugins.fanartClientKeyPlaceholder')}
+                      configuredPlaceholder={activeConfiguredPlaceholder}
+                      clearedPlaceholder={t('admin.plugins.apiKeyClearedPlaceholder')}
+                      clearLabel={t('admin.plugins.clearSecret')}
+                      undoClearLabel={t('admin.plugins.undoClearSecret')}
+                      onChange={(val) => {
+                        setFanartClientKey(val)
+                        if (val.trim()) setFanartClientKeyCleared(false)
+                      }}
+                      onClear={() => {
+                        setFanartClientKey('')
+                        setFanartClientKeyCleared(true)
+                      }}
+                      onUndoClear={() => setFanartClientKeyCleared(false)}
+                    />
+                    <div>
+                      <label
+                        htmlFor="fanart-base-url"
+                        className="mb-1.5 block text-xs font-medium text-zinc-400"
+                      >
+                        {t('admin.plugins.apiBaseUrlLabel')}
+                      </label>
+                      <input
+                        id="fanart-base-url"
+                        type="url"
+                        autoComplete="off"
+                        value={fanartBaseUrl}
+                        onChange={(e) => setFanartBaseUrl(e.target.value)}
+                        placeholder={DEFAULT_FANART_BASE_URL}
+                        className="w-full rounded-xl border border-white/10 bg-black/40 px-3.5 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                      />
+                    </div>
                   </div>
                 )}
 

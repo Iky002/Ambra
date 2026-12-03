@@ -358,8 +358,16 @@ func (h *Handler) authorizeAndAcquireHLS(w http.ResponseWriter, r *http.Request,
 			}
 		}
 	}
-	if r.Method != http.MethodHead && h.cfg != nil && h.mgr != nil {
-		if limit := h.cfg.Snapshot().SimultaneousStreamLimit; limit > 0 {
+	if r.Method != http.MethodHead && h.mgr != nil {
+		globalLimit := 0
+		if h.cfg != nil {
+			globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
+		}
+		userLimit := 0
+		if pol, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
+			userLimit = pol.SimultaneousStreamLimit
+		}
+		if limit := effectiveStreamLimit(globalLimit, userLimit); limit > 0 {
 			release, ok := h.mgr.TryAcquireStreamSlot(limit, transcode.SessionKey(params))
 			if !ok {
 				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
@@ -369,6 +377,20 @@ func (h *Handler) authorizeAndAcquireHLS(w http.ResponseWriter, r *http.Request,
 		}
 	}
 	return noop, true
+}
+
+func effectiveStreamLimit(globalLimit, userLimit int) int {
+	if userLimit > 0 {
+		return userLimit
+	}
+	return globalLimit
+}
+
+func effectiveRemoteBitrateLimit(globalLimit, userLimit int) int {
+	if userLimit > 0 {
+		return userLimit
+	}
+	return globalLimit
 }
 
 func isRemoteClientRequest(r *http.Request, _ *config.Config) bool {
@@ -1457,8 +1479,16 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 	videoCodec := q.Get("VideoCodec")
 	remoteLimit := 0
 	isRemote := false
-	if h.cfg != nil {
-		remoteLimit = h.cfg.Snapshot().RemoteClientBitrateLimit
+	{
+		globalRemote := 0
+		if h.cfg != nil {
+			globalRemote = h.cfg.Snapshot().RemoteClientBitrateLimit
+		}
+		userRemote := 0
+		if pol, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
+			userRemote = pol.RemoteClientBitrateLimit
+		}
+		remoteLimit = effectiveRemoteBitrateLimit(globalRemote, userRemote)
 		if remoteLimit > 0 {
 			isRemote = isRemoteClientRequest(r, h.cfg)
 			if isRemote && (maxStreamingBitrate <= 0 || maxStreamingBitrate > remoteLimit) {

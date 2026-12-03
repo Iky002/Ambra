@@ -4,19 +4,80 @@ import {
   Award,
   ChevronDown,
   ChevronUp,
+  Clock,
   FileCode2,
   Loader2,
   Lock,
   Plus,
   Save,
   Tag,
+  Trash2,
   Unlock,
+  Users,
   X,
 } from 'lucide-react'
 import { api } from '../../api/client'
-import type { BaseItemDto, ItemMetadataUpdatePayload } from '../../api/types'
+import type {
+  BaseItemDto,
+  BaseItemPerson,
+  ChapterInfo,
+  ItemMetadataUpdatePayload,
+} from '../../api/types'
 import { useI18n } from '../../i18n/I18nContext'
 import { AdminModal, FeedbackBanner } from '../../pages/admin/adminUtils'
+
+const TICKS_PER_SECOND = 10_000_000
+
+const PERSON_TYPES = ['Actor', 'Director', 'Writer', 'Producer'] as const
+type PersonTypeOption = (typeof PERSON_TYPES)[number]
+
+const CHAPTER_MARKER_TYPES = ['', 'IntroStart', 'IntroEnd', 'CreditsStart'] as const
+
+interface EditablePerson {
+  id: string
+  name: string
+  role: string
+  type: PersonTypeOption
+}
+
+interface EditableChapter {
+  name: string
+  timeText: string
+  markerType: string
+  imageTag?: string
+}
+
+export function ticksToTimecode(ticks?: number): string {
+  const totalSec = Math.max(0, Math.floor((ticks || 0) / TICKS_PER_SECOND))
+  const h = Math.floor(totalSec / 3600)
+  const m = Math.floor((totalSec % 3600) / 60)
+  const s = totalSec % 60
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(h)}:${pad(m)}:${pad(s)}`
+}
+
+export function parseTimecodeToTicks(raw: string): number {
+  const trimmed = raw.trim()
+  if (!trimmed) return 0
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    const sec = Number(trimmed)
+    return Number.isFinite(sec) && sec >= 0 ? Math.round(sec * TICKS_PER_SECOND) : 0
+  }
+  const parts = trimmed.split(':').map((p) => Number(p.trim()))
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return 0
+  if (parts.length === 3) {
+    return Math.round((parts[0] * 3600 + parts[1] * 60 + parts[2]) * TICKS_PER_SECOND)
+  }
+  if (parts.length === 2) {
+    return Math.round((parts[0] * 60 + parts[1]) * TICKS_PER_SECOND)
+  }
+  return 0
+}
+
+function normalizePersonType(raw?: string): PersonTypeOption {
+  const found = PERSON_TYPES.find((pt) => pt.toLowerCase() === (raw || '').trim().toLowerCase())
+  return found ?? 'Actor'
+}
 
 const LOCKABLE_FIELDS = [
   { key: 'Name', labelKey: 'modal.metadata.lockFieldName' },
@@ -62,8 +123,12 @@ export function MetadataEditorModal({
   const [sortName, setSortName] = useState('')
   const [sortNameTouched, setSortNameTouched] = useState(false)
   const [productionYear, setProductionYear] = useState('')
+  const [premiereDate, setPremiereDate] = useState('')
+  const [parentIndexNumber, setParentIndexNumber] = useState('')
+  const [indexNumber, setIndexNumber] = useState('')
   const [communityRating, setCommunityRating] = useState('')
   const [officialRating, setOfficialRating] = useState('')
+  const [studiosInput, setStudiosInput] = useState('')
   const [overview, setOverview] = useState('')
   const [genres, setGenres] = useState<string[]>([])
   const [genreInput, setGenreInput] = useState('')
@@ -71,7 +136,11 @@ export function MetadataEditorModal({
   const [tagInput, setTagInput] = useState('')
   const [tmdbId, setTmdbId] = useState('')
   const [imdbId, setImdbId] = useState('')
+  const [tvdbId, setTvdbId] = useState('')
   const [doubanId, setDoubanId] = useState('')
+  const [bangumiId, setBangumiId] = useState('')
+  const [people, setPeople] = useState<EditablePerson[]>([])
+  const [chapters, setChapters] = useState<EditableChapter[]>([])
   const [error, setError] = useState<string | null>(null)
   const [govFeedback, setGovFeedback] = useState<{
     type: 'success' | 'error'
@@ -107,8 +176,17 @@ export function MetadataEditorModal({
     setSortName(item.SortName || '')
     setSortNameTouched(false)
     setProductionYear(item.ProductionYear != null ? String(item.ProductionYear) : '')
+    setPremiereDate(item.PremiereDate ? item.PremiereDate.slice(0, 10) : '')
+    setParentIndexNumber(item.ParentIndexNumber != null ? String(item.ParentIndexNumber) : '')
+    setIndexNumber(item.IndexNumber != null ? String(item.IndexNumber) : '')
     setCommunityRating(item.CommunityRating != null ? String(item.CommunityRating) : '')
     setOfficialRating(item.OfficialRating || '')
+    setStudiosInput(
+      (item.Studios || [])
+        .map((s) => s.Name?.trim() || '')
+        .filter(Boolean)
+        .join(', '),
+    )
     setOverview(item.Overview || '')
     setGenres([...(item.Genres || [])])
     setGenreInput('')
@@ -116,7 +194,25 @@ export function MetadataEditorModal({
     setTagInput('')
     setTmdbId(item.ProviderIds?.Tmdb || '')
     setImdbId(item.ProviderIds?.Imdb || '')
+    setTvdbId(item.ProviderIds?.Tvdb || '')
     setDoubanId(item.ProviderIds?.Douban || '')
+    setBangumiId(item.ProviderIds?.Bangumi || '')
+    setPeople(
+      (item.People || []).map((p) => ({
+        id: p.Id || '',
+        name: p.Name || '',
+        role: p.Role || '',
+        type: normalizePersonType(p.Type),
+      })),
+    )
+    setChapters(
+      (item.Chapters || []).map((ch) => ({
+        name: ch.Name || '',
+        timeText: ticksToTimecode(ch.StartPositionTicks),
+        markerType: ch.MarkerType || '',
+        imageTag: ch.ImageTag,
+      })),
+    )
     setLockedFields(initLockedFields)
     setLockData(initLockData)
     savedLockStateRef.current = {
@@ -312,8 +408,57 @@ export function MetadataEditorModal({
     else delete providerIds.Tmdb
     if (imdbId.trim()) providerIds.Imdb = imdbId.trim()
     else delete providerIds.Imdb
+    if (tvdbId.trim()) providerIds.Tvdb = tvdbId.trim()
+    else delete providerIds.Tvdb
     if (doubanId.trim()) providerIds.Douban = doubanId.trim()
     else delete providerIds.Douban
+    if (bangumiId.trim()) providerIds.Bangumi = bangumiId.trim()
+    else delete providerIds.Bangumi
+
+    const studiosList = Array.from(
+      new Set(
+        studiosInput
+          .split(/[,，、]/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    ).map((studioName) => ({ Name: studioName, Id: '' }))
+
+    const trimmedPremiere = premiereDate.trim()
+    const resolvedPremiereDate =
+      trimmedPremiere === ''
+        ? item.PremiereDate
+          ? null
+          : undefined
+        : trimmedPremiere
+
+    const isSeasonOrEpisode = item.Type === 'Episode' || item.Type === 'Season'
+    const parseOptionalInt = (raw: string, prevVal?: number): number | null | undefined => {
+      const trimmed = raw.trim()
+      if (trimmed === '') {
+        return prevVal != null ? null : undefined
+      }
+      const num = Number(trimmed)
+      return Number.isInteger(num) ? num : undefined
+    }
+
+    const serializedPeople: BaseItemPerson[] = people
+      .map((p) => ({
+        Id: p.id || '',
+        Name: p.name.trim(),
+        Role: p.role.trim(),
+        Type: p.type,
+      }))
+      .filter((p) => p.Name !== '')
+
+    const serializedChapters: ChapterInfo[] = chapters
+      .map((ch) => ({
+        Name: ch.name.trim(),
+        StartPositionTicks: parseTimecodeToTicks(ch.timeText),
+        ...(ch.markerType ? { MarkerType: ch.markerType } : {}),
+        ...(ch.imageTag ? { ImageTag: ch.imageTag } : {}),
+      }))
+      .filter((ch) => ch.Name !== '' || ch.StartPositionTicks > 0 || Boolean(ch.MarkerType))
 
     const trimmedSortName = sortName.trim()
     const nameChanged = trimmedName !== (item.Name || '').trim()
@@ -334,11 +479,21 @@ export function MetadataEditorModal({
       OriginalTitle: originalTitle.trim(),
       SortName: effectiveSortName,
       ProductionYear: resolvedYear,
+      ...(resolvedPremiereDate !== undefined ? { PremiereDate: resolvedPremiereDate } : {}),
       CommunityRating: resolvedRating,
       OfficialRating: officialRating.trim(),
       Overview: overview.trim(),
       Genres: genres,
       Tags: tags,
+      Studios: studiosList,
+      People: serializedPeople,
+      Chapters: serializedChapters,
+      ...(isSeasonOrEpisode
+        ? {
+            ParentIndexNumber: parseOptionalInt(parentIndexNumber, item.ParentIndexNumber),
+            IndexNumber: parseOptionalInt(indexNumber, item.IndexNumber),
+          }
+        : {}),
       ProviderIds: providerIds,
       ...(syncLocks
         ? {
@@ -356,12 +511,14 @@ export function MetadataEditorModal({
     })
   }
 
+  const showSeasonEpisodeFields = item?.Type === 'Episode' || item?.Type === 'Season'
+
   return (
     <AdminModal
       open={open}
       title={t('modal.metadata.title')}
       subtitle={item ? `${item.Name} · ${item.Type}` : undefined}
-      maxWidthClass="max-w-2xl"
+      maxWidthClass="max-w-3xl"
       onClose={onClose}
     >
       <form onSubmit={handleSubmit} className="space-y-5">
@@ -442,7 +599,19 @@ export function MetadataEditorModal({
           </label>
         </div>
 
-        <div className="grid gap-4 sm:grid-cols-4">
+        {/* 首映日期、分级与制作公司 */}
+        <div className="grid gap-4 sm:grid-cols-3">
+          <label className="block space-y-1.5">
+            <span className="text-xs font-medium text-zinc-300">
+              {t('modal.metadata.fieldPremiereDate')}
+            </span>
+            <input
+              type="date"
+              value={premiereDate}
+              onChange={(e) => setPremiereDate(e.target.value)}
+              className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3.5 py-2 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
+            />
+          </label>
           <label className="block space-y-1.5">
             <span className="text-xs font-medium text-zinc-300">
               {t('modal.metadata.fieldOfficialRating')}
@@ -457,6 +626,53 @@ export function MetadataEditorModal({
           </label>
           <label className="block space-y-1.5">
             <span className="text-xs font-medium text-zinc-300">
+              {t('modal.metadata.fieldStudios')}
+            </span>
+            <input
+              type="text"
+              value={studiosInput}
+              onChange={(e) => setStudiosInput(e.target.value)}
+              placeholder={t('modal.metadata.fieldStudiosPlaceholder')}
+              className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3.5 py-2 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
+            />
+          </label>
+        </div>
+
+        {showSeasonEpisodeFields && (
+          <div className="grid gap-4 sm:grid-cols-2">
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-zinc-300">
+                {t('modal.metadata.fieldSeasonNumber')}
+              </span>
+              <input
+                type="number"
+                min={0}
+                value={parentIndexNumber}
+                onChange={(e) => setParentIndexNumber(e.target.value)}
+                placeholder="1"
+                className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3.5 py-2 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
+              />
+            </label>
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-zinc-300">
+                {t('modal.metadata.fieldEpisodeNumber')}
+              </span>
+              <input
+                type="number"
+                min={0}
+                value={indexNumber}
+                onChange={(e) => setIndexNumber(e.target.value)}
+                placeholder="1"
+                className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3.5 py-2 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
+              />
+            </label>
+          </div>
+        )}
+
+        {/* 外部数据源 ID */}
+        <div className="grid gap-3 sm:grid-cols-5">
+          <label className="block space-y-1.5">
+            <span className="text-xs font-medium text-zinc-300">
               {t('modal.metadata.fieldTmdbId')}
             </span>
             <input
@@ -464,7 +680,7 @@ export function MetadataEditorModal({
               value={tmdbId}
               onChange={(e) => setTmdbId(e.target.value)}
               placeholder="278"
-              className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3.5 py-2 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
+              className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3 py-2 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
             />
           </label>
           <label className="block space-y-1.5">
@@ -476,7 +692,19 @@ export function MetadataEditorModal({
               value={imdbId}
               onChange={(e) => setImdbId(e.target.value)}
               placeholder="tt0111161"
-              className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3.5 py-2 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
+              className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3 py-2 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
+            />
+          </label>
+          <label className="block space-y-1.5">
+            <span className="text-xs font-medium text-zinc-300">
+              {t('modal.metadata.fieldTvdbId')}
+            </span>
+            <input
+              type="text"
+              value={tvdbId}
+              onChange={(e) => setTvdbId(e.target.value)}
+              placeholder="121361"
+              className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3 py-2 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
             />
           </label>
           <label className="block space-y-1.5">
@@ -488,7 +716,19 @@ export function MetadataEditorModal({
               value={doubanId}
               onChange={(e) => setDoubanId(e.target.value)}
               placeholder="1292052"
-              className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3.5 py-2 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
+              className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3 py-2 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
+            />
+          </label>
+          <label className="block space-y-1.5">
+            <span className="text-xs font-medium text-zinc-300">
+              {t('modal.metadata.fieldBangumiId')}
+            </span>
+            <input
+              type="text"
+              value={bangumiId}
+              onChange={(e) => setBangumiId(e.target.value)}
+              placeholder="328609"
+              className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3 py-2 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
             />
           </label>
         </div>
@@ -506,6 +746,181 @@ export function MetadataEditorModal({
             className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3.5 py-2.5 text-sm leading-relaxed text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
           />
         </label>
+
+        {/* 演职员编辑 (People) */}
+        <div className="space-y-2.5 rounded-xl border border-white/8 bg-white/[0.02] p-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
+              <Users className="h-3.5 w-3.5 text-amber-400" />
+              {t('modal.metadata.fieldPeople')}
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                setPeople((prev) => [...prev, { id: '', name: '', role: '', type: 'Actor' }])
+              }
+              className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-white/6 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-white/12"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>{t('modal.metadata.addPersonBtn')}</span>
+            </button>
+          </div>
+          {people.length === 0 ? (
+            <p className="text-xs text-zinc-500">{t('modal.metadata.noPeople')}</p>
+          ) : (
+            <div className="max-h-48 space-y-2 overflow-y-auto pr-1">
+              {people.map((person, idx) => (
+                <div
+                  key={`person-${idx}`}
+                  className="grid grid-cols-12 items-center gap-2"
+                >
+                  <input
+                    type="text"
+                    value={person.name}
+                    onChange={(e) =>
+                      setPeople((prev) =>
+                        prev.map((row, i) => (i === idx ? { ...row, name: e.target.value } : row)),
+                      )
+                    }
+                    placeholder={t('modal.metadata.personNamePlaceholder')}
+                    aria-label={`${t('modal.metadata.personNamePlaceholder')} ${idx + 1}`}
+                    className="col-span-4 rounded-lg border border-white/10 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400/60"
+                  />
+                  <input
+                    type="text"
+                    value={person.role}
+                    onChange={(e) =>
+                      setPeople((prev) =>
+                        prev.map((row, i) => (i === idx ? { ...row, role: e.target.value } : row)),
+                      )
+                    }
+                    placeholder={t('modal.metadata.personRolePlaceholder')}
+                    aria-label={`${t('modal.metadata.personRolePlaceholder')} ${idx + 1}`}
+                    className="col-span-4 rounded-lg border border-white/10 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400/60"
+                  />
+                  <select
+                    value={person.type}
+                    onChange={(e) =>
+                      setPeople((prev) =>
+                        prev.map((row, i) =>
+                          i === idx
+                            ? { ...row, type: e.target.value as PersonTypeOption }
+                            : row,
+                        ),
+                      )
+                    }
+                    aria-label={`${t('modal.metadata.personTypeLabel')} ${idx + 1}`}
+                    className="col-span-3 rounded-lg border border-white/10 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400/60"
+                  >
+                    {PERSON_TYPES.map((pt) => (
+                      <option key={pt} value={pt}>
+                        {t(`modal.metadata.personType${pt}`)}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setPeople((prev) => prev.filter((_, i) => i !== idx))}
+                    aria-label={t('modal.metadata.removePersonAria', { index: idx + 1 })}
+                    className="col-span-1 flex items-center justify-center rounded-lg border border-red-500/20 bg-red-500/10 p-1.5 text-red-300 hover:bg-red-500/20"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* 章节与片头/片尾标记 (Chapters) */}
+        <div className="space-y-2.5 rounded-xl border border-white/8 bg-white/[0.02] p-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
+              <Clock className="h-3.5 w-3.5 text-amber-400" />
+              {t('modal.metadata.fieldChapters')}
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                setChapters((prev) => [
+                  ...prev,
+                  { name: '', timeText: '00:00:00', markerType: '' },
+                ])
+              }
+              className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-white/6 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-white/12"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>{t('modal.metadata.addChapterBtn')}</span>
+            </button>
+          </div>
+          {chapters.length === 0 ? (
+            <p className="text-xs text-zinc-500">{t('modal.metadata.noChapters')}</p>
+          ) : (
+            <div className="max-h-48 space-y-2 overflow-y-auto pr-1">
+              {chapters.map((ch, idx) => (
+                <div
+                  key={`chapter-${idx}`}
+                  className="grid grid-cols-12 items-center gap-2"
+                >
+                  <input
+                    type="text"
+                    value={ch.name}
+                    onChange={(e) =>
+                      setChapters((prev) =>
+                        prev.map((row, i) => (i === idx ? { ...row, name: e.target.value } : row)),
+                      )
+                    }
+                    placeholder={t('modal.metadata.chapterNamePlaceholder')}
+                    aria-label={`${t('modal.metadata.chapterNamePlaceholder')} ${idx + 1}`}
+                    className="col-span-5 rounded-lg border border-white/10 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400/60"
+                  />
+                  <input
+                    type="text"
+                    value={ch.timeText}
+                    onChange={(e) =>
+                      setChapters((prev) =>
+                        prev.map((row, i) =>
+                          i === idx ? { ...row, timeText: e.target.value } : row,
+                        ),
+                      )
+                    }
+                    placeholder="00:01:30"
+                    aria-label={`${t('modal.metadata.chapterStartLabel')} ${idx + 1}`}
+                    className="col-span-3 rounded-lg border border-white/10 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-amber-400/60"
+                  />
+                  <select
+                    value={ch.markerType}
+                    onChange={(e) =>
+                      setChapters((prev) =>
+                        prev.map((row, i) =>
+                          i === idx ? { ...row, markerType: e.target.value } : row,
+                        ),
+                      )
+                    }
+                    aria-label={`${t('modal.metadata.chapterMarkerLabel')} ${idx + 1}`}
+                    className="col-span-3 rounded-lg border border-white/10 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400/60"
+                  >
+                    {CHAPTER_MARKER_TYPES.map((mt) => (
+                      <option key={mt || 'none'} value={mt}>
+                        {mt === ''
+                          ? t('modal.metadata.chapterMarkerNone')
+                          : t(`modal.metadata.chapterMarker${mt}`)}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setChapters((prev) => prev.filter((_, i) => i !== idx))}
+                    aria-label={t('modal.metadata.removeChapterAria', { index: idx + 1 })}
+                    className="col-span-1 flex items-center justify-center rounded-lg border border-red-500/20 bg-red-500/10 p-1.5 text-red-300 hover:bg-red-500/20"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
 
         {/* 流派编辑 */}
         <div className="space-y-2 rounded-xl border border-white/8 bg-white/[0.02] p-3.5">
