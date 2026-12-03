@@ -2270,6 +2270,7 @@
   "invite.invalidTitle": "Convite indisponível",
   "invite.passwordMismatch": "As senhas não coincidem.",
   "invite.passwordRequired": "Digite uma senha.",
+  "invite.passwordTooShort": "A senha deve ter pelo menos 6 caracteres.",
   "invite.registerBtn": "Criar conta",
   "invite.registerFailed": "Falha no cadastro.",
   "invite.title": "Cadastro por convite",
@@ -2315,5 +2316,7 @@
   "profile.totpTitle": "Autenticação em dois fatores (2FA)",
   "profile.totpVerifyCodeLabel": "Código de 6 dígitos",
   "profile.totpVerifyEnableBtn": "Verificar e ativar",
-  "profile.totpVerifyFailed": "Código de verificação inválido."
+  "profile.totpVerifyFailed": "Código de verificação inválido.",
+  "admin.dashboard.updateCheckRateLimited": "Falha ao verificar atualizações: limite de taxa anônima da API do GitHub atingido (HTTP 403/429). Tente novamente mais tarde ou configure uma URL espelho personalizada em Configurações → Verificação de atualizações.",
+  "admin.dashboard.updateCheckFailedDetail": "Falha ao verificar atualizações: {reason}"
 }

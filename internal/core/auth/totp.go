@@ -101,28 +101,42 @@ func GenerateTOTPCode(secret string, at time.Time) (string, error) {
 	return fmt.Sprintf("%06d", otp), nil
 }
 
-// VerifyTOTPCode verifies a 6-digit TOTP code against secret allowing +/-1 time step skew
-// ([-30s, 0, +30s]) using constant-time comparison.
-func VerifyTOTPCode(secret, code string, now time.Time) bool {
+// VerifyTOTPCodeStep verifies a 6-digit TOTP code against secret allowing +/-1 time step skew
+// ([-30s, 0, +30s]) using constant-time comparison and returns the matched 30-second time step.
+func VerifyTOTPCodeStep(secret, code string, now time.Time) (int64, bool) {
 	clean := strings.ReplaceAll(strings.TrimSpace(code), " ", "")
 	if len(clean) != totpDigits {
-		return false
+		return 0, false
 	}
 	for i := 0; i < len(clean); i++ {
 		if clean[i] < '0' || clean[i] > '9' {
-			return false
+			return 0, false
 		}
 	}
 	matched := 0
-	for step := -1; step <= 1; step++ {
-		t := now.Add(time.Duration(step) * totpPeriodSeconds * time.Second)
+	var matchedStep int64
+	for offset := int64(-1); offset <= 1; offset++ {
+		t := now.Add(time.Duration(offset) * totpPeriodSeconds * time.Second)
 		expected, err := GenerateTOTPCode(secret, t)
 		if err != nil {
-			return false
+			return 0, false
 		}
-		matched |= subtle.ConstantTimeCompare([]byte(expected), []byte(clean))
+		if subtle.ConstantTimeCompare([]byte(expected), []byte(clean)) == 1 {
+			matched = 1
+			matchedStep = t.Unix() / totpPeriodSeconds
+		}
 	}
-	return matched == 1
+	if matched == 1 {
+		return matchedStep, true
+	}
+	return 0, false
+}
+
+// VerifyTOTPCode verifies a 6-digit TOTP code against secret allowing +/-1 time step skew
+// ([-30s, 0, +30s]) using constant-time comparison.
+func VerifyTOTPCode(secret, code string, now time.Time) bool {
+	_, ok := VerifyTOTPCodeStep(secret, code, now)
+	return ok
 }
 
 // HashRecoveryCode normalizes a recovery code (uppercase, strips dashes/spaces) and returns

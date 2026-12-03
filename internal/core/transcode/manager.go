@@ -166,6 +166,7 @@ type SessionParams struct {
 	ToneMappingPeak       float64           // optional tonemap peak npl override
 	FMP4InitFilename      string            // optional custom fMP4 init filename inside outDir
 	AudioOnly             bool              // true for audio-only HLS (-vn)
+	DisallowPrivateLAN    bool              // when true, remote HTTP(S) inputs/subtitles disallow private/LAN IPs
 }
 
 func (p *SessionParams) normalize() {
@@ -315,6 +316,7 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 	args := []string{
 		"-hide_banner",
 		"-loglevel", "warning",
+		"-stats",
 		"-y",
 	}
 
@@ -990,8 +992,9 @@ func validateSessionPathsWithClient(params SessionParams, requireInput bool, cli
 	if client != nil {
 		validateURL = netutil.ValidateRemoteURL
 	}
+	allowPrivateLAN := !params.DisallowPrivateLAN
 	if isHTTPInput(inputPath) {
-		if err := validateURL(inputPath, true); err != nil {
+		if err := validateURL(inputPath, allowPrivateLAN); err != nil {
 			return fmt.Errorf("invalid remote input url: %w", err)
 		}
 	} else if inputPath != "" {
@@ -1015,7 +1018,7 @@ func validateSessionPathsWithClient(params SessionParams, requireInput bool, cli
 	subPath := strings.TrimSpace(params.SubtitlePath)
 	if subPath != "" {
 		if isHTTPInput(subPath) {
-			if err := validateURL(subPath, true); err != nil {
+			if err := validateURL(subPath, allowPrivateLAN); err != nil {
 				return fmt.Errorf("invalid remote subtitle url: %w", err)
 			}
 		} else if strings.EqualFold(filepath.Ext(subPath), ".strm") {
@@ -1111,6 +1114,7 @@ func sessionParamsDiffer(a, b SessionParams) bool {
 		a.ToneMappingAlgorithm != b.ToneMappingAlgorithm ||
 		a.ToneMappingPeak != b.ToneMappingPeak ||
 		a.AudioOnly != b.AudioOnly ||
+		a.DisallowPrivateLAN != b.DisallowPrivateLAN ||
 		headersDiffer(a.InputHeaders, b.InputHeaders) ||
 		!strings.EqualFold(strings.TrimSpace(a.SegmentContainer), strings.TrimSpace(b.SegmentContainer)) ||
 		!strings.EqualFold(strings.TrimSpace(a.VideoCodec), strings.TrimSpace(b.VideoCodec)) ||
@@ -1269,6 +1273,22 @@ func (m *Manager) RegisterSession(params SessionParams) (*SessionSnapshot, error
 	return &snap, nil
 }
 
+// TouchSession refreshes the idle timestamp of an active transcoding session by SessionKey.
+func (m *Manager) TouchSession(key string) bool {
+	if m == nil || key == "" {
+		return false
+	}
+	m.mu.Lock()
+	sess, ok := m.sessions[key]
+	if ok && sess != nil && !sess.isDestroyed() {
+		sess.touch()
+		m.mu.Unlock()
+		return true
+	}
+	m.mu.Unlock()
+	return false
+}
+
 // StopSessionsScoped stops active transcoding sessions matching playSessionID or deviceID
 // with strict caller authorization:
 //   - If isAdmin is true, any session matching playSessionID or deviceID is stopped.
@@ -1395,7 +1415,14 @@ func (m *Manager) ActiveTranscodingInfo(deviceID, playSessionID string) *dto.Tra
 	if params.AudioOnly {
 		videoCodec = ""
 	} else {
-		bitrate += params.VideoBitrate
+		if !isVideoDirect && strings.EqualFold(videoCodec, "copy") {
+			videoCodec = "h264"
+		}
+		vBitrate := params.VideoBitrate
+		if !isVideoDirect && vBitrate <= 0 {
+			vBitrate = 4_000_000
+		}
+		bitrate += vBitrate
 	}
 	if hwAccel == "" {
 		hwAccel = "none"
@@ -2617,7 +2644,7 @@ func (s *transcodeSession) startProcessUnlockRelock(ctx context.Context, startSe
 		proxy, proxyErr := StartLoopbackStreamProxy(LoopbackProxyOptions{
 			TargetURL:        rawIn,
 			Headers:          effectiveParams.InputHeaders,
-			AllowPrivateLAN:  true,
+			AllowPrivateLAN:  !effectiveParams.DisallowPrivateLAN,
 			DisallowLoopback: customClient == nil,
 			Client:           customClient,
 		})
@@ -2663,7 +2690,7 @@ func (s *transcodeSession) startProcessLocked(startSeg int, caps *HWCapabilities
 		proxy, proxyErr := StartLoopbackStreamProxy(LoopbackProxyOptions{
 			TargetURL:        rawIn,
 			Headers:          effectiveParams.InputHeaders,
-			AllowPrivateLAN:  true,
+			AllowPrivateLAN:  !effectiveParams.DisallowPrivateLAN,
 			DisallowLoopback: customClient == nil,
 			Client:           customClient,
 		})

@@ -2,6 +2,7 @@ package users
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -18,24 +19,27 @@ import (
 )
 
 const (
-	oidcStateTTL       = 10 * time.Minute
-	oidcMaxStates      = 500
-	oidcExchangeTTL    = 60 * time.Second
-	oidcMaxExchange    = 500
-	oidcClientTimeout  = 15 * time.Second
+	oidcStateTTL          = 10 * time.Minute
+	oidcMaxStates         = 500
+	oidcExchangeTTL       = 60 * time.Second
+	oidcMaxExchange       = 500
+	oidcSessionCookieName = "ambra_oidc_session"
+	oidcSessionCookieMax  = 300
 )
 
 type oidcPendingState struct {
 	CodeVerifier     string
 	Nonce            string
+	SessionToken     string
 	TokenEndpoint    string
 	UserInfoEndpoint string
 	ExpiresAt        time.Time
 }
 
 type oidcExchangeEntry struct {
-	Result    *dto.AuthenticationResult
-	ExpiresAt time.Time
+	Result       *dto.AuthenticationResult
+	SessionToken string
+	ExpiresAt    time.Time
 }
 
 // SetOIDCHTTPClient overrides the HTTP client used for OIDC discovery, token exchange, and userinfo
@@ -53,7 +57,36 @@ func (h *Handler) getOIDCHTTPClient() *http.Client {
 	if c != nil {
 		return c
 	}
-	return netutil.NewSafeHTTPClientNoLoopback(oidcClientTimeout, true)
+	return auth.DefaultOIDCClient()
+}
+
+func isHTTPSRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if idx := strings.IndexByte(proto, ','); idx >= 0 {
+		proto = strings.TrimSpace(proto[:idx])
+	}
+	return strings.EqualFold(proto, "https")
+}
+
+func readOIDCSessionCookie(r *http.Request) string {
+	c, err := r.Cookie(oidcSessionCookieName)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(c.Value)
+}
+
+func constantTimeEqualNonEmpty(a, b string) bool {
+	if a == "" || b == "" || len(a) != len(b) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
 func (h *Handler) loadOIDCConfig(ctx context.Context) (auth.OIDCConfig, error) {
@@ -94,6 +127,74 @@ func (h *Handler) saveOIDCConfig(ctx context.Context, cfg auth.OIDCConfig) error
 	return h.userRepo.SetServerConfig(ctx, auth.OIDCConfigKey, string(b))
 }
 
+func (h *Handler) loadOIDCBindingsLocked(ctx context.Context) (map[string]string, error) {
+	if h.userRepo == nil {
+		return map[string]string{}, nil
+	}
+	raw, err := h.userRepo.GetServerConfig(ctx, auth.OIDCBindingsKey)
+	if err != nil {
+		if errors.Is(err, sqlite.ErrNotFound) {
+			return map[string]string{}, nil
+		}
+		return nil, err
+	}
+	if strings.TrimSpace(raw) == "" {
+		return map[string]string{}, nil
+	}
+	var bindings map[string]string
+	if err := json.Unmarshal([]byte(raw), &bindings); err != nil {
+		return nil, err
+	}
+	if bindings == nil {
+		return map[string]string{}, nil
+	}
+	return bindings, nil
+}
+
+func (h *Handler) saveOIDCBindingsLocked(ctx context.Context, bindings map[string]string) error {
+	if h.userRepo == nil {
+		return nil
+	}
+	if bindings == nil {
+		bindings = map[string]string{}
+	}
+	b, err := json.Marshal(bindings)
+	if err != nil {
+		return err
+	}
+	return h.userRepo.SetServerConfig(ctx, auth.OIDCBindingsKey, string(b))
+}
+
+func (h *Handler) createUniqueOIDCUser(ctx context.Context, candidates []string, randomPw string) (*sqlite.UserRecord, error) {
+	for _, cand := range candidates {
+		u, err := h.authSvc.CreateUser(ctx, cand, randomPw, false)
+		if err == nil {
+			return u, nil
+		}
+		if !errors.Is(err, auth.ErrUserExists) {
+			return nil, err
+		}
+	}
+	base := candidates[0]
+	for i := 0; i < 5; i++ {
+		suffix, err := auth.GenerateRandomURLToken(6)
+		if err != nil {
+			return nil, err
+		}
+		if len(suffix) > 6 {
+			suffix = suffix[:6]
+		}
+		u, err := h.authSvc.CreateUser(ctx, base+"_"+suffix, randomPw, false)
+		if err == nil {
+			return u, nil
+		}
+		if !errors.Is(err, auth.ErrUserExists) {
+			return nil, err
+		}
+	}
+	return nil, auth.ErrUserExists
+}
+
 // GetOIDCConfig handles GET /api/admin/auth/oidc (admin-only).
 func (h *Handler) GetOIDCConfig(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
@@ -130,6 +231,12 @@ func (h *Handler) UpdateOIDCConfig(w http.ResponseWriter, r *http.Request) {
 	if err := h.saveOIDCConfig(r.Context(), merged); err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "failed to save OIDC config")
 		return
+	}
+	if existing.Issuer != "" {
+		auth.InvalidateOIDCDiscoveryCache(existing.Issuer)
+	}
+	if merged.Issuer != "" {
+		auth.InvalidateOIDCDiscoveryCache(merged.Issuer)
 	}
 	httpx.JSON(w, http.StatusOK, merged.MaskSecret())
 }
@@ -176,7 +283,7 @@ func (h *Handler) storeOIDCState(state string, pending oidcPendingState, now tim
 	h.oidcStates[state] = pending
 }
 
-func (h *Handler) consumeOIDCState(state string, now time.Time) (oidcPendingState, bool) {
+func (h *Handler) consumeOIDCState(state, sessionToken string, now time.Time) (oidcPendingState, bool) {
 	state = strings.TrimSpace(state)
 	if state == "" {
 		return oidcPendingState{}, false
@@ -190,14 +297,18 @@ func (h *Handler) consumeOIDCState(state string, now time.Time) (oidcPendingStat
 	if !ok {
 		return oidcPendingState{}, false
 	}
-	delete(h.oidcStates, state)
 	if !now.Before(st.ExpiresAt) {
+		delete(h.oidcStates, state)
 		return oidcPendingState{}, false
 	}
+	if !constantTimeEqualNonEmpty(sessionToken, st.SessionToken) {
+		return oidcPendingState{}, false
+	}
+	delete(h.oidcStates, state)
 	return st, true
 }
 
-func (h *Handler) storeOIDCExchangeCode(code string, res *dto.AuthenticationResult, now time.Time) {
+func (h *Handler) storeOIDCExchangeCode(code, sessionToken string, res *dto.AuthenticationResult, now time.Time) {
 	h.oidcMu.Lock()
 	defer h.oidcMu.Unlock()
 	if h.oidcCodes == nil {
@@ -223,12 +334,13 @@ func (h *Handler) storeOIDCExchangeCode(code string, res *dto.AuthenticationResu
 		delete(h.oidcCodes, oldestKey)
 	}
 	h.oidcCodes[code] = oidcExchangeEntry{
-		Result:    res,
-		ExpiresAt: now.Add(oidcExchangeTTL),
+		Result:       res,
+		SessionToken: sessionToken,
+		ExpiresAt:    now.Add(oidcExchangeTTL),
 	}
 }
 
-func (h *Handler) consumeOIDCExchangeCode(code string, now time.Time) (*dto.AuthenticationResult, bool) {
+func (h *Handler) consumeOIDCExchangeCode(code, sessionToken string, now time.Time) (*dto.AuthenticationResult, bool) {
 	code = strings.TrimSpace(code)
 	if code == "" {
 		return nil, false
@@ -242,19 +354,29 @@ func (h *Handler) consumeOIDCExchangeCode(code string, now time.Time) (*dto.Auth
 	if !ok {
 		return nil, false
 	}
-	delete(h.oidcCodes, code)
 	if !now.Before(entry.ExpiresAt) {
+		delete(h.oidcCodes, code)
 		return nil, false
 	}
+	if !constantTimeEqualNonEmpty(sessionToken, entry.SessionToken) {
+		return nil, false
+	}
+	delete(h.oidcCodes, code)
 	return entry.Result, true
 }
 
-// OIDCLogin handles GET /api/auth/oidc/login (public).
+// OIDCLogin handles GET /api/auth/oidc/login (public, IP rate limited).
 func (h *Handler) OIDCLogin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	isLocal := netutil.IsLocalOrLANRequest(r)
 	if !isLocal && !h.isGlobalRemoteAccessEnabled() {
 		httpx.Error(w, http.StatusForbidden, "Remote access is disabled on this server")
+		return
+	}
+	now := h.now()
+	ip := netutil.ClientIP(r)
+	if !h.checkAuthRateLimit(ip, now) {
+		httpx.Error(w, http.StatusTooManyRequests, "Too many authentication attempts")
 		return
 	}
 
@@ -289,11 +411,16 @@ func (h *Handler) OIDCLogin(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "failed to generate OIDC nonce")
 		return
 	}
+	sessionToken, err := auth.GenerateRandomURLToken(32)
+	if err != nil {
+		httpx.Error(w, http.StatusInternalServerError, "failed to generate OIDC session binding token")
+		return
+	}
 
-	now := h.now()
 	h.storeOIDCState(state, oidcPendingState{
 		CodeVerifier:     verifier,
 		Nonce:            nonce,
+		SessionToken:     sessionToken,
 		TokenEndpoint:    doc.TokenEndpoint,
 		UserInfoEndpoint: doc.UserInfoEndpoint,
 		ExpiresAt:        now.Add(oidcStateTTL),
@@ -315,15 +442,30 @@ func (h *Handler) OIDCLogin(w http.ResponseWriter, r *http.Request) {
 	q.Set("code_challenge_method", "S256")
 	authURL.RawQuery = q.Encode()
 
+	http.SetCookie(w, &http.Cookie{
+		Name:     oidcSessionCookieName,
+		Value:    sessionToken,
+		Path:     "/",
+		MaxAge:   oidcSessionCookieMax,
+		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteLaxMode,
+	})
 	http.Redirect(w, r, authURL.String(), http.StatusFound)
 }
 
-// OIDCCallback handles GET /api/auth/oidc/callback (public).
+// OIDCCallback handles GET /api/auth/oidc/callback (public, IP rate limited).
 func (h *Handler) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	isLocal := netutil.IsLocalOrLANRequest(r)
 	if !isLocal && !h.isGlobalRemoteAccessEnabled() {
 		httpx.Error(w, http.StatusForbidden, "Remote access is disabled on this server")
+		return
+	}
+	now := h.now()
+	ip := netutil.ClientIP(r)
+	if !h.checkAuthRateLimit(ip, now) {
+		httpx.Error(w, http.StatusTooManyRequests, "Too many authentication attempts")
 		return
 	}
 
@@ -339,8 +481,8 @@ func (h *Handler) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := h.now()
-	pending, ok := h.consumeOIDCState(state, now)
+	cookieToken := readOIDCSessionCookie(r)
+	pending, ok := h.consumeOIDCState(state, cookieToken, now)
 	if !ok {
 		httpx.Error(w, http.StatusBadRequest, "invalid or expired OIDC state")
 		return
@@ -373,38 +515,69 @@ func (h *Handler) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	candidates := auth.OIDCCandidateUsernames(userInfo)
-	if len(candidates) == 0 {
-		httpx.Error(w, http.StatusBadGateway, "OIDC userinfo missing usable username claim")
+	sub := strings.TrimSpace(userInfo.Sub)
+	if sub == "" {
+		httpx.Error(w, http.StatusBadGateway, "OIDC userinfo missing sub claim")
+		return
+	}
+	bindingKey := auth.OIDCSubjectBindingKey(cfg.Issuer, sub)
+
+	h.oidcMu.Lock()
+	bindings, bindErr := h.loadOIDCBindingsLocked(r.Context())
+	if bindErr != nil {
+		h.oidcMu.Unlock()
+		httpx.Error(w, http.StatusInternalServerError, "failed to load OIDC user bindings")
 		return
 	}
 
 	var matchedUser *sqlite.UserRecord
-	for _, cand := range candidates {
-		u, lookupErr := h.userRepo.GetUserByName(r.Context(), cand)
+	if boundUserID, exists := bindings[bindingKey]; exists && strings.TrimSpace(boundUserID) != "" {
+		u, lookupErr := h.userRepo.GetUserByID(r.Context(), boundUserID)
 		if lookupErr == nil && u != nil {
 			matchedUser = u
-			break
+		} else if !errors.Is(lookupErr, sqlite.ErrNotFound) {
+			h.oidcMu.Unlock()
+			httpx.Error(w, http.StatusInternalServerError, "failed to look up bound OIDC user")
+			return
 		}
 	}
 
 	if matchedUser == nil {
 		if !cfg.AutoCreateUser {
-			httpx.Error(w, http.StatusForbidden, "User account does not exist and OIDC auto-creation is disabled")
+			h.oidcMu.Unlock()
+			httpx.Error(w, http.StatusForbidden, "User account is not linked to OIDC and auto-creation is disabled")
+			return
+		}
+		candidates := auth.OIDCCandidateUsernames(userInfo)
+		if len(candidates) == 0 {
+			h.oidcMu.Unlock()
+			httpx.Error(w, http.StatusBadGateway, "OIDC userinfo missing usable username claim")
 			return
 		}
 		randomPw, pwErr := auth.GenerateToken()
 		if pwErr != nil {
+			h.oidcMu.Unlock()
 			httpx.Error(w, http.StatusInternalServerError, "failed to generate password for new OIDC user")
 			return
 		}
-		created, createErr := h.authSvc.CreateUser(r.Context(), candidates[0], randomPw, false)
+		created, createErr := h.createUniqueOIDCUser(r.Context(), candidates, randomPw)
 		if createErr != nil {
+			h.oidcMu.Unlock()
 			httpx.Error(w, http.StatusInternalServerError, "failed to auto-create OIDC user")
+			return
+		}
+		bindings[bindingKey] = created.ID
+		if saveErr := h.saveOIDCBindingsLocked(r.Context(), bindings); saveErr != nil {
+			delCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = h.userRepo.DeleteUser(delCtx, created.ID)
+			cancel()
+			h.oidcMu.Unlock()
+			httpx.Error(w, http.StatusInternalServerError, "failed to persist OIDC user binding")
 			return
 		}
 		matchedUser = created
 	}
+	h.oidcMu.Unlock()
 
 	if matchedUser.IsDisabled || matchedUser.Policy.IsDisabled {
 		httpx.Error(w, http.StatusForbidden, "User account is disabled")
@@ -443,9 +616,9 @@ func (h *Handler) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "failed to generate OIDC exchange code")
 		return
 	}
-	h.storeOIDCExchangeCode(exchangeCode, res, now)
+	h.storeOIDCExchangeCode(exchangeCode, pending.SessionToken, res, now)
 
-	http.Redirect(w, r, "/web/login?oidc_code="+url.QueryEscape(exchangeCode), http.StatusFound)
+	http.Redirect(w, r, "/web/#/login?oidc_code="+url.QueryEscape(exchangeCode), http.StatusFound)
 }
 
 type oidcExchangeRequest struct {
@@ -476,12 +649,22 @@ func (h *Handler) OIDCExchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, ok := h.consumeOIDCExchangeCode(req.Code, now)
+	cookieToken := readOIDCSessionCookie(r)
+	res, ok := h.consumeOIDCExchangeCode(req.Code, cookieToken, now)
 	if !ok {
 		h.recordLoginFailure(ip, "", now)
 		httpx.Error(w, http.StatusUnauthorized, "invalid or expired OIDC exchange code")
 		return
 	}
 
+	http.SetCookie(w, &http.Cookie{
+		Name:     oidcSessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteLaxMode,
+	})
 	httpx.JSON(w, http.StatusOK, res)
 }

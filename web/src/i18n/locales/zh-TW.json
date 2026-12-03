@@ -2270,6 +2270,7 @@
   "invite.invalidTitle": "邀請連結無法使用",
   "invite.passwordMismatch": "兩次輸入的密碼不一致。",
   "invite.passwordRequired": "請輸入登入密碼。",
+  "invite.passwordTooShort": "密碼長度至少為 6 位。",
   "invite.registerBtn": "完成註冊",
   "invite.registerFailed": "註冊失敗，請重試。",
   "invite.title": "受邀註冊新帳號",
@@ -2315,5 +2316,7 @@
   "profile.totpTitle": "兩步驗證 (TOTP 2FA)",
   "profile.totpVerifyCodeLabel": "6 位動態驗證碼",
   "profile.totpVerifyEnableBtn": "驗證並開啟",
-  "profile.totpVerifyFailed": "驗證碼無效，請檢查後重試。"
+  "profile.totpVerifyFailed": "驗證碼無效，請檢查後重試。",
+  "admin.dashboard.updateCheckRateLimited": "檢查更新失敗：GitHub API 匿名請求已達速率上限（HTTP 403/429）。共享出口或代理 IP 較容易觸發限流，請稍後再試，或在「系統設定 → 檢查更新」中配置自訂鏡像源。",
+  "admin.dashboard.updateCheckFailedDetail": "檢查更新失敗：{reason}"
 }

@@ -28,6 +28,11 @@ import {
   ToggleSwitch,
 } from './adminUtils'
 
+function buildInviteUrl(code: string): string {
+  const baseUrl = window.location.href.split('#')[0].split('?')[0]
+  return `${baseUrl}#/invite/${encodeURIComponent(code)}`
+}
+
 const UNRATED_ITEM_TYPES = [
   { value: 'Movie', labelKey: 'admin.users.unratedMovie' },
   { value: 'Series', labelKey: 'admin.users.unratedSeries' },
@@ -145,7 +150,7 @@ export function UsersTab() {
   }
 
   const handleCopyInviteLink = async (code: string) => {
-    const url = `${window.location.origin}/invite/${code}`
+    const url = buildInviteUrl(code)
     try {
       await navigator.clipboard.writeText(url)
       setCopiedInviteCode(code)
@@ -705,7 +710,7 @@ export function UsersTab() {
         ) : (
           <div className="space-y-2">
             {invites.map((inv) => {
-              const inviteUrl = `${window.location.origin}/invite/${inv.Code}`
+              const inviteUrl = buildInviteUrl(inv.Code)
               const isCopied = copiedInviteCode === inv.Code
               return (
                 <div

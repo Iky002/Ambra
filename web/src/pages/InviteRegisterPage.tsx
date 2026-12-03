@@ -41,6 +41,10 @@ export function InviteRegisterPage() {
       setError(t('invite.passwordRequired'))
       return
     }
+    if (password.length < 6) {
+      setError(t('invite.passwordTooShort'))
+      return
+    }
     if (password !== confirmPassword) {
       setError(t('invite.passwordMismatch'))
       return

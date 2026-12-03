@@ -2270,6 +2270,7 @@
   "invite.invalidTitle": "ลิงก์เชิญไม่สามารถใช้งานได้",
   "invite.passwordMismatch": "รหัสผ่านไม่ตรงกัน",
   "invite.passwordRequired": "กรุณาป้อนรหัสผ่าน",
+  "invite.passwordTooShort": "รหัสผ่านต้องมีอย่างน้อย 6 ตัวอักษร",
   "invite.registerBtn": "สร้างบัญชี",
   "invite.registerFailed": "ลงทะเบียนไม่สำเร็จ กรุณาลองใหม่",
   "invite.title": "ลงทะเบียนด้วยลิงก์เชิญ",
@@ -2315,5 +2316,7 @@
   "profile.totpTitle": "การยืนยันตัวตน 2 ขั้นตอน (2FA)",
   "profile.totpVerifyCodeLabel": "รหัสยืนยัน 6 หลัก",
   "profile.totpVerifyEnableBtn": "ยืนยันและเปิดใช้งาน",
-  "profile.totpVerifyFailed": "รหัสยืนยันไม่ถูกต้อง"
+  "profile.totpVerifyFailed": "รหัสยืนยันไม่ถูกต้อง",
+  "admin.dashboard.updateCheckRateLimited": "ตรวจสอบอัปเดตไม่สำเร็จ: ถึงขีดจำกัดคำขอแบบไม่ยืนยันตัวตนของ GitHub API แล้ว (HTTP 403/429) โปรดลองใหม่ภายหลังหรือกำหนด URL มิเรอร์ใน การตั้งค่า → ตรวจสอบอัปเดต",
+  "admin.dashboard.updateCheckFailedDetail": "ตรวจสอบอัปเดตไม่สำเร็จ: {reason}"
 }

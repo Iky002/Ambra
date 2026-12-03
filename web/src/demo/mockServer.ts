@@ -1037,7 +1037,7 @@ function createInitialDemoNotifications(): DemoNotificationRecord[] {
     {
       Id: 'notif-demo-01',
       Date: new Date(now - 15 * 60_000).toISOString(),
-      Name: '欢迎体验 Ambra v0.16.0',
+      Name: '欢迎体验 Ambra v0.16.1',
       Description: '已上线应用内通知中心、家长控制分级过滤与 Quick Connect 设备授权码登录。',
       Level: 'Normal',
       readByUsers: new Set(),
@@ -1170,7 +1170,7 @@ interface DemoOidcConfigState {
 
 function createInitialDemoUpdateInfo(): DemoUpdateInfoState {
   return {
-    CurrentVersion: 'v0.16.0',
+    CurrentVersion: 'v0.16.1',
     LatestVersion: 'v0.16.1',
     UpdateAvailable: true,
     IgnoredVersion: '',
@@ -2400,6 +2400,23 @@ export async function demoFetch<T>(
     }
     if (rec.password && rec.password !== pw) {
       throw new ApiError(401, '密码错误，请重试')
+    }
+    const totpRec = demoTotpByUser.get(rec.user.Id)
+    if (totpRec?.enabled) {
+      const totpCode = String(body.TotpCode || '').trim()
+      if (!totpCode) {
+        throw new ApiError(401, 'two-factor authentication code required')
+      }
+      const isSixDigit = /^\d{6}$/.test(totpCode)
+      const recoveryIdx = totpRec.recoveryCodes.findIndex(
+        (c) => c.toUpperCase() === totpCode.toUpperCase(),
+      )
+      if (!isSixDigit && recoveryIdx === -1) {
+        throw new ApiError(401, 'invalid two-factor authentication code')
+      }
+      if (recoveryIdx !== -1) {
+        totpRec.recoveryCodes.splice(recoveryIdx, 1)
+      }
     }
 
     const now = new Date().toISOString()
@@ -3782,7 +3799,7 @@ export async function demoFetch<T>(
           UserId: sessionUserId,
           UserName: caller.user?.Name || sessionUserId,
           Client: 'Ambra Web',
-          ApplicationVersion: '0.16.0',
+          ApplicationVersion: '0.16.1',
           DeviceName: 'Web Browser (Demo)',
           DeviceId: `dev-web-${sessionUserId}`,
           LastActivityDate: new Date().toISOString(),
@@ -7095,7 +7112,7 @@ export async function demoFetch<T>(
       DeviceId: 'dev-demo-web-01',
       DeviceName: 'Ambra Web Demo',
       AppName: 'Ambra Web',
-      AppVersion: '0.16.0',
+      AppVersion: '0.16.1',
       DateAdded: new Date().toISOString(),
     }
     demoQuickConnectSessions.set(secret, session)
@@ -7308,7 +7325,7 @@ export async function demoFetch<T>(
     if (action === 'Status' && method === 'GET') {
       return {
         Enabled: rec.enabled,
-        RecoveryCodesRemaining: rec.recoveryCodes.length,
+        RemainingRecoveryCodes: rec.recoveryCodes.length,
       } as T
     }
     if (action === 'Setup' && method === 'POST') {
@@ -7346,6 +7363,12 @@ export async function demoFetch<T>(
       } as T
     }
     if (action === 'Disable' && method === 'POST') {
+      const body = parseJsonBody(options)
+      const targetRec = store.users.find((u) => u.user.Id === userId)
+      const currentPw = String(body.CurrentPw ?? '')
+      if (targetRec && currentPw !== (targetRec.password || '')) {
+        throw new ApiError(400, '当前密码不正确')
+      }
       rec.enabled = false
       rec.secret = ''
       rec.pendingSecret = undefined

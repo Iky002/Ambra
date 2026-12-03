@@ -2270,6 +2270,7 @@
   "invite.invalidTitle": "邀请链接不可用",
   "invite.passwordMismatch": "两次输入的密码不一致。",
   "invite.passwordRequired": "请输入登录密码。",
+  "invite.passwordTooShort": "密码长度至少为 6 位。",
   "invite.registerBtn": "完成注册",
   "invite.registerFailed": "注册失败，请重试。",
   "invite.title": "受邀注册新账号",
@@ -2315,5 +2316,7 @@
   "profile.totpTitle": "两步验证 (TOTP 2FA)",
   "profile.totpVerifyCodeLabel": "6 位动态验证码",
   "profile.totpVerifyEnableBtn": "验证并开启",
-  "profile.totpVerifyFailed": "验证码无效，请检查后重试。"
+  "profile.totpVerifyFailed": "验证码无效，请检查后重试。",
+  "admin.dashboard.updateCheckRateLimited": "检查更新失败：GitHub API 匿名请求已达速率上限（HTTP 403/429）。共享出口或代理 IP 较容易触发限流，请稍后再试，或在「系统设置 → 检查更新」中配置自定义镜像源。",
+  "admin.dashboard.updateCheckFailedDetail": "检查更新失败：{reason}"
 }

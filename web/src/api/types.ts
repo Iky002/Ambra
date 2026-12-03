@@ -1004,7 +1004,7 @@ export interface InvitePreview {
 
 export interface TotpStatus {
   Enabled: boolean
-  RecoveryCodesRemaining?: number
+  RemainingRecoveryCodes?: number
 }
 
 export interface TotpSetupResponse {

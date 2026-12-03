@@ -80,7 +80,7 @@ export interface AudioPlayerContextValue {
   removeFromQueue: (index: number) => void
   retry: () => void
   clearError: () => void
-  close: () => void
+  close: (clearStorage?: boolean) => void
 }
 
 const NOOP = () => undefined
@@ -636,33 +636,39 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     setCurrentIndex(nextIdx)
   }, [])
 
-  const close = useCallback(() => {
-    reportActiveStopped()
-    playSeqRef.current++
-    const audio = audioRef.current
-    if (audio) {
-      audio.pause()
-      audio.removeAttribute('src')
-      audio.load()
-    }
-    setQueue([])
-    setCurrentIndex(-1)
-    setIsPlaying(false)
-    setCurrentTime(0)
-    setDuration(0)
-    setPlaybackError(null)
-    if (authUserIdRef.current && typeof window !== 'undefined') {
-      try {
-        window.localStorage.removeItem(getQueueStorageKey(authUserIdRef.current))
-      } catch {
-        // ignore storage errors
+  const close = useCallback(
+    (clearStorage = true) => {
+      reportActiveStopped()
+      playSeqRef.current++
+      const audio = audioRef.current
+      if (audio) {
+        audio.pause()
+        audio.removeAttribute('src')
+        audio.load()
       }
-    }
-  }, [reportActiveStopped])
+      setQueue([])
+      setCurrentIndex(-1)
+      setIsPlaying(false)
+      setCurrentTime(0)
+      setDuration(0)
+      setPlaybackError(null)
+      if (clearStorage && authUserIdRef.current && typeof window !== 'undefined') {
+        try {
+          window.localStorage.removeItem(getQueueStorageKey(authUserIdRef.current))
+        } catch {
+          // ignore storage errors
+        }
+      }
+    },
+    [reportActiveStopped],
+  )
+
+  const prevUserIdRef = useRef<string | null>(authUserId)
 
   // 持久化当前用户的播放队列到 localStorage
   useEffect(() => {
     if (!authUserId || typeof window === 'undefined') return
+    if (authUserId !== prevUserIdRef.current) return
     try {
       const key = getQueueStorageKey(authUserId)
       if (queue.length === 0) {
@@ -678,8 +684,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     }
   }, [authUserId, queue, currentIndex])
 
-  // 用户退出登录或切换账号时停止播放并清空队列（退出登录时清除本地缓存）
-  const prevUserIdRef = useRef<string | null>(authUserId)
+  // 用户退出登录或切换账号时停止播放并清空队列（退出登录时清除本地缓存，切换账号时保留目标账号缓存并恢复）
   useEffect(() => {
     const prevUserId = prevUserIdRef.current
     prevUserIdRef.current = authUserId
@@ -692,9 +697,9 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
         }
       }
       if (!authUserId || prevUserId !== null) {
-        close()
+        close(false)
       }
-      if (authUserId && prevUserId !== null) {
+      if (authUserId) {
         const restored = loadPersistedAudioQueue(authUserId)
         if (restored.queue.length > 0) {
           suppressAutoPlayRef.current = true

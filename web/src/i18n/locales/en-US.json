@@ -2270,6 +2270,7 @@
   "invite.invalidTitle": "Invite Link Unavailable",
   "invite.passwordMismatch": "Passwords do not match.",
   "invite.passwordRequired": "Please enter a password.",
+  "invite.passwordTooShort": "Password must be at least 6 characters.",
   "invite.registerBtn": "Create Account",
   "invite.registerFailed": "Registration failed. Please try again.",
   "invite.title": "Register with Invite Link",
@@ -2315,5 +2316,7 @@
   "profile.totpTitle": "Two-Factor Authentication (2FA)",
   "profile.totpVerifyCodeLabel": "6-Digit Verification Code",
   "profile.totpVerifyEnableBtn": "Verify & Enable",
-  "profile.totpVerifyFailed": "Verification code is invalid."
+  "profile.totpVerifyFailed": "Verification code is invalid.",
+  "admin.dashboard.updateCheckRateLimited": "Update check failed: GitHub API unauthenticated rate limit reached (HTTP 403/429). Shared NAT or proxy IPs frequently hit this limit. Please try again later or configure a custom mirror URL in Settings → Update Checking.",
+  "admin.dashboard.updateCheckFailedDetail": "Update check failed: {reason}"
 }

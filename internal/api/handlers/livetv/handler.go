@@ -2008,47 +2008,57 @@ func (h *Handler) handleChannelHLSMaster(w http.ResponseWriter, r *http.Request)
 		h.handleStreamChannel(w, r)
 		return
 	}
-	ch, params, childQ, ok := h.prepareChannelTranscodeRequest(w, r)
+	ch, params, childQ, releaseSlot, ok := h.prepareChannelTranscodeRequest(w, r)
 	if !ok {
 		return
 	}
+	defer releaseSlot()
 	h.serveTranscodedChannelHLSMasterWithParams(w, ch, params, childQ, false)
 }
 
-func (h *Handler) prepareChannelTranscodeRequest(w http.ResponseWriter, r *http.Request) (*ChannelInfo, transcode.SessionParams, url.Values, bool) {
+func (h *Handler) prepareChannelTranscodeRequest(w http.ResponseWriter, r *http.Request) (*ChannelInfo, transcode.SessionParams, url.Values, func(), bool) {
 	if h.transcodeMgr == nil {
 		httpx.Error(w, http.StatusNotFound, "transcoding is not available")
-		return nil, transcode.SessionParams{}, nil, false
+		return nil, transcode.SessionParams{}, nil, nil, false
 	}
 	id := r.PathValue("Id")
 	ch, ok := h.GetChannelByID(id)
 	if !ok {
 		httpx.Error(w, http.StatusNotFound, "channel not found")
-		return nil, transcode.SessionParams{}, nil, false
+		return nil, transcode.SessionParams{}, nil, nil, false
 	}
 	if ch.Disabled {
 		httpx.Error(w, http.StatusForbidden, "channel is disabled")
-		return nil, transcode.SessionParams{}, nil, false
+		return nil, transcode.SessionParams{}, nil, nil, false
 	}
 	if !h.isCallerRemoteAllowed(r) {
 		httpx.Error(w, http.StatusForbidden, "Remote access is disabled")
-		return nil, transcode.SessionParams{}, nil, false
+		return nil, transcode.SessionParams{}, nil, nil, false
 	}
 	if !h.canCallerTranscodeVideo(r) {
 		httpx.Error(w, http.StatusForbidden, "Video transcoding is disabled for this user")
-		return nil, transcode.SessionParams{}, nil, false
+		return nil, transcode.SessionParams{}, nil, nil, false
 	}
 	allowLAN := h.channelAllowsPrivateLANForChannel(ch)
 	if err := h.validateStreamURL(strings.TrimSpace(ch.StreamUrl), allowLAN); err != nil {
 		httpx.Error(w, http.StatusBadRequest, "unsafe channel stream url")
-		return nil, transcode.SessionParams{}, nil, false
+		return nil, transcode.SessionParams{}, nil, nil, false
 	}
 	params, childQ := h.buildChannelTranscodeParams(r, ch)
-	if !h.touchOrAcquireLiveStreamLease(r, ch.Id, h.nowUTC().Unix(), params.UserID) {
-		httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
-		return nil, transcode.SessionParams{}, nil, false
+	sessKey := transcode.SessionKey(params)
+	releaseSlot := func() {}
+	if h.cfg != nil {
+		if limit := h.cfg.Snapshot().SimultaneousStreamLimit; limit > 0 {
+			rel, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, sessKey)
+			if !allowed {
+				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
+				return nil, transcode.SessionParams{}, nil, nil, false
+			}
+			releaseSlot = rel
+		}
 	}
-	return ch, params, childQ, true
+	h.transcodeMgr.TouchSession(sessKey)
+	return ch, params, childQ, releaseSlot, true
 }
 
 func (h *Handler) buildChannelTranscodeParams(r *http.Request, ch *ChannelInfo) (transcode.SessionParams, url.Values) {
@@ -2080,21 +2090,23 @@ func (h *Handler) buildChannelTranscodeParams(r *http.Request, ch *ChannelInfo) 
 			aBitrate = v
 		}
 	}
+	allowLAN := h.channelAllowsPrivateLANForChannel(ch)
 	params := transcode.SessionParams{
-		PlaySessionID:    playSessionID,
-		DeviceID:         deviceID,
-		UserID:           userID,
-		ItemID:           "livetv-" + ch.Id,
-		MediaSourceID:    ch.Id,
-		InputPath:        strings.TrimSpace(ch.StreamUrl),
-		VideoCodec:       "h264",
-		AudioCodec:       "aac",
-		VideoBitrate:     vBitrate,
-		AudioBitrate:     aBitrate,
-		AudioChannels:    2,
-		SegmentDuration:  4,
-		SegmentContainer: "ts",
-		DurationSec:      3600,
+		PlaySessionID:      playSessionID,
+		DeviceID:           deviceID,
+		UserID:             userID,
+		ItemID:             "livetv-" + ch.Id,
+		MediaSourceID:      ch.Id,
+		InputPath:          strings.TrimSpace(ch.StreamUrl),
+		VideoCodec:         "h264",
+		AudioCodec:         "aac",
+		VideoBitrate:       vBitrate,
+		AudioBitrate:       aBitrate,
+		AudioChannels:      2,
+		SegmentDuration:    4,
+		SegmentContainer:   "ts",
+		DurationSec:        3600,
+		DisallowPrivateLAN: !allowLAN,
 	}
 	if ua := h.channelUserAgent(ch.Id); ua != "" {
 		params.InputHeaders = map[string]string{"User-Agent": ua}
@@ -2119,10 +2131,11 @@ func (h *Handler) buildChannelTranscodeParams(r *http.Request, ch *ChannelInfo) 
 }
 
 func (h *Handler) serveTranscodedChannelHLSMaster(w http.ResponseWriter, r *http.Request, ch *ChannelInfo, fromStreamEndpoint bool) {
-	ch, params, childQ, ok := h.prepareChannelTranscodeRequest(w, r)
+	ch, params, childQ, releaseSlot, ok := h.prepareChannelTranscodeRequest(w, r)
 	if !ok {
 		return
 	}
+	defer releaseSlot()
 	h.serveTranscodedChannelHLSMasterWithParams(w, ch, params, childQ, fromStreamEndpoint)
 }
 
@@ -2164,10 +2177,11 @@ func writeLiveTVHLSResponse(w http.ResponseWriter, playlist string) {
 }
 
 func (h *Handler) handleChannelHLSMedia(w http.ResponseWriter, r *http.Request) {
-	_, params, childQ, ok := h.prepareChannelTranscodeRequest(w, r)
+	_, params, childQ, releaseSlot, ok := h.prepareChannelTranscodeRequest(w, r)
 	if !ok {
 		return
 	}
+	defer releaseSlot()
 	media := transcode.BuildMediaPlaylist(transcode.PlaylistParams{
 		ItemID:           params.ItemID,
 		PlaylistID:       "main",
@@ -2193,10 +2207,11 @@ func (h *Handler) handleChannelHLSSegment(w http.ResponseWriter, r *http.Request
 		httpx.Error(w, http.StatusBadRequest, "invalid segment index")
 		return
 	}
-	_, params, _, ok := h.prepareChannelTranscodeRequest(w, r)
+	_, params, _, releaseSlot, ok := h.prepareChannelTranscodeRequest(w, r)
 	if !ok {
 		return
 	}
+	defer releaseSlot()
 	segPath, err := h.transcodeMgr.GetSegment(r.Context(), params, segIdx)
 	if err != nil {
 		httpx.Error(w, http.StatusBadGateway, fmt.Sprintf("failed to transcode live segment: %v", err))

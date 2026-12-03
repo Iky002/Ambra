@@ -129,7 +129,7 @@ export function buildEmbyAuthHeader(token?: string): string {
     'Client="Ambra Web"',
     'Device="Web Browser"',
     `DeviceId="${deviceId}"`,
-    'Version="0.16.0"',
+    'Version="0.16.1"',
   ]
   if (token) {
     parts.push(`Token="${token}"`)
@@ -139,9 +139,11 @@ export function buildEmbyAuthHeader(token?: string): string {
 
 export class ApiError extends Error {
   status: number
-  constructor(status: number, message: string) {
+  data?: unknown
+  constructor(status: number, message: string, data?: unknown) {
     super(message)
     this.status = status
+    this.data = data
   }
 }
 
@@ -195,12 +197,30 @@ export async function embyFetch<T>(
 
   if (!res.ok) {
     const text = await res.text().catch(() => '')
+    let message = text
+    let parsedData: unknown
+    const trimmed = text.trim()
+    if (trimmed.startsWith('{')) {
+      try {
+        const obj = JSON.parse(trimmed) as Record<string, unknown>
+        if (obj && typeof obj === 'object') {
+          parsedData = obj
+          const candidate = obj.Message ?? obj.LastError ?? obj.Error ?? obj.message ?? obj.error
+          if (typeof candidate === 'string' && candidate.trim()) {
+            message = candidate.trim()
+          }
+        }
+      } catch {
+        // Fallback to raw text
+      }
+    }
     throw new ApiError(
       res.status,
-      text ||
+      message ||
         translateForLocale(getActiveLocale(), 'api.error.requestFailedStatus', {
           status: res.status,
         }),
+      parsedData,
     )
   }
 

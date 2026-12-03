@@ -2270,6 +2270,7 @@
   "invite.invalidTitle": "Invitación no disponible",
   "invite.passwordMismatch": "Las contraseñas no coinciden.",
   "invite.passwordRequired": "Introduce una contraseña.",
+  "invite.passwordTooShort": "La contraseña debe tener al menos 6 caracteres.",
   "invite.registerBtn": "Crear cuenta",
   "invite.registerFailed": "Error en el registro.",
   "invite.title": "Registro por invitación",
@@ -2315,5 +2316,7 @@
   "profile.totpTitle": "Autenticación en dos pasos (2FA)",
   "profile.totpVerifyCodeLabel": "Código de 6 dígitos",
   "profile.totpVerifyEnableBtn": "Verificar y activar",
-  "profile.totpVerifyFailed": "Código de verificación inválido."
+  "profile.totpVerifyFailed": "Código de verificación inválido.",
+  "admin.dashboard.updateCheckRateLimited": "Error al buscar actualizaciones: se alcanzó el límite de velocidad anónimo de la API de GitHub (HTTP 403/429). Inténtalo más tarde o configura una URL espejo personalizada en Configuración → Comprobación de actualizaciones.",
+  "admin.dashboard.updateCheckFailedDetail": "Error al buscar actualizaciones: {reason}"
 }

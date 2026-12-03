@@ -56,6 +56,19 @@ function matchesSeverity(severity: string | undefined, filter: SeverityFilter): 
   return s !== 'error' && s !== 'fatal' && s !== 'critical' && s !== 'warn' && s !== 'warning'
 }
 
+export function safeHttpUrl(url?: string): string | undefined {
+  if (!url) return undefined
+  try {
+    const parsed = new URL(url.trim())
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString()
+    }
+  } catch {
+    // ignore invalid URLs
+  }
+  return undefined
+}
+
 export function DashboardTab() {
   const { t, locale } = useI18n()
   const queryClient = useQueryClient()
@@ -130,14 +143,30 @@ export function DashboardTab() {
         setFeedback({
           type: 'success',
           message: t('admin.dashboard.upToDateFeedback', {
-            version: info?.CurrentVersion || sysInfo?.AmbraVersion || 'v0.16.0',
+            version: info?.CurrentVersion || sysInfo?.AmbraVersion || 'v0.16.1',
           }),
         })
       }
     } catch (err) {
+      let rawReason = err instanceof Error ? err.message : ''
+      if (err && typeof err === 'object' && 'data' in err) {
+        const data = (err as { data?: unknown }).data
+        if (data && typeof data === 'object' && 'CurrentVersion' in data) {
+          const infoData = data as UpdateInfo
+          queryClient.setQueryData(['admin', 'updateInfo'], infoData)
+          if (infoData.LastError) {
+            rawReason = infoData.LastError
+          }
+        }
+      }
+      const isRateLimited = /HTTP\s*(403|429)\b|rate\s*limit/i.test(rawReason)
       setFeedback({
         type: 'error',
-        message: err instanceof Error ? err.message : t('admin.dashboard.updateCheckFailed'),
+        message: isRateLimited
+          ? t('admin.dashboard.updateCheckRateLimited')
+          : rawReason
+            ? t('admin.dashboard.updateCheckFailedDetail', { reason: rawReason })
+            : t('admin.dashboard.updateCheckFailed'),
       })
     } finally {
       setCheckingUpdate(false)
@@ -431,20 +460,25 @@ export function DashboardTab() {
                     </button>
                   </div>
                 ) : (
-                  (updateInfo.AssetUrl || updateInfo.ReleaseUrl) && (
-                    <div className="flex flex-wrap items-center gap-2 pt-1">
-                      <a
-                        href={updateInfo.AssetUrl || updateInfo.ReleaseUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-500/20 px-2.5 py-1 text-xs font-semibold text-amber-200 transition-colors hover:bg-amber-500/30"
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        <span>{t('admin.dashboard.downloadUpdate')}</span>
-                        <ExternalLink className="h-3 w-3 opacity-80" />
-                      </a>
-                    </div>
-                  )
+                  (() => {
+                    const safeDownloadUrl =
+                      safeHttpUrl(updateInfo.AssetUrl) || safeHttpUrl(updateInfo.ReleaseUrl)
+                    if (!safeDownloadUrl) return null
+                    return (
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <a
+                          href={safeDownloadUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-500/20 px-2.5 py-1 text-xs font-semibold text-amber-200 transition-colors hover:bg-amber-500/30"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          <span>{t('admin.dashboard.downloadUpdate')}</span>
+                          <ExternalLink className="h-3 w-3 opacity-80" />
+                        </a>
+                      </div>
+                    )
+                  })()
                 )}
               </div>
             </div>
@@ -559,7 +593,7 @@ export function DashboardTab() {
               <StatusTile
                 label={t('admin.dashboard.tileVersion')}
                 value={
-                  sysInfo?.AmbraVersion || (sysInfo?.Version ? `v${sysInfo.Version}` : 'v0.16.0')
+                  sysInfo?.AmbraVersion || (sysInfo?.Version ? `v${sysInfo.Version}` : 'v0.16.1')
                 }
                 sub={
                   updateInfo?.CheckedAt || updateInfo?.LastCheckedAt
@@ -1135,9 +1169,9 @@ export function DashboardTab() {
             {updateInfo?.ReleaseNotes || t('admin.dashboard.noReleaseNotes')}
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            {updateInfo?.ReleaseUrl ? (
+            {safeHttpUrl(updateInfo?.ReleaseUrl) ? (
               <a
-                href={updateInfo.ReleaseUrl}
+                href={safeHttpUrl(updateInfo?.ReleaseUrl)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-300 hover:text-amber-200"
