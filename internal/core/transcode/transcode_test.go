@@ -423,7 +423,7 @@ func TestLinuxHWDeviceVerificationAndVAAPIArgs(t *testing.T) {
 
 	// Verify BuildFFmpegArgs emits -vaapi_device before -i and format=nv12,hwupload filter
 	vaapiArgs := BuildFFmpegArgs(SessionParams{
-		InputPath: "/media/video.mkv",
+		InputPath:  "/media/video.mkv",
 		VideoCodec: "h264",
 		AudioCodec: "aac",
 		MaxWidth:   1280,
@@ -439,14 +439,15 @@ func TestLinuxHWDeviceVerificationAndVAAPIArgs(t *testing.T) {
 		t.Fatalf("expected scale + format=nv12,hwupload in -vf, got: %s", vaapiJoined)
 	}
 
-	// VAAPI without scaling still adds -vf format=nv12,hwupload and defaults device to /dev/dri/renderD128
+	// VAAPI without scaling uses full VAAPI hardware decode + encode pipeline and defaults device to /dev/dri/renderD128
 	vaapiNoScale := BuildFFmpegArgs(SessionParams{
 		InputPath:  "/media/video.mkv",
 		VideoCodec: "hevc",
 	}, 0, "/tmp/vaapi-out2", &HWCapabilities{PreferredHEVCEncoder: "hevc_vaapi"})
 	noScaleJoined := strings.Join(vaapiNoScale, " ")
-	if !strings.Contains(noScaleJoined, "-vaapi_device /dev/dri/renderD128") || !strings.Contains(noScaleJoined, "-vf format=nv12,hwupload") {
-		t.Fatalf("expected default vaapi device and hwupload filter, got: %s", noScaleJoined)
+	if !strings.Contains(noScaleJoined, "-vaapi_device /dev/dri/renderD128") ||
+		!strings.Contains(noScaleJoined, "-hwaccel vaapi -hwaccel_device /dev/dri/renderD128 -hwaccel_output_format vaapi") {
+		t.Fatalf("expected default vaapi device and hardware decode flags, got: %s", noScaleJoined)
 	}
 
 	// SoftwareOnlyCapabilities helper

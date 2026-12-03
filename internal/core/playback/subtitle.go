@@ -2,6 +2,7 @@ package playback
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +11,11 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/encoding/traditionalchinese"
+	"golang.org/x/text/encoding/unicode"
 )
 
 const (
@@ -118,6 +124,15 @@ func ServeSubtitle(filePath, targetFormat string, startPositionTicks int64) (str
 	return ServeSubtitleWithVTTTimeMap(filePath, targetFormat, startPositionTicks, false)
 }
 
+func isTextSubtitleExt(ext string) bool {
+	switch ext {
+	case "srt", "ass", "ssa", "vtt", "webvtt", "sub":
+		return true
+	default:
+		return false
+	}
+}
+
 // ServeSubtitleWithVTTTimeMap loads and converts a subtitle file, optionally injecting
 // X-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000 when serving WebVTT for HLS playback.
 func ServeSubtitleWithVTTTimeMap(filePath, targetFormat string, startPositionTicks int64, addVttTimeMap bool) (string, []byte, error) {
@@ -130,6 +145,10 @@ func ServeSubtitleWithVTTTimeMap(filePath, targetFormat string, startPositionTic
 	dst := strings.ToLower(strings.TrimPrefix(targetFormat, "."))
 	if dst == "" {
 		dst = srcExt
+	}
+
+	if isTextSubtitleExt(srcExt) {
+		raw = DecodeSubtitleToUTF8(raw, inferSubtitleLangHintFromPath(filePath))
 	}
 
 	// Passthrough when source and target formats match (and no time offset requested)
@@ -535,4 +554,177 @@ func formatVTTTime(ms int64) string {
 	s := ms / 1000
 	rem := ms % 1000
 	return fmt.Sprintf("%02d:%02d:%02d.%03d", h, m, s, rem)
+}
+
+// DecodeSubtitleToUTF8 converts raw subtitle bytes (UTF-8 with/without BOM,
+// UTF-16LE/BE with/without BOM, GB18030/GBK/GB2312, or Big5) to clean UTF-8 without BOM.
+func DecodeSubtitleToUTF8(raw []byte, langHint string) []byte {
+	if len(raw) == 0 {
+		return nil
+	}
+
+	// 1. UTF-8 BOM
+	if bytes.HasPrefix(raw, []byte{0xEF, 0xBB, 0xBF}) {
+		trimmed := raw[3:]
+		if utf8.Valid(trimmed) {
+			return trimmed
+		}
+		raw = trimmed
+	}
+
+	// 2. UTF-16LE / UTF-16BE with BOM
+	if bytes.HasPrefix(raw, []byte{0xFF, 0xFE}) {
+		if out, err := unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewDecoder().Bytes(raw); err == nil {
+			return stripUTF8BOM(out)
+		}
+	}
+	if bytes.HasPrefix(raw, []byte{0xFE, 0xFF}) {
+		if out, err := unicode.UTF16(unicode.BigEndian, unicode.UseBOM).NewDecoder().Bytes(raw); err == nil {
+			return stripUTF8BOM(out)
+		}
+	}
+
+	// 3. BOM-less UTF-16LE / UTF-16BE heuristic (alternating NUL bytes on ASCII cues)
+	if endian, isUTF16 := detectBOMLessUTF16(raw); isUTF16 {
+		if out, err := unicode.UTF16(endian, unicode.IgnoreBOM).NewDecoder().Bytes(raw); err == nil {
+			return stripUTF8BOM(out)
+		}
+	}
+
+	// 4. Clean UTF-8
+	if utf8.Valid(raw) {
+		return raw
+	}
+
+	// 5. CJK GB18030 vs Big5 decoding
+	gbOut, gbErr := simplifiedchinese.GB18030.NewDecoder().Bytes(raw)
+	big5Out, big5Err := traditionalchinese.Big5.NewDecoder().Bytes(raw)
+
+	isTrad := isTraditionalChineseHint(langHint)
+	if isTrad && big5Err == nil && countReplacementRunes(big5Out) == 0 {
+		return stripUTF8BOM(big5Out)
+	}
+
+	if gbErr == nil && big5Err == nil {
+		gbScore := scoreDecodedCJK(gbOut)
+		big5Score := scoreDecodedCJK(big5Out)
+		if isTrad {
+			big5Score += 15
+		} else if isSimplifiedChineseHint(langHint) {
+			gbScore += 15
+		} else {
+			gbScore += 2
+		}
+		if big5Score > gbScore {
+			return stripUTF8BOM(big5Out)
+		}
+		return stripUTF8BOM(gbOut)
+	}
+	if gbErr == nil {
+		return stripUTF8BOM(gbOut)
+	}
+	if big5Err == nil {
+		return stripUTF8BOM(big5Out)
+	}
+
+	return bytes.ToValidUTF8(raw, []byte("\ufffd"))
+}
+
+func stripUTF8BOM(b []byte) []byte {
+	return bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
+}
+
+func detectBOMLessUTF16(raw []byte) (unicode.Endianness, bool) {
+	if len(raw) < 4 || bytes.IndexByte(raw, 0) < 0 {
+		return unicode.LittleEndian, false
+	}
+	sampleLen := len(raw)
+	if sampleLen > 512 {
+		sampleLen = 512
+	}
+	sampleLen &^= 1
+	if sampleLen < 4 {
+		return unicode.LittleEndian, false
+	}
+	evenZeros, oddZeros := 0, 0
+	pairs := sampleLen / 2
+	for i := 0; i < sampleLen; i += 2 {
+		if raw[i] == 0 {
+			evenZeros++
+		}
+		if raw[i+1] == 0 {
+			oddZeros++
+		}
+	}
+	threshold := pairs / 4
+	if threshold < 2 {
+		threshold = 2
+	}
+	if oddZeros >= threshold && evenZeros == 0 {
+		return unicode.LittleEndian, true
+	}
+	if evenZeros >= threshold && oddZeros == 0 {
+		return unicode.BigEndian, true
+	}
+	return unicode.LittleEndian, false
+}
+
+const frequentCJKRunes = "的一是不了人我在有他这這個們们中来來上大为為和国國地到以说說时時要就出会會可也你对對生能而子那得于於着著下自之年过過发發后後作里裡用道行所然家种種事成方多经經么麼去法学學如都同现現当當没沒动動面起看定天分还還进進好小部其些主样樣理心她本前开開但因只从從想实實日知世界字幕繁體简体中文語言欢迎歡迎谢謝请請嗎吗呢吧啊，。！？、"
+
+func scoreDecodedCJK(b []byte) int {
+	score := 0
+	for len(b) > 0 {
+		r, size := utf8.DecodeRune(b)
+		b = b[size:]
+		switch {
+		case r == utf8.RuneError:
+			score -= 100
+		case r >= 0xE000 && r <= 0xF8FF:
+			score -= 35
+		case r >= 0x0080 && r <= 0x009F:
+			score -= 30
+		case strings.ContainsRune(frequentCJKRunes, r):
+			score += 5
+		case r >= 0x4E00 && r <= 0x9FFF:
+			score += 1
+		}
+	}
+	return score
+}
+
+func countReplacementRunes(b []byte) int {
+	cnt := 0
+	for len(b) > 0 {
+		r, size := utf8.DecodeRune(b)
+		b = b[size:]
+		if r == utf8.RuneError {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+func inferSubtitleLangHintFromPath(filePath string) string {
+	low := strings.ToLower(filepath.Base(filePath))
+	for _, tok := range []string{"cht", ".tc.", "_tc.", "-tc.", "big5", "繁体", "繁體", "zh-tw", "zh_tw", "zh-hk", "zh_hk", "hant"} {
+		if strings.Contains(low, tok) {
+			return "zh-TW"
+		}
+	}
+	for _, tok := range []string{"chs", ".sc.", "_sc.", "-sc.", "gbk", "gb2312", "gb18030", "简体", "簡體", "zh-cn", "zh_cn", "hans"} {
+		if strings.Contains(low, tok) {
+			return "zh-CN"
+		}
+	}
+	return ""
+}
+
+func isTraditionalChineseHint(hint string) bool {
+	h := strings.ToLower(strings.TrimSpace(hint))
+	return strings.Contains(h, "tw") || strings.Contains(h, "hk") || strings.Contains(h, "hant") || strings.Contains(h, "cht") || strings.Contains(h, "big5")
+}
+
+func isSimplifiedChineseHint(hint string) bool {
+	h := strings.ToLower(strings.TrimSpace(hint))
+	return strings.Contains(h, "cn") || strings.Contains(h, "sg") || strings.Contains(h, "hans") || strings.Contains(h, "chs") || strings.Contains(h, "gb")
 }

@@ -239,10 +239,7 @@ func (r *LibraryRepo) UpsertMediaSourceAndStreams(ctx context.Context, itemID st
 	if proto == "" {
 		proto = "File"
 	}
-	extra := ms.ExtraJSON
-	if extra == "" {
-		extra = "{}"
-	}
+	extra := mergeStreamMetaIntoExtraJSON(ms.ExtraJSON, ms.Streams)
 
 	var srcID string
 	err = tx.QueryRowContext(ctx,

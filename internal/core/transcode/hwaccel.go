@@ -43,7 +43,7 @@ func defaultProbeEncoder(ctx context.Context, ffmpegPath, encoder, vaapiDevice s
 			"-frames:v", "1", "-c:v", encoder,
 			"-f", "null", "-",
 		}
-	case strings.HasSuffix(encoder, "_qsv"):
+	case strings.HasSuffix(encoder, "_qsv"), strings.HasSuffix(encoder, "_rkmpp"):
 		args = []string{
 			"-hide_banner", "-loglevel", "error",
 			"-f", "lavfi", "-i", "nullsrc=s=64x64:d=0.1",
@@ -81,21 +81,21 @@ func defaultCheckFile(pattern string) []string {
 
 // CodecInfo mirrors Emby's /Encoding/CodecInformation/Video entry structure.
 type CodecInfo struct {
-	Name                   string   `json:"Name"`
-	CodecType              string   `json:"CodecType"` // VideoEncoder / VideoDecoder
-	ShortName              string   `json:"ShortName"`
-	VideoMediaType         string   `json:"VideoMediaType"` // h264 / hevc
-	Direction              string   `json:"Direction"`      // Encoder / Decoder
-	FrameworkCodec         string   `json:"FrameworkCodec"`
-	IsHardwareCodec        bool     `json:"IsHardwareCodec"`
-	SecondaryFramework     string   `json:"SecondaryFramework,omitempty"` // VideoToolbox / NVENC / QSV / VAAPI / AMF
-	TonemapFilter          string   `json:"TonemapFilter,omitempty"`
-	SupportedColorFormats  []string `json:"SupportedColorFormats,omitempty"`
-	MinWidth               int      `json:"MinWidth,omitempty"`
-	MaxWidth               int      `json:"MaxWidth,omitempty"`
-	MinHeight              int      `json:"MinHeight,omitempty"`
-	MaxHeight              int      `json:"MaxHeight,omitempty"`
-	IsEnabledByDefault     bool     `json:"IsEnabledByDefault"`
+	Name                  string   `json:"Name"`
+	CodecType             string   `json:"CodecType"` // VideoEncoder / VideoDecoder
+	ShortName             string   `json:"ShortName"`
+	VideoMediaType        string   `json:"VideoMediaType"` // h264 / hevc
+	Direction             string   `json:"Direction"`      // Encoder / Decoder
+	FrameworkCodec        string   `json:"FrameworkCodec"`
+	IsHardwareCodec       bool     `json:"IsHardwareCodec"`
+	SecondaryFramework    string   `json:"SecondaryFramework,omitempty"` // VideoToolbox / NVENC / QSV / VAAPI / AMF
+	TonemapFilter         string   `json:"TonemapFilter,omitempty"`
+	SupportedColorFormats []string `json:"SupportedColorFormats,omitempty"`
+	MinWidth              int      `json:"MinWidth,omitempty"`
+	MaxWidth              int      `json:"MaxWidth,omitempty"`
+	MinHeight             int      `json:"MinHeight,omitempty"`
+	MaxHeight             int      `json:"MaxHeight,omitempty"`
+	IsEnabledByDefault    bool     `json:"IsEnabledByDefault"`
 }
 
 // HWCapabilities summarizes detected FFmpeg hardware acceleration and encoder capabilities.
@@ -104,12 +104,21 @@ type HWCapabilities struct {
 	Platform             string          `json:"Platform"`
 	AvailableHWAccels    []string        `json:"AvailableHWAccels"`
 	AvailableEncoders    map[string]bool `json:"AvailableEncoders"`
+	Filters              map[string]bool `json:"Filters,omitempty"`
 	PreferredHWAccel     string          `json:"PreferredHWAccel"`
 	PreferredH264Encoder string          `json:"PreferredH264Encoder"`
 	PreferredHEVCEncoder string          `json:"PreferredHEVCEncoder"`
 	VAAPIDevice          string          `json:"VAAPIDevice,omitempty"`
 	Codecs               []CodecInfo     `json:"Codecs"`
 	ProbedAt             time.Time       `json:"ProbedAt"`
+}
+
+// HasFilter reports whether the named FFmpeg video/tonemap filter is available.
+func (c *HWCapabilities) HasFilter(name string) bool {
+	if c == nil || len(c.Filters) == 0 {
+		return false
+	}
+	return c.Filters[strings.ToLower(strings.TrimSpace(name))]
 }
 
 // SoftwareOnlyCapabilities returns a software-only HWCapabilities (libx264 / libx265)
@@ -193,7 +202,7 @@ func (d *HardwareDetector) SetCapabilities(caps *HWCapabilities) {
 	d.cached = caps
 }
 
-// ProbeHardware runs `ffmpeg -hwaccels` and `ffmpeg -encoders` to detect available acceleration.
+// ProbeHardware runs `ffmpeg -hwaccels`, `ffmpeg -encoders`, and `ffmpeg -filters` to detect available acceleration.
 func ProbeHardware(ctx context.Context, ffmpegPath string) *HWCapabilities {
 	if strings.TrimSpace(ffmpegPath) == "" {
 		ffmpegPath = "ffmpeg"
@@ -208,6 +217,11 @@ func ProbeHardware(ctx context.Context, ffmpegPath string) *HWCapabilities {
 		caps := BuildHWCapabilities(nil, nil, runtime.GOOS)
 		caps.FFmpegAvailable = false
 		return caps
+	}
+
+	var filters map[string]bool
+	if fltOut, err3 := runFFmpegOutput(probeCtx, ffmpegPath, "-hide_banner", "-filters"); err3 == nil {
+		filters = ParseFilters(fltOut)
 	}
 
 	accels := ParseHWAccels(hwOut)
@@ -238,6 +252,9 @@ func ProbeHardware(ctx context.Context, ffmpegPath string) *HWCapabilities {
 		}
 	}
 
+	if len(filters) > 0 {
+		caps.Filters = filters
+	}
 	caps.FFmpegAvailable = true
 	return caps
 }
@@ -305,6 +322,44 @@ func ParseEncoders(output string) map[string]bool {
 	return encoders
 }
 
+var trackedFFmpegFilters = map[string]bool{
+	"libplacebo":     true,
+	"tonemap_vaapi":  true,
+	"vpp_qsv":        true,
+	"tonemap_cuda":   true,
+	"tonemap_opencl": true,
+	"zscale":         true,
+	"scale_vaapi":    true,
+	"scale_qsv":      true,
+	"scale_cuda":     true,
+	"scale_rkrga":    true,
+}
+
+// ParseFilters parses the output of `ffmpeg -hide_banner -filters` and returns
+// the subset of tracked hardware/tonemap/scale filters that are available.
+func ParseFilters(output string) map[string]bool {
+	filters := make(map[string]bool)
+	for _, rawLine := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if len(line) < 6 {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		flags := fields[0]
+		if len(flags) != 3 || !strings.Contains(fields[2], "->") {
+			continue
+		}
+		name := strings.ToLower(fields[1])
+		if trackedFFmpegFilters[name] {
+			filters[name] = true
+		}
+	}
+	return filters
+}
+
 type hwCandidate struct {
 	accel     string
 	framework string
@@ -343,6 +398,14 @@ var hwCandidates = []hwCandidate{
 		h264Enc:   "h264_vaapi",
 		hevcEnc:   "hevc_vaapi",
 		tonemap:   "tonemap_vaapi=format=nv12:matrix=bt709:primaries=bt709:transfer=bt709",
+	},
+	{
+		accel:     "rkmpp",
+		framework: "RKMPP",
+		h264Enc:   "h264_rkmpp",
+		hevcEnc:   "hevc_rkmpp",
+		tonemap:   "zscale=t=linear:npl=100,tonemap=hable,zscale=p=bt709:t=bt709:m=bt709,format=nv12",
+		onlyOS:    "linux",
 	},
 	{
 		accel:     "d3d11va",
@@ -395,10 +458,15 @@ func BuildHWCapabilities(accels []string, encoders map[string]bool, goos string)
 				if len(checkFileFn("/dev/nvidia0")) == 0 && len(checkFileFn("/dev/nvidiactl")) == 0 {
 					continue
 				}
+			case "rkmpp":
+				if len(checkFileFn("/dev/mpp_service")) == 0 && len(checkFileFn("/dev/rga")) == 0 {
+					continue
+				}
 			}
 		}
 		hasAccel := accelSet[cand.accel] ||
 			(cand.accel == "cuda" && accelSet["nvdec"]) ||
+			(cand.accel == "rkmpp" && accelSet["drm"]) ||
 			(cand.framework == "AMF" && (accelSet["amf"] || accelSet["dxva2"]))
 		hasH264 := encoders[cand.h264Enc]
 		hasHEVC := encoders[cand.hevcEnc]

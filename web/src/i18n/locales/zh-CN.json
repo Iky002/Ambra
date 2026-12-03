@@ -2093,5 +2093,11 @@
   "subtitleMeta.variantBilingual": "双语",
   "subtitleMeta.variantChsCht": "简繁",
   "subtitleMeta.variantChs": "简体",
-  "subtitleMeta.variantCht": "繁体"
+  "subtitleMeta.variantCht": "繁体",
+  "admin.plugins.strmLoopbackHostsLabel": "允许的本地云盘代理主机 (Loopback Allowlist)",
+  "admin.plugins.strmLoopbackHostsPlaceholder": "127.0.0.1:5244\nlocalhost:19798",
+  "admin.plugins.strmLoopbackHostsHint": "每行或逗号分隔，用于放行同机部署的 Alist / OpenList / CloudDrive2 本地代理地址，避免 SSRF 防护拦截。",
+  "player.statsTranscodeReasons": "转码原因",
+  "player.statsDroppedFrames": "丢帧 / 总帧数",
+  "player.skipCredits": "跳过片尾"
 }

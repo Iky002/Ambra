@@ -154,8 +154,11 @@ func TestBuildFFmpegArgsHDRSubtitleAndPlaylistCoverage(t *testing.T) {
 		IsHDR:      true,
 	}, 0, "/tmp/out", vaapiCaps)
 	vfIdx := indexOf(argsVAAPI, "-vf")
-	if vfIdx < 0 || !strings.Contains(argsVAAPI[vfIdx+1], "format=p010,hwupload,tonemap_vaapi") {
+	if vfIdx < 0 || !strings.Contains(argsVAAPI[vfIdx+1], "tonemap_vaapi=format=nv12:matrix=bt709:primaries=bt709:transfer=bt709") {
 		t.Fatalf("expected VAAPI HDR tonemap filter, got %v", argsVAAPI)
+	}
+	if !strings.Contains(strings.Join(argsVAAPI, " "), "-hwaccel vaapi -hwaccel_device /dev/dri/renderD128 -hwaccel_output_format vaapi") {
+		t.Fatalf("expected VAAPI hardware decode flags, got %v", argsVAAPI)
 	}
 
 	// 2. HDR + software tonemap + text subtitle burn-in with startSec > 0 (copyts + post-input -ss) + negative si clamped to 0
@@ -190,7 +193,7 @@ func TestBuildFFmpegArgsHDRSubtitleAndPlaylistCoverage(t *testing.T) {
 		t.Fatalf("expected no -vf when subtitle path has control chars: %v", argsCtrl)
 	}
 
-	// 4. Bitmap subtitle overlay with scale vfParts
+	// 4. Bitmap subtitle overlay with scale applied before scale2ref + overlay
 	argsBitmap := BuildFFmpegArgs(SessionParams{
 		InputPath:           "/media/bd.mkv",
 		VideoCodec:          "h264",
@@ -201,8 +204,8 @@ func TestBuildFFmpegArgsHDRSubtitleAndPlaylistCoverage(t *testing.T) {
 		SubtitleStreamIndex: &subIdx,
 	}, 0, "/tmp/out", SoftwareOnlyCapabilities())
 	fcIdx := indexOf(argsBitmap, "-filter_complex")
-	if fcIdx < 0 || !strings.Contains(argsBitmap[fcIdx+1], "overlay,scale=") {
-		t.Fatalf("expected overlay with scale in filter_complex, got %v", argsBitmap)
+	if fcIdx < 0 || !strings.Contains(argsBitmap[fcIdx+1], "scale='min(1280,iw)':-2[vbase];[0:4][vbase]scale2ref[sub][vbase];[vbase][sub]overlay=eof_action=pass[v]") {
+		t.Fatalf("expected pre-overlay scale + scale2ref + overlay in filter_complex, got %v", argsBitmap)
 	}
 
 	// 5. Playlist: fMP4 version 7 (master & media), zero duration, sub-second subtitle playlist

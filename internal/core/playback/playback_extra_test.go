@@ -385,10 +385,10 @@ func TestSubtitleShiftASSRenderSRTAndLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// ASS -> SSA with startPositionTicks <= 0 hits passthrough branch
+	// ASS -> SSA with startPositionTicks <= 0 hits passthrough branch (UTF-8 BOM stripped)
 	ctSSA, ssaRaw, err := ServeSubtitle(assPath, "ssa", 0)
-	if err != nil || !strings.Contains(ctSSA, "text/x-ssa") || string(ssaRaw) != assContent {
-		t.Fatalf("expected ASS->SSA passthrough without offset, ct=%s err=%v", ctSSA, err)
+	if err != nil || !strings.Contains(ctSSA, "text/x-ssa") || string(ssaRaw) != strings.TrimPrefix(assContent, "\xef\xbb\xbf") {
+		t.Fatalf("expected ASS->SSA passthrough without offset (BOM stripped), ct=%s err=%v", ctSSA, err)
 	}
 
 	// ASS -> ASS with startPositionTicks = 5s (50_000_000 ticks)
@@ -397,8 +397,11 @@ func TestSubtitleShiftASSRenderSRTAndLimits(t *testing.T) {
 		t.Fatalf("ASS shift failed: ct=%s err=%v", ctShifted, err)
 	}
 	shifted := string(shiftedBytes)
-	if !strings.HasPrefix(shifted, "\xef\xbb\xbf[Script Info]") {
-		t.Fatalf("expected BOM and header preserved: %q", shifted)
+	if !strings.HasPrefix(shifted, "[Script Info]") {
+		t.Fatalf("expected clean UTF-8 header without BOM: %q", shifted)
+	}
+	if directShifted, err := shiftASS(assContent, 5_000*10_000); err != nil || !strings.HasPrefix(directShifted, "\xef\xbb\xbf[Script Info]") {
+		t.Fatalf("expected shiftASS direct call to preserve BOM: %q err=%v", directShifted, err)
 	}
 	if strings.Contains(shifted, "DroppedBeforeOffset") {
 		t.Fatalf("expected early cue dropped, got:\n%s", shifted)

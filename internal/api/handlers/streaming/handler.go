@@ -14,26 +14,44 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"github.com/ambra-media/ambra/internal/api/dto"
 	"github.com/ambra-media/ambra/internal/api/httpx"
 	"github.com/ambra-media/ambra/internal/api/middleware"
 	"github.com/ambra-media/ambra/internal/core/imaging"
 	"github.com/ambra-media/ambra/internal/core/playback"
+	"github.com/ambra-media/ambra/internal/core/scanner"
 	"github.com/ambra-media/ambra/internal/core/transcode"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
+	"github.com/ambra-media/ambra/internal/plugins"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
 
 const (
-	defaultBrowserUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	maxImageDim      = 4096
+	defaultBrowserUA       = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	maxImageDim            = 4096
+	lazyStrmProbeTimeout   = 8 * time.Second
 )
+
+var defaultFallbackFontCandidates = []string{
+	"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+	"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+	"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+	"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+}
+
+type strmLoopbackAllowlister interface {
+	IsAllowedLoopbackHost(rawURL string) bool
+}
 
 func clampImageDim(v int) int {
 	if v < 0 {
@@ -53,15 +71,20 @@ type AuthFuncs struct {
 }
 
 type Handler struct {
-	repo              *sqlite.LibraryRepo
-	userRepo          *sqlite.UserRepo
-	engine            *playback.Engine
-	imaging           *imaging.Service
-	extractor         *transcode.Extractor
-	transcodeMgr      *transcode.Manager
-	httpClient        *http.Client
-	customProxyClient bool
-	auth              AuthFuncs
+	repo                 *sqlite.LibraryRepo
+	userRepo             *sqlite.UserRepo
+	engine               *playback.Engine
+	imaging              *imaging.Service
+	extractor            *transcode.Extractor
+	transcodeMgr         *transcode.Manager
+	registry             *plugins.Registry
+	dataDir              string
+	systemFontCandidates []string
+	httpClient           *http.Client
+	customProxyClient    bool
+	probeGroup           singleflight.Group
+	probeFunc            func(ctx context.Context, targetURL string) (*scanner.ProbeResult, error)
+	auth                 AuthFuncs
 }
 
 func New(repo *sqlite.LibraryRepo, engine *playback.Engine, img *imaging.Service) *Handler {
@@ -81,8 +104,33 @@ func (h *Handler) SetProxyClient(client *http.Client) {
 	}
 }
 
+// SetPluginRegistry attaches the plugin registry so STRM loopback allowlists can be consulted.
+func (h *Handler) SetPluginRegistry(reg *plugins.Registry) {
+	h.registry = reg
+}
+
+// SetDataDir sets the server data directory used to locate custom fallback CJK fonts.
+func (h *Handler) SetDataDir(dir string) {
+	h.dataDir = strings.TrimSpace(dir)
+}
+
+func (h *Handler) isAllowedStrmLoopback(targetURL string) bool {
+	if h == nil || h.registry == nil {
+		return false
+	}
+	p, ok := h.registry.Get("ambra.builtin.strm")
+	if !ok || p == nil {
+		return false
+	}
+	checker, ok := p.(strmLoopbackAllowlister)
+	if !ok {
+		return false
+	}
+	return checker.IsAllowedLoopbackHost(targetURL)
+}
+
 func (h *Handler) validateRemoteStreamURL(targetURL string) error {
-	if h != nil && h.customProxyClient {
+	if h != nil && (h.customProxyClient || h.isAllowedStrmLoopback(targetURL)) {
 		return netutil.ValidateRemoteURL(targetURL, true)
 	}
 	return netutil.ValidateRemoteURLNoLoopback(targetURL, true)
@@ -367,6 +415,10 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, auth AuthFuncs) {
 
 	// Download
 	mux.Handle("GET /Items/{Id}/Download", wrapAuth(http.HandlerFunc(h.handleDownload)))
+
+	// Fallback CJK font for ASS/SSA subtitle rendering (public read-only for JASSUB WebWorker)
+	mux.HandleFunc("GET /System/Fonts/Fallback", h.handleFallbackFont)
+	mux.HandleFunc("HEAD /System/Fonts/Fallback", h.handleFallbackFont)
 }
 
 func (h *Handler) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
@@ -458,6 +510,8 @@ func (h *Handler) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			req.EnableDirectStream = &f
 		}
 	}
+
+	h.maybeLazyProbeStrm(r.Context(), itemID, req.MediaSourceID)
 
 	resp, _, err := h.engine.Decide(r.Context(), itemID, req)
 	if errors.Is(err, playback.ErrPlaybackForbidden) {
@@ -1538,10 +1592,28 @@ func (h *Handler) proxyRemoteMediaWithHeaders(w http.ResponseWriter, r *http.Req
 		upReq.Header.Set("User-Agent", ua)
 	}
 
-	client := h.httpClient
-	if client == nil {
-		client = netutil.NewSafeHTTPClientNoLoopback(0, true)
+	var client *http.Client
+	if h.customProxyClient {
+		client = h.httpClient
+	} else if h.isAllowedStrmLoopback(targetURL) {
+		client = netutil.NewSafeHTTPClient(0, true)
+		baseRedirect := client.CheckRedirect
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if err := h.validateRemoteStreamURL(req.URL.String()); err != nil {
+				return err
+			}
+			if baseRedirect != nil {
+				return baseRedirect(req, via)
+			}
+			return nil
+		}
 		defer client.CloseIdleConnections()
+	} else {
+		client = h.httpClient
+		if client == nil {
+			client = netutil.NewSafeHTTPClientNoLoopback(0, true)
+			defer client.CloseIdleConnections()
+		}
 	}
 	resp, err := client.Do(upReq)
 	if err != nil {
@@ -1677,3 +1749,205 @@ func videoContentType(path string) string {
 }
 
 func passthrough(next http.Handler) http.Handler { return next }
+
+func (h *Handler) maybeLazyProbeStrm(ctx context.Context, itemID, mediaSourceID string) {
+	if h == nil || h.repo == nil || h.engine == nil || strings.TrimSpace(itemID) == "" {
+		return
+	}
+	src, mediaPath, err := h.resolveMediaSourceAndPath(ctx, itemID, mediaSourceID)
+	if err != nil || src == nil || src.RuntimeTicks > 0 || !strings.EqualFold(filepath.Ext(mediaPath), ".strm") {
+		return
+	}
+	resolved, err := h.engine.ResolveStream(ctx, mediaPath)
+	if err != nil || resolved == nil || !isHTTPURL(resolved.URL) {
+		return
+	}
+	targetURL := strings.TrimSpace(resolved.URL)
+	if err := h.validateRemoteStreamURL(targetURL); err != nil {
+		return
+	}
+	_, _ = h.lazyProbeStrmSource(ctx, itemID, src, targetURL)
+}
+
+func (h *Handler) lazyProbeStrmSource(ctx context.Context, itemID string, src *sqlite.MediaSourceRecord, resolvedURL string) (*sqlite.MediaSourceRecord, error) {
+	if h == nil || h.repo == nil || src == nil || strings.TrimSpace(itemID) == "" || strings.TrimSpace(resolvedURL) == "" {
+		return nil, nil
+	}
+	val, err, _ := h.probeGroup.Do(itemID, func() (any, error) {
+		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lazyStrmProbeTimeout)
+		defer cancel()
+
+		var (
+			res *scanner.ProbeResult
+			err error
+		)
+		if h.probeFunc != nil {
+			res, err = h.probeFunc(probeCtx, resolvedURL)
+		} else {
+			ffprobePath := ""
+			if h.engine != nil && h.engine.Config() != nil {
+				ffprobePath = strings.TrimSpace(h.engine.Config().Snapshot().FFprobePath)
+			}
+			if ffprobePath == "" {
+				return nil, nil
+			}
+			if _, lpErr := exec.LookPath(ffprobePath); lpErr != nil {
+				return nil, nil
+			}
+			prober := scanner.NewProber(ffprobePath)
+			prober.SetTimeout(lazyStrmProbeTimeout)
+			res, err = prober.Probe(probeCtx, resolvedURL)
+		}
+		if err != nil || res == nil || res.RuntimeTicks <= 0 {
+			return nil, err
+		}
+
+		updated := *src
+		updated.RuntimeTicks = res.RuntimeTicks
+		if res.Bitrate > 0 {
+			updated.Bitrate = res.Bitrate
+		}
+		if c := strings.TrimSpace(res.Container); c != "" {
+			updated.Container = c
+		}
+		if res.Size > 0 {
+			updated.Size = res.Size
+		}
+		if merged := mergeProbedStreams(itemID, updated.ID, src.Streams, res.Streams); len(merged) > 0 {
+			updated.Streams = merged
+		}
+		if upErr := h.repo.UpsertMediaSourceAndStreams(probeCtx, itemID, updated); upErr != nil {
+			slog.Warn("lazy strm probe failed to persist media source", "item_id", itemID, "error", upErr)
+			return nil, upErr
+		}
+		if rec, recErr := h.repo.GetItemRecordByID(probeCtx, itemID); recErr == nil && rec != nil && (rec.RuntimeTicks == nil || *rec.RuntimeTicks <= 0) {
+			rt := res.RuntimeTicks
+			rec.RuntimeTicks = &rt
+			if strings.TrimSpace(rec.Container) == "" && strings.TrimSpace(updated.Container) != "" {
+				rec.Container = updated.Container
+			}
+			_ = h.repo.UpsertItem(probeCtx, rec)
+		}
+		return &updated, nil
+	})
+	if err != nil || val == nil {
+		return nil, err
+	}
+	if updated, ok := val.(*sqlite.MediaSourceRecord); ok {
+		return updated, nil
+	}
+	return nil, nil
+}
+
+func mergeProbedStreams(itemID, mediaSourceID string, existing []sqlite.MediaStreamRecord, probed []scanner.ProbedStream) []sqlite.MediaStreamRecord {
+	if len(probed) == 0 {
+		return existing
+	}
+	out := make([]sqlite.MediaStreamRecord, 0, len(probed)+len(existing))
+	maxIdx := -1
+	for _, ps := range probed {
+		if ps.Index > maxIdx {
+			maxIdx = ps.Index
+		}
+		out = append(out, sqlite.MediaStreamRecord{
+			MediaSourceID:      mediaSourceID,
+			ItemID:             itemID,
+			StreamIndex:        ps.Index,
+			StreamType:         ps.StreamType,
+			Codec:              ps.Codec,
+			Language:           ps.Language,
+			SubVariant:         ps.SubVariant,
+			DisplayTitle:       ps.DisplayTitle,
+			Title:              ps.Title,
+			Width:              ps.Width,
+			Height:             ps.Height,
+			VideoRange:         ps.VideoRange,
+			VideoRangeType:     ps.VideoRangeType,
+			BitDepth:           ps.BitDepth,
+			Profile:            ps.Profile,
+			Level:              ps.Level,
+			AverageFrameRate:   ps.AverageFrameRate,
+			AspectRatio:        ps.AspectRatio,
+			AudioLayout:        ps.AudioLayout,
+			AudioSpatialFormat: ps.AudioSpatialFormat,
+			Channels:           ps.Channels,
+			SampleRate:         ps.SampleRate,
+			Bitrate:            ps.Bitrate,
+			IsDefault:          ps.IsDefault,
+			IsForced:           ps.IsForced,
+			IsExternal:         ps.IsExternal,
+		})
+	}
+	for _, st := range existing {
+		if !st.IsExternal || !strings.EqualFold(st.StreamType, "Subtitle") {
+			continue
+		}
+		copySt := st
+		copySt.MediaSourceID = mediaSourceID
+		copySt.ItemID = itemID
+		if copySt.StreamIndex <= maxIdx {
+			maxIdx++
+			copySt.StreamIndex = maxIdx
+		} else {
+			maxIdx = copySt.StreamIndex
+		}
+		out = append(out, copySt)
+	}
+	return out
+}
+
+func (h *Handler) handleFallbackFont(w http.ResponseWriter, r *http.Request) {
+	candidates := h.fallbackFontPaths()
+	for _, p := range candidates {
+		fi, err := os.Stat(p)
+		if err != nil || fi.IsDir() || !fi.Mode().IsRegular() {
+			continue
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			continue
+		}
+		defer f.Close()
+		w.Header().Set("Content-Type", fallbackFontContentType(p))
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		http.ServeContent(w, r, filepath.Base(p), fi.ModTime(), f)
+		return
+	}
+	httpx.Error(w, http.StatusNotFound, "fallback font not found")
+}
+
+func (h *Handler) fallbackFontPaths() []string {
+	var paths []string
+	dataDir := strings.TrimSpace(h.dataDir)
+	if dataDir == "" && h.engine != nil && h.engine.Config() != nil {
+		dataDir = strings.TrimSpace(h.engine.Config().Snapshot().DataDir)
+	}
+	if dataDir != "" {
+		for _, ext := range []string{".woff2", ".ttf", ".otf", ".ttc"} {
+			paths = append(paths, filepath.Join(dataDir, "fonts", "fallback"+ext))
+		}
+	}
+	if h.systemFontCandidates != nil {
+		paths = append(paths, h.systemFontCandidates...)
+	} else {
+		paths = append(paths, defaultFallbackFontCandidates...)
+	}
+	return paths
+}
+
+func fallbackFontContentType(path string) string {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".woff2":
+		return "font/woff2"
+	case ".ttf":
+		return "font/ttf"
+	case ".otf":
+		return "font/otf"
+	case ".ttc":
+		return "font/ttc"
+	default:
+		return "application/octet-stream"
+	}
+}
+

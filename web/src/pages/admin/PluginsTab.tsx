@@ -265,6 +265,7 @@ export function PluginsTab() {
   const [subhdCookieCleared, setSubhdCookieCleared] = useState(false)
   const [initialBaseUrl, setInitialBaseUrl] = useState('')
   const [enable302, setEnable302] = useState(true)
+  const [strmLoopbackHosts, setStrmLoopbackHosts] = useState('')
   const [extraJson, setExtraJson] = useState('{}')
 
   const {
@@ -352,6 +353,7 @@ export function PluginsTab() {
     setSubhdCookieCleared(false)
     setInitialBaseUrl(resolveDefaultBaseUrl(plugin))
     setEnable302(true)
+    setStrmLoopbackHosts('')
     setExtraJson('{}')
     setConfigLoading(true)
 
@@ -551,8 +553,24 @@ export function PluginsTab() {
           if (typeof cfg.enable_302 === 'boolean') setEnable302(cfg.enable_302)
           else if (typeof cfg.Enable302 === 'boolean') setEnable302(cfg.Enable302)
 
+          const rawHosts = cfg.allowed_loopback_hosts ?? cfg.AllowedLoopbackHosts
+          if (Array.isArray(rawHosts)) {
+            setStrmLoopbackHosts(
+              rawHosts
+                .map((h) => (typeof h === 'string' ? h.trim() : ''))
+                .filter(Boolean)
+                .join('\n'),
+            )
+          } else if (typeof rawHosts === 'string') {
+            setStrmLoopbackHosts(rawHosts.trim())
+          } else {
+            setStrmLoopbackHosts('')
+          }
+
           delete rest.Enable302
           delete rest.enable_302
+          delete rest.allowed_loopback_hosts
+          delete rest.AllowedLoopbackHosts
         }
 
         if (isTraktPlugin(plugin)) {
@@ -759,6 +777,11 @@ export function PluginsTab() {
     if (isStrmPlugin(editingPlugin)) {
       payload.Enable302 = enable302
       payload.enable_302 = enable302
+      payload.allowed_loopback_hosts = strmLoopbackHosts
+        .split(/[\n,]+/)
+        .map((h) => h.trim())
+        .filter(Boolean)
+      delete payload.AllowedLoopbackHosts
     }
 
     setSavingConfig(true)
@@ -1512,12 +1535,34 @@ export function PluginsTab() {
                 )}
 
                 {isStrmPlugin(editingPlugin) && (
-                  <ToggleSwitch
-                    checked={enable302}
-                    onChange={setEnable302}
-                    label={t('admin.settings.strm302Label')}
-                    description={t('admin.plugins.strmDesc')}
-                  />
+                  <div className="space-y-3">
+                    <ToggleSwitch
+                      checked={enable302}
+                      onChange={setEnable302}
+                      label={t('admin.settings.strm302Label')}
+                      description={t('admin.plugins.strmDesc')}
+                    />
+                    <div>
+                      <label
+                        htmlFor="strm-allowed-loopback-hosts"
+                        className="mb-1.5 block text-xs font-medium text-zinc-300"
+                      >
+                        {t('admin.plugins.strmLoopbackHostsLabel')}
+                      </label>
+                      <textarea
+                        id="strm-allowed-loopback-hosts"
+                        rows={3}
+                        value={strmLoopbackHosts}
+                        onChange={(e) => setStrmLoopbackHosts(e.target.value)}
+                        placeholder={t('admin.plugins.strmLoopbackHostsPlaceholder')}
+                        spellCheck={false}
+                        className="w-full rounded-xl border border-white/10 bg-black/40 p-3 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                      />
+                      <p className="mt-1 text-[11px] leading-relaxed text-zinc-500">
+                        {t('admin.plugins.strmLoopbackHostsHint')}
+                      </p>
+                    </div>
+                  </div>
                 )}
 
                 {!isTraktPlugin(editingPlugin) && (

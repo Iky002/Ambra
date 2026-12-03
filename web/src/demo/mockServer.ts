@@ -1863,6 +1863,9 @@ function syncStrmPluginFromServerConfig(): void {
     enabled,
     Enable302: enabled,
     enable_302: enabled,
+    allowed_loopback_hosts: Array.isArray(prev.allowed_loopback_hosts)
+      ? prev.allowed_loopback_hosts
+      : [],
   })
   const plugin = store.plugins.find((p) => p.Id === 'ambra.stream.strm302')
   if (plugin) {
@@ -4890,6 +4893,16 @@ export async function demoFetch<T>(
         if (strmEnabled !== undefined) {
           demoServerConfig.EnableSTRM302 = strmEnabled
         }
+        const rawLoopback = nextCfg.allowed_loopback_hosts ?? nextCfg.AllowedLoopbackHosts
+        if (Array.isArray(rawLoopback)) {
+          nextCfg.allowed_loopback_hosts = rawLoopback
+            .map((h) => (typeof h === 'string' ? h.trim() : ''))
+            .filter(Boolean)
+        } else if (!Array.isArray(nextCfg.allowed_loopback_hosts)) {
+          nextCfg.allowed_loopback_hosts = []
+        }
+        delete nextCfg.AllowedLoopbackHosts
+        store.pluginConfigs.set(canonicalId, nextCfg)
       }
       return undefined as T
     }

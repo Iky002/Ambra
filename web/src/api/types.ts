@@ -143,11 +143,19 @@ export interface MediaStream {
   DisplayLanguage?: string
   IsInterlaced?: boolean
   BitRate?: number
+  BitDepth?: number
   Channels?: number
+  ChannelLayout?: string
+  AudioSpatialFormat?: string
   SampleRate?: number
   Height?: number
   Width?: number
+  AspectRatio?: string
+  AverageFrameRate?: number
+  Profile?: string
+  Level?: number
   VideoRange?: string
+  VideoRangeType?: string
   IsDefault?: boolean
   IsForced?: boolean
   IsExternal?: boolean
@@ -177,6 +185,9 @@ export interface MediaSourceInfo {
   SupportsDirectPlay?: boolean
   DirectStreamUrl?: string
   TranscodingUrl?: string
+  TranscodingSubProtocol?: string
+  TranscodingContainer?: string
+  TranscodeReasons?: string[]
   MediaStreams?: MediaStream[]
   DefaultAudioStreamIndex?: number
   DefaultSubtitleStreamIndex?: number
@@ -199,6 +210,7 @@ export interface ChapterInfo {
   StartPositionTicks: number
   Name?: string
   ImageTag?: string
+  MarkerType?: string
 }
 
 export interface LiveTvTunerHostInfo {
@@ -382,9 +394,10 @@ export interface BaseItemDto {
   Album?: string
   AlbumId?: string
   AlbumArtist?: string
+  AlbumArtists?: Array<{ Name: string; Id: string }>
   AlbumPrimaryImageTag?: string
   Artists?: string[]
-  ArtistItems?: NameIdPair[]
+  ArtistItems?: Array<{ Name: string; Id: string }>
   Studios?: NameIdPair[]
   People?: BaseItemPerson[]
   UserData?: UserItemDataDto
@@ -400,6 +413,9 @@ export interface BaseItemDto {
   BackdropImageTags?: string[]
   PrimaryImageAspectRatio?: number
   LocationType?: string
+  Status?: string
+  CanDownload?: boolean
+  CanDelete?: boolean
   PlaylistItemId?: string
   LockedFields?: string[]
   LockData?: boolean

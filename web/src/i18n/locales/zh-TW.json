@@ -2093,5 +2093,11 @@
   "subtitleMeta.variantBilingual": "雙語",
   "subtitleMeta.variantChsCht": "簡繁",
   "subtitleMeta.variantChs": "簡體",
-  "subtitleMeta.variantCht": "繁體"
+  "subtitleMeta.variantCht": "繁體",
+  "admin.plugins.strmLoopbackHostsLabel": "允許的本機雲端代理主機 (Loopback Allowlist)",
+  "admin.plugins.strmLoopbackHostsPlaceholder": "127.0.0.1:5244\nlocalhost:19798",
+  "admin.plugins.strmLoopbackHostsHint": "每行或以逗號分隔，用於放行同機部署的 Alist / OpenList / CloudDrive2 本機代理位址，避免 SSRF 防護攔截。",
+  "player.statsTranscodeReasons": "轉碼原因",
+  "player.statsDroppedFrames": "掉幀 / 總幀數",
+  "player.skipCredits": "跳過片尾"
 }
