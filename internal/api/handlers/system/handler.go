@@ -265,7 +265,13 @@ func (h *Handler) GetSystemInfo(w http.ResponseWriter, r *http.Request) {
 	procPending, procShutting, procCanRestart := ProcessLifecycleState()
 	h.lifecycleMu.RLock()
 	hasRestartHook := h.onRestart != nil
+	u := h.updater
 	h.lifecycleMu.RUnlock()
+
+	hasUpdateAvailable := false
+	if isAdmin && u != nil {
+		hasUpdateAvailable = u.GetCachedInfo(r.Context()).UpdateAvailable
+	}
 
 	port := parsePort(httpAddr, 8096)
 	info := systemInfoResponse{
@@ -281,7 +287,7 @@ func (h *Handler) GetSystemInfo(w http.ResponseWriter, r *http.Request) {
 		CanLaunchWebBrowser:        false,
 		HttpServerPortNumber:       port,
 		SupportsHttps:              false,
-		HasUpdateAvailable:         false,
+		HasUpdateAvailable:         hasUpdateAvailable,
 		EncoderLocationType:        "System",
 		SystemArchitecture:         runtime.GOARCH,
 		StartupWizardCompleted:     wizardCompleted,

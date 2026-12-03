@@ -422,3 +422,104 @@ func TestChannelBrowserTranscode_PolicyLimitAndHLS(t *testing.T) {
 		t.Fatalf("expected 404 when transcodeMgr is nil, got %d", recNoMgr.Code)
 	}
 }
+
+func TestChannelTranscode_SlotDeduplicationAndPrivateLANPolicy(t *testing.T) {
+	h, mux, _, cfg := setupLiveTVTest(t)
+	defer h.Close()
+
+	mgr := transcode.NewManager(cfg, transcode.WithCapabilities(transcode.SoftwareOnlyCapabilities()))
+	defer mgr.Close()
+	h.SetTranscodeManager(mgr)
+
+	h.mu.Lock()
+	h.state.TunerHosts = []TunerHostInfo{
+		{Id: "tuner-public", Type: "m3u", AllowPrivateNetwork: false},
+		{Id: "tuner-lan", Type: "m3u", AllowPrivateNetwork: true},
+	}
+	h.state.Channels = []ChannelInfo{
+		{
+			Id:          "ch-pub",
+			Name:        "Public IPTV",
+			Type:        "TvChannel",
+			StreamUrl:   "https://93.184.216.34/live/ch1.ts",
+			TunerHostId: "tuner-public",
+		},
+		{
+			Id:          "ch-lan",
+			Name:        "LAN IPTV",
+			Type:        "TvChannel",
+			StreamUrl:   "http://192.168.1.50/live/ch2.ts",
+			TunerHostId: "tuner-lan",
+		},
+	}
+	h.mu.Unlock()
+
+	withUser := func(req *http.Request, userID string) *http.Request {
+		ac := &middleware.AuthContext{
+			User: &sqlite.UserRecord{
+				ID: userID,
+				Policy: dto.UserPolicy{
+					EnableLiveTvAccess:             true,
+					EnableMediaPlayback:            true,
+					EnableRemoteAccess:             true,
+					EnableVideoPlaybackTranscoding: true,
+				},
+			},
+		}
+		return req.WithContext(middleware.WithAuthContext(context.Background(), ac))
+	}
+
+	// Verify DisallowPrivateLAN propagation in buildChannelTranscodeParams
+	pubCh, _ := h.GetChannelByID("ch-pub")
+	lanCh, _ := h.GetChannelByID("ch-lan")
+	pubParams, _ := h.buildChannelTranscodeParams(withUser(httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/ch-pub/hls/master.m3u8?transcode=true&PlaySessionId=ps-pub", nil), "u1"), pubCh)
+	if !pubParams.DisallowPrivateLAN {
+		t.Fatalf("expected DisallowPrivateLAN=true for public-only tuner")
+	}
+	lanParams, _ := h.buildChannelTranscodeParams(withUser(httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/ch-lan/hls/master.m3u8?transcode=true&PlaySessionId=ps-lan", nil), "u1"), lanCh)
+	if lanParams.DisallowPrivateLAN {
+		t.Fatalf("expected DisallowPrivateLAN=false for LAN-enabled tuner")
+	}
+
+	// With SimultaneousStreamLimit=2, two transcoded LiveTV sessions must each consume exactly 1 slot (no double-counting).
+	cfg.Update(func(c *config.Config) {
+		c.SimultaneousStreamLimit = 2
+	})
+
+	rec1 := httptest.NewRecorder()
+	mux.ServeHTTP(rec1, withUser(httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/ch-pub/hls/master.m3u8?transcode=true&PlaySessionId=ps-slot-1", nil), "u1"))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("session 1 master = %d %s", rec1.Code, rec1.Body.String())
+	}
+	if got := mgr.TotalActiveTranscodes(); got != 1 {
+		t.Fatalf("after 1 LiveTV transcode, TotalActiveTranscodes = %d, want 1", got)
+	}
+
+	// Polling main.m3u8 for session 1 reuses the same slot without double-counting
+	rec1Media := httptest.NewRecorder()
+	mux.ServeHTTP(rec1Media, withUser(httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/ch-pub/hls/main.m3u8?transcode=true&PlaySessionId=ps-slot-1", nil), "u1"))
+	if rec1Media.Code != http.StatusOK {
+		t.Fatalf("session 1 media = %d %s", rec1Media.Code, rec1Media.Body.String())
+	}
+	if got := mgr.TotalActiveTranscodes(); got != 1 {
+		t.Fatalf("after session 1 media poll, TotalActiveTranscodes = %d, want 1", got)
+	}
+
+	// Second concurrent LiveTV transcode succeeds under limit=2
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, withUser(httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/ch-lan/hls/master.m3u8?transcode=true&PlaySessionId=ps-slot-2", nil), "u2"))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("session 2 master = %d %s", rec2.Code, rec2.Body.String())
+	}
+	if got := mgr.TotalActiveTranscodes(); got != 2 {
+		t.Fatalf("after 2 LiveTV transcodes, TotalActiveTranscodes = %d, want 2", got)
+	}
+
+	// Third concurrent LiveTV transcode is rejected with 429
+	rec3 := httptest.NewRecorder()
+	mux.ServeHTTP(rec3, withUser(httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/ch-pub/hls/master.m3u8?transcode=true&PlaySessionId=ps-slot-3", nil), "u3"))
+	if rec3.Code != http.StatusTooManyRequests {
+		t.Fatalf("session 3 master = %d, want 429", rec3.Code)
+	}
+}
+

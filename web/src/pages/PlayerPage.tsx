@@ -2554,6 +2554,7 @@ export function PlayerPage() {
     value: number
   } | null>(null)
   const lastTapRef = useRef<{ time: number; side: 'left' | 'center' | 'right' } | null>(null)
+  const suppressVideoClickUntilRef = useRef<number>(0)
   const touchDragRef = useRef<{
     startX: number
     startY: number
@@ -2564,6 +2565,9 @@ export function PlayerPage() {
   } | null>(null)
   const rippleTimerRef = useRef<number | null>(null)
   const lockPromptTimerRef = useRef<number | null>(null)
+
+  const isInteractiveTouchTarget = (target: EventTarget | null): boolean =>
+    Boolean((target as HTMLElement | null)?.closest('button, input, select, a, [role="dialog"]'))
 
   useEffect(() => {
     return () => {
@@ -2581,6 +2585,7 @@ export function PlayerPage() {
   const handleContainerTouchStart = useCallback(
     (e: React.TouchEvent<HTMLDivElement>) => {
       if (e.touches.length !== 1) return
+      if (activePanel !== 'none' || isInteractiveTouchTarget(e.target)) return
       if (touchLocked) {
         flashLockPrompt()
         return
@@ -2597,12 +2602,12 @@ export function PlayerPage() {
         dragging: false,
       }
     },
-    [touchLocked, flashLockPrompt, screenBrightness, volume],
+    [activePanel, touchLocked, flashLockPrompt, screenBrightness, volume],
   )
 
   const handleContainerTouchMove = useCallback(
     (e: React.TouchEvent<HTMLDivElement>) => {
-      if (touchLocked || !touchDragRef.current || e.touches.length !== 1) return
+      if (touchLocked || activePanel !== 'none' || !touchDragRef.current || e.touches.length !== 1) return
       const touch = e.touches[0]
       const state = touchDragRef.current
       const dx = touch.clientX - state.startX
@@ -2636,7 +2641,7 @@ export function PlayerPage() {
         setGestureHud({ type: 'volume', value: Math.round(nextV * 100) })
       }
     },
-    [touchLocked],
+    [activePanel, touchLocked],
   )
 
   const handleContainerTouchEnd = useCallback(
@@ -2647,7 +2652,7 @@ export function PlayerPage() {
         setGestureHud(null)
         return
       }
-      if (touchLocked) return
+      if (touchLocked || activePanel !== 'none' || isInteractiveTouchTarget(e.target)) return
       const touch = e.changedTouches[0]
       if (!touch) return
       const rect = e.currentTarget.getBoundingClientRect()
@@ -2658,6 +2663,7 @@ export function PlayerPage() {
       const prev = lastTapRef.current
       if (prev && prev.side === side && now - prev.time < 320 && side !== 'center') {
         lastTapRef.current = null
+        suppressVideoClickUntilRef.current = now + 450
         const deltaSec = side === 'left' ? -10 : 10
         seekBy(deltaSec)
         setDoubleTapRipple({ side, label: side === 'left' ? '-10s' : '+10s' })
@@ -2667,8 +2673,13 @@ export function PlayerPage() {
         lastTapRef.current = { time: now, side }
       }
     },
-    [touchLocked, seekBy],
+    [activePanel, touchLocked, seekBy],
   )
+
+  const handleContainerTouchCancel = useCallback(() => {
+    touchDragRef.current = null
+    setGestureHud(null)
+  }, [])
 
   return (
     <div
@@ -2677,6 +2688,7 @@ export function PlayerPage() {
       onTouchStart={handleContainerTouchStart}
       onTouchMove={handleContainerTouchMove}
       onTouchEnd={handleContainerTouchEnd}
+      onTouchCancel={handleContainerTouchCancel}
       onClick={() => {
         if (touchLocked) {
           flashLockPrompt()
@@ -2757,6 +2769,7 @@ export function PlayerPage() {
         playsInline
         onClick={(e) => {
           e.stopPropagation()
+          if (Date.now() < suppressVideoClickUntilRef.current) return
           if (touchLocked) {
             flashLockPrompt()
             return
@@ -2767,7 +2780,14 @@ export function PlayerPage() {
             togglePlay()
           }
         }}
-        onDoubleClick={touchLocked ? undefined : toggleFullscreen}
+        onDoubleClick={
+          touchLocked
+            ? undefined
+            : () => {
+                if (Date.now() < suppressVideoClickUntilRef.current) return
+                toggleFullscreen()
+              }
+        }
         onPlay={() => {
           stopReportedRef.current = false
           setPlaying(true)

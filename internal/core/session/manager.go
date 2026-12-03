@@ -749,7 +749,12 @@ func (m *Manager) ReportPlaybackProgress(ctx context.Context, user *sqlite.UserR
 	if req.PlaySessionId != "" {
 		entry.playSessionID = req.PlaySessionId
 	}
-	if itemID != "" && (entry.info.NowPlayingItem == nil || guid.Normalize(entry.info.NowPlayingItem.Id) != itemID) {
+	prevItemID := ""
+	if entry.info.NowPlayingItem != nil {
+		prevItemID = guid.Normalize(entry.info.NowPlayingItem.Id)
+	}
+	itemChanged := itemID != "" && itemID != prevItemID
+	if itemChanged {
 		if hydratedNowPlaying != nil {
 			entry.info.NowPlayingItem = hydratedNowPlaying
 		} else {
@@ -761,6 +766,9 @@ func (m *Manager) ReportPlaybackProgress(ctx context.Context, user *sqlite.UserR
 	}
 	if itemID == "" && entry.info.NowPlayingItem != nil {
 		itemID = guid.Normalize(entry.info.NowPlayingItem.Id)
+	}
+	if entry.playbackStartedAt.IsZero() || itemChanged {
+		entry.playbackStartedAt = now
 	}
 	if len(reportedQueue) > 0 {
 		entry.playQueueIDs = reportedQueue
@@ -799,6 +807,7 @@ func (m *Manager) ReportPlaybackProgress(ctx context.Context, user *sqlite.UserR
 	}
 	if req.PlayMethod != "" {
 		entry.info.PlayState.PlayMethod = req.PlayMethod
+		entry.playMethod = req.PlayMethod
 	}
 	if req.RepeatMode != "" {
 		entry.info.PlayState.RepeatMode = req.RepeatMode
@@ -888,14 +897,17 @@ func (m *Manager) ReportPlaybackStopped(ctx context.Context, user *sqlite.UserRe
 		additionalUsers = append([]dto.SessionUserInfo(nil), entry.info.AdditionalUsers...)
 	}
 	if entry.info.NowPlayingItem != nil {
+		nowPlayingID := guid.Normalize(entry.info.NowPlayingItem.Id)
 		if itemID == "" {
-			itemID = guid.Normalize(entry.info.NowPlayingItem.Id)
+			itemID = nowPlayingID
 		}
-		if entry.info.NowPlayingItem.RunTimeTicks != nil {
-			nowPlayingRuntime = *entry.info.NowPlayingItem.RunTimeTicks
+		if itemID == "" || nowPlayingID == itemID {
+			if entry.info.NowPlayingItem.RunTimeTicks != nil {
+				nowPlayingRuntime = *entry.info.NowPlayingItem.RunTimeTicks
+			}
+			itemName = entry.info.NowPlayingItem.Name
+			itemType = entry.info.NowPlayingItem.Type
 		}
-		itemName = entry.info.NowPlayingItem.Name
-		itemType = entry.info.NowPlayingItem.Type
 	}
 	audioIdx = entry.info.PlayState.AudioStreamIndex
 	if req.AudioStreamIndex != nil {

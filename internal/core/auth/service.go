@@ -28,6 +28,8 @@ var (
 	ErrUserNotFound       = errors.New("user not found")
 	ErrInvalidUsername    = errors.New("invalid username")
 	ErrWeakPassword       = errors.New("administrator password cannot be empty")
+	Err2FARequired        = errors.New("two-factor authentication code required")
+	ErrInvalid2FACode     = errors.New("invalid two-factor authentication code")
 )
 
 // ContainsControlChar reports whether s contains any Unicode control character.

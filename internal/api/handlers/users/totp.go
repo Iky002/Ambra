@@ -25,6 +25,7 @@ type user2FAState struct {
 	PendingSecret      string   `json:"PendingSecret,omitempty"`
 	Enabled            bool     `json:"Enabled"`
 	RecoveryCodeHashes []string `json:"RecoveryCodeHashes,omitempty"`
+	LastUsedStep       int64    `json:"LastUsedStep,omitempty"`
 	UpdatedAt          int64    `json:"UpdatedAt"`
 }
 
@@ -48,7 +49,7 @@ func (h *Handler) load2FAStateLocked(ctx context.Context, userID string) (user2F
 	}
 	var st user2FAState
 	if err := json.Unmarshal([]byte(raw), &st); err != nil {
-		return user2FAState{}, nil
+		return user2FAState{}, err
 	}
 	return st, nil
 }
@@ -77,6 +78,26 @@ func (h *Handler) serverIssuerName() string {
 	return "Ambra"
 }
 
+// Verify2FAForLogin verifies a user's 2FA TOTP or recovery code during login.
+// Returns nil if 2FA is not enabled or the code is valid, auth.Err2FARequired if 2FA is enabled
+// and totpCode is empty, or auth.ErrInvalid2FACode if the provided code is invalid or replayed.
+func (h *Handler) Verify2FAForLogin(ctx context.Context, userID, totpCode string) error {
+	required, valid, err := h.verify2FAForLogin(ctx, userID, totpCode, h.now())
+	if err != nil {
+		return err
+	}
+	if !required {
+		return nil
+	}
+	if strings.TrimSpace(totpCode) == "" {
+		return auth.Err2FARequired
+	}
+	if !valid {
+		return auth.ErrInvalid2FACode
+	}
+	return nil
+}
+
 // verify2FAForLogin checks whether userID has 2FA enabled and validates totpCode (TOTP or recovery code).
 // Returns (required, valid, err). If required is false, 2FA is not enabled for the user.
 func (h *Handler) verify2FAForLogin(ctx context.Context, userID, totpCode string, now time.Time) (bool, bool, error) {
@@ -94,7 +115,15 @@ func (h *Handler) verify2FAForLogin(ctx context.Context, userID, totpCode string
 	if code == "" {
 		return true, false, nil
 	}
-	if auth.VerifyTOTPCode(st.Secret, code, now) {
+	if step, ok := auth.VerifyTOTPCodeStep(st.Secret, code, now); ok {
+		if st.LastUsedStep > 0 && step <= st.LastUsedStep {
+			return true, false, nil
+		}
+		st.LastUsedStep = step
+		st.UpdatedAt = now.Unix()
+		if err := h.save2FAStateLocked(ctx, userID, st); err != nil {
+			return true, false, err
+		}
 		return true, true, nil
 	}
 	if remaining, ok := auth.VerifyRecoveryCode(code, st.RecoveryCodeHashes); ok {
@@ -167,11 +196,19 @@ func (h *Handler) Setup2FA(w http.ResponseWriter, r *http.Request) {
 
 	h.twoFAMu.Lock()
 	st, err := h.load2FAStateLocked(r.Context(), targetID)
-	if err == nil {
-		st.PendingSecret = secret
-		st.UpdatedAt = h.now().Unix()
-		err = h.save2FAStateLocked(r.Context(), targetID, st)
+	if err != nil {
+		h.twoFAMu.Unlock()
+		httpx.Error(w, http.StatusInternalServerError, "failed to load 2FA state")
+		return
 	}
+	if st.Enabled {
+		h.twoFAMu.Unlock()
+		httpx.Error(w, http.StatusConflict, "two-factor authentication is already enabled; disable it first")
+		return
+	}
+	st.PendingSecret = secret
+	st.UpdatedAt = h.now().Unix()
+	err = h.save2FAStateLocked(r.Context(), targetID, st)
 	h.twoFAMu.Unlock()
 	if err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "failed to save 2FA setup")
@@ -222,7 +259,8 @@ func (h *Handler) Verify2FA(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "no pending two-factor authentication setup")
 		return
 	}
-	if !auth.VerifyTOTPCode(st.PendingSecret, req.Code, now) {
+	step, ok := auth.VerifyTOTPCodeStep(st.PendingSecret, req.Code, now)
+	if !ok {
 		httpx.Error(w, http.StatusBadRequest, "invalid verification code")
 		return
 	}
@@ -237,6 +275,7 @@ func (h *Handler) Verify2FA(w http.ResponseWriter, r *http.Request) {
 	st.PendingSecret = ""
 	st.Enabled = true
 	st.RecoveryCodeHashes = hashes
+	st.LastUsedStep = step
 	st.UpdatedAt = now.Unix()
 	if err := h.save2FAStateLocked(r.Context(), targetID, st); err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "failed to enable 2FA")
@@ -285,7 +324,7 @@ func (h *Handler) Disable2FA(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !verifyUserPassword(u, req.CurrentPw, "") {
-			httpx.Error(w, http.StatusUnauthorized, "Current password is incorrect")
+			httpx.Error(w, http.StatusBadRequest, "Current password is incorrect")
 			return
 		}
 	} else if r.Body != nil {

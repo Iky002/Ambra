@@ -168,6 +168,39 @@ func TestActiveTranscodingInfo(t *testing.T) {
 		t.Fatalf("expected newest audio-only session, got %+v", info3)
 	}
 
+	// Burn-in transcode with VideoCodec="copy" and VideoBitrate=0 normalizes to "h264" and 4_000_000 fallback
+	p4 := SessionParams{
+		PlaySessionID:    "ps-burnin-copy",
+		DeviceID:         "dev-4",
+		UserID:           "u1",
+		ItemID:           "item-4",
+		InputPath:        "/tmp/in4.mkv",
+		VideoCodec:       "copy",
+		AudioCodec:       "aac",
+		VideoBitrate:     0,
+		AudioBitrate:     192_000,
+		SegmentContainer: "ts",
+		SubtitleMethod:   "Encode",
+	}
+	if _, err := m.RegisterSession(p4); err != nil {
+		t.Fatalf("RegisterSession p4: %v", err)
+	}
+	info4 := m.ActiveTranscodingInfo("dev-4", "ps-burnin-copy")
+	if info4 == nil {
+		t.Fatal("expected TranscodingInfo for ps-burnin-copy")
+	}
+	if info4.IsVideoDirect || info4.VideoCodec != "h264" || info4.Bitrate != 4_192_000 {
+		t.Fatalf("expected normalized h264 + 4_192_000 bitrate, got %+v", info4)
+	}
+
+	// TouchSession refreshes active session and returns false for unknown/nil
+	if !m.TouchSession(SessionKey(p4)) {
+		t.Fatalf("expected TouchSession to return true for active session")
+	}
+	if m.TouchSession("nonexistent") || m.TouchSession("") || nilMgr.TouchSession("k") {
+		t.Fatalf("expected TouchSession false for missing/empty/nil")
+	}
+
 	// Destroyed session returns nil
 	s1.mu.Lock()
 	s1.destroyed = true
@@ -176,3 +209,44 @@ func TestActiveTranscodingInfo(t *testing.T) {
 		t.Fatalf("expected nil for destroyed session, got %+v", got)
 	}
 }
+
+func TestBuildFFmpegArgs_IncludesStatsFlag(t *testing.T) {
+	args := BuildFFmpegArgs(SessionParams{
+		InputPath:  "/tmp/test.mkv",
+		VideoCodec: "h264",
+		AudioCodec: "aac",
+	}, 0, t.TempDir(), SoftwareOnlyCapabilities())
+	found := false
+	for i := 0; i+2 < len(args); i++ {
+		if args[i] == "-loglevel" && args[i+1] == "warning" && args[i+2] == "-stats" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected -stats right after -loglevel warning in args: %v", args)
+	}
+}
+
+func TestSessionParams_DisallowPrivateLAN(t *testing.T) {
+	a := SessionParams{InputPath: "http://192.168.1.50/live.ts", DisallowPrivateLAN: false}
+	b := SessionParams{InputPath: "http://192.168.1.50/live.ts", DisallowPrivateLAN: true}
+	if !sessionParamsDiffer(a, b) {
+		t.Fatalf("expected sessionParamsDiffer to detect DisallowPrivateLAN change")
+	}
+	if err := validateSessionPathsWithClient(a, true, nil); err != nil {
+		t.Fatalf("expected private LAN URL allowed when DisallowPrivateLAN=false, got %v", err)
+	}
+	if err := validateSessionPathsWithClient(b, true, nil); err == nil {
+		t.Fatalf("expected private LAN URL rejected when DisallowPrivateLAN=true")
+	}
+	subDisallowed := SessionParams{
+		InputPath:          "https://93.184.216.34/video.ts",
+		SubtitlePath:       "http://10.0.0.5/sub.srt",
+		DisallowPrivateLAN: true,
+	}
+	if err := validateSessionPathsWithClient(subDisallowed, true, nil); err == nil {
+		t.Fatalf("expected private LAN subtitle URL rejected when DisallowPrivateLAN=true")
+	}
+}
+

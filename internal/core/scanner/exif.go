@@ -258,7 +258,7 @@ func parseTIFFEXIF(tiff []byte, out *PhotoEXIF) {
 				}
 			}
 		case 0x8769: // ExifIFDPointer
-			if off, ok := readTIFFUint32(bo, typ, count, valField); ok {
+			if off, ok := readTIFFUint32(tiff, bo, typ, count, valField); ok {
 				exifIFDOff = int(off)
 			}
 		}
@@ -274,7 +274,7 @@ func parseTIFFEXIF(tiff []byte, out *PhotoEXIF) {
 					}
 				}
 			case 0x8827: // ISOSpeedRatings / PhotographicSensitivity
-				if v, ok := readTIFFUint32(bo, typ, count, valField); ok && v > 0 {
+				if v, ok := readTIFFUint32(tiff, bo, typ, count, valField); ok && v > 0 {
 					out.ISO = int(v)
 				}
 			case 0x829A: // ExposureTime
@@ -342,14 +342,28 @@ func readTIFFASCII(tiff []byte, bo binary.ByteOrder, typ uint16, count uint32, v
 	return strings.TrimSpace(string(raw))
 }
 
-func readTIFFUint32(bo binary.ByteOrder, typ uint16, count uint32, valField []byte) (uint32, bool) {
-	if count == 0 {
+func readTIFFUint32(tiff []byte, bo binary.ByteOrder, typ uint16, count uint32, valField []byte) (uint32, bool) {
+	if count == 0 || len(valField) < 4 {
 		return 0, false
 	}
 	switch typ {
 	case 3: // SHORT (uint16)
+		if count > 2 {
+			off := bo.Uint32(valField[:4])
+			if uint64(off)+2 > uint64(len(tiff)) {
+				return 0, false
+			}
+			return uint32(bo.Uint16(tiff[off : off+2])), true
+		}
 		return uint32(bo.Uint16(valField[:2])), true
 	case 4: // LONG (uint32)
+		if count > 1 {
+			off := bo.Uint32(valField[:4])
+			if uint64(off)+4 > uint64(len(tiff)) {
+				return 0, false
+			}
+			return bo.Uint32(tiff[off : off+4]), true
+		}
 		return bo.Uint32(valField[:4]), true
 	default:
 		return 0, false

@@ -79,6 +79,7 @@ type Service struct {
 	currentVersion string
 
 	mu            sync.RWMutex
+	stateMu       sync.Mutex
 	httpClient    *http.Client
 	customClient  bool
 	notifyFn      func(ctx context.Context, info UpdateInfo)
@@ -261,6 +262,9 @@ func (s *Service) RunScheduledCheck(ctx context.Context) error {
 
 // UpdatePreferences updates AutoCheckEnabled, UpdateCheckUrl, and/or IgnoredVersion.
 func (s *Service) UpdatePreferences(ctx context.Context, autoEnabled *bool, checkURL *string, ignoredVersion *string) (UpdateInfo, error) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
 	info := s.loadState(ctx)
 
 	if checkURL != nil {
@@ -296,18 +300,174 @@ func (s *Service) validateCheckURL(rawURL string) error {
 	if !custom {
 		return netutil.ValidateRemoteURLNoLoopback(rawURL, false)
 	}
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return fmt.Errorf("invalid url: %w", err)
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return fmt.Errorf("unsupported url scheme %q", u.Scheme)
-	}
-	if strings.TrimSpace(u.Hostname()) == "" {
+	if sanitizeHTTPURL(rawURL) == "" {
+		u, err := url.Parse(strings.TrimSpace(rawURL))
+		if err != nil {
+			return fmt.Errorf("invalid url: %w", err)
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return fmt.Errorf("unsupported url scheme %q", u.Scheme)
+		}
 		return errors.New("url host is empty")
 	}
 	return nil
+}
+
+func sanitizeHTTPURL(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return ""
+	}
+	return trimmed
+}
+
+func parseGitHubLatestAPIURL(rawURL string) (owner, repo string, ok bool) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", "", false
+	}
+	if !strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(u.Hostname(), "api.github.com") {
+		return "", "", false
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) != 5 || parts[0] != "repos" || parts[3] != "releases" || parts[4] != "latest" {
+		return "", "", false
+	}
+	owner = strings.TrimSpace(parts[1])
+	repo = strings.TrimSpace(parts[2])
+	if owner == "" || repo == "" {
+		return "", "", false
+	}
+	return owner, repo, true
+}
+
+func fallbackReleaseAsset(owner, repo, tag, goos, goarch string) (string, string) {
+	osName := strings.ToLower(strings.TrimSpace(goos))
+	archName := strings.ToLower(strings.TrimSpace(goarch))
+	tag = strings.TrimSpace(tag)
+	if osName == "" || archName == "" || tag == "" {
+		return "", ""
+	}
+
+	var assetName string
+	switch {
+	case (osName == "linux" && (archName == "amd64" || archName == "arm64")) || (osName == "darwin" && archName == "arm64"):
+		assetName = fmt.Sprintf("ambra-full-%s-%s.tar.gz", osName, archName)
+	case osName == "windows" && archName == "amd64":
+		assetName = fmt.Sprintf("ambra-full-%s-%s.zip", osName, archName)
+	case osName == "windows":
+		assetName = fmt.Sprintf("ambra-lite-%s-%s.exe", osName, archName)
+	default:
+		assetName = fmt.Sprintf("ambra-lite-%s-%s", osName, archName)
+	}
+
+	assetURL := sanitizeHTTPURL(fmt.Sprintf("https://github.com/%s/%s/releases/download/%s/%s", owner, repo, url.PathEscape(tag), assetName))
+	return assetName, assetURL
+}
+
+func extractReleaseTagFromLocation(location string) string {
+	loc := strings.TrimSpace(location)
+	if loc == "" {
+		return ""
+	}
+	const marker = "/releases/tag/"
+	idx := strings.Index(loc, marker)
+	if idx < 0 {
+		return ""
+	}
+	rest := loc[idx+len(marker):]
+	if q := strings.IndexAny(rest, "?#/"); q >= 0 {
+		rest = rest[:q]
+	}
+	if decoded, err := url.PathUnescape(rest); err == nil {
+		rest = decoded
+	}
+	return strings.TrimSpace(rest)
+}
+
+type checkResult struct {
+	LatestVersion string
+	ReleaseUrl    string
+	PublishedAt   string
+	ReleaseNotes  string
+	CheckedAt     string
+	AssetName     string
+	AssetUrl      string
+	ETag          string
+	LastError     string
+}
+
+func (s *Service) fetchGitHubRedirectFallback(ctx context.Context, client *http.Client, owner, repo, goos, goarch, nowStr string) (checkResult, error) {
+	fallbackURL := fmt.Sprintf("https://github.com/%s/%s/releases/latest", owner, repo)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fallbackURL, nil)
+	if err != nil {
+		return checkResult{}, err
+	}
+	req.Header.Set("User-Agent", "Ambra/"+s.currentVersion)
+
+	noRedirectClient := *client
+	noRedirectClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	resp, err := noRedirectClient.Do(req)
+	if err != nil {
+		return checkResult{}, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		return checkResult{}, fmt.Errorf("redirect fallback returned HTTP %d", resp.StatusCode)
+	}
+	tag := extractReleaseTagFromLocation(resp.Header.Get("Location"))
+	if tag == "" {
+		return checkResult{}, errors.New("redirect fallback missing release tag in Location header")
+	}
+
+	releaseURL := sanitizeHTTPURL(fmt.Sprintf("https://github.com/%s/%s/releases/tag/%s", owner, repo, url.PathEscape(tag)))
+	assetName, assetURL := fallbackReleaseAsset(owner, repo, tag, goos, goarch)
+	return checkResult{
+		LatestVersion: tag,
+		ReleaseUrl:    releaseURL,
+		CheckedAt:     nowStr,
+		AssetName:     assetName,
+		AssetUrl:      assetURL,
+	}, nil
+}
+
+func (s *Service) saveCheckError(ctx context.Context, nowStr string, checkErr error) UpdateInfo {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
+	cur := s.loadState(ctx)
+	cur.CheckedAt = nowStr
+	cur.LastError = checkErr.Error()
+	_ = s.saveState(ctx, cur)
+	return s.loadState(ctx)
+}
+
+func (s *Service) saveNotModified(ctx context.Context, nowStr string) UpdateInfo {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
+	cur := s.loadState(ctx)
+	cur.CheckedAt = nowStr
+	cur.LastError = ""
+	_ = s.saveState(ctx, cur)
+	return s.loadState(ctx)
 }
 
 // CheckNow queries the configured release endpoint for the latest version.
@@ -328,12 +488,8 @@ func (s *Service) CheckNow(ctx context.Context, force bool) (UpdateInfo, error) 
 		}
 	}
 
-	sfKey := "check"
-	if force {
-		sfKey = "check:force"
-	}
-	res, err, _ := s.sf.Do(sfKey, func() (any, error) {
-		return s.doCheck(ctx)
+	res, err, _ := s.sf.Do("check", func() (any, error) {
+		return s.doCheck()
 	})
 	if res == nil {
 		return s.loadState(ctx), err
@@ -341,8 +497,11 @@ func (s *Service) CheckNow(ctx context.Context, force bool) (UpdateInfo, error) 
 	return res.(UpdateInfo), err
 }
 
-func (s *Service) doCheck(ctx context.Context) (UpdateInfo, error) {
-	info := s.loadState(ctx)
+func (s *Service) doCheck() (UpdateInfo, error) {
+	reqCtx, cancel := context.WithTimeout(context.Background(), defaultHTTPTimeout)
+	defer cancel()
+
+	initial := s.loadState(reqCtx)
 
 	s.mu.RLock()
 	client := s.httpClient
@@ -352,98 +511,112 @@ func (s *Service) doCheck(ctx context.Context) (UpdateInfo, error) {
 	nowFn := s.nowFn
 	s.mu.RUnlock()
 
-	targetURL := strings.TrimSpace(info.UpdateCheckUrl)
+	initialCheckURL := strings.TrimSpace(initial.UpdateCheckUrl)
+	targetURL := initialCheckURL
 	if targetURL == "" {
 		targetURL = DefaultCheckURL
 	}
 	if err := s.validateCheckURL(targetURL); err != nil {
-		info.CheckedAt = nowFn().UTC().Format(time.RFC3339)
-		info.LastError = err.Error()
-		_ = s.saveState(ctx, info)
-		return s.loadState(ctx), err
+		return s.saveCheckError(reqCtx, nowFn().UTC().Format(time.RFC3339), err), err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		info.CheckedAt = nowFn().UTC().Format(time.RFC3339)
-		info.LastError = err.Error()
-		_ = s.saveState(ctx, info)
-		return s.loadState(ctx), err
+		return s.saveCheckError(reqCtx, nowFn().UTC().Format(time.RFC3339), err), err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "Ambra/"+s.currentVersion)
-	if info.ETag != "" {
-		req.Header.Set("If-None-Match", info.ETag)
+	if initial.ETag != "" {
+		req.Header.Set("If-None-Match", initial.ETag)
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		info.CheckedAt = nowFn().UTC().Format(time.RFC3339)
-		info.LastError = err.Error()
-		_ = s.saveState(ctx, info)
-		return s.loadState(ctx), err
+		return s.saveCheckError(reqCtx, nowFn().UTC().Format(time.RFC3339), err), err
 	}
 	defer resp.Body.Close()
 
 	nowStr := nowFn().UTC().Format(time.RFC3339)
 
 	if resp.StatusCode == http.StatusNotModified {
-		info.CheckedAt = nowStr
-		info.LastError = ""
-		_ = s.saveState(ctx, info)
-		return s.loadState(ctx), nil
+		return s.saveNotModified(reqCtx, nowStr), nil
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		err := fmt.Errorf("update check failed with HTTP %d", resp.StatusCode)
-		info.CheckedAt = nowStr
-		info.LastError = err.Error()
-		_ = s.saveState(ctx, info)
-		return s.loadState(ctx), err
+	var result checkResult
+	usedFallback := false
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+		if owner, repo, isGH := parseGitHubLatestAPIURL(targetURL); isGH {
+			fb, fbErr := s.fetchGitHubRedirectFallback(reqCtx, client, owner, repo, goos, goarch, nowStr)
+			if fbErr == nil {
+				result = fb
+				usedFallback = true
+			} else {
+				err := fmt.Errorf("update check failed with HTTP %d (fallback failed: %v)", resp.StatusCode, fbErr)
+				return s.saveCheckError(reqCtx, nowStr, err), err
+			}
+		}
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
-	if err != nil {
-		info.CheckedAt = nowStr
-		info.LastError = err.Error()
-		_ = s.saveState(ctx, info)
-		return s.loadState(ctx), err
+	if !usedFallback {
+		if resp.StatusCode != http.StatusOK {
+			err := fmt.Errorf("update check failed with HTTP %d", resp.StatusCode)
+			return s.saveCheckError(reqCtx, nowStr, err), err
+		}
+
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+		if err != nil {
+			return s.saveCheckError(reqCtx, nowStr, err), err
+		}
+
+		var rel githubRelease
+		if err := json.Unmarshal(body, &rel); err != nil {
+			decErr := fmt.Errorf("decode release response: %w", err)
+			return s.saveCheckError(reqCtx, nowStr, decErr), decErr
+		}
+
+		assetName, rawAssetURL := matchReleaseAsset(rel.Assets, goos, goarch)
+		result = checkResult{
+			LatestVersion: strings.TrimSpace(rel.TagName),
+			ReleaseUrl:    sanitizeHTTPURL(rel.HTMLURL),
+			PublishedAt:   strings.TrimSpace(rel.PublishedAt),
+			ReleaseNotes:  rel.Body,
+			CheckedAt:     nowStr,
+			AssetName:     assetName,
+			AssetUrl:      sanitizeHTTPURL(rawAssetURL),
+			ETag:          strings.TrimSpace(resp.Header.Get("ETag")),
+		}
 	}
 
-	var rel githubRelease
-	if err := json.Unmarshal(body, &rel); err != nil {
-		info.CheckedAt = nowStr
-		info.LastError = fmt.Sprintf("decode release response: %v", err)
-		_ = s.saveState(ctx, info)
-		return s.loadState(ctx), err
+	s.stateMu.Lock()
+	cur := s.loadState(reqCtx)
+	cur.LatestVersion = result.LatestVersion
+	cur.ReleaseUrl = result.ReleaseUrl
+	cur.PublishedAt = result.PublishedAt
+	cur.ReleaseNotes = result.ReleaseNotes
+	cur.CheckedAt = result.CheckedAt
+	cur.AssetName = result.AssetName
+	cur.AssetUrl = result.AssetUrl
+	cur.LastError = ""
+	if result.ETag != "" && strings.TrimSpace(cur.UpdateCheckUrl) == initialCheckURL {
+		cur.ETag = result.ETag
 	}
-
-	info.LatestVersion = strings.TrimSpace(rel.TagName)
-	info.ReleaseUrl = strings.TrimSpace(rel.HTMLURL)
-	info.PublishedAt = strings.TrimSpace(rel.PublishedAt)
-	info.ReleaseNotes = rel.Body
-	info.CheckedAt = nowStr
-	info.LastError = ""
-	if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
-		info.ETag = etag
-	}
-	info.AssetName, info.AssetUrl = matchReleaseAsset(rel.Assets, goos, goarch)
-	info = s.normalizeInfo(info)
+	cur = s.normalizeInfo(cur)
 
 	shouldNotify := notifyFn != nil &&
-		info.UpdateAvailable &&
-		info.LatestVersion != "" &&
-		!sameVersion(info.LastNotifiedVersion, info.LatestVersion)
+		cur.UpdateAvailable &&
+		cur.LatestVersion != "" &&
+		!sameVersion(cur.LastNotifiedVersion, cur.LatestVersion)
 
 	if shouldNotify {
-		info.LastNotifiedVersion = info.LatestVersion
+		cur.LastNotifiedVersion = cur.LatestVersion
 	}
 
-	_ = s.saveState(ctx, info)
-	finalInfo := s.loadState(ctx)
+	_ = s.saveState(reqCtx, cur)
+	finalInfo := s.loadState(reqCtx)
+	s.stateMu.Unlock()
 
 	if shouldNotify {
-		notifyFn(ctx, finalInfo)
+		notifyFn(reqCtx, finalInfo)
 	}
 
 	return finalInfo, nil

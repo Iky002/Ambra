@@ -643,7 +643,7 @@ export function AudioPlayerBar() {
 
           <button
             type="button"
-            onClick={close}
+            onClick={() => close()}
             aria-label={t('audioBar.closePlayerAria')}
             title={t('audioBar.closePlayerTitle')}
             className="rounded-lg p-1.5 text-zinc-400 transition-colors hover:bg-red-500/15 hover:text-red-400"

@@ -2,6 +2,7 @@ package users
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -120,6 +121,12 @@ func TestModernAuth_TOTP2FALifecycle(t *testing.T) {
 		t.Fatalf("unexpected Verify2FA response: %+v", verifyResp)
 	}
 
+	// 5b. Setup2FA while already enabled returns 409 Conflict (prevents secret overwrite)
+	rec = doReq(env.router, http.MethodPost, "/Users/"+env.viewer.ID+"/2FA/Setup", env.viewerTok, "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for Setup2FA when already enabled, got %d: %s", rec.Code, rec.Body.String())
+	}
+
 	// 6. Login without TotpCode -> 401 with X-Ambra-Requires-2FA: true
 	rec = doReq(env.router, http.MethodPost, "/Users/AuthenticateByName", "", `{"Username":"viewer","Pw":"viewerpw"}`)
 	if rec.Code != http.StatusUnauthorized {
@@ -135,10 +142,42 @@ func TestModernAuth_TOTP2FALifecycle(t *testing.T) {
 		t.Fatalf("expected 401 for wrong TotpCode, got %d", rec.Code)
 	}
 
-	// 8. Login with valid TOTP code -> 200
+	// 7b. Replaying the enrollment TOTP code in the same time step fails (replay protection)
 	rec = doReq(env.router, http.MethodPost, "/Users/AuthenticateByName", "", `{"Username":"viewer","Pw":"viewerpw","TotpCode":"`+validCode+`"}`)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when replaying enrollment TOTP code, got %d", rec.Code)
+	}
+
+	// 8. Advance 30s and login with fresh valid TOTP code -> 200, then replay fails -> 401
+	now = now.Add(30 * time.Second)
+	loginCode, err := auth.GenerateTOTPCode(setupResp.Secret, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = doReq(env.router, http.MethodPost, "/Users/AuthenticateByName", "", `{"Username":"viewer","Pw":"viewerpw","TotpCode":"`+loginCode+`"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 for valid TotpCode login, got %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(env.router, http.MethodPost, "/Users/AuthenticateByName", "", `{"Username":"viewer","Pw":"viewerpw","TotpCode":"`+loginCode+`"}`)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when replaying already-used TOTP code, got %d", rec.Code)
+	}
+
+	// 8b. Verify exported Verify2FAForLogin sentinel errors directly
+	ctx := context.Background()
+	if err := env.handler.Verify2FAForLogin(ctx, env.viewer.ID, ""); err != auth.Err2FARequired {
+		t.Fatalf("expected Err2FARequired, got %v", err)
+	}
+	if err := env.handler.Verify2FAForLogin(ctx, env.viewer.ID, loginCode); err != auth.ErrInvalid2FACode {
+		t.Fatalf("expected ErrInvalid2FACode for replayed code, got %v", err)
+	}
+	now = now.Add(30 * time.Second)
+	nextLoginCode, _ := auth.GenerateTOTPCode(setupResp.Secret, now)
+	if err := env.handler.Verify2FAForLogin(ctx, env.viewer.ID, nextLoginCode); err != nil {
+		t.Fatalf("expected nil for fresh Verify2FAForLogin, got %v", err)
+	}
+	if err := env.handler.Verify2FAForLogin(ctx, env.admin.ID, ""); err != nil {
+		t.Fatalf("expected nil for user without 2FA enabled, got %v", err)
 	}
 
 	// 9. Login with one-time recovery code -> 200, decrements remaining count, cannot reuse
@@ -158,7 +197,7 @@ func TestModernAuth_TOTP2FALifecycle(t *testing.T) {
 		t.Fatalf("expected 401 when reusing consumed recovery code, got %d", rec.Code)
 	}
 
-	// 10. Disable2FA: forbidden for another non-admin, bad JSON, wrong CurrentPw, then valid CurrentPw
+	// 10. Disable2FA: forbidden for another non-admin, bad JSON, wrong CurrentPw (400 not 401), then valid CurrentPw
 	rec = doReq(env.router, http.MethodPost, "/Users/"+env.admin.ID+"/2FA/Disable", env.viewerTok, `{"CurrentPw":"adminpw"}`)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for viewer disabling admin 2FA, got %d", rec.Code)
@@ -168,8 +207,8 @@ func TestModernAuth_TOTP2FALifecycle(t *testing.T) {
 		t.Fatalf("expected 400 for malformed Disable2FA body, got %d", rec.Code)
 	}
 	rec = doReq(env.router, http.MethodPost, "/Users/"+env.viewer.ID+"/2FA/Disable", env.viewerTok, `{"CurrentPw":"wrongpw"}`)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for wrong CurrentPw on Disable2FA, got %d", rec.Code)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for wrong CurrentPw on Disable2FA, got %d", rec.Code)
 	}
 	rec = doReq(env.router, http.MethodPost, "/Users/"+env.viewer.ID+"/2FA/Disable", env.viewerTok, `{"CurrentPw":"viewerpw"}`)
 	if rec.Code != http.StatusOK {
@@ -476,10 +515,17 @@ func TestModernAuth_OIDCFullFlow(t *testing.T) {
 		t.Fatalf("unexpected OIDC status: %+v", statusResp)
 	}
 
-	// 2. OIDCLogin redirects 302 to mock IdP with state & PKCE challenge
-	rec = doReq(env.router, http.MethodGet, "/api/auth/oidc/login", "", "")
+	// 2. OIDCLogin redirects 302 to mock IdP with state, PKCE challenge, and CSRF session cookie
+	loginReq := httptest.NewRequest(http.MethodGet, "/api/auth/oidc/login", nil)
+	loginReq.Header.Set("X-Forwarded-Proto", "https")
+	rec = httptest.NewRecorder()
+	env.router.ServeHTTP(rec, loginReq)
 	if rec.Code != http.StatusFound {
 		t.Fatalf("expected 302 from OIDCLogin, got %d: %s", rec.Code, rec.Body.String())
+	}
+	sessCookie := extractOIDCSessionCookie(t, rec)
+	if !sessCookie.HttpOnly || !sessCookie.Secure || sessCookie.SameSite != http.SameSiteLaxMode || sessCookie.Path != "/" || sessCookie.MaxAge != 300 {
+		t.Fatalf("unexpected OIDC session cookie attributes: %+v", sessCookie)
 	}
 	loc, err := url.Parse(rec.Header().Get("Location"))
 	if err != nil {
@@ -490,7 +536,7 @@ func TestModernAuth_OIDCFullFlow(t *testing.T) {
 		t.Fatalf("missing PKCE/state params in redirect URL: %s", loc.String())
 	}
 
-	// 3. Callback error paths
+	// 3. Callback error paths & CSRF protection
 	rec = doReq(env.router, http.MethodGet, "/api/auth/oidc/callback?error=access_denied", "", "")
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on IdP error callback, got %d", rec.Code)
@@ -503,40 +549,77 @@ func TestModernAuth_OIDCFullFlow(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on unknown state, got %d", rec.Code)
 	}
-
-	// 4. Valid callback for existing user ("viewer") -> 302 to /web/login?oidc_code=...
+	// Missing or mismatched CSRF cookie must be rejected without consuming the victim's valid state
 	rec = doReq(env.router, http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(state)+"&code=auth-code-1", "", "")
-	if rec.Code != http.StatusFound {
-		t.Fatalf("expected 302 from OIDCCallback, got %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on OIDCCallback without session cookie, got %d", rec.Code)
 	}
-	cbLoc := rec.Header().Get("Location")
-	if !strings.HasPrefix(cbLoc, "/web/login?oidc_code=") || strings.Contains(cbLoc, "AccessToken") {
-		t.Fatalf("unexpected callback redirect URL: %s", cbLoc)
+	wrongCookie := &http.Cookie{Name: oidcSessionCookieName, Value: "wrong-token"}
+	rec = doReqWithCookie(env.router, http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(state)+"&code=auth-code-1", "", "", wrongCookie)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on OIDCCallback with wrong session cookie, got %d", rec.Code)
 	}
-	cbURL, _ := url.Parse(cbLoc)
-	oidcCode := cbURL.Query().Get("oidc_code")
+
+	// 4. Account takeover prevention: OIDC user claiming preferred_username="viewer" MUST NOT auto-link to pre-existing local "viewer"
+	rec = doReqWithCookie(env.router, http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(state)+"&code=auth-code-1", "", "", sessCookie)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when unbound OIDC subject matches local username and AutoCreateUser=false, got %d: %s", rec.Code, rec.Body.String())
+	}
 
 	// Replaying the same state fails
-	rec = doReq(env.router, http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(state)+"&code=auth-code-1", "", "")
+	rec = doReqWithCookie(env.router, http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(state)+"&code=auth-code-1", "", "", sessCookie)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on replayed state, got %d", rec.Code)
 	}
 
-	// 5. Exchange one-time oidc_code for AuthenticationResult
+	// 5. Enable AutoCreateUser=true -> creates a NEW non-admin user even when preferred_username="viewer" is taken,
+	// persists immutable (issuer, sub) -> user_id binding, and redirects to HashRouter URL /web/#/login?oidc_code=...
+	maskedCfg.AutoCreateUser = true
+	rec = doReq(env.router, http.MethodPost, "/api/admin/auth/oidc", env.adminTok, string(mustMarshal(t, maskedCfg)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 enabling AutoCreateUser, got %d", rec.Code)
+	}
+
+	rec = doReq(env.router, http.MethodGet, "/api/auth/oidc/login", "", "")
+	sessCookie = extractOIDCSessionCookie(t, rec)
+	loc, _ = url.Parse(rec.Header().Get("Location"))
+	state = loc.Query().Get("state")
+	rec = doReqWithCookie(env.router, http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(state)+"&code=auth-code-2", "", "", sessCookie)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("expected 302 for auto-created OIDC user, got %d: %s", rec.Code, rec.Body.String())
+	}
+	oidcCode := extractHashOIDCCode(t, rec.Header().Get("Location"))
+
+	// Exchange without cookie or with wrong cookie fails with 401
 	rec = doReq(env.router, http.MethodPost, "/api/auth/oidc/exchange", "", `{"Code":"`+oidcCode+`"}`)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on OIDCExchange without session cookie, got %d", rec.Code)
+	}
+	rec = doReqWithCookie(env.router, http.MethodPost, "/api/auth/oidc/exchange", "", `{"Code":"`+oidcCode+`"}`, wrongCookie)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on OIDCExchange with wrong session cookie, got %d", rec.Code)
+	}
+
+	// Exchange with valid cookie succeeds and clears the cookie (MaxAge: -1)
+	rec = doReqWithCookie(env.router, http.MethodPost, "/api/auth/oidc/exchange", "", `{"Code":"`+oidcCode+`"}`, sessCookie)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 from OIDCExchange, got %d: %s", rec.Code, rec.Body.String())
+	}
+	cleared := extractOIDCSessionCookie(t, rec)
+	if cleared.MaxAge != -1 {
+		t.Fatalf("expected OIDC session cookie cleared (MaxAge -1), got %d", cleared.MaxAge)
 	}
 	var authRes dto.AuthenticationResult
 	if err := json.Unmarshal(rec.Body.Bytes(), &authRes); err != nil {
 		t.Fatal(err)
 	}
-	if authRes.AccessToken == "" || authRes.User.Name != "viewer" {
-		t.Fatalf("unexpected OIDCExchange result: %+v", authRes)
+	if authRes.AccessToken == "" || authRes.User.Id == env.viewer.ID || authRes.User.Policy.IsAdministrator {
+		t.Fatalf("expected newly created non-admin user distinct from local viewer, got %+v", authRes.User)
 	}
+	boundUserID := authRes.User.Id
 
 	// Replaying the same oidc_code fails with 401
-	rec = doReq(env.router, http.MethodPost, "/api/auth/oidc/exchange", "", `{"Code":"`+oidcCode+`"}`)
+	rec = doReqWithCookie(env.router, http.MethodPost, "/api/auth/oidc/exchange", "", `{"Code":"`+oidcCode+`"}`, sessCookie)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on replayed oidc_code, got %d", rec.Code)
 	}
@@ -546,53 +629,125 @@ func TestModernAuth_OIDCFullFlow(t *testing.T) {
 		t.Fatalf("expected 400 on malformed exchange JSON, got %d", rec.Code)
 	}
 
-	// 6. Unknown user with AutoCreateUser=false -> 403
-	currentClaimUser = "brand_new_sso_user"
+	// 6. Subsequent OIDC login with same (issuer, sub) resolves the exact same bound user even if AutoCreateUser=false
+	maskedCfg.AutoCreateUser = false
+	rec = doReq(env.router, http.MethodPost, "/api/admin/auth/oidc", env.adminTok, string(mustMarshal(t, maskedCfg)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 disabling AutoCreateUser, got %d", rec.Code)
+	}
 	rec = doReq(env.router, http.MethodGet, "/api/auth/oidc/login", "", "")
+	sessCookie = extractOIDCSessionCookie(t, rec)
 	loc, _ = url.Parse(rec.Header().Get("Location"))
 	state = loc.Query().Get("state")
-	rec = doReq(env.router, http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(state)+"&code=auth-code-2", "", "")
+	rec = doReqWithCookie(env.router, http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(state)+"&code=auth-code-3", "", "", sessCookie)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("expected 302 for previously bound OIDC subject, got %d: %s", rec.Code, rec.Body.String())
+	}
+	oidcCode = extractHashOIDCCode(t, rec.Header().Get("Location"))
+	rec = doReqWithCookie(env.router, http.MethodPost, "/api/auth/oidc/exchange", "", `{"Code":"`+oidcCode+`"}`, sessCookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 exchanging bound user code, got %d", rec.Code)
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &authRes)
+	if authRes.User.Id != boundUserID {
+		t.Fatalf("expected bound user ID %s, got %s", boundUserID, authRes.User.Id)
+	}
+
+	// 7. Unknown user with AutoCreateUser=false -> 403
+	currentClaimUser = "brand_new_sso_user"
+	rec = doReq(env.router, http.MethodGet, "/api/auth/oidc/login", "", "")
+	sessCookie = extractOIDCSessionCookie(t, rec)
+	loc, _ = url.Parse(rec.Header().Get("Location"))
+	state = loc.Query().Get("state")
+	rec = doReqWithCookie(env.router, http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(state)+"&code=auth-code-4", "", "", sessCookie)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 when AutoCreateUser is false, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 7. Enable AutoCreateUser=true -> auto-creates non-admin user
+	// 8. Suffix fallback when all candidate usernames are already taken
 	maskedCfg.AutoCreateUser = true
-	rec = doReq(env.router, http.MethodPost, "/api/admin/auth/oidc", env.adminTok, string(mustMarshal(t, maskedCfg)))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 enabling AutoCreateUser, got %d", rec.Code)
-	}
+	_ = doReq(env.router, http.MethodPost, "/api/admin/auth/oidc", env.adminTok, string(mustMarshal(t, maskedCfg)))
+	_, _ = env.authSvc.CreateUser(context.Background(), "taken_user", "pw123456", false)
+	_, _ = env.authSvc.CreateUser(context.Background(), "taken_user@example.com", "pw123456", false)
+	_, _ = env.authSvc.CreateUser(context.Background(), "sub-taken_user", "pw123456", false)
+	currentClaimUser = "taken_user"
 	rec = doReq(env.router, http.MethodGet, "/api/auth/oidc/login", "", "")
+	sessCookie = extractOIDCSessionCookie(t, rec)
 	loc, _ = url.Parse(rec.Header().Get("Location"))
 	state = loc.Query().Get("state")
-	rec = doReq(env.router, http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(state)+"&code=auth-code-3", "", "")
+	rec = doReqWithCookie(env.router, http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(state)+"&code=auth-code-5", "", "", sessCookie)
 	if rec.Code != http.StatusFound {
-		t.Fatalf("expected 302 for auto-created OIDC user, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 302 with suffixed username, got %d: %s", rec.Code, rec.Body.String())
 	}
-	cbURL, _ = url.Parse(rec.Header().Get("Location"))
-	rec = doReq(env.router, http.MethodPost, "/api/auth/oidc/exchange", "", `{"Code":"`+cbURL.Query().Get("oidc_code")+`"}`)
+	oidcCode = extractHashOIDCCode(t, rec.Header().Get("Location"))
+	rec = doReqWithCookie(env.router, http.MethodPost, "/api/auth/oidc/exchange", "", `{"Code":"`+oidcCode+`"}`, sessCookie)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 exchanging auto-created user code, got %d", rec.Code)
+		t.Fatalf("expected 200 exchanging suffixed user code, got %d", rec.Code)
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &authRes)
-	if authRes.User.Name != "brand_new_sso_user" || authRes.User.Policy.IsAdministrator {
-		t.Fatalf("expected non-admin auto-created user, got %+v", authRes.User)
+	if !strings.HasPrefix(authRes.User.Name, "taken_user_") {
+		t.Fatalf("expected suffixed username taken_user_<suffix>, got %q", authRes.User.Name)
 	}
 
-	// 8. Disabled user rejected on callback
-	pol := env.viewer.Policy
+	// 9. Disabled bound user rejected on callback
+	boundUser, err := env.userRepo.GetUserByID(context.Background(), boundUserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol := boundUser.Policy
 	pol.IsDisabled = true
-	if err := env.userRepo.UpdateUserPolicy(context.Background(), env.viewer.ID, pol); err != nil {
+	if err := env.userRepo.UpdateUserPolicy(context.Background(), boundUser.ID, pol); err != nil {
 		t.Fatal(err)
 	}
 	currentClaimUser = "viewer"
 	rec = doReq(env.router, http.MethodGet, "/api/auth/oidc/login", "", "")
+	sessCookie = extractOIDCSessionCookie(t, rec)
 	loc, _ = url.Parse(rec.Header().Get("Location"))
 	state = loc.Query().Get("state")
-	rec = doReq(env.router, http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(state)+"&code=auth-code-4", "", "")
+	rec = doReqWithCookie(env.router, http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(state)+"&code=auth-code-6", "", "", sessCookie)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for disabled OIDC user, got %d", rec.Code)
 	}
+}
+
+func doReqWithCookie(r http.Handler, method, path, token, body string, cookie *http.Cookie) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if token != "" {
+		req.Header.Set("X-Emby-Token", token)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	return rec
+}
+
+func extractOIDCSessionCookie(t *testing.T, rec *httptest.ResponseRecorder) *http.Cookie {
+	t.Helper()
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == oidcSessionCookieName {
+			return c
+		}
+	}
+	t.Fatalf("missing %s cookie in response", oidcSessionCookieName)
+	return nil
+}
+
+func extractHashOIDCCode(t *testing.T, loc string) string {
+	t.Helper()
+	const prefix = "/web/#/login?oidc_code="
+	if !strings.HasPrefix(loc, prefix) || strings.Contains(loc, "AccessToken") {
+		t.Fatalf("unexpected HashRouter callback redirect URL: %s", loc)
+	}
+	code, err := url.QueryUnescape(strings.TrimPrefix(loc, prefix))
+	if err != nil || code == "" {
+		t.Fatalf("failed to parse oidc_code from %s: %v", loc, err)
+	}
+	return code
 }
 
 func mustMarshal(t *testing.T, v any) []byte {
@@ -624,18 +779,25 @@ func TestModernAuth_EdgeCasesAndEviction(t *testing.T) {
 	env.handler.nowFn = func() time.Time { return now }
 	ctx := context.Background()
 
-	// 1. Default OIDC HTTP client (non-nil) when no test client is injected
-	if c := env.handler.getOIDCHTTPClient(); c == nil {
-		t.Fatal("expected non-nil default OIDC HTTP client")
+	// 1. Default OIDC HTTP client (non-nil, shared singleton) when no test client is injected
+	c1 := env.handler.getOIDCHTTPClient()
+	c2 := env.handler.getOIDCHTTPClient()
+	if c1 == nil || c1 != c2 {
+		t.Fatalf("expected shared non-nil default OIDC HTTP client, got %p vs %p", c1, c2)
 	}
 
-	// 2. Corrupt JSON in server_config falls back gracefully for 2FA, invites, and OIDC
+	// 2. Corrupt JSON in server_config: 2FA fails closed (500), invites & OIDC config degrade cleanly
 	_ = env.userRepo.SetServerConfig(ctx, user2FAKey(env.viewer.ID), "{corrupt")
 	_ = env.userRepo.SetServerConfig(ctx, invitesConfigKey, "{corrupt")
 	_ = env.userRepo.SetServerConfig(ctx, auth.OIDCConfigKey, "{corrupt")
-	if rec := doReq(env.router, http.MethodGet, "/Users/"+env.viewer.ID+"/2FA/Status", env.viewerTok, ""); rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 on corrupt 2FA JSON, got %d", rec.Code)
+	if rec := doReq(env.router, http.MethodGet, "/Users/"+env.viewer.ID+"/2FA/Status", env.viewerTok, ""); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 (fail closed) on corrupt 2FA JSON, got %d", rec.Code)
 	}
+	if rec := doReq(env.router, http.MethodPost, "/Users/AuthenticateByName", "", `{"Username":"viewer","Pw":"viewerpw"}`); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 (fail closed) on login with corrupt 2FA JSON, got %d", rec.Code)
+	}
+	// Reset corrupt 2FA JSON for rest of test
+	_ = env.userRepo.SetServerConfig(ctx, user2FAKey(env.viewer.ID), "")
 	if rec := doReq(env.router, http.MethodGet, "/api/admin/invites", env.adminTok, ""); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on corrupt invites JSON, got %d", rec.Code)
 	}
@@ -688,24 +850,24 @@ func TestModernAuth_EdgeCasesAndEviction(t *testing.T) {
 	}
 
 	// 5. OIDC state and exchange code TTL expiration + bounded eviction (>500)
-	if _, ok := env.handler.consumeOIDCState("", now); ok {
+	if _, ok := env.handler.consumeOIDCState("", "tok", now); ok {
 		t.Fatal("expected false for empty OIDC state")
 	}
-	if _, ok := env.handler.consumeOIDCExchangeCode("", now); ok {
+	if _, ok := env.handler.consumeOIDCExchangeCode("", "tok", now); ok {
 		t.Fatal("expected false for empty OIDC exchange code")
 	}
-	env.handler.storeOIDCState("expired-st", oidcPendingState{ExpiresAt: now.Add(-time.Second)}, now)
-	if _, ok := env.handler.consumeOIDCState("expired-st", now); ok {
+	env.handler.storeOIDCState("expired-st", oidcPendingState{SessionToken: "tok", ExpiresAt: now.Add(-time.Second)}, now)
+	if _, ok := env.handler.consumeOIDCState("expired-st", "tok", now); ok {
 		t.Fatal("expected expired OIDC state to be rejected")
 	}
-	env.handler.storeOIDCExchangeCode("expired-code", &dto.AuthenticationResult{}, now.Add(-2*oidcExchangeTTL))
-	if _, ok := env.handler.consumeOIDCExchangeCode("expired-code", now); ok {
+	env.handler.storeOIDCExchangeCode("expired-code", "tok", &dto.AuthenticationResult{}, now.Add(-2*oidcExchangeTTL))
+	if _, ok := env.handler.consumeOIDCExchangeCode("expired-code", "tok", now); ok {
 		t.Fatal("expected expired OIDC exchange code to be rejected")
 	}
 	for i := 0; i <= oidcMaxStates+2; i++ {
 		env.handler.storeOIDCState(
 			"st-"+string(rune('a'+i%26))+"-"+time.Unix(int64(i), 0).UTC().Format("150405"),
-			oidcPendingState{ExpiresAt: now.Add(time.Duration(i+1) * time.Second)},
+			oidcPendingState{SessionToken: "tok", ExpiresAt: now.Add(time.Duration(i+1) * time.Second)},
 			now,
 		)
 	}
@@ -715,6 +877,7 @@ func TestModernAuth_EdgeCasesAndEviction(t *testing.T) {
 	for i := 0; i <= oidcMaxExchange+2; i++ {
 		env.handler.storeOIDCExchangeCode(
 			"ex-"+string(rune('a'+i%26))+"-"+time.Unix(int64(i), 0).UTC().Format("150405"),
+			"tok",
 			&dto.AuthenticationResult{},
 			now.Add(time.Duration(i)*time.Millisecond),
 		)
@@ -745,7 +908,7 @@ func TestModernAuth_EdgeCasesAndEviction(t *testing.T) {
 	}
 	env.handler.cfg.Update(func(c *config.Config) { c.EnableRemoteAccessGlobal = &enableRemote })
 
-	// 7. Rate limiting on public invite & OIDC exchange endpoints
+	// 7. Rate limiting on public invite & OIDC login/callback/exchange endpoints
 	rlIP := "198.51.100.77"
 	for i := 0; i < authByNameIPRateLimit; i++ {
 		env.handler.recordLoginFailure(rlIP, "", now)
@@ -755,6 +918,12 @@ func TestModernAuth_EdgeCasesAndEviction(t *testing.T) {
 	}
 	if rec := doRemoteReq(env.router, http.MethodPost, "/api/invites/any/Register", "", `{"Username":"u","Password":"password123"}`, rlIP); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 for rate-limited RegisterWithInvite, got %d", rec.Code)
+	}
+	if rec := doRemoteReq(env.router, http.MethodGet, "/api/auth/oidc/login", "", "", rlIP); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for rate-limited OIDCLogin, got %d", rec.Code)
+	}
+	if rec := doRemoteReq(env.router, http.MethodGet, "/api/auth/oidc/callback?state=s&code=c", "", "", rlIP); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for rate-limited OIDCCallback, got %d", rec.Code)
 	}
 	if rec := doRemoteReq(env.router, http.MethodPost, "/api/auth/oidc/exchange", "", `{"Code":"x"}`, rlIP); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 for rate-limited OIDCExchange, got %d", rec.Code)
@@ -795,7 +964,7 @@ func TestModernAuth_EdgeCasesAndEviction(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(auth.OIDCUserInfo{})
 				return
 			}
-			_ = json.NewEncoder(w).Encode(auth.OIDCUserInfo{PreferredUsername: "viewer"})
+			_ = json.NewEncoder(w).Encode(auth.OIDCUserInfo{Sub: "sub-viewer", PreferredUsername: "viewer"})
 		}
 	}))
 	defer badIdP.Close()
@@ -810,43 +979,212 @@ func TestModernAuth_EdgeCasesAndEviction(t *testing.T) {
 		Scopes:       auth.OIDCDefaultScopes,
 	})
 
+	auth.ClearOIDCDiscoveryCache()
 	if rec := doReq(env.router, http.MethodGet, "/api/auth/oidc/login", "", ""); rec.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502 on discovery failure, got %d", rec.Code)
 	}
 
 	for _, tc := range []string{"token_fail", "no_userinfo_ep", "userinfo_fail", "empty_claims"} {
 		mode = tc
+		auth.ClearOIDCDiscoveryCache()
 		rec := doReq(env.router, http.MethodGet, "/api/auth/oidc/login", "", "")
 		if rec.Code != http.StatusFound {
 			t.Fatalf("[%s] expected 302 from login, got %d", tc, rec.Code)
 		}
+		sessCookie := extractOIDCSessionCookie(t, rec)
 		loc, _ := url.Parse(rec.Header().Get("Location"))
 		st := loc.Query().Get("state")
-		cbRec := doReq(env.router, http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(st)+"&code=c", "", "")
+		cbRec := doReqWithCookie(env.router, http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(st)+"&code=c", "", "", sessCookie)
 		if cbRec.Code != http.StatusBadGateway {
 			t.Fatalf("[%s] expected 502 from callback, got %d: %s", tc, cbRec.Code, cbRec.Body.String())
 		}
 	}
 
-	// Remote user with EnableRemoteAccess=false rejected on OIDC callback
+	// Remote user with EnableRemoteAccess=false rejected on OIDC callback (pre-bound subject)
 	mode = "ok"
+	auth.ClearOIDCDiscoveryCache()
+	_ = env.handler.saveOIDCBindingsLocked(ctx, map[string]string{
+		auth.OIDCSubjectBindingKey(badIdP.URL, "sub-viewer"): env.viewer.ID,
+	})
 	pol := env.viewer.Policy
 	pol.EnableRemoteAccess = false
 	_ = env.userRepo.UpdateUserPolicy(ctx, env.viewer.ID, pol)
 	rec := doReq(env.router, http.MethodGet, "/api/auth/oidc/login", "", "")
+	sessCookie := extractOIDCSessionCookie(t, rec)
 	loc, _ := url.Parse(rec.Header().Get("Location"))
 	st := loc.Query().Get("state")
-	if cbRec := doRemoteReq(env.router, http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(st)+"&code=c", "", "", "203.0.113.55"); cbRec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for remote OIDC callback when user EnableRemoteAccess=false, got %d", cbRec.Code)
+	cbReq := httptest.NewRequest(http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(st)+"&code=c", nil)
+	cbReq.RemoteAddr = "203.0.113.55:12345"
+	cbReq.AddCookie(sessCookie)
+	cbRec := httptest.NewRecorder()
+	env.router.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for remote OIDC callback when user EnableRemoteAccess=false, got %d: %s", cbRec.Code, cbRec.Body.String())
 	}
 
 	// OIDC disabled mid-flow returns 404 on callback
 	rec = doReq(env.router, http.MethodGet, "/api/auth/oidc/login", "", "")
+	sessCookie = extractOIDCSessionCookie(t, rec)
 	loc, _ = url.Parse(rec.Header().Get("Location"))
 	st = loc.Query().Get("state")
 	_ = env.handler.saveOIDCConfig(ctx, auth.DefaultOIDCConfig())
-	if cbRec := doReq(env.router, http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(st)+"&code=c", "", ""); cbRec.Code != http.StatusNotFound {
+	if cbRec := doReqWithCookie(env.router, http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(st)+"&code=c", "", "", sessCookie); cbRec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 when OIDC disabled before callback, got %d", cbRec.Code)
+	}
+}
+
+func TestModernAuth_InviteSaveFailureRollback(t *testing.T) {
+	env := setupUsersEnv(t)
+	ctx := context.Background()
+
+	// Create a single-use invite
+	rec := doReq(env.router, http.MethodPost, "/api/admin/invites", env.adminTok, `{"Label":"RollbackTest","MaxUses":1}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating invite, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var inv UserInvite
+	if err := json.Unmarshal(rec.Body.Bytes(), &inv); err != nil {
+		t.Fatal(err)
+	}
+
+	// Install a SQLite trigger that aborts updates to auth:invites in server_config,
+	// forcing saveInvitesLocked to fail AFTER CreateUser and UpdateUserPolicy succeed.
+	_, err := env.store.Writer.ExecContext(ctx, `
+		CREATE TRIGGER fail_invites_save
+		BEFORE UPDATE ON server_config
+		WHEN NEW.key = 'auth:invites'
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated invite save failure');
+		END;
+	`)
+	if err != nil {
+		t.Fatalf("failed to create sqlite trigger: %v", err)
+	}
+	defer func() {
+		_, _ = env.store.Writer.ExecContext(ctx, `DROP TRIGGER IF EXISTS fail_invites_save`)
+	}()
+
+	rec = doReq(env.router, http.MethodPost, "/api/invites/"+inv.Code+"/Register", "", `{"Username":"rolled_back_user","Password":"password123"}`)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when saveInvitesLocked fails, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Verify the user was rolled back (deleted) and does not exist in DB
+	if u, err := env.userRepo.GetUserByName(ctx, "rolled_back_user"); err == nil && u != nil {
+		t.Fatalf("expected created user to be rolled back on saveInvitesLocked failure, but found %+v", u)
+	}
+}
+
+func TestModernAuth_OIDCBindingsAndHTTPSBranches(t *testing.T) {
+	env := setupUsersEnv(t)
+	ctx := context.Background()
+
+	// 1. isHTTPSRequest branches: nil, TLS, comma-separated X-Forwarded-Proto, plain HTTP
+	if isHTTPSRequest(nil) {
+		t.Fatal("expected false for nil request")
+	}
+	tlsReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	tlsReq.TLS = &tls.ConnectionState{}
+	if !isHTTPSRequest(tlsReq) {
+		t.Fatal("expected true when r.TLS is non-nil")
+	}
+	xfpReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	xfpReq.Header.Set("X-Forwarded-Proto", "https, http")
+	if !isHTTPSRequest(xfpReq) {
+		t.Fatal("expected true for comma-separated https X-Forwarded-Proto")
+	}
+
+	// 2. loadOIDCBindingsLocked / saveOIDCBindingsLocked edge cases
+	_ = env.userRepo.SetServerConfig(ctx, auth.OIDCBindingsKey, "   ")
+	if m, err := env.handler.loadOIDCBindingsLocked(ctx); err != nil || len(m) != 0 {
+		t.Fatalf("expected empty bindings for whitespace config, got %v err=%v", m, err)
+	}
+	if err := env.handler.saveOIDCBindingsLocked(ctx, nil); err != nil {
+		t.Fatalf("expected nil saveOIDCBindingsLocked to succeed: %v", err)
+	}
+	_ = env.userRepo.SetServerConfig(ctx, auth.OIDCBindingsKey, "null")
+	if m, err := env.handler.loadOIDCBindingsLocked(ctx); err != nil || len(m) != 0 {
+		t.Fatalf("expected empty bindings for JSON null, got %v err=%v", m, err)
+	}
+
+	// 3. Mock IdP for OIDCCallback error branches: corrupt bindings, deleted bound user, binding save failure rollback
+	var idp *httptest.Server
+	idp = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(auth.OIDCDiscovery{
+				Issuer:                idp.URL,
+				AuthorizationEndpoint: idp.URL + "/authorize",
+				TokenEndpoint:         idp.URL + "/token",
+				UserInfoEndpoint:      idp.URL + "/userinfo",
+			})
+		case "/token":
+			_ = json.NewEncoder(w).Encode(auth.OIDCTokenResponse{AccessToken: "tok"})
+		case "/userinfo":
+			_ = json.NewEncoder(w).Encode(auth.OIDCUserInfo{
+				Sub:               "sub-rollback",
+				PreferredUsername: "oidc_rollback_user",
+				Email:             "oidc_rollback@example.com",
+			})
+		}
+	}))
+	defer idp.Close()
+	env.handler.SetOIDCHTTPClient(idp.Client())
+	_ = env.handler.saveOIDCConfig(ctx, auth.OIDCConfig{
+		Enabled:        true,
+		ProviderName:   "Mock",
+		Issuer:         idp.URL,
+		ClientID:       "cid",
+		RedirectURL:    "http://ambra.local/api/auth/oidc/callback",
+		Scopes:         auth.OIDCDefaultScopes,
+		AutoCreateUser: true,
+	})
+	auth.ClearOIDCDiscoveryCache()
+
+	startOIDC := func() (string, *http.Cookie) {
+		rec := doReq(env.router, http.MethodGet, "/api/auth/oidc/login", "", "")
+		if rec.Code != http.StatusFound {
+			t.Fatalf("expected 302 from login, got %d", rec.Code)
+		}
+		loc, _ := url.Parse(rec.Header().Get("Location"))
+		return loc.Query().Get("state"), extractOIDCSessionCookie(t, rec)
+	}
+
+	// Corrupt oidc:bindings JSON -> 500 fail closed
+	_ = env.userRepo.SetServerConfig(ctx, auth.OIDCBindingsKey, "{corrupt")
+	st, ck := startOIDC()
+	if rec := doReqWithCookie(env.router, http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(st)+"&code=c", "", "", ck); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on corrupt oidc:bindings JSON, got %d", rec.Code)
+	}
+
+	// Binding save failure rolls back created user
+	_ = env.handler.saveOIDCBindingsLocked(ctx, map[string]string{
+		auth.OIDCSubjectBindingKey(idp.URL, "sub-rollback"): "00000000000000000000000000000099", // deleted/missing user ID
+	})
+	_, err := env.store.Writer.ExecContext(ctx, `
+		CREATE TRIGGER fail_oidc_bindings_save
+		BEFORE UPDATE ON server_config
+		WHEN NEW.key = 'oidc:bindings'
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated oidc bindings save failure');
+		END;
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, ck = startOIDC()
+	if rec := doReqWithCookie(env.router, http.MethodGet, "/api/auth/oidc/callback?state="+url.QueryEscape(st)+"&code=c", "", "", ck); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when saving OIDC binding fails, got %d: %s", rec.Code, rec.Body.String())
+	}
+	_, _ = env.store.Writer.ExecContext(ctx, `DROP TRIGGER IF EXISTS fail_oidc_bindings_save`)
+	if u, err := env.userRepo.GetUserByName(ctx, "oidc_rollback_user"); err == nil && u != nil {
+		t.Fatalf("expected OIDC user rolled back on binding save failure, found %+v", u)
+	}
+
+	// Verify2FAForLogin returns error when 2FA JSON is corrupt
+	_ = env.userRepo.SetServerConfig(ctx, user2FAKey(env.viewer.ID), "{corrupt")
+	if err := env.handler.Verify2FAForLogin(ctx, env.viewer.ID, "123456"); err == nil {
+		t.Fatal("expected error from Verify2FAForLogin on corrupt 2FA JSON")
 	}
 }
 

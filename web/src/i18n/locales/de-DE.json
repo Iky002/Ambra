@@ -2270,6 +2270,7 @@
   "invite.invalidTitle": "Einladungslink nicht verfügbar",
   "invite.passwordMismatch": "Passwörter stimmen nicht überein.",
   "invite.passwordRequired": "Bitte ein Passwort eingeben.",
+  "invite.passwordTooShort": "Das Passwort muss mindestens 6 Zeichen lang sein.",
   "invite.registerBtn": "Konto erstellen",
   "invite.registerFailed": "Registrierung fehlgeschlagen.",
   "invite.title": "Mit Einladungslink registrieren",
@@ -2315,5 +2316,7 @@
   "profile.totpTitle": "Zwei-Faktor-Authentifizierung (2FA)",
   "profile.totpVerifyCodeLabel": "6-stelliger Bestätigungscode",
   "profile.totpVerifyEnableBtn": "Prüfen & Aktivieren",
-  "profile.totpVerifyFailed": "Ungültiger Bestätigungscode."
+  "profile.totpVerifyFailed": "Ungültiger Bestätigungscode.",
+  "admin.dashboard.updateCheckRateLimited": "Update-Prüfung fehlgeschlagen: Das GitHub-API-Ratenlimit für anonyme Anfragen (HTTP 403/429) wurde erreicht. Bitte versuchen Sie es später erneut oder konfigurieren Sie unter Einstellungen → Update-Prüfung eine eigene Spiegel-URL.",
+  "admin.dashboard.updateCheckFailedDetail": "Update-Prüfung fehlgeschlagen: {reason}"
 }

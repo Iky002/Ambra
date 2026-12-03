@@ -610,9 +610,36 @@ func (h *Handler) recordAuthByIDFailure(ip, uid string, now time.Time) {
 const compatAuthFailLogThrottle = 15 * time.Second
 
 var (
-	compatAuthFailLogMu   sync.Mutex
-	compatAuthFailLogLast = make(map[string]time.Time)
+	compatAuthFailLogMu    sync.Mutex
+	compatAuthFailLogLast  = make(map[string]time.Time)
+	compatTwoFAVerifierMu  sync.RWMutex
+	compatTwoFAVerifiers   = make(map[*Handler]func(ctx context.Context, userID, totpCode string) error)
 )
+
+// Set2FAVerifier registers the callback used by legacy POST /Users/{Id}/Authenticate to verify
+// TOTP/recovery codes before issuing a session. Passing nil clears the verifier.
+func (h *Handler) Set2FAVerifier(fn func(ctx context.Context, userID, totpCode string) error) {
+	if h == nil {
+		return
+	}
+	compatTwoFAVerifierMu.Lock()
+	if fn == nil {
+		delete(compatTwoFAVerifiers, h)
+	} else {
+		compatTwoFAVerifiers[h] = fn
+	}
+	compatTwoFAVerifierMu.Unlock()
+}
+
+func (h *Handler) get2FAVerifier() func(ctx context.Context, userID, totpCode string) error {
+	if h == nil {
+		return nil
+	}
+	compatTwoFAVerifierMu.RLock()
+	fn := compatTwoFAVerifiers[h]
+	compatTwoFAVerifierMu.RUnlock()
+	return fn
+}
 
 func (h *Handler) shouldLogAuthFailure(ip, key string, now time.Time) bool {
 	mapKey := fmt.Sprintf("%p|%s|%s", h, strings.TrimSpace(ip), strings.ToLower(strings.TrimSpace(key)))
@@ -650,6 +677,37 @@ func (h *Handler) isGlobalRemoteAccessEnabled() bool {
 	return true
 }
 
+func (h *Handler) check2FAForAuthenticateByID(w http.ResponseWriter, r *http.Request, u *sqlite.UserRecord, totpCode, ip, uid string, now time.Time) bool {
+	verifier := h.get2FAVerifier()
+	if verifier == nil {
+		return true
+	}
+	twoFAErr := verifier(r.Context(), u.ID, totpCode)
+	if twoFAErr == nil {
+		return true
+	}
+	switch {
+	case errors.Is(twoFAErr, auth.Err2FARequired):
+		w.Header().Set("X-Ambra-Requires-2FA", "true")
+		writeJSONError(w, r, http.StatusUnauthorized, "two-factor authentication code required")
+	case errors.Is(twoFAErr, auth.ErrInvalid2FACode):
+		h.recordAuthByIDFailure(ip, uid, now)
+		if h.shouldLogAuthFailure(ip, uid, now) {
+			_ = h.userRepo.CreateActivityLog(r.Context(), &sqlite.ActivityLogRecord{
+				Name:     u.Name + " failed two-factor authentication",
+				Type:     "AuthenticationFailed",
+				UserID:   u.ID,
+				Severity: "Warning",
+			})
+		}
+		w.Header().Set("X-Ambra-Requires-2FA", "true")
+		writeJSONError(w, r, http.StatusUnauthorized, "invalid two-factor authentication code")
+	default:
+		httpx.Error(w, http.StatusInternalServerError, "authentication failed")
+	}
+	return false
+}
+
 func (h *Handler) authenticateUserByID(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	isLocal := netutil.IsLocalOrLANRequest(r)
@@ -674,6 +732,7 @@ func (h *Handler) authenticateUserByID(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Pw       string `json:"Pw"`
 		Password string `json:"Password"`
+		TotpCode string `json:"TotpCode"`
 	}
 	if err := decodeOptionalJSONLimit(r, &body, maxKVJSONBodyBytes); err != nil {
 		h.recordAuthByIDFailure(ip, uid, now)
@@ -716,9 +775,25 @@ func (h *Handler) authenticateUserByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Reject empty-password accounts on remote requests uniformly with 401.
+	if !isLocal && u.PasswordHash == "" {
+		auth.DummyPasswordWork(pw)
+		h.recordAuthByIDFailure(ip, uid, now)
+		if h.shouldLogAuthFailure(ip, uid, now) {
+			_ = h.userRepo.CreateActivityLog(r.Context(), &sqlite.ActivityLogRecord{
+				Name:     u.Name + " failed to log in (empty password not allowed remotely)",
+				Type:     "AuthenticationFailed",
+				UserID:   u.ID,
+				Severity: "Warning",
+			})
+		}
+		writeJSONError(w, r, http.StatusUnauthorized, "invalid username or password")
+		return
+	}
+
 	client := middleware.ExtractClientInfo(r)
 	if h.authSvc != nil {
-		res, authErr := h.authSvc.AuthenticateByName(r.Context(), u.Name, pw, legacySHA1, client)
+		verifiedUser, authErr := h.authSvc.VerifyCredentials(r.Context(), u.Name, pw, legacySHA1)
 		if authErr != nil {
 			switch {
 			case errors.Is(authErr, auth.ErrInvalidCredentials):
@@ -748,12 +823,20 @@ func (h *Handler) authenticateUserByID(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		if !h.check2FAForAuthenticateByID(w, r, verifiedUser, body.TotpCode, ip, uid, now) {
+			return
+		}
+		res, issueErr := h.authSvc.IssueSessionForUser(r.Context(), verifiedUser, client)
+		if issueErr != nil {
+			httpx.Error(w, http.StatusInternalServerError, "authentication failed")
+			return
+		}
 		if h.sessions != nil {
 			client.DeviceID = res.SessionInfo.DeviceId
 			client.Device = res.SessionInfo.DeviceName
 			client.Client = res.SessionInfo.Client
 			client.Version = res.SessionInfo.ApplicationVersion
-			res.SessionInfo = h.sessions.TouchSession(u, client)
+			res.SessionInfo = h.sessions.TouchSession(verifiedUser, client)
 		}
 		_ = h.userRepo.CreateActivityLog(r.Context(), &sqlite.ActivityLogRecord{
 			Name:     res.User.Name + " has logged in",
@@ -782,6 +865,9 @@ func (h *Handler) authenticateUserByID(w http.ResponseWriter, r *http.Request) {
 	if !verifyUserPassword(u, pw, legacySHA1) {
 		h.recordAuthByIDFailure(ip, uid, now)
 		writeJSONError(w, r, http.StatusUnauthorized, "invalid username or password")
+		return
+	}
+	if !h.check2FAForAuthenticateByID(w, r, u, body.TotpCode, ip, uid, now) {
 		return
 	}
 
