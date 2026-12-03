@@ -281,4 +281,169 @@ describe('管理员媒体管理组件与页面集成测试', () => {
     expect(await screen.findByText(/已保存字段锁定/)).toBeInTheDocument()
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['item'] })
   })
+
+  it('MetadataEditorModal 支持编辑 Studios、PremiereDate、季/集号、TVDB/Bangumi ID、演职员表与章节标记', async () => {
+    const user = userEvent.setup()
+    await loginDemoRole('admin')
+    const updateSpy = vi.spyOn(api, 'updateItemMetadata').mockResolvedValue(undefined)
+    const onSaved = vi.fn()
+
+    const episodeItem = {
+      Id: 'ep-test-01',
+      Name: '第 1 集',
+      Type: 'Episode',
+      MediaType: 'Video',
+      ParentIndexNumber: 1,
+      IndexNumber: 1,
+      PremiereDate: '2024-04-06T00:00:00.000Z',
+      Studios: [{ Name: 'MAPPA', Id: 'st-1' }],
+      ProviderIds: { Tmdb: '100', Tvdb: '200', Bangumi: '300' },
+      People: [{ Id: 'p-1', Name: '原演员', Role: '主角', Type: 'Actor' }],
+      Chapters: [{ Name: '片头', StartPositionTicks: 90 * 10_000_000, MarkerType: 'IntroStart' }],
+    }
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <MetadataEditorModal open item={episodeItem} onClose={() => {}} onSaved={onSaved} />
+      </QueryClientProvider>,
+    )
+
+    const studiosInput = screen.getByDisplayValue('MAPPA')
+    await user.clear(studiosInput)
+    await user.type(studiosInput, 'MAPPA, Wit Studio')
+
+    const tvdbInput = screen.getByDisplayValue('200')
+    await user.clear(tvdbInput)
+    await user.type(tvdbInput, '2001')
+
+    const bgmInput = screen.getByDisplayValue('300')
+    await user.clear(bgmInput)
+    await user.type(bgmInput, '3001')
+
+    await user.click(screen.getByRole('button', { name: '添加演职员' }))
+    const nameInputs = screen.getAllByPlaceholderText('姓名')
+    await user.type(nameInputs[1], '新导演')
+    const typeSelects = screen.getAllByLabelText(/职位类型/)
+    await user.selectOptions(typeSelects[1], 'Director')
+
+    await user.click(screen.getByRole('button', { name: '添加章节' }))
+    const chapterInputs = screen.getAllByPlaceholderText('章节名称')
+    await user.type(chapterInputs[1], '片尾曲')
+    const timeInputs = screen.getAllByPlaceholderText('00:01:30')
+    await user.clear(timeInputs[1])
+    await user.type(timeInputs[1], '00:22:00')
+    const markerSelects = screen.getAllByLabelText(/标记类型/)
+    await user.selectOptions(markerSelects[1], 'CreditsStart')
+
+    await user.click(screen.getByRole('button', { name: /保存元数据/i }))
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith(
+        'ep-test-01',
+        expect.objectContaining({
+          PremiereDate: '2024-04-06',
+          ParentIndexNumber: 1,
+          IndexNumber: 1,
+          Studios: [
+            { Name: 'MAPPA', Id: '' },
+            { Name: 'Wit Studio', Id: '' },
+          ],
+          ProviderIds: expect.objectContaining({
+            Tmdb: '100',
+            Tvdb: '2001',
+            Bangumi: '3001',
+          }),
+          People: expect.arrayContaining([
+            expect.objectContaining({ Name: '原演员', Type: 'Actor' }),
+            expect.objectContaining({ Name: '新导演', Type: 'Director' }),
+          ]),
+          Chapters: expect.arrayContaining([
+            expect.objectContaining({
+              Name: '片头',
+              StartPositionTicks: 90 * 10_000_000,
+              MarkerType: 'IntroStart',
+            }),
+            expect.objectContaining({
+              Name: '片尾曲',
+              StartPositionTicks: 22 * 60 * 10_000_000,
+              MarkerType: 'CreditsStart',
+            }),
+          ]),
+        }),
+      )
+    })
+  })
+
+  it('IdentifyModal 支持填写 TVDB / Douban / Bangumi ID 进行远端识别搜索', async () => {
+    const user = userEvent.setup()
+    await loginDemoRole('admin')
+    const searchSpy = vi.spyOn(api, 'remoteSearch').mockResolvedValue([])
+    const item = { Id: 'anime-1', Name: '葬送的芙莉莲', Type: 'Series' }
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <IdentifyModal open item={item} onClose={() => {}} />
+      </QueryClientProvider>,
+    )
+
+    await user.type(screen.getByPlaceholderText('121361'), '424536')
+    await user.type(screen.getByPlaceholderText('1292052'), '36087424')
+    await user.type(screen.getByPlaceholderText('328609'), '400602')
+    await user.click(screen.getByRole('button', { name: /搜索候选匹配/i }))
+
+    await waitFor(() => {
+      expect(searchSpy).toHaveBeenCalledWith(
+        'Series',
+        expect.objectContaining({
+          ProviderIds: expect.objectContaining({
+            Tvdb: '424536',
+            Douban: '36087424',
+            Bangumi: '400602',
+          }),
+        }),
+      )
+    })
+  })
+
+  it('ImageManagerModal 在远端选取与上传页签均支持全部 7 种图片类型', async () => {
+    const user = userEvent.setup()
+    const authRes = await loginDemoRole('admin')
+    const item = await api.getItem(authRes.User.Id, 'item-shawshank-redemption')
+    const remoteSpy = vi.spyOn(api, 'getRemoteImages')
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ImageManagerModal open item={item} onClose={() => {}} />
+      </QueryClientProvider>,
+    )
+
+    await user.click(screen.getByRole('button', { name: /远端选取/i }))
+    for (const label of [
+      '徽标 (Logo)',
+      '缩略图 (Thumb)',
+      '横幅 (Banner)',
+      '艺术图 (Art)',
+      '光盘图 (Disc)',
+    ]) {
+      expect(screen.getByRole('button', { name: label })).toBeInTheDocument()
+    }
+    await user.click(screen.getByRole('button', { name: '徽标 (Logo)' }))
+    await waitFor(() => {
+      expect(remoteSpy).toHaveBeenCalledWith(item.Id, 'Logo')
+    })
+
+    await user.click(screen.getByRole('button', { name: /上传 \/ URL 替换/i }))
+    await user.click(screen.getByRole('button', { name: '光盘图 (Disc)' }))
+    const urlInput = screen.getByPlaceholderText('https://image.tmdb.org/t/p/w500/...')
+    await user.type(urlInput, 'https://assets.fanart.tv/fanart/movies/278/moviedisc/disc.png')
+    const setUrlSpy = vi.spyOn(api, 'setItemImageByUrl').mockResolvedValue(undefined)
+    await user.click(screen.getByRole('button', { name: 'URL 替换' }))
+    await waitFor(() => {
+      expect(setUrlSpy).toHaveBeenCalledWith(
+        item.Id,
+        'Disc',
+        'https://assets.fanart.tv/fanart/movies/278/moviedisc/disc.png',
+      )
+    })
+  })
 })

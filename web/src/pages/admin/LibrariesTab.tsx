@@ -51,6 +51,20 @@ const BUILTIN_SCRAPER_DEFS: ScraperDef[] = [
     labelEn: 'TheTVDB',
   },
   {
+    id: 'Douban',
+    alias: 'douban',
+    labelZh: 'Douban 豆瓣刮削器',
+    labelEn: 'Douban Scraper',
+    labelKey: 'admin.libraries.scraperDouban',
+  },
+  {
+    id: 'Bangumi',
+    alias: 'bangumi',
+    labelZh: 'Bangumi 番组计划',
+    labelEn: 'Bangumi Scraper',
+    labelKey: 'admin.libraries.scraperBangumi',
+  },
+  {
     id: 'Nfo',
     alias: 'nfo',
     labelZh: '本地 NFO 读取器 (Kodi / Emby NFO)',
@@ -79,6 +93,23 @@ function normalizeScraperAlias(raw: string): string {
     s === 'ambra.metadata.tvdb'
   ) {
     return 'tvdb'
+  }
+  if (
+    s === 'douban' ||
+    s === 'douban scraper' ||
+    s === 'ambra.builtin.douban' ||
+    s === 'ambra.metadata.douban'
+  ) {
+    return 'douban'
+  }
+  if (
+    s === 'bangumi' ||
+    s === 'bgm' ||
+    s === 'bangumi scraper' ||
+    s === 'ambra.builtin.bangumi' ||
+    s === 'ambra.metadata.bangumi'
+  ) {
+    return 'bangumi'
   }
   if (
     s === 'nfo' ||

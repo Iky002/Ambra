@@ -261,4 +261,57 @@ describe('Stream 4 (v0.9.2): Webhooks Admin Tab, UsersTab Parental Controls & De
     expect(mix.Items.length).toBeGreaterThan(0)
     expect(mix.Items.every((it) => it.Type === 'Audio' || it.MediaType === 'Audio')).toBe(true)
   })
+
+  it('WebhooksTab 支持选择并持久化消息模板格式（Telegram/Bark/WeCom/Discord）并在卡片展示徽章', async () => {
+    renderWithProviders(<WebhooksTab />, ['/admin/webhooks'])
+
+    const initialBadge = await screen.findByTestId('webhook-format-badge-wh-demo-01')
+    expect(initialBadge.textContent).toContain('Discord Webhook')
+
+    fireEvent.click(screen.getByRole('button', { name: '新增 Webhook' }))
+    fireEvent.change(screen.getByLabelText('名称 *'), { target: { value: 'Bark 手机推送' } })
+    fireEvent.change(screen.getByLabelText('推送 URL *'), {
+      target: { value: 'https://api.day.app/demo-key' },
+    })
+    fireEvent.change(screen.getByLabelText('消息模板格式'), {
+      target: { value: 'bark' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '创建 Webhook' }))
+
+    await screen.findByText('Bark 手机推送')
+    const webhooks = await api.getWebhooks()
+    const created = webhooks.find((w) => w.Name === 'Bark 手机推送')
+    expect(created?.Format).toBe('bark')
+    expect(
+      screen.getByTestId(`webhook-format-badge-${created!.Id}`).textContent,
+    ).toContain('Bark (iOS)')
+  })
+
+  it('UsersTab 权限策略编辑器支持按用户配置最大并发流数与远程码率上限（Mbps <-> bps 换算）', async () => {
+    const updatePolicySpy = vi.spyOn(api, 'updateUserPolicy')
+    renderWithProviders(<UsersTab />, ['/admin/users'])
+
+    await screen.findByText('admin')
+    const policyButtons = screen.getAllByRole('button', { name: '权限策略' })
+    fireEvent.click(policyButtons[0])
+
+    const streamInput = (await screen.findByLabelText('最大并发流数')) as HTMLInputElement
+    const bitrateInput = (await screen.findByLabelText('远程播放码率上限 (Mbps)')) as HTMLInputElement
+    expect(streamInput.value).toBe('0')
+    expect(bitrateInput.value).toBe('0')
+
+    fireEvent.change(streamInput, { target: { value: '3' } })
+    fireEvent.change(bitrateInput, { target: { value: '12.5' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存策略' }))
+
+    await waitFor(() => {
+      expect(updatePolicySpy).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          SimultaneousStreamLimit: 3,
+          RemoteClientBitrateLimit: 12_500_000,
+        }),
+      )
+    })
+  })
 })

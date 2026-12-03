@@ -599,4 +599,134 @@ describe('Built-in Online Subtitle Provider Plugins', () => {
     const savedDemoCfg = await api.getPluginConfiguration('ambra.stream.strm302')
     expect(savedDemoCfg.allowed_loopback_hosts).toEqual(['127.0.0.1:5244'])
   })
+
+  it('内置刮削器插件 Douban / Bangumi / Fanart 默认关闭且支持密钥脱敏、清除与域名变更告警', async () => {
+    await loginDemoAdmin()
+    const demoPlugins = await api.getPlugins()
+
+    const expectedScrapers = [
+      { Id: 'ambra.builtin.douban', Priority: 35, Kinds: ['metadata', 'image'] },
+      { Id: 'ambra.builtin.bangumi', Priority: 38, Kinds: ['metadata', 'image'] },
+      { Id: 'ambra.builtin.fanart', Priority: 40, Kinds: ['image'] },
+    ]
+    for (const item of expectedScrapers) {
+      const found = demoPlugins.find((p) => p.Id === item.Id)
+      expect(found).toBeDefined()
+      expect(found?.BuiltIn).toBe(true)
+      expect(found?.Enabled).toBe(false)
+      expect(found?.Priority).toBe(item.Priority)
+      expect(found?.Kinds).toEqual(item.Kinds)
+    }
+
+    // 1. 测试 Bangumi 配置加载剥离 token/AccessToken/api_key 且域名变更触发密钥清空告警
+    setDemoModeOverride(false)
+    const bangumiPlugin: PluginInfo = {
+      Id: 'ambra.builtin.bangumi',
+      Name: 'Bangumi 番组计划',
+      Version: '1.0.0',
+      BuiltIn: true,
+      Enabled: false,
+      Priority: 38,
+      Kinds: ['metadata', 'image'],
+      Status: 'Disabled',
+    }
+    const doubanPlugin: PluginInfo = {
+      Id: 'ambra.builtin.douban',
+      Name: 'Douban 豆瓣刮削器',
+      Version: '1.0.0',
+      BuiltIn: true,
+      Enabled: false,
+      Priority: 35,
+      Kinds: ['metadata', 'image'],
+      Status: 'Disabled',
+    }
+    const fanartPlugin: PluginInfo = {
+      Id: 'ambra.builtin.fanart',
+      Name: 'Fanart.tv 艺术图源',
+      Version: '1.0.0',
+      BuiltIn: true,
+      Enabled: false,
+      Priority: 40,
+      Kinds: ['image'],
+      Status: 'Disabled',
+    }
+
+    vi.spyOn(api, 'getPlugins').mockResolvedValue([doubanPlugin, bangumiPlugin, fanartPlugin])
+    vi.spyOn(api, 'getPluginConfiguration').mockImplementation(async (pluginId) => {
+      if (pluginId === 'ambra.builtin.bangumi') {
+        return {
+          enabled: false,
+          priority: 38,
+          base_url: 'https://api.bgm.tv/v0',
+          access_token: MASKED_PLUGIN_SECRET,
+          token: 'legacy-tok',
+          ApiKey: 'legacy-key',
+        }
+      }
+      if (pluginId === 'ambra.builtin.fanart') {
+        return {
+          enabled: false,
+          priority: 40,
+          base_url: 'https://webservice.fanart.tv/v3',
+          api_key: MASKED_PLUGIN_SECRET,
+          client_key: MASKED_PLUGIN_SECRET,
+        }
+      }
+      return {
+        enabled: false,
+        priority: 35,
+        base_url: 'https://frodo.douban.com/api/v2',
+        api_key: MASKED_PLUGIN_SECRET,
+        cookie: '',
+      }
+    })
+    const updateSpy = vi.spyOn(api, 'updatePluginConfiguration').mockResolvedValue(undefined)
+
+    renderWithQueryClient(<PluginsTab />)
+    await screen.findByText('Bangumi 番组计划')
+
+    const bangumiCard = screen.getByText('ambra.builtin.bangumi').closest('div.rounded-2xl') as HTMLElement
+    fireEvent.click(within(bangumiCard).getByRole('button', { name: '编辑配置' }))
+
+    const bgmBaseInput = (await screen.findByLabelText(/API Base URL/)) as HTMLInputElement
+    expect(bgmBaseInput.id).toBe('bangumi-base-url')
+    expect(bgmBaseInput.value).toBe('https://api.bgm.tv/v0')
+
+    // extraJson 不应残留 token / ApiKey
+    const extraTextarea = document.querySelector('textarea') as HTMLTextAreaElement
+    expect(extraTextarea.value).toBe('{}')
+
+    // 修改 base_url 域名 -> 出现告警并清空未重填的 access_token
+    fireEvent.change(bgmBaseInput, { target: { value: 'https://bgm-mirror.example.com/v0' } })
+    expect(await screen.findByTestId('plugin-baseurl-origin-warning')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '保存配置' }))
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith(
+        'ambra.builtin.bangumi',
+        expect.objectContaining({
+          base_url: 'https://bgm-mirror.example.com/v0',
+          access_token: '',
+        }),
+      )
+    })
+
+    // 2. 测试 Fanart.tv 清除 api_key 但保留 client_key
+    const fanartCard = screen.getByText('ambra.builtin.fanart').closest('div.rounded-2xl') as HTMLElement
+    fireEvent.click(within(fanartCard).getByRole('button', { name: '编辑配置' }))
+    await screen.findByTestId('fanart-api-key-clear')
+    fireEvent.click(screen.getByTestId('fanart-api-key-clear'))
+    fireEvent.click(screen.getByRole('button', { name: '保存配置' }))
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith(
+        'ambra.builtin.fanart',
+        expect.objectContaining({
+          api_key: '',
+          client_key: MASKED_PLUGIN_SECRET,
+          base_url: 'https://webservice.fanart.tv/v3',
+        }),
+      )
+    })
+  })
 })

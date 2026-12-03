@@ -56,6 +56,7 @@ type WebhookConfig struct {
 	Id          string   `json:"Id"`
 	Name        string   `json:"Name"`
 	Url         string   `json:"Url"`
+	Format      string   `json:"Format,omitempty"`
 	Events      []string `json:"Events"`
 	Secret      string   `json:"Secret,omitempty"`
 	ClearSecret bool     `json:"ClearSecret,omitempty"`
@@ -83,6 +84,9 @@ type BackupFileInfo struct {
 	Size        int64     `json:"Size"`
 	DateCreated time.Time `json:"DateCreated"`
 }
+
+// BackupInfo is an alias for BackupFileInfo used by scheduled auto-backup tasks.
+type BackupInfo = BackupFileInfo
 
 type BackupInfoResponse struct {
 	BackupDirectory string           `json:"BackupDirectory"`
@@ -120,6 +124,17 @@ func (h *Handler) migrateAndLoadWebhooksLocked(ctx context.Context) {
 		}
 	}
 	if len(dbItems) > 0 {
+		formatByID := make(map[string]string, len(h.state.Webhooks))
+		for _, wh := range h.state.Webhooks {
+			if wh.Id != "" && wh.Format != "" {
+				formatByID[wh.Id] = wh.Format
+			}
+		}
+		for i := range dbItems {
+			if dbItems[i].Format == "" {
+				dbItems[i].Format = formatByID[dbItems[i].Id]
+			}
+		}
 		h.state.Webhooks = dbItems
 	}
 }
@@ -406,6 +421,95 @@ func matchesWebhookEvent(events []string, eventType string) bool {
 	return false
 }
 
+func normalizeWebhookFormat(raw string) (string, bool) {
+	f := strings.ToLower(strings.TrimSpace(raw))
+	switch f {
+	case "", "ambra":
+		return f, true
+	case "telegram", "bark", "wecom", "discord":
+		return f, true
+	default:
+		return "", false
+	}
+}
+
+func formatWebhookTitleAndSummary(payload WebhookPayload) (string, string) {
+	ev := strings.TrimSpace(payload.Event)
+	if ev == "" {
+		ev = "Notification"
+	}
+	title := "Ambra: " + ev
+	var summary string
+	switch v := payload.Data.(type) {
+	case nil:
+	case string:
+		summary = strings.TrimSpace(v)
+	case map[string]any:
+		if msg, ok := v["Message"].(string); ok && strings.TrimSpace(msg) != "" {
+			summary = strings.TrimSpace(msg)
+		} else if raw, err := json.Marshal(v); err == nil {
+			summary = string(raw)
+		}
+	default:
+		if raw, err := json.Marshal(v); err == nil {
+			summary = string(raw)
+		}
+	}
+	if summary == "" {
+		if !payload.Timestamp.IsZero() {
+			summary = payload.Timestamp.UTC().Format(time.RFC3339)
+		} else {
+			summary = ev
+		}
+	}
+	return title, summary
+}
+
+func escapeTelegramHTML(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	return r.Replace(s)
+}
+
+func marshalWebhookBody(wh WebhookConfig, payload WebhookPayload) ([]byte, error) {
+	format := strings.ToLower(strings.TrimSpace(wh.Format))
+	switch format {
+	case "telegram":
+		title, summary := formatWebhookTitleAndSummary(payload)
+		body := map[string]any{
+			"text":       escapeTelegramHTML(title) + "\n" + escapeTelegramHTML(summary),
+			"parse_mode": "HTML",
+		}
+		if u, err := url.Parse(strings.TrimSpace(wh.Url)); err == nil {
+			if chatID := strings.TrimSpace(u.Query().Get("chat_id")); chatID != "" {
+				body["chat_id"] = chatID
+			}
+		}
+		return json.Marshal(body)
+	case "bark":
+		title, summary := formatWebhookTitleAndSummary(payload)
+		return json.Marshal(map[string]any{
+			"title": title,
+			"body":  summary,
+			"group": "Ambra",
+		})
+	case "wecom":
+		title, summary := formatWebhookTitleAndSummary(payload)
+		return json.Marshal(map[string]any{
+			"msgtype": "markdown",
+			"markdown": map[string]any{
+				"content": "### " + title + "\n" + summary,
+			},
+		})
+	case "discord":
+		title, summary := formatWebhookTitleAndSummary(payload)
+		return json.Marshal(map[string]any{
+			"content": "**" + title + "**\n" + summary,
+		})
+	default:
+		return json.Marshal(payload)
+	}
+}
+
 func (h *Handler) sendWebhook(ctx context.Context, wh WebhookConfig, payload WebhookPayload) (int, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -416,7 +520,7 @@ func (h *Handler) sendWebhook(ctx context.Context, wh WebhookConfig, payload Web
 	reqCtx, cancel := context.WithTimeout(ctx, webhookDeliveryTimeout)
 	defer cancel()
 
-	body, err := json.Marshal(payload)
+	body, err := marshalWebhookBody(wh, payload)
 	if err != nil {
 		return 0, err
 	}
@@ -483,6 +587,12 @@ func (h *Handler) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("unsafe webhook url: %v", err))
 		return
 	}
+	normFmt, okFmt := normalizeWebhookFormat(wh.Format)
+	if !okFmt {
+		httpx.Error(w, http.StatusBadRequest, "unsupported webhook Format")
+		return
+	}
+	wh.Format = normFmt
 	wh.Id = strings.TrimSpace(wh.Id)
 	if wh.Id == "" {
 		wh.Id = guid.New()
@@ -582,18 +692,27 @@ func (h *Handler) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Id     string `json:"Id"`
 		Url    string `json:"Url"`
+		Format string `json:"Format,omitempty"`
 		Secret string `json:"Secret"`
 	}
 	if err := httpx.DecodeJSONLimit(r, &req, 64<<10); err != nil {
 		httpx.Error(w, http.StatusBadRequest, "invalid webhook test payload")
 		return
 	}
-	target := WebhookConfig{Url: req.Url, Secret: req.Secret, Enabled: true}
+	normFmt, okFmt := normalizeWebhookFormat(req.Format)
+	if !okFmt {
+		httpx.Error(w, http.StatusBadRequest, "unsupported webhook Format")
+		return
+	}
+	target := WebhookConfig{Url: req.Url, Format: normFmt, Secret: req.Secret, Enabled: true}
 	if req.Id != "" {
 		h.mu.RLock()
 		for _, wh := range h.state.Webhooks {
 			if wh.Id == req.Id {
 				target = wh
+				if normFmt != "" {
+					target.Format = normFmt
+				}
 				break
 			}
 		}
@@ -702,19 +821,14 @@ func writeFileIntoZip(zw *zip.Writer, archiveName, srcPath string) error {
 	return err
 }
 
-func (h *Handler) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) createBackupLocked(ctx context.Context) (BackupFileInfo, error) {
 	if (h.store == nil || h.store.Writer == nil) && h.cfg == nil {
-		httpx.Error(w, http.StatusInternalServerError, "no database store or path configured")
-		return
+		return BackupFileInfo{}, errors.New("no database store or path configured")
 	}
-
-	h.backupMu.Lock()
-	defer h.backupMu.Unlock()
 
 	dir := h.backupsDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		httpx.Error(w, http.StatusInternalServerError, fmt.Sprintf("create backup dir: %v", err))
-		return
+		return BackupFileInfo{}, fmt.Errorf("create backup dir: %w", err)
 	}
 	_ = os.Chmod(dir, 0o700)
 
@@ -727,16 +841,14 @@ func (h *Handler) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 
 	if h.store != nil && h.store.Writer != nil {
 		escaped := strings.ReplaceAll(tmpDBPath, "'", "''")
-		if _, err := h.store.Writer.ExecContext(r.Context(), fmt.Sprintf("VACUUM INTO '%s'", escaped)); err != nil {
-			httpx.Error(w, http.StatusInternalServerError, fmt.Sprintf("sqlite vacuum backup failed: %v", err))
-			return
+		if _, err := h.store.Writer.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped)); err != nil {
+			return BackupFileInfo{}, fmt.Errorf("sqlite vacuum backup failed: %w", err)
 		}
 		_ = os.Chmod(tmpDBPath, 0o600)
 	} else {
 		snap := h.cfg.Snapshot()
 		if err := copyFileAtomic(snap.DBPath(), tmpDBPath, 0o600); err != nil {
-			httpx.Error(w, http.StatusInternalServerError, fmt.Sprintf("file backup failed: %v", err))
-			return
+			return BackupFileInfo{}, fmt.Errorf("file backup failed: %w", err)
 		}
 	}
 
@@ -744,8 +856,7 @@ func (h *Handler) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 	dst := filepath.Join(dir, name)
 	tmpZip, err := os.CreateTemp(dir, ".ambra-backup-*.zip.tmp")
 	if err != nil {
-		httpx.Error(w, http.StatusInternalServerError, fmt.Sprintf("create backup archive failed: %v", err))
-		return
+		return BackupFileInfo{}, fmt.Errorf("create backup archive failed: %w", err)
 	}
 	tmpZipPath := tmpZip.Name()
 	cleanupZip := true
@@ -756,16 +867,14 @@ func (h *Handler) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 	}()
 	if err := tmpZip.Chmod(0o600); err != nil {
 		_ = tmpZip.Close()
-		httpx.Error(w, http.StatusInternalServerError, err.Error())
-		return
+		return BackupFileInfo{}, err
 	}
 
 	zw := zip.NewWriter(tmpZip)
 	if err := writeFileIntoZip(zw, "ambra.db", tmpDBPath); err != nil {
 		_ = zw.Close()
 		_ = tmpZip.Close()
-		httpx.Error(w, http.StatusInternalServerError, fmt.Sprintf("archive sqlite snapshot failed: %v", err))
-		return
+		return BackupFileInfo{}, fmt.Errorf("archive sqlite snapshot failed: %w", err)
 	}
 
 	dataDir := h.dataDir()
@@ -774,8 +883,7 @@ func (h *Handler) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 		if err := writeFileIntoZip(zw, "config/ambra.json", cfgFile); err != nil {
 			_ = zw.Close()
 			_ = tmpZip.Close()
-			httpx.Error(w, http.StatusInternalServerError, fmt.Sprintf("archive config failed: %v", err))
-			return
+			return BackupFileInfo{}, fmt.Errorf("archive config failed: %w", err)
 		}
 	}
 
@@ -804,35 +912,176 @@ func (h *Handler) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 
 	if err := zw.Close(); err != nil {
 		_ = tmpZip.Close()
-		httpx.Error(w, http.StatusInternalServerError, fmt.Sprintf("finalize backup archive failed: %v", err))
-		return
+		return BackupFileInfo{}, fmt.Errorf("finalize backup archive failed: %w", err)
 	}
 	if err := tmpZip.Sync(); err != nil {
 		_ = tmpZip.Close()
-		httpx.Error(w, http.StatusInternalServerError, err.Error())
-		return
+		return BackupFileInfo{}, err
 	}
 	if err := tmpZip.Close(); err != nil {
-		httpx.Error(w, http.StatusInternalServerError, err.Error())
-		return
+		return BackupFileInfo{}, err
 	}
 	if err := os.Rename(tmpZipPath, dst); err != nil {
-		httpx.Error(w, http.StatusInternalServerError, err.Error())
-		return
+		return BackupFileInfo{}, err
 	}
 	cleanupZip = false
 
 	info, err := os.Stat(dst)
 	if err != nil {
-		httpx.Error(w, http.StatusInternalServerError, err.Error())
-		return
+		return BackupFileInfo{}, err
 	}
-	httpx.JSON(w, http.StatusOK, BackupFileInfo{
+	return BackupFileInfo{
 		Name:        name,
 		Path:        dst,
 		Size:        info.Size(),
 		DateCreated: info.ModTime().UTC(),
-	})
+	}, nil
+}
+
+// CreateAutoBackup creates a timestamped .zip backup and prunes the oldest .zip backups
+// beyond maxKeep (defaults to 7 when maxKeep <= 0).
+func (h *Handler) CreateAutoBackup(ctx context.Context, maxKeep int) (BackupInfo, error) {
+	if maxKeep <= 0 {
+		maxKeep = 7
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	h.backupMu.Lock()
+	defer h.backupMu.Unlock()
+
+	created, err := h.createBackupLocked(ctx)
+	if err != nil {
+		return BackupInfo{}, err
+	}
+
+	dir := h.backupsDir()
+	entries, readErr := os.ReadDir(dir)
+	if readErr == nil {
+		type zipEntry struct {
+			name    string
+			path    string
+			modTime time.Time
+		}
+		var zips []zipEntry
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() || strings.HasPrefix(name, ".") || !strings.EqualFold(filepath.Ext(name), ".zip") {
+				continue
+			}
+			fullPath := filepath.Join(dir, name)
+			linfo, lerr := os.Lstat(fullPath)
+			if lerr != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+				continue
+			}
+			zips = append(zips, zipEntry{
+				name:    name,
+				path:    fullPath,
+				modTime: linfo.ModTime().UTC(),
+			})
+		}
+		sort.Slice(zips, func(i, j int) bool {
+			if !zips[i].modTime.Equal(zips[j].modTime) {
+				return zips[i].modTime.After(zips[j].modTime)
+			}
+			return zips[i].name > zips[j].name
+		})
+		for i := maxKeep; i < len(zips); i++ {
+			_ = os.Remove(zips[i].path)
+		}
+	}
+
+	return created, nil
+}
+
+func (h *Handler) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
+	h.backupMu.Lock()
+	defer h.backupMu.Unlock()
+
+	created, err := h.createBackupLocked(r.Context())
+	if err != nil {
+		httpx.Error(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	httpx.JSON(w, http.StatusOK, created)
+}
+
+func (h *Handler) resolveValidatedBackupFile(rawName string) (string, string, int, string) {
+	if unescaped, err := url.PathUnescape(rawName); err == nil {
+		rawName = unescaped
+	}
+	name := strings.TrimSpace(rawName)
+	if name == "" || strings.HasPrefix(name, ".") || strings.Contains(name, "..") || strings.ContainsAny(name, `/\`) {
+		return "", "", http.StatusBadRequest, "valid backup Name is required"
+	}
+	ext := strings.ToLower(filepath.Ext(name))
+	if ext != ".zip" && ext != ".db" {
+		return "", "", http.StatusBadRequest, "backup file must be a .zip or .db archive"
+	}
+	dir := filepath.Clean(h.backupsDir())
+	target := filepath.Clean(filepath.Join(dir, name))
+	if filepath.Dir(target) != dir {
+		return "", "", http.StatusBadRequest, "invalid backup path"
+	}
+	info, err := os.Lstat(target)
+	if err != nil {
+		return "", "", http.StatusNotFound, "backup file not found"
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", "", http.StatusBadRequest, "backup symlinks are not allowed"
+	}
+	if info.IsDir() || !info.Mode().IsRegular() {
+		return "", "", http.StatusNotFound, "backup file not found"
+	}
+	return name, target, http.StatusOK, ""
+}
+
+func (h *Handler) handleDownloadBackup(w http.ResponseWriter, r *http.Request) {
+	name, target, status, msg := h.resolveValidatedBackupFile(r.PathValue("Name"))
+	if status != http.StatusOK {
+		httpx.Error(w, status, msg)
+		return
+	}
+	f, err := os.Open(target)
+	if err != nil {
+		httpx.Error(w, http.StatusNotFound, "backup file not found")
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		httpx.Error(w, http.StatusNotFound, "backup file not found")
+		return
+	}
+	ct := "application/octet-stream"
+	if strings.EqualFold(filepath.Ext(name), ".zip") {
+		ct = "application/zip"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	http.ServeContent(w, r, name, info.ModTime(), f)
+}
+
+func (h *Handler) handleDeleteBackup(w http.ResponseWriter, r *http.Request) {
+	h.backupMu.Lock()
+	defer h.backupMu.Unlock()
+
+	_, target, status, msg := h.resolveValidatedBackupFile(r.PathValue("Name"))
+	if status != http.StatusOK {
+		httpx.Error(w, status, msg)
+		return
+	}
+	if err := os.Remove(target); err != nil {
+		if os.IsNotExist(err) {
+			httpx.Error(w, http.StatusNotFound, "backup file not found")
+			return
+		}
+		httpx.Error(w, http.StatusInternalServerError, fmt.Sprintf("delete backup failed: %v", err))
+		return
+	}
+	httpx.NoContent(w)
 }
 
 // HandleRestoreBackup exposes backup restoration so compatcore (/BackupRestore/RestoreData) can delegate to it.

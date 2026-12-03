@@ -553,12 +553,19 @@ func (h *Handler) handleLiveRecordingStream(w http.ResponseWriter, r *http.Reque
 	h.mu.RLock()
 	tcMgr := h.transcodeMgr
 	h.mu.RUnlock()
-	if r.Method != http.MethodHead && h.cfg != nil && tcMgr != nil {
-		limit := h.cfg.Snapshot().SimultaneousStreamLimit
-		if limit <= 0 {
-			limit = h.cfg.SimultaneousStreamLimit
+	if r.Method != http.MethodHead && tcMgr != nil {
+		globalLimit := 0
+		if h.cfg != nil {
+			globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
+			if globalLimit <= 0 {
+				globalLimit = h.cfg.SimultaneousStreamLimit
+			}
 		}
-		if limit > 0 {
+		userLimit := 0
+		if pol, isAdmin, hasAuth := h.callerPolicy(r); hasAuth && !isAdmin {
+			userLimit = pol.SimultaneousStreamLimit
+		}
+		if limit := effectiveStreamLimit(globalLimit, userLimit); limit > 0 {
 			releaseSlot, allowed := tcMgr.TryAcquireStreamSlot(limit, "")
 			if !allowed {
 				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
@@ -568,6 +575,20 @@ func (h *Handler) handleLiveRecordingStream(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	http.ServeFile(w, r, resolved)
+}
+
+func effectiveStreamLimit(globalLimit, userLimit int) int {
+	if userLimit > 0 {
+		return userLimit
+	}
+	return globalLimit
+}
+
+func effectiveRemoteBitrateLimit(globalLimit, userLimit int) int {
+	if userLimit > 0 {
+		return userLimit
+	}
+	return globalLimit
 }
 
 func (h *Handler) recordingsDir() string {
@@ -807,12 +828,19 @@ func (h *Handler) serveLiveRecordingDynamicHLS(
 		durSec = 60
 	}
 
-	if h.cfg != nil {
-		remoteLimit := h.cfg.Snapshot().RemoteClientBitrateLimit
-		if remoteLimit <= 0 {
-			remoteLimit = h.cfg.RemoteClientBitrateLimit
+	{
+		globalRemote := 0
+		if h.cfg != nil {
+			globalRemote = h.cfg.Snapshot().RemoteClientBitrateLimit
+			if globalRemote <= 0 {
+				globalRemote = h.cfg.RemoteClientBitrateLimit
+			}
 		}
-		if remoteLimit > 0 && isRemoteLiveTVClientRequest(r, h.cfg) {
+		userRemote := 0
+		if hasAuth && !isAdminCaller {
+			userRemote = pol.RemoteClientBitrateLimit
+		}
+		if remoteLimit := effectiveRemoteBitrateLimit(globalRemote, userRemote); remoteLimit > 0 && isRemoteLiveTVClientRequest(r, h.cfg) {
 			if (srcBitrate <= 0 || srcBitrate > remoteLimit) && strings.EqualFold(vCodec, "copy") {
 				if hasAuth && !isAdminCaller && !pol.EnableVideoPlaybackTranscoding {
 					writeCompatExtForbidden(w, r, isHead, "Video playback transcoding is disabled for this user")
@@ -914,12 +942,19 @@ func (h *Handler) serveLiveRecordingDynamicHLS(
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		if h.cfg != nil {
-			limit := h.cfg.Snapshot().SimultaneousStreamLimit
-			if limit <= 0 {
-				limit = h.cfg.SimultaneousStreamLimit
+		{
+			globalLimit := 0
+			if h.cfg != nil {
+				globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
+				if globalLimit <= 0 {
+					globalLimit = h.cfg.SimultaneousStreamLimit
+				}
 			}
-			if limit > 0 {
+			userLimit := 0
+			if hasAuth && !isAdminCaller {
+				userLimit = pol.SimultaneousStreamLimit
+			}
+			if limit := effectiveStreamLimit(globalLimit, userLimit); limit > 0 {
 				releaseSlot, allowed := tcMgr.TryAcquireStreamSlot(limit, transcode.SessionKey(sessParams))
 				if !allowed {
 					httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
@@ -944,12 +979,19 @@ func (h *Handler) serveLiveRecordingDynamicHLS(
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		if h.cfg != nil {
-			limit := h.cfg.Snapshot().SimultaneousStreamLimit
-			if limit <= 0 {
-				limit = h.cfg.SimultaneousStreamLimit
+		{
+			globalLimit := 0
+			if h.cfg != nil {
+				globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
+				if globalLimit <= 0 {
+					globalLimit = h.cfg.SimultaneousStreamLimit
+				}
 			}
-			if limit > 0 {
+			userLimit := 0
+			if hasAuth && !isAdminCaller {
+				userLimit = pol.SimultaneousStreamLimit
+			}
+			if limit := effectiveStreamLimit(globalLimit, userLimit); limit > 0 {
 				releaseSlot, allowed := tcMgr.TryAcquireStreamSlot(limit, transcode.SessionKey(sessParams))
 				if !allowed {
 					httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
@@ -990,12 +1032,19 @@ func (h *Handler) serveLiveRecordingDynamicHLS(
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	if h.cfg != nil {
-		limit := h.cfg.Snapshot().SimultaneousStreamLimit
-		if limit <= 0 {
-			limit = h.cfg.SimultaneousStreamLimit
+	{
+		globalLimit := 0
+		if h.cfg != nil {
+			globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
+			if globalLimit <= 0 {
+				globalLimit = h.cfg.SimultaneousStreamLimit
+			}
 		}
-		if limit > 0 {
+		userLimit := 0
+		if hasAuth && !isAdminCaller {
+			userLimit = pol.SimultaneousStreamLimit
+		}
+		if limit := effectiveStreamLimit(globalLimit, userLimit); limit > 0 {
 			releaseSlot, allowed := tcMgr.TryAcquireStreamSlot(limit, transcode.SessionKey(sessParams))
 			if !allowed {
 				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")

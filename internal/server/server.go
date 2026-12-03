@@ -65,7 +65,10 @@ import (
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
 	"github.com/ambra-media/ambra/internal/plugins"
+	"github.com/ambra-media/ambra/internal/plugins/bangumi"
+	"github.com/ambra-media/ambra/internal/plugins/douban"
 	"github.com/ambra-media/ambra/internal/plugins/ext"
+	"github.com/ambra-media/ambra/internal/plugins/fanart"
 	"github.com/ambra-media/ambra/internal/plugins/nfo"
 	"github.com/ambra-media/ambra/internal/plugins/strm"
 	"github.com/ambra-media/ambra/internal/plugins/subtitles"
@@ -136,6 +139,9 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	registry.Register(nfo.New())
 	registry.Register(tmdb.New(snap.TMDBApiKey, snap.TMDBLanguage).WithDefaultAPIKey(config.DefaultTMDBApiKey))
 	registry.Register(tvdb.New())
+	registry.Register(douban.New())
+	registry.Register(bangumi.New())
+	registry.Register(fanart.New())
 	registry.Register(strm.New(snap.EnableSTRM302))
 	traktPlugin := trakt.New()
 	registry.Register(traktPlugin)
@@ -600,6 +606,36 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		RequireAuth:   authMW.RequireAuth,
 		RequireAdmin:  authMW.RequireAdmin,
 		UserIDFromCtx: userIDFromCtx,
+	})
+	dailyBackupTicks := int64(24 * 3600 * 10_000_000)
+	taskMgr.Register(scheduler.TaskDefinition{
+		ID:          "auto-backup",
+		Key:         "AutoBackup",
+		Name:        "定时自动备份配置与数据库",
+		Category:    "Maintenance",
+		Description: "定期创建配置与 SQLite 数据库压缩包备份，并自动轮转保留最近 7 份备份文件",
+		Triggers: []scheduler.TaskTriggerInfo{
+			{Type: "IntervalTrigger", IntervalTicks: &dailyBackupTicks},
+		},
+		Run: func(c context.Context, reportProgress func(float64)) error {
+			reportProgress(10)
+			_, err := opsH.CreateAutoBackup(c, 7)
+			reportProgress(100)
+			return err
+		},
+	})
+	taskMgr.Register(scheduler.TaskDefinition{
+		ID:          "auto-download-subtitles",
+		Key:         "AutoDownloadSubtitles",
+		Name:        "自动下载缺失在线字幕",
+		Category:    "Library",
+		Description: "根据字幕下载选项（encoding_subtitle_options）与已启用的在线字幕源插件，为缺失目标语言字幕的电影与剧集自动匹配下载字幕",
+		Triggers: []scheduler.TaskTriggerInfo{
+			{Type: "IntervalTrigger", IntervalTicks: &dailyBackupTicks},
+		},
+		Run: func(c context.Context, reportProgress func(float64)) error {
+			return runAutoDownloadSubtitles(c, store, libRepo, userRepo, registry, cfg, reportProgress)
+		},
 	})
 
 	var compatExtSvc *compatext.Handler

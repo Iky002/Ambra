@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Cpu,
   Database,
+  Download,
   FileWarning,
   HardDrive,
   ImageOff,
@@ -203,9 +204,13 @@ export function HealthAndAuditTab() {
   const [backupInfo, setBackupInfo] = useState<BackupInfoResponse | null>(null)
   const [backupLoading, setBackupLoading] = useState(true)
   const [creatingBackup, setCreatingBackup] = useState(false)
+  const [downloadingBackupName, setDownloadingBackupName] = useState<string | null>(null)
   const [restoreTarget, setRestoreTarget] = useState<BackupFileInfo | null>(null)
   const [restoreModalError, setRestoreModalError] = useState<string | null>(null)
   const [restoringBackup, setRestoringBackup] = useState(false)
+  const [deleteBackupTarget, setDeleteBackupTarget] = useState<BackupFileInfo | null>(null)
+  const [deleteBackupModalError, setDeleteBackupModalError] = useState<string | null>(null)
+  const [deletingBackup, setDeletingBackup] = useState(false)
   const [backupFeedback, setBackupFeedback] = useState<{
     type: 'success' | 'error'
     message: string
@@ -341,6 +346,63 @@ export function HealthAndAuditTab() {
       })
     } finally {
       setRestoringBackup(false)
+    }
+  }
+
+  const handleDownloadBackup = async (backup: BackupFileInfo) => {
+    setDownloadingBackupName(backup.Name)
+    setBackupFeedback(null)
+    try {
+      const blob = await api.downloadBackup(backup.Name)
+      const objectUrl = URL.createObjectURL(blob)
+      try {
+        const anchor = document.createElement('a')
+        anchor.href = objectUrl
+        anchor.download = backup.Name
+        document.body.appendChild(anchor)
+        anchor.click()
+        anchor.remove()
+      } finally {
+        URL.revokeObjectURL(objectUrl)
+      }
+      setBackupFeedback({
+        type: 'success',
+        message: t('admin.health.backupDownloadedSuccess', { name: backup.Name }),
+      })
+    } catch (err) {
+      setBackupFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : t('admin.health.backupDownloadFailed'),
+      })
+    } finally {
+      setDownloadingBackupName(null)
+    }
+  }
+
+  const handleConfirmDeleteBackup = async () => {
+    if (!deleteBackupTarget) return
+    setDeletingBackup(true)
+    setDeleteBackupModalError(null)
+    setBackupFeedback(null)
+    try {
+      const removedName = deleteBackupTarget.Name
+      await api.deleteBackup(removedName)
+      setDeleteBackupTarget(null)
+      setDeleteBackupModalError(null)
+      setBackupFeedback({
+        type: 'success',
+        message: t('admin.health.backupDeletedSuccess', { name: removedName }),
+      })
+      await fetchBackupInfo()
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t('admin.health.backupDeleteFailed')
+      setDeleteBackupModalError(msg)
+      setBackupFeedback({
+        type: 'error',
+        message: msg,
+      })
+    } finally {
+      setDeletingBackup(false)
     }
   }
 
@@ -1153,23 +1215,105 @@ export function HealthAndAuditTab() {
                       })}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setRestoreModalError(null)
-                      setRestoreTarget(backup)
-                    }}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/20"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    <span>{t('admin.health.restoreThisBtn')}</span>
-                  </button>
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={downloadingBackupName === backup.Name}
+                      onClick={() => void handleDownloadBackup(backup)}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-amber-400/40 hover:text-amber-300 disabled:opacity-50"
+                    >
+                      {downloadingBackupName === backup.Name ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" />
+                      )}
+                      <span>{t('admin.health.downloadBackupBtn')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRestoreModalError(null)
+                        setRestoreTarget(backup)
+                      }}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/20"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      <span>{t('admin.health.restoreThisBtn')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDeleteBackupModalError(null)
+                        setDeleteBackupTarget(backup)
+                      }}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-red-500/25 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/20"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>{t('common.delete')}</span>
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
           )}
         </div>
       </section>
+
+      <AdminModal
+        open={Boolean(deleteBackupTarget)}
+        title={t('admin.health.deleteBackupModalTitle')}
+        subtitle={
+          deleteBackupTarget
+            ? t('admin.health.deleteBackupModalSubtitle', { name: deleteBackupTarget.Name })
+            : undefined
+        }
+        maxWidthClass="max-w-md"
+        onClose={() => {
+          if (!deletingBackup) {
+            setDeleteBackupTarget(null)
+            setDeleteBackupModalError(null)
+          }
+        }}
+      >
+        <div className="space-y-4">
+          <FeedbackBanner
+            type="error"
+            message={deleteBackupModalError || undefined}
+            onClose={() => setDeleteBackupModalError(null)}
+          />
+          <p className="text-sm text-zinc-300">
+            {t('admin.health.deleteBackupConfirmPrompt', {
+              name: deleteBackupTarget?.Name || '',
+            })}
+          </p>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              disabled={deletingBackup}
+              onClick={() => {
+                setDeleteBackupTarget(null)
+                setDeleteBackupModalError(null)
+              }}
+              className="rounded-xl border border-white/10 bg-white/[0.04] px-4 py-2 text-xs font-medium text-zinc-300 hover:bg-white/10 disabled:opacity-50"
+            >
+              {t('common.cancel')}
+            </button>
+            <button
+              type="button"
+              disabled={deletingBackup}
+              onClick={() => void handleConfirmDeleteBackup()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-red-500 disabled:opacity-60"
+            >
+              {deletingBackup ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="h-3.5 w-3.5" />
+              )}
+              <span>{t('admin.health.confirmDeleteBackupBtn')}</span>
+            </button>
+          </div>
+        </div>
+      </AdminModal>
 
       <AdminModal
         open={Boolean(restoreTarget)}

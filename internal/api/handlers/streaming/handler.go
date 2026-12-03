@@ -266,6 +266,20 @@ func (h *Handler) callerPolicy(r *http.Request) (*dto.UserPolicy, bool) {
 	return nil, false
 }
 
+func effectiveStreamLimit(globalLimit, userLimit int) int {
+	if userLimit > 0 {
+		return userLimit
+	}
+	return globalLimit
+}
+
+func effectiveRemoteBitrateLimit(globalLimit, userLimit int) int {
+	if userLimit > 0 {
+		return userLimit
+	}
+	return globalLimit
+}
+
 func (h *Handler) canPlayMedia(r *http.Request) bool {
 	pol, isAdmin := h.callerPolicy(r)
 	if isAdmin || pol == nil {
@@ -480,15 +494,25 @@ func (h *Handler) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		req.EnableTranscoding = q.Bool("EnableTranscoding")
 	}
 
-	// [H-05] Clamp MaxStreamingBitrate for remote non-LAN clients when RemoteClientBitrateLimit > 0.
-	if h.engine != nil && h.engine.Config() != nil {
-		snap := h.engine.Config().Snapshot()
-		if snap.RemoteClientBitrateLimit > 0 && !isLocalOrSubnetRequest(r, snap.LocalNetworkSubnets) {
-			if req.MaxStreamingBitrate <= 0 || req.MaxStreamingBitrate > snap.RemoteClientBitrateLimit {
-				req.MaxStreamingBitrate = snap.RemoteClientBitrateLimit
+	// [H-05] Clamp MaxStreamingBitrate for remote non-LAN clients when effective remote bitrate limit > 0.
+	{
+		var globalRemote int
+		var localSubnets []string
+		if h.engine != nil && h.engine.Config() != nil {
+			snap := h.engine.Config().Snapshot()
+			globalRemote = snap.RemoteClientBitrateLimit
+			localSubnets = snap.LocalNetworkSubnets
+		}
+		userRemote := 0
+		if pol, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
+			userRemote = pol.RemoteClientBitrateLimit
+		}
+		if remoteLimit := effectiveRemoteBitrateLimit(globalRemote, userRemote); remoteLimit > 0 && !isLocalOrSubnetRequest(r, localSubnets) {
+			if req.MaxStreamingBitrate <= 0 || req.MaxStreamingBitrate > remoteLimit {
+				req.MaxStreamingBitrate = remoteLimit
 			}
-			if req.DeviceProfile != nil && (req.DeviceProfile.MaxStreamingBitrate <= 0 || req.DeviceProfile.MaxStreamingBitrate > snap.RemoteClientBitrateLimit) {
-				req.DeviceProfile.MaxStreamingBitrate = snap.RemoteClientBitrateLimit
+			if req.DeviceProfile != nil && (req.DeviceProfile.MaxStreamingBitrate <= 0 || req.DeviceProfile.MaxStreamingBitrate > remoteLimit) {
+				req.DeviceProfile.MaxStreamingBitrate = remoteLimit
 			}
 		}
 	}
@@ -686,8 +710,16 @@ func (h *Handler) serveMediaFile(w http.ResponseWriter, r *http.Request, asAttac
 	}
 
 	// [M-02] Enforce RemoteClientBitrateLimit on remote direct streams (downloads exempt).
-	if !asAttachment && h.engine != nil && h.engine.Config() != nil {
-		if limit := h.engine.Config().Snapshot().RemoteClientBitrateLimit; limit > 0 && !netutil.IsLocalOrLANRequest(r) {
+	if !asAttachment {
+		globalRemote := 0
+		if h.engine != nil && h.engine.Config() != nil {
+			globalRemote = h.engine.Config().Snapshot().RemoteClientBitrateLimit
+		}
+		userRemote := 0
+		if pol, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
+			userRemote = pol.RemoteClientBitrateLimit
+		}
+		if limit := effectiveRemoteBitrateLimit(globalRemote, userRemote); limit > 0 && !netutil.IsLocalOrLANRequest(r) {
 			if mediaSrc != nil && mediaSrc.Bitrate > limit {
 				httpx.Error(w, http.StatusForbidden, "direct stream exceeds remote client bitrate limit")
 				return
@@ -732,8 +764,16 @@ func (h *Handler) serveMediaFile(w http.ResponseWriter, r *http.Request, asAttac
 	}
 
 	// [3.1-3] Enforce SimultaneousStreamLimit on active DirectPlay / DirectStream deliveries.
-	if !asAttachment && r.Method != http.MethodHead && h.transcodeMgr != nil && h.engine != nil && h.engine.Config() != nil {
-		if limit := h.engine.Config().Snapshot().SimultaneousStreamLimit; limit > 0 {
+	if !asAttachment && r.Method != http.MethodHead && h.transcodeMgr != nil {
+		globalLimit := 0
+		if h.engine != nil && h.engine.Config() != nil {
+			globalLimit = h.engine.Config().Snapshot().SimultaneousStreamLimit
+		}
+		userLimit := 0
+		if pol, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
+			userLimit = pol.SimultaneousStreamLimit
+		}
+		if limit := effectiveStreamLimit(globalLimit, userLimit); limit > 0 {
 			slotKey := ""
 			if ps := strings.TrimSpace(q.Get("PlaySessionId")); ps != "" {
 				callerID, _ := h.callerIdentity(r)

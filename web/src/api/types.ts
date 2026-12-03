@@ -81,6 +81,8 @@ export interface UserPolicy {
   BlockedTags?: string[]
   AllowedTags?: string[]
   AuthenticationProviderId?: string
+  SimultaneousStreamLimit?: number
+  RemoteClientBitrateLimit?: number
 }
 
 export interface UserConfiguration {
@@ -308,6 +310,7 @@ export interface WebhookInfo {
   Url: string
   Secret?: string
   HasSecret?: boolean
+  Format?: string
   Events: string[]
   Enabled: boolean
   CreatedAt?: number
@@ -704,11 +707,17 @@ export interface ItemMetadataUpdatePayload {
   OriginalTitle?: string
   SortName?: string
   ProductionYear?: number | null
+  PremiereDate?: string | null
   CommunityRating?: number | null
   OfficialRating?: string | null
   Overview?: string
   Genres?: string[]
   Tags?: string[]
+  Studios?: NameIdPair[]
+  People?: BaseItemPerson[]
+  Chapters?: ChapterInfo[]
+  ParentIndexNumber?: number | null
+  IndexNumber?: number | null
   ProviderIds?: Record<string, string>
   LockData?: boolean
   LockedFields?: string[]
