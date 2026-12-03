@@ -1,4 +1,4 @@
-import { useLayoutEffect } from 'react'
+import { useLayoutEffect, useRef } from 'react'
 import { useLocation, useNavigationType } from 'react-router-dom'
 
 const MAX_SCROLL_POSITIONS = 100
@@ -38,23 +38,33 @@ function scrollWindowTo(top: number) {
   }
 }
 
+function isAdminRoute(pathname: string): boolean {
+  return pathname === '/admin' || pathname.startsWith('/admin/')
+}
+
 /**
  * Resets window scroll position to top on forward/replace route transitions
  * (e.g. clicking a movie card on HomePage to open ItemDetailPage), while
- * preserving and restoring scroll position on browser Back/Forward (POP).
+ * preserving scroll position on browser Back/Forward (POP) and across
+ * in-place Admin Console tab switches (/admin/* -> /admin/*).
  */
 export function ScrollToTop() {
   const location = useLocation()
   const navigationType = useNavigationType()
+  const prevPathnameRef = useRef<string | null>(null)
 
   useLayoutEffect(() => {
     const key = location.key || `${location.pathname}${location.search}`
+    const prevPathname = prevPathnameRef.current
+    const isAdminTabSwitch =
+      prevPathname !== null && isAdminRoute(prevPathname) && isAdminRoute(location.pathname)
+    prevPathnameRef.current = location.pathname
 
     if (navigationType === 'POP' && scrollPositions.has(key)) {
       const savedTop = scrollPositions.get(key) ?? 0
       recordScrollPosition(key, savedTop)
       scrollWindowTo(savedTop)
-    } else {
+    } else if (!isAdminTabSwitch) {
       scrollWindowTo(0)
     }
 
