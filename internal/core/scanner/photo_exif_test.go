@@ -363,9 +363,47 @@ func TestExtractImageEXIF_PNG_GIF_WebP_AndMalformed(t *testing.T) {
 	if formatExposureTime(0, 10) != "" || formatFNumber(10, 0) != "" || formatFocalLength(0, 10) != "" {
 		t.Fatalf("expected empty format for zero numerator/denominator")
 	}
-	if _, ok := readTIFFUint32(binary.LittleEndian, 9, 1, []byte{1, 2, 3, 4}); ok {
+	if _, ok := readTIFFUint32(nil, binary.LittleEndian, 9, 1, []byte{1, 2, 3, 4}); ok {
 		t.Fatalf("expected unsupported TIFF uint type to fail")
 	}
+	if _, ok := readTIFFUint32(nil, binary.LittleEndian, 3, 0, []byte{1, 2, 3, 4}); ok {
+		t.Fatalf("expected count==0 to fail")
+	}
+	if _, ok := readTIFFUint32(nil, binary.LittleEndian, 3, 1, []byte{1, 2}); ok {
+		t.Fatalf("expected short valField to fail")
+	}
+
+	// Out-of-line SHORT (count > 2) and LONG (count > 1) dereferencing + bounds checks
+	tiffBuf := make([]byte, 20)
+	binary.LittleEndian.PutUint16(tiffBuf[12:14], 1600)
+	binary.LittleEndian.PutUint32(tiffBuf[16:20], 3200)
+	if v, ok := readTIFFUint32(tiffBuf, binary.LittleEndian, 3, 3, encodeUint32(binary.LittleEndian, 12)); !ok || v != 1600 {
+		t.Fatalf("out-of-line SHORT = (%d, %v), want (1600, true)", v, ok)
+	}
+	if _, ok := readTIFFUint32(tiffBuf, binary.LittleEndian, 3, 3, encodeUint32(binary.LittleEndian, 19)); ok {
+		t.Fatalf("expected out-of-bounds SHORT offset to fail")
+	}
+	if v, ok := readTIFFUint32(tiffBuf, binary.LittleEndian, 4, 2, encodeUint32(binary.LittleEndian, 16)); !ok || v != 3200 {
+		t.Fatalf("out-of-line LONG = (%d, %v), want (3200, true)", v, ok)
+	}
+	if _, ok := readTIFFUint32(tiffBuf, binary.LittleEndian, 4, 2, encodeUint32(binary.LittleEndian, 18)); ok {
+		t.Fatalf("expected out-of-bounds LONG offset to fail")
+	}
+
+	// End-to-end EXIF with out-of-line multi-element SHORT ISO tag (count=3, 6 bytes)
+	multiISO := make([]byte, 6)
+	binary.LittleEndian.PutUint16(multiISO[0:2], 640)
+	binary.LittleEndian.PutUint16(multiISO[2:4], 800)
+	binary.LittleEndian.PutUint16(multiISO[4:6], 1000)
+	tiffMultiISO := buildTestTIFF(binary.LittleEndian, nil, []testTIFFEntry{
+		{tag: 0x8827, typ: 3, count: 3, val: multiISO},
+	})
+	outMultiISO := &PhotoEXIF{}
+	parseTIFFEXIF(tiffMultiISO, outMultiISO)
+	if outMultiISO.ISO != 640 {
+		t.Fatalf("out-of-line EXIF ISO = %d, want 640", outMultiISO.ISO)
+	}
+
 	if _, _, ok := readTIFFRational(make([]byte, 16), binary.LittleEndian, 5, 1, encodeUint32(binary.LittleEndian, 100)); ok {
 		t.Fatalf("expected out-of-bounds rational offset to fail")
 	}

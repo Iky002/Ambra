@@ -1521,7 +1521,7 @@ export function LiveTvPage() {
           programs={programs}
           nowMs={nowMs}
           onSelectChannel={(channelId) => {
-            setSearchParams({ channel: channelId }, { replace: true })
+            handleSelectChannel(channelId)
             setActiveSubTab('channels')
           }}
         />

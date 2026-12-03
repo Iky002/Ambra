@@ -431,3 +431,231 @@ func TestCheckNow_ErrorPaths(t *testing.T) {
 		t.Fatalf("expected HTTP 500 error with nil store")
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestCheckNow_GitHubRateLimitRedirectFallback(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name      string
+		apiStatus int
+		goos      string
+		goarch    string
+		wantAsset string
+	}{
+		{"403 linux amd64", http.StatusForbidden, "linux", "amd64", "ambra-full-linux-amd64.tar.gz"},
+		{"429 linux arm64", http.StatusTooManyRequests, "linux", "arm64", "ambra-full-linux-arm64.tar.gz"},
+		{"403 darwin arm64", http.StatusForbidden, "darwin", "arm64", "ambra-full-darwin-arm64.tar.gz"},
+		{"429 windows amd64", http.StatusTooManyRequests, "windows", "amd64", "ambra-full-windows-amd64.zip"},
+		{"403 windows arm64", http.StatusForbidden, "windows", "arm64", "ambra-lite-windows-arm64.exe"},
+		{"429 freebsd amd64", http.StatusTooManyRequests, "freebsd", "amd64", "ambra-lite-freebsd-amd64"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := openTestStore(t)
+			var apiHits, webHits atomic.Int32
+
+			client := &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					switch r.URL.String() {
+					case DefaultCheckURL:
+						apiHits.Add(1)
+						return &http.Response{
+							StatusCode: tc.apiStatus,
+							Header:     make(http.Header),
+							Body:       http.NoBody,
+						}, nil
+					case "https://github.com/Iky002/Ambra/releases/latest":
+						webHits.Add(1)
+						h := make(http.Header)
+						h.Set("Location", "https://github.com/Iky002/Ambra/releases/tag/v0.18.0")
+						return &http.Response{
+							StatusCode: http.StatusFound,
+							Header:     h,
+							Body:       http.NoBody,
+						}, nil
+					default:
+						t.Fatalf("unexpected request URL: %s", r.URL.String())
+						return nil, nil
+					}
+				}),
+			}
+
+			svc := New(st, "v0.15.0")
+			svc.goos = tc.goos
+			svc.goarch = tc.goarch
+			svc.SetHTTPClient(client)
+			svc.SetCooldown(0)
+
+			info, err := svc.CheckNow(ctx, true)
+			if err != nil {
+				t.Fatalf("CheckNow fallback error: %v", err)
+			}
+			if apiHits.Load() != 1 || webHits.Load() != 1 {
+				t.Fatalf("hits api=%d web=%d, want 1/1", apiHits.Load(), webHits.Load())
+			}
+			if !info.UpdateAvailable || info.LatestVersion != "v0.18.0" {
+				t.Fatalf("unexpected info: %+v", info)
+			}
+			wantReleaseURL := "https://github.com/Iky002/Ambra/releases/tag/v0.18.0"
+			if info.ReleaseUrl != wantReleaseURL {
+				t.Fatalf("ReleaseUrl = %q, want %q", info.ReleaseUrl, wantReleaseURL)
+			}
+			wantAssetURL := "https://github.com/Iky002/Ambra/releases/download/v0.18.0/" + tc.wantAsset
+			if info.AssetName != tc.wantAsset || info.AssetUrl != wantAssetURL {
+				t.Fatalf("asset = (%q, %q), want (%q, %q)", info.AssetName, info.AssetUrl, tc.wantAsset, wantAssetURL)
+			}
+			if info.LastError != "" {
+				t.Fatalf("expected empty LastError, got %q", info.LastError)
+			}
+		})
+	}
+
+	// Fallback failure paths: non-3xx response and missing tag in Location
+	for _, tc := range []struct {
+		name   string
+		status int
+		loc    string
+	}{
+		{"non-3xx", http.StatusOK, ""},
+		{"missing tag", http.StatusFound, "https://github.com/Iky002/Ambra/releases"},
+	} {
+		t.Run("fallback_fail_"+tc.name, func(t *testing.T) {
+			st := openTestStore(t)
+			client := &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.URL.String() == DefaultCheckURL {
+						return &http.Response{StatusCode: http.StatusForbidden, Header: make(http.Header), Body: http.NoBody}, nil
+					}
+					h := make(http.Header)
+					if tc.loc != "" {
+						h.Set("Location", tc.loc)
+					}
+					return &http.Response{StatusCode: tc.status, Header: h, Body: http.NoBody}, nil
+				}),
+			}
+			svc := New(st, "v0.15.0")
+			svc.SetHTTPClient(client)
+			svc.SetCooldown(0)
+			if info, err := svc.CheckNow(ctx, true); err == nil || info.LastError == "" {
+				t.Fatalf("expected fallback error, got info=%+v err=%v", info, err)
+			}
+		})
+	}
+}
+
+func TestCheckNow_SanitizesUnsafeReleaseAndAssetURLs(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name": "v0.19.0",
+			"html_url": "javascript:alert(1)",
+			"assets": []map[string]any{
+				{"name": "ambra-full-linux-amd64.tar.gz", "browser_download_url": "ftp://evil.example/a.tar.gz"},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	svc := New(st, "v0.15.0")
+	svc.goos = "linux"
+	svc.goarch = "amd64"
+	svc.SetHTTPClient(srv.Client())
+	svc.SetCooldown(0)
+	u := srv.URL
+	_, _ = svc.UpdatePreferences(ctx, nil, &u, nil)
+
+	info, err := svc.CheckNow(ctx, true)
+	if err != nil {
+		t.Fatalf("CheckNow: %v", err)
+	}
+	if info.ReleaseUrl != "" || info.AssetUrl != "" {
+		t.Fatalf("expected unsafe URLs discarded, got ReleaseUrl=%q AssetUrl=%q", info.ReleaseUrl, info.AssetUrl)
+	}
+}
+
+func TestCheckNow_SingleflightForceDetachedContextAndConcurrentPreferences(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	var hits atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		w.Header().Set("ETag", `"etag-v0200"`)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name": "v0.20.0",
+			"html_url": "https://github.com/Iky002/Ambra/releases/tag/v0.20.0",
+		})
+	}))
+	defer srv.Close()
+
+	svc := New(st, "v0.15.0")
+	svc.SetHTTPClient(srv.Client())
+	svc.SetCooldown(0)
+	u := srv.URL
+	_, _ = svc.UpdatePreferences(ctx, nil, &u, nil)
+
+	// Start a non-forced check with a cancelable caller context, and a concurrent forced check.
+	// Both must coalesce under the single "check" singleflight key and succeed even if caller 1 cancels.
+	c1, cancel1 := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	var info1, info2 UpdateInfo
+	var err1, err2 error
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		info1, err1 = svc.CheckNow(c1, false)
+	}()
+
+	<-started
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		info2, err2 = svc.CheckNow(ctx, true)
+	}()
+
+	// Cancel caller 1 mid-flight while also updating preferences concurrently.
+	cancel1()
+	disabled := false
+	ignored := "v0.20.0"
+	if _, err := svc.UpdatePreferences(ctx, &disabled, nil, &ignored); err != nil {
+		t.Fatalf("concurrent UpdatePreferences: %v", err)
+	}
+
+	time.Sleep(25 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if hits.Load() != 1 {
+		t.Fatalf("expected force=false and force=true to coalesce into 1 hit, got %d", hits.Load())
+	}
+	if err1 != nil || err2 != nil {
+		t.Fatalf("expected detached check to succeed despite caller cancel, got err1=%v err2=%v", err1, err2)
+	}
+	if info1.LatestVersion != "v0.20.0" || info2.LatestVersion != "v0.20.0" {
+		t.Fatalf("unexpected versions: %+v / %+v", info1, info2)
+	}
+
+	// Verify concurrent UpdatePreferences was NOT lost when doCheck saved its result.
+	final := svc.GetCachedInfo(ctx)
+	if final.AutoCheckEnabled != false || final.IgnoredVersion != "v0.20.0" || final.UpdateAvailable {
+		t.Fatalf("concurrent preference update was lost: %+v", final)
+	}
+}
+

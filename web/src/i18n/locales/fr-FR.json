@@ -2270,6 +2270,7 @@
   "invite.invalidTitle": "Invitation indisponible",
   "invite.passwordMismatch": "Les mots de passe ne correspondent pas.",
   "invite.passwordRequired": "Veuillez saisir un mot de passe.",
+  "invite.passwordTooShort": "Le mot de passe doit contenir au moins 6 caractères.",
   "invite.registerBtn": "Créer un compte",
   "invite.registerFailed": "Échec de l’inscription.",
   "invite.title": "Inscription par invitation",
@@ -2315,5 +2316,7 @@
   "profile.totpTitle": "Authentification à deux facteurs (2FA)",
   "profile.totpVerifyCodeLabel": "Code à 6 chiffres",
   "profile.totpVerifyEnableBtn": "Vérifier et activer",
-  "profile.totpVerifyFailed": "Code de vérification invalide."
+  "profile.totpVerifyFailed": "Code de vérification invalide.",
+  "admin.dashboard.updateCheckRateLimited": "Échec de la vérification des mises à jour : limite de requêtes anonymes de l'API GitHub atteinte (HTTP 403/429). Veuillez réessayer plus tard ou configurer un miroir personnalisé dans Paramètres → Vérification des mises à jour.",
+  "admin.dashboard.updateCheckFailedDetail": "Échec de la vérification des mises à jour : {reason}"
 }

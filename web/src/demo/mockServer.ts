@@ -2401,6 +2401,23 @@ export async function demoFetch<T>(
     if (rec.password && rec.password !== pw) {
       throw new ApiError(401, '密码错误，请重试')
     }
+    const totpRec = demoTotpByUser.get(rec.user.Id)
+    if (totpRec?.enabled) {
+      const totpCode = String(body.TotpCode || '').trim()
+      if (!totpCode) {
+        throw new ApiError(401, 'two-factor authentication code required')
+      }
+      const isSixDigit = /^\d{6}$/.test(totpCode)
+      const recoveryIdx = totpRec.recoveryCodes.findIndex(
+        (c) => c.toUpperCase() === totpCode.toUpperCase(),
+      )
+      if (!isSixDigit && recoveryIdx === -1) {
+        throw new ApiError(401, 'invalid two-factor authentication code')
+      }
+      if (recoveryIdx !== -1) {
+        totpRec.recoveryCodes.splice(recoveryIdx, 1)
+      }
+    }
 
     const now = new Date().toISOString()
     rec.user.LastLoginDate = now
@@ -7308,7 +7325,7 @@ export async function demoFetch<T>(
     if (action === 'Status' && method === 'GET') {
       return {
         Enabled: rec.enabled,
-        RecoveryCodesRemaining: rec.recoveryCodes.length,
+        RemainingRecoveryCodes: rec.recoveryCodes.length,
       } as T
     }
     if (action === 'Setup' && method === 'POST') {
@@ -7346,6 +7363,12 @@ export async function demoFetch<T>(
       } as T
     }
     if (action === 'Disable' && method === 'POST') {
+      const body = parseJsonBody(options)
+      const targetRec = store.users.find((u) => u.user.Id === userId)
+      const currentPw = String(body.CurrentPw ?? '')
+      if (targetRec && currentPw !== (targetRec.password || '')) {
+        throw new ApiError(400, '当前密码不正确')
+      }
       rec.enabled = false
       rec.secret = ''
       rec.pendingSecret = undefined

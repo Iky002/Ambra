@@ -349,3 +349,139 @@ func TestOIDCClientRoundTrips(t *testing.T) {
 		t.Fatal("expected default safe HTTP client to block loopback")
 	}
 }
+
+func TestVerifyTOTPCodeStepAndSharedClient(t *testing.T) {
+	sec, err := GenerateTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Unix(1_700_000_010, 0).UTC()
+	baseStep := base.Unix() / totpPeriodSeconds
+
+	prevCode, _ := GenerateTOTPCode(sec, base.Add(-30*time.Second))
+	curCode, _ := GenerateTOTPCode(sec, base)
+	nextCode, _ := GenerateTOTPCode(sec, base.Add(30*time.Second))
+
+	if step, ok := VerifyTOTPCodeStep(sec, prevCode, base); !ok || step != baseStep-1 {
+		t.Fatalf("expected step %d for -30s code, got step=%d ok=%v", baseStep-1, step, ok)
+	}
+	if step, ok := VerifyTOTPCodeStep(sec, curCode, base); !ok || step != baseStep {
+		t.Fatalf("expected step %d for current code, got step=%d ok=%v", baseStep, step, ok)
+	}
+	if step, ok := VerifyTOTPCodeStep(sec, nextCode, base); !ok || step != baseStep+1 {
+		t.Fatalf("expected step %d for +30s code, got step=%d ok=%v", baseStep+1, step, ok)
+	}
+	if _, ok := VerifyTOTPCodeStep(sec, "abcdef", base); ok {
+		t.Fatal("expected non-digit code to fail")
+	}
+
+	// Shared default OIDC HTTP client returns the exact same instance
+	c1 := DefaultOIDCClient()
+	c2 := DefaultOIDCClient()
+	if c1 == nil || c1 != c2 {
+		t.Fatalf("expected DefaultOIDCClient to return a single shared instance, got %p vs %p", c1, c2)
+	}
+
+	// OIDCSubjectBindingKey normalization and separation
+	k1 := OIDCSubjectBindingKey("https://idp.example.com/", "sub-123")
+	k2 := OIDCSubjectBindingKey("https://idp.example.com", "sub-123")
+	k3 := OIDCSubjectBindingKey("https://other.example.com", "sub-123")
+	k4 := OIDCSubjectBindingKey("https://idp.example.com", "sub-456")
+	if k1 != k2 || k1 == k3 || k1 == k4 || len(k1) != 64 {
+		t.Fatalf("unexpected OIDCSubjectBindingKey results: %q %q %q %q", k1, k2, k3, k4)
+	}
+}
+
+func TestOIDCDiscovery_CacheSingleflightAndValidation(t *testing.T) {
+	ClearOIDCDiscoveryCache()
+	defer ClearOIDCDiscoveryCache()
+
+	var hits int
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			hits++
+			_ = json.NewEncoder(w).Encode(OIDCDiscovery{
+				Issuer:                srv.URL,
+				AuthorizationEndpoint: srv.URL + "/auth",
+				TokenEndpoint:         srv.URL + "/token",
+				UserInfoEndpoint:      srv.URL + "/userinfo",
+			})
+		case "/mismatch/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(OIDCDiscovery{
+				Issuer:                "https://wrong-issuer.example.com",
+				AuthorizationEndpoint: srv.URL + "/auth",
+				TokenEndpoint:         srv.URL + "/token",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	doc1, err := FetchOIDCDiscovery(ctx, srv.Client(), srv.URL)
+	if err != nil {
+		t.Fatalf("first discovery failed: %v", err)
+	}
+	doc2, err := FetchOIDCDiscovery(ctx, srv.Client(), srv.URL+"/")
+	if err != nil {
+		t.Fatalf("second discovery failed: %v", err)
+	}
+	if hits != 1 {
+		t.Fatalf("expected discovery to be cached (1 upstream hit), got %d", hits)
+	}
+	if doc1.TokenEndpoint != doc2.TokenEndpoint {
+		t.Fatalf("cached discovery mismatch: %+v vs %+v", doc1, doc2)
+	}
+
+	// Invalidate cache forces refetch
+	InvalidateOIDCDiscoveryCache(srv.URL)
+	if _, err := FetchOIDCDiscovery(ctx, srv.Client(), srv.URL); err != nil {
+		t.Fatalf("refetch after invalidate failed: %v", err)
+	}
+	if hits != 2 {
+		t.Fatalf("expected 2 hits after cache invalidation, got %d", hits)
+	}
+
+	// Issuer mismatch rejected
+	if _, err := FetchOIDCDiscovery(ctx, srv.Client(), srv.URL+"/mismatch"); err == nil {
+		t.Fatal("expected error for discovery issuer mismatch")
+	}
+
+	// HTTPS issuer must reject http:// endpoints (downgrade protection)
+	var tlsSrv *httptest.Server
+	tlsMode := "auth_http"
+	tlsSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		doc := OIDCDiscovery{
+			Issuer:                tlsSrv.URL,
+			AuthorizationEndpoint: tlsSrv.URL + "/auth",
+			TokenEndpoint:         tlsSrv.URL + "/token",
+			UserInfoEndpoint:      tlsSrv.URL + "/userinfo",
+		}
+		switch tlsMode {
+		case "auth_http":
+			doc.AuthorizationEndpoint = "http://downgrade.example.com/auth"
+		case "token_http":
+			doc.TokenEndpoint = "http://downgrade.example.com/token"
+		case "userinfo_http":
+			doc.UserInfoEndpoint = "http://downgrade.example.com/userinfo"
+		}
+		_ = json.NewEncoder(w).Encode(doc)
+	}))
+	defer tlsSrv.Close()
+
+	for _, mode := range []string{"auth_http", "token_http", "userinfo_http"} {
+		tlsMode = mode
+		ClearOIDCDiscoveryCache()
+		if _, err := FetchOIDCDiscovery(ctx, tlsSrv.Client(), tlsSrv.URL); err == nil {
+			t.Fatalf("[%s] expected HTTPS downgrade error, got nil", mode)
+		}
+	}
+	tlsMode = "ok"
+	ClearOIDCDiscoveryCache()
+	if doc, err := FetchOIDCDiscovery(ctx, tlsSrv.Client(), tlsSrv.URL); err != nil || doc.Issuer != tlsSrv.URL {
+		t.Fatalf("expected valid HTTPS discovery to succeed, got doc=%+v err=%v", doc, err)
+	}
+}

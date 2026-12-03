@@ -361,13 +361,21 @@ export function LoginPage() {
   // 处理 OIDC 回调 ?oidc_code=...
   const oidcHandledRef = useRef<string | null>(null)
   useEffect(() => {
-    const code =
-      searchParams.get('oidc_code') ||
-      (typeof window !== 'undefined'
-        ? new URLSearchParams(window.location.search).get('oidc_code')
-        : null)
+    const hashCode = searchParams.get('oidc_code')
+    const windowParams =
+      typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null
+    const queryCode = windowParams?.get('oidc_code') || null
+    const code = hashCode || queryCode
     if (!code || oidcHandledRef.current === code) return
     oidcHandledRef.current = code
+
+    if (queryCode && windowParams && typeof window !== 'undefined') {
+      windowParams.delete('oidc_code')
+      const remaining = windowParams.toString()
+      const nextUrl = `${window.location.pathname}${remaining ? `?${remaining}` : ''}${window.location.hash}`
+      window.history.replaceState(null, '', nextUrl)
+    }
+
     setOidcExchanging(true)
     setError('')
     void api
@@ -383,6 +391,26 @@ export function LoginPage() {
         setOidcExchanging(false)
       })
   }, [searchParams, applyAuthResult, navigate, safeRedirect, t])
+
+  const handleUsernameChange = (nextUsername: string) => {
+    setUsername(nextUsername)
+    setTotpRequired(false)
+    setTotpCode('')
+  }
+
+  const handleDemoOidcLogin = async () => {
+    setOidcExchanging(true)
+    setError('')
+    try {
+      const res = await api.exchangeOidcCode('demo-oidc-code')
+      applyAuthResult(res)
+      navigate(safeRedirect, { replace: true })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('loginUi.oidcExchangeFailed'))
+    } finally {
+      setOidcExchanging(false)
+    }
+  }
 
   const showQuickConnect = Boolean(quickConnectEnabled || demoActive)
 
@@ -473,7 +501,7 @@ export function LoginPage() {
                     key={u.Id}
                     type="button"
                     onClick={() => {
-                      setUsername(u.Name)
+                      handleUsernameChange(u.Name)
                       setError('')
                     }}
                     className={`group flex flex-col items-center gap-1.5 rounded-2xl px-3 py-2.5 transition-all ${
@@ -519,7 +547,7 @@ export function LoginPage() {
                   type="text"
                   autoComplete="username"
                   value={username}
-                  onChange={(e) => setUsername(e.target.value)}
+                  onChange={(e) => handleUsernameChange(e.target.value)}
                   placeholder={t('loginUi.usernamePlaceholder')}
                   className="w-full rounded-xl border border-white/10 bg-white/[0.04] py-2.5 pl-10 pr-4 text-sm text-zinc-100 placeholder-zinc-500 outline-none transition-colors focus:border-amber-400/60 focus:bg-white/[0.06]"
                 />
@@ -607,18 +635,35 @@ export function LoginPage() {
         {/* OIDC / SSO 单点登录入口 */}
         {oidcStatus?.Enabled && (
           <div className="mt-4">
-            <a
-              href="/api/auth/oidc/login"
-              data-testid="oidc-login-btn"
-              className="flex w-full items-center justify-center gap-2 rounded-xl border border-sky-400/30 bg-sky-500/10 py-2.5 text-sm font-semibold text-sky-200 transition-colors hover:border-sky-400/50 hover:bg-sky-500/20"
-            >
-              <ShieldCheck className="h-4 w-4 text-sky-300" />
-              <span>
-                {t('loginUi.oidcLoginBtn', {
-                  provider: oidcStatus.ProviderName || 'SSO',
-                })}
-              </span>
-            </a>
+            {demoActive ? (
+              <button
+                type="button"
+                data-testid="oidc-login-btn"
+                disabled={submitting || oidcExchanging}
+                onClick={() => void handleDemoOidcLogin()}
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-sky-400/30 bg-sky-500/10 py-2.5 text-sm font-semibold text-sky-200 transition-colors hover:border-sky-400/50 hover:bg-sky-500/20 disabled:opacity-60"
+              >
+                <ShieldCheck className="h-4 w-4 text-sky-300" />
+                <span>
+                  {t('loginUi.oidcLoginBtn', {
+                    provider: oidcStatus.ProviderName || 'SSO',
+                  })}
+                </span>
+              </button>
+            ) : (
+              <a
+                href="/api/auth/oidc/login"
+                data-testid="oidc-login-btn"
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-sky-400/30 bg-sky-500/10 py-2.5 text-sm font-semibold text-sky-200 transition-colors hover:border-sky-400/50 hover:bg-sky-500/20"
+              >
+                <ShieldCheck className="h-4 w-4 text-sky-300" />
+                <span>
+                  {t('loginUi.oidcLoginBtn', {
+                    provider: oidcStatus.ProviderName || 'SSO',
+                  })}
+                </span>
+              </a>
+            )}
           </div>
         )}
 

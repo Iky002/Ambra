@@ -129,6 +129,37 @@ func TestAdminUpdaterEndpoints(t *testing.T) {
 		t.Fatalf("GetUpdateInfo = %d %s", rec.Code, rec.Body.String())
 	}
 
+	// GetSystemInfo exposes HasUpdateAvailable=true for admin and false for non-admin viewer
+	req = httptest.NewRequest(http.MethodGet, "/System/Info", nil)
+	req.Header.Set("X-Emby-Token", adminTok)
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GetSystemInfo admin = %d %s", rec.Code, rec.Body.String())
+	}
+	var adminSysInfo systemInfoResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &adminSysInfo); err != nil {
+		t.Fatalf("decode admin system info: %v", err)
+	}
+	if !adminSysInfo.HasUpdateAvailable {
+		t.Fatalf("expected HasUpdateAvailable=true for admin when update is available")
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/System/Info", nil)
+	req.Header.Set("X-Emby-Token", viewerTok)
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GetSystemInfo viewer = %d %s", rec.Code, rec.Body.String())
+	}
+	var viewerSysInfo systemInfoResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &viewerSysInfo); err != nil {
+		t.Fatalf("decode viewer system info: %v", err)
+	}
+	if viewerSysInfo.HasUpdateAvailable {
+		t.Fatalf("expected HasUpdateAvailable=false for non-admin viewer")
+	}
+
 	// Upstream failure on CheckUpdate -> 502 with LastError populated
 	failNext = true
 	req = httptest.NewRequest(http.MethodPost, "/System/CheckUpdate?force=true", nil)

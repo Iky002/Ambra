@@ -367,7 +367,9 @@ func (h *Handler) RegisterWithInvite(w http.ResponseWriter, r *http.Request) {
 	}
 	pol.EnableRemoteAccess = inv.EnableRemoteAccess
 	if err := h.userRepo.UpdateUserPolicy(r.Context(), u.ID, pol); err != nil {
-		_ = h.userRepo.DeleteUser(r.Context(), u.ID)
+		delCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = h.userRepo.DeleteUser(delCtx, u.ID)
+		cancel()
 		httpx.Error(w, http.StatusInternalServerError, "failed to apply invite policy")
 		return
 	}
@@ -375,6 +377,9 @@ func (h *Handler) RegisterWithInvite(w http.ResponseWriter, r *http.Request) {
 
 	list[idx].UsedCount++
 	if err := h.saveInvitesLocked(r.Context(), list); err != nil {
+		delCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = h.userRepo.DeleteUser(delCtx, u.ID)
+		cancel()
 		httpx.Error(w, http.StatusInternalServerError, "failed to update invite usage")
 		return
 	}

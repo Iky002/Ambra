@@ -2270,6 +2270,7 @@
   "invite.invalidTitle": "招待リンクが利用できません",
   "invite.passwordMismatch": "パスワードが一致しません。",
   "invite.passwordRequired": "パスワードを入力してください。",
+  "invite.passwordTooShort": "パスワードは6文字以上で入力してください。",
   "invite.registerBtn": "アカウントを作成",
   "invite.registerFailed": "登録に失敗しました。再度お試しください。",
   "invite.title": "招待リンクから登録",
@@ -2315,5 +2316,7 @@
   "profile.totpTitle": "2段階認証 (TOTP 2FA)",
   "profile.totpVerifyCodeLabel": "6桁の認証コード",
   "profile.totpVerifyEnableBtn": "確認して有効化",
-  "profile.totpVerifyFailed": "認証コードが無効です。"
+  "profile.totpVerifyFailed": "認証コードが無効です。",
+  "admin.dashboard.updateCheckRateLimited": "更新の確認に失敗しました：GitHub API の匿名リクエスト制限（HTTP 403/429）に達しました。共有 IP やプロキシでは発生しやすいため、しばらく待ってから再試行するか、「システム設定 → 更新確認」でカスタムミラー URL を設定してください。",
+  "admin.dashboard.updateCheckFailedDetail": "更新の確認に失敗しました：{reason}"
 }

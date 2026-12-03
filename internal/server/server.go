@@ -720,9 +720,13 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		BudgetPool:  bgBudget,
 	})
 	if err != nil {
+		wsHub.Close()
 		notifH.Close()
 		opsH.Close()
 		livetvH.Close()
+		migrationH.Close()
+		_ = dvrRec.Close()
+		transcodeMgr.Close()
 		if stopTrakt != nil {
 			stopTrakt()
 		}
@@ -763,6 +767,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	})
 	compatCoreSvc := compatcore.New(cfg, store, userRepo, libRepo, sessionMgr, registry)
 	compatCoreSvc.SetAuthService(authSvc)
+	compatCoreSvc.Set2FAVerifier(usersHandler.Verify2FAForLogin)
 	compatCoreSvc.SetWSHub(wsHub)
 	compatCoreSvc.SetOnUserDeleted(purgeUserArtifacts)
 	compatCoreSvc.SetRestoreHandler(opsH.HandleRestoreBackup)
@@ -1121,6 +1126,9 @@ func (s *Server) Close() error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = s.Scheduler.Shutdown(shutdownCtx)
 		cancel()
+	}
+	if s.Scanner != nil {
+		s.Scanner.CancelAll()
 	}
 	if s.WasmHost != nil {
 		_ = s.WasmHost.Close(context.Background())

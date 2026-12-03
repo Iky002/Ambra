@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowDownWideNarrow,
@@ -372,7 +372,20 @@ export function LibraryPage() {
     placeholderData: (prev) => prev,
   })
 
-  const items = data?.Items || []
+  const items = useMemo(() => data?.Items || [], [data?.Items])
+  const photoList = useMemo(() => items.filter((i) => i.Type === 'Photo'), [items])
+  const photoIndexById = useMemo(() => {
+    const map = new Map<string, number>()
+    photoList.forEach((p, idx) => map.set(p.Id, idx))
+    return map
+  }, [photoList])
+  const handleOpenPhoto = useCallback(
+    (item: BaseItemDto) => {
+      const idx = photoIndexById.get(item.Id)
+      setLightboxIndex(idx !== undefined ? idx : 0)
+    },
+    [photoIndexById],
+  )
   const total = data?.TotalRecordCount ?? items.length
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize))
@@ -1007,6 +1020,7 @@ export function LibraryPage() {
               selectable={selectMode}
               selected={selectedIds.has(item.Id)}
               onToggleSelect={toggleSelectItem}
+              onOpenPhoto={!selectMode ? handleOpenPhoto : undefined}
             />
           ))}
         </div>
@@ -1016,6 +1030,7 @@ export function LibraryPage() {
           selectable={selectMode}
           selectedIds={selectedIds}
           onToggleSelect={toggleSelectItem}
+          onOpenPhoto={!selectMode ? handleOpenPhoto : undefined}
         />
       ) : (
         <div
@@ -1024,8 +1039,6 @@ export function LibraryPage() {
         >
           {items.map((item) => {
             if (item.Type === 'Photo' && !selectMode) {
-              const photoList = items.filter((i) => i.Type === 'Photo')
-              const photoIdx = photoList.findIndex((p) => p.Id === item.Id)
               return (
                 <div
                   key={item.Id}
@@ -1033,7 +1046,7 @@ export function LibraryPage() {
                   onClickCapture={(e) => {
                     e.preventDefault()
                     e.stopPropagation()
-                    setLightboxIndex(photoIdx >= 0 ? photoIdx : 0)
+                    handleOpenPhoto(item)
                   }}
                 >
                   <MediaCard
@@ -1060,7 +1073,7 @@ export function LibraryPage() {
 
       {lightboxIndex !== null && (
         <PhotoLightboxModal
-          photos={items.filter((i) => i.Type === 'Photo')}
+          photos={photoList}
           activeIndex={lightboxIndex}
           onChangeIndex={setLightboxIndex}
           onClose={() => setLightboxIndex(null)}
@@ -1196,11 +1209,13 @@ function VirtualizedLibraryGrid({
   selectable,
   selectedIds,
   onToggleSelect,
+  onOpenPhoto,
 }: {
   items: BaseItemDto[]
   selectable: boolean
   selectedIds: Set<string>
   onToggleSelect: (item: BaseItemDto) => void
+  onOpenPhoto?: (item: BaseItemDto) => void
 }) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [cols, setCols] = useState(() =>
@@ -1261,15 +1276,37 @@ function VirtualizedLibraryGrid({
         data-testid="library-grid-view"
         className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7"
       >
-        {visibleItems.map((item) => (
-          <MediaCard
-            key={item.Id}
-            item={item}
-            selectable={selectable}
-            selected={selectedIds.has(item.Id)}
-            onToggleSelect={onToggleSelect}
-          />
-        ))}
+        {visibleItems.map((item) => {
+          if (item.Type === 'Photo' && !selectable && onOpenPhoto) {
+            return (
+              <div
+                key={item.Id}
+                data-testid={`photo-card-${item.Id}`}
+                onClickCapture={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  onOpenPhoto(item)
+                }}
+              >
+                <MediaCard
+                  item={item}
+                  selectable={false}
+                  selected={false}
+                  onToggleSelect={onToggleSelect}
+                />
+              </div>
+            )
+          }
+          return (
+            <MediaCard
+              key={item.Id}
+              item={item}
+              selectable={selectable}
+              selected={selectedIds.has(item.Id)}
+              onToggleSelect={onToggleSelect}
+            />
+          )
+        })}
       </div>
       {bottomSpacerHeight > 0 && (
         <div
@@ -1287,11 +1324,13 @@ function LibraryListRow({
   selectable = false,
   selected = false,
   onToggleSelect,
+  onOpenPhoto,
 }: {
   item: BaseItemDto
   selectable?: boolean
   selected?: boolean
   onToggleSelect?: (item: BaseItemDto) => void
+  onOpenPhoto?: (item: BaseItemDto) => void
 }) {
   const { t } = useI18n()
   const isMusicItem =
@@ -1316,6 +1355,11 @@ function LibraryListRow({
     if (selectable) {
       e.preventDefault()
       onToggleSelect?.(item)
+      return
+    }
+    if (item.Type === 'Photo' && onOpenPhoto) {
+      e.preventDefault()
+      onOpenPhoto(item)
     }
   }
 

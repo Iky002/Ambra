@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,16 +13,23 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
 )
 
 const (
-	OIDCConfigKey     = "auth:oidc_config"
-	OIDCDefaultScopes = "openid profile email"
-	OIDCMaskedSecret  = "********"
-	maxOIDCRespBytes  = 1 << 20 // 1 MiB
+	OIDCConfigKey             = "auth:oidc_config"
+	OIDCBindingsKey           = "oidc:bindings"
+	OIDCDefaultScopes         = "openid profile email"
+	OIDCMaskedSecret          = "********"
+	maxOIDCRespBytes          = 1 << 20 // 1 MiB
+	oidcDiscoveryCacheTTL     = 5 * time.Minute
+	oidcDiscoveryCacheMaxSize = 128
+	oidcDefaultHTTPTimeout    = 15 * time.Second
 )
 
 // OIDCConfig holds the server-wide OpenID Connect / OAuth2 SSO configuration.
@@ -170,26 +178,152 @@ func GeneratePKCE() (verifier, challenge string, err error) {
 	return verifier, challenge, nil
 }
 
+var (
+	sharedOIDCClientOnce sync.Once
+	sharedOIDCClient     *http.Client
+
+	oidcDiscoveryCacheMu sync.Mutex
+	oidcDiscoveryCache   = make(map[oidcDiscoveryCacheKey]cachedOIDCDiscovery)
+	oidcDiscoveryGroup   singleflight.Group
+)
+
+type oidcDiscoveryCacheKey struct {
+	issuer string
+	client *http.Client
+}
+
+type cachedOIDCDiscovery struct {
+	doc       OIDCDiscovery
+	expiresAt time.Time
+}
+
+// DefaultOIDCClient returns the shared default safe HTTP client for OIDC outbound requests.
+func DefaultOIDCClient() *http.Client {
+	sharedOIDCClientOnce.Do(func() {
+		sharedOIDCClient = netutil.NewSafeHTTPClientNoLoopback(oidcDefaultHTTPTimeout, true)
+	})
+	return sharedOIDCClient
+}
+
 func defaultOIDCClient(client *http.Client) *http.Client {
 	if client != nil {
 		return client
 	}
-	return netutil.NewSafeHTTPClientNoLoopback(15*time.Second, true)
+	return DefaultOIDCClient()
 }
 
-// FetchOIDCDiscovery fetches and validates <issuer>/.well-known/openid-configuration.
+// OIDCSubjectBindingKey computes a deterministic SHA-256 hex key for an immutable (issuer, sub) pair.
+func OIDCSubjectBindingKey(issuer, sub string) string {
+	normIssuer := strings.TrimRight(strings.TrimSpace(issuer), "/")
+	normSub := strings.TrimSpace(sub)
+	sum := sha256.Sum256([]byte(normIssuer + "\x00" + normSub))
+	return hex.EncodeToString(sum[:])
+}
+
+// ClearOIDCDiscoveryCache clears all cached OIDC discovery documents.
+func ClearOIDCDiscoveryCache() {
+	oidcDiscoveryCacheMu.Lock()
+	clear(oidcDiscoveryCache)
+	oidcDiscoveryCacheMu.Unlock()
+}
+
+// InvalidateOIDCDiscoveryCache evicts cached discovery documents for issuer.
+func InvalidateOIDCDiscoveryCache(issuer string) {
+	normIssuer := strings.TrimRight(strings.TrimSpace(issuer), "/")
+	oidcDiscoveryCacheMu.Lock()
+	for k := range oidcDiscoveryCache {
+		if normIssuer == "" || k.issuer == normIssuer {
+			delete(oidcDiscoveryCache, k)
+		}
+	}
+	oidcDiscoveryCacheMu.Unlock()
+}
+
+// FetchOIDCDiscovery fetches, caches (5-minute TTL with singleflight), and validates
+// <issuer>/.well-known/openid-configuration.
 func FetchOIDCDiscovery(ctx context.Context, client *http.Client, issuer string) (*OIDCDiscovery, error) {
-	if _, err := validateHTTPURL(issuer, "Issuer"); err != nil {
+	issuerURL, err := validateHTTPURL(issuer, "Issuer")
+	if err != nil {
 		return nil, err
 	}
-	wellKnown := strings.TrimRight(strings.TrimSpace(issuer), "/") + "/.well-known/openid-configuration"
+	normIssuer := strings.TrimRight(strings.TrimSpace(issuer), "/")
+	requireHTTPS := strings.EqualFold(issuerURL.Scheme, "https")
+	httpClient := defaultOIDCClient(client)
+	cacheKey := oidcDiscoveryCacheKey{issuer: normIssuer, client: httpClient}
+
+	now := time.Now()
+	oidcDiscoveryCacheMu.Lock()
+	if entry, ok := oidcDiscoveryCache[cacheKey]; ok {
+		if now.Before(entry.expiresAt) {
+			cp := entry.doc
+			oidcDiscoveryCacheMu.Unlock()
+			return &cp, nil
+		}
+		delete(oidcDiscoveryCache, cacheKey)
+	}
+	oidcDiscoveryCacheMu.Unlock()
+
+	sfKey := fmt.Sprintf("%p|%s", httpClient, normIssuer)
+	ch := oidcDiscoveryGroup.DoChan(sfKey, func() (any, error) {
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), oidcDefaultHTTPTimeout)
+		defer cancel()
+		doc, fetchErr := fetchOIDCDiscoveryUncached(fetchCtx, httpClient, normIssuer, requireHTTPS)
+		if fetchErr != nil {
+			return nil, fetchErr
+		}
+		storeNow := time.Now()
+		oidcDiscoveryCacheMu.Lock()
+		if len(oidcDiscoveryCache) >= oidcDiscoveryCacheMaxSize {
+			for k, v := range oidcDiscoveryCache {
+				if !storeNow.Before(v.expiresAt) {
+					delete(oidcDiscoveryCache, k)
+				}
+			}
+			if len(oidcDiscoveryCache) >= oidcDiscoveryCacheMaxSize {
+				var oldestKey oidcDiscoveryCacheKey
+				var oldestExp time.Time
+				first := true
+				for k, v := range oidcDiscoveryCache {
+					if first || v.expiresAt.Before(oldestExp) {
+						oldestKey = k
+						oldestExp = v.expiresAt
+						first = false
+					}
+				}
+				if !first {
+					delete(oidcDiscoveryCache, oldestKey)
+				}
+			}
+		}
+		oidcDiscoveryCache[cacheKey] = cachedOIDCDiscovery{
+			doc:       *doc,
+			expiresAt: storeNow.Add(oidcDiscoveryCacheTTL),
+		}
+		oidcDiscoveryCacheMu.Unlock()
+		return *doc, nil
+	})
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		doc := res.Val.(OIDCDiscovery)
+		return &doc, nil
+	}
+}
+
+func fetchOIDCDiscoveryUncached(ctx context.Context, httpClient *http.Client, normIssuer string, requireHTTPS bool) (*OIDCDiscovery, error) {
+	wellKnown := normIssuer + "/.well-known/openid-configuration"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, wellKnown, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build discovery request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := defaultOIDCClient(client).Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("fetch OIDC discovery: %w", err)
 	}
@@ -206,15 +340,30 @@ func FetchOIDCDiscovery(ctx context.Context, client *http.Client, issuer string)
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return nil, fmt.Errorf("decode OIDC discovery: %w", err)
 	}
-	if _, err := validateHTTPURL(doc.AuthorizationEndpoint, "authorization_endpoint"); err != nil {
+	if strings.TrimRight(strings.TrimSpace(doc.Issuer), "/") != normIssuer {
+		return nil, fmt.Errorf("OIDC discovery issuer mismatch: got %q, want %q", doc.Issuer, normIssuer)
+	}
+	authEP, err := validateHTTPURL(doc.AuthorizationEndpoint, "authorization_endpoint")
+	if err != nil {
 		return nil, err
 	}
-	if _, err := validateHTTPURL(doc.TokenEndpoint, "token_endpoint"); err != nil {
+	if requireHTTPS && !strings.EqualFold(authEP.Scheme, "https") {
+		return nil, errors.New("OIDC authorization_endpoint must use https when issuer uses https")
+	}
+	tokEP, err := validateHTTPURL(doc.TokenEndpoint, "token_endpoint")
+	if err != nil {
 		return nil, err
+	}
+	if requireHTTPS && !strings.EqualFold(tokEP.Scheme, "https") {
+		return nil, errors.New("OIDC token_endpoint must use https when issuer uses https")
 	}
 	if strings.TrimSpace(doc.UserInfoEndpoint) != "" {
-		if _, err := validateHTTPURL(doc.UserInfoEndpoint, "userinfo_endpoint"); err != nil {
+		uiEP, err := validateHTTPURL(doc.UserInfoEndpoint, "userinfo_endpoint")
+		if err != nil {
 			return nil, err
+		}
+		if requireHTTPS && !strings.EqualFold(uiEP.Scheme, "https") {
+			return nil, errors.New("OIDC userinfo_endpoint must use https when issuer uses https")
 		}
 	}
 	return &doc, nil

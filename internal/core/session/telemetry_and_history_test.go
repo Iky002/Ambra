@@ -147,3 +147,85 @@ func TestSession_PlaybackHistoryRecording(t *testing.T) {
 		t.Fatalf("expected capped 24h Transcode record, got %+v", recorded)
 	}
 }
+
+func TestSession_ProgressTrackingAndStoppedItemMismatch(t *testing.T) {
+	ctx := context.Background()
+	cfg := &config.Config{ServerID: "srv-1"}
+	mgr := NewManager(nil, cfg, nil)
+
+	var recorded []sqlite.PlaybackHistoryRecord
+	mgr.SetPlaybackHistoryRecorder(func(_ context.Context, rec sqlite.PlaybackHistoryRecord) {
+		recorded = append(recorded, rec)
+	})
+
+	user := &sqlite.UserRecord{ID: "u1", Name: "Alice"}
+	client := auth.ClientInfo{Client: "Ambra Web", Device: "Chrome", DeviceID: "dev-prog", Version: "1.0"}
+
+	// 1. ReportPlaybackProgress without prior ReportPlaybackStart initializes playbackStartedAt and playMethod
+	if err := mgr.ReportPlaybackProgress(ctx, user, client, PlaybackProgressRequest{
+		ItemId:     "item-a",
+		PlayMethod: "DirectStream",
+	}); err != nil {
+		t.Fatalf("progress item-a: %v", err)
+	}
+
+	sid := auth.SessionID(user.ID, client.DeviceID)
+	mgr.mu.Lock()
+	if mgr.sessions[sid].playbackStartedAt.IsZero() {
+		mgr.mu.Unlock()
+		t.Fatalf("expected playbackStartedAt initialized on first ReportPlaybackProgress")
+	}
+	if mgr.sessions[sid].playMethod != "DirectStream" {
+		mgr.mu.Unlock()
+		t.Fatalf("expected playMethod=DirectStream, got %q", mgr.sessions[sid].playMethod)
+	}
+	// Backdate startedAt to verify item switch resets it
+	oldStart := time.Now().UTC().Add(-10 * time.Minute)
+	mgr.sessions[sid].playbackStartedAt = oldStart
+	mgr.mu.Unlock()
+
+	// Switching itemID in ReportPlaybackProgress resets playbackStartedAt and updates playMethod
+	if err := mgr.ReportPlaybackProgress(ctx, user, client, PlaybackProgressRequest{
+		ItemId:     "item-b",
+		PlayMethod: "Transcode",
+	}); err != nil {
+		t.Fatalf("progress item-b: %v", err)
+	}
+	mgr.mu.Lock()
+	if !mgr.sessions[sid].playbackStartedAt.After(oldStart) {
+		mgr.mu.Unlock()
+		t.Fatalf("expected playbackStartedAt reset when itemID changed")
+	}
+	if mgr.sessions[sid].playMethod != "Transcode" {
+		mgr.mu.Unlock()
+		t.Fatalf("expected playMethod updated to Transcode, got %q", mgr.sessions[sid].playMethod)
+	}
+	mgr.mu.Unlock()
+
+	// 2. ReportPlaybackStopped with a different ItemId must NOT copy ItemName/ItemType/RunTimeTicks from NowPlayingItem
+	rt := int64(3600_0000000)
+	if err := mgr.ReportPlaybackStart(ctx, user, client, PlaybackStartRequest{
+		ItemId:     "item-playing",
+		PlayMethod: "DirectPlay",
+		Item:       &dto.BaseItemDto{Id: "item-playing", Name: "Playing Movie", Type: "Movie", RunTimeTicks: &rt},
+	}); err != nil {
+		t.Fatalf("start item-playing: %v", err)
+	}
+	mgr.mu.Lock()
+	mgr.sessions[sid].playbackStartedAt = time.Now().UTC().Add(-60 * time.Second)
+	mgr.mu.Unlock()
+
+	if err := mgr.ReportPlaybackStopped(ctx, user, client, PlaybackStoppedRequest{
+		ItemId:        "item-other",
+		PositionTicks: 3500_0000000,
+	}); err != nil {
+		t.Fatalf("stop item-other: %v", err)
+	}
+	if len(recorded) != 1 {
+		t.Fatalf("expected 1 history record, got %d", len(recorded))
+	}
+	if recorded[0].ItemID != "itemother" || recorded[0].ItemName != "" || recorded[0].ItemType != "" {
+		t.Fatalf("expected empty ItemName/ItemType for mismatched stop item, got %+v", recorded[0])
+	}
+}
+
