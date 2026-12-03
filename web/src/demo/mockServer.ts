@@ -1125,6 +1125,100 @@ const demoRevokedTokens = new Set<string>()
 const demoPlaylistOwners = new Map<string, string>()
 let demoPendingForgotUsername: string | null = null
 
+interface DemoUpdateInfoState {
+  CurrentVersion: string
+  LatestVersion: string
+  UpdateAvailable: boolean
+  IgnoredVersion?: string
+  ReleaseNotes: string
+  ReleaseUrl: string
+  AssetUrl: string
+  DeploymentType: 'docker' | 'binary'
+  PublishedAt: string
+  CheckedAt: string
+  AutoCheckEnabled: boolean
+  UpdateCheckUrl: string
+}
+
+interface DemoTotpRecord {
+  enabled: boolean
+  secret: string
+  pendingSecret?: string
+  recoveryCodes: string[]
+}
+
+interface DemoInviteRecord {
+  Code: string
+  Label?: string
+  CreatedBy: string
+  CreatedAt: number
+  ExpiresAt: number
+  MaxUses: number
+  UsedCount: number
+}
+
+interface DemoOidcConfigState {
+  Enabled: boolean
+  ProviderName: string
+  Issuer: string
+  ClientID: string
+  ClientSecret: string
+  HasClientSecret: boolean
+  RedirectURL: string
+  AutoCreateUser: boolean
+}
+
+function createInitialDemoUpdateInfo(): DemoUpdateInfoState {
+  return {
+    CurrentVersion: 'v0.16.0',
+    LatestVersion: 'v0.16.1',
+    UpdateAvailable: true,
+    IgnoredVersion: '',
+    ReleaseNotes:
+      '### Ambra v0.16.1\n- Admin Update Checker & Playback Reports\n- TOTP 2FA, Invite Links & OIDC SSO\n- Mobile Player Gestures, Photo Lightbox & 2D EPG Guide',
+    ReleaseUrl: 'https://github.com/Iky002/Ambra/releases/tag/v0.16.1',
+    AssetUrl: 'https://github.com/Iky002/Ambra/releases/download/v0.16.1/ambra-linux-amd64.tar.gz',
+    DeploymentType: 'docker',
+    PublishedAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
+    CheckedAt: new Date().toISOString(),
+    AutoCheckEnabled: true,
+    UpdateCheckUrl: '',
+  }
+}
+
+function createInitialDemoInvites(): DemoInviteRecord[] {
+  const nowSec = Math.floor(Date.now() / 1000)
+  return [
+    {
+      Code: 'DEMO-INVITE-01',
+      Label: 'Demo Guest Pass',
+      CreatedBy: 'admin',
+      CreatedAt: nowSec - 3600,
+      ExpiresAt: nowSec + 72 * 3600,
+      MaxUses: 5,
+      UsedCount: 1,
+    },
+  ]
+}
+
+function createInitialDemoOidcConfig(): DemoOidcConfigState {
+  return {
+    Enabled: false,
+    ProviderName: 'Authentik SSO',
+    Issuer: '',
+    ClientID: '',
+    ClientSecret: '',
+    HasClientSecret: false,
+    RedirectURL: '',
+    AutoCreateUser: false,
+  }
+}
+
+let demoUpdateInfo: DemoUpdateInfoState = createInitialDemoUpdateInfo()
+const demoTotpByUser = new Map<string, DemoTotpRecord>()
+let demoInvites: DemoInviteRecord[] = createInitialDemoInvites()
+let demoOidcConfig: DemoOidcConfigState = createInitialDemoOidcConfig()
+
 /**
  * 重置 Demo 内存态数据（供单元测试与演示重置使用）
  */
@@ -1135,6 +1229,10 @@ export function resetDemoStore(): void {
   demoRevokedTokens.clear()
   demoPlaylistOwners.clear()
   demoPendingForgotUsername = null
+  demoUpdateInfo = createInitialDemoUpdateInfo()
+  demoTotpByUser.clear()
+  demoInvites = createInitialDemoInvites()
+  demoOidcConfig = createInitialDemoOidcConfig()
   seedInitialApiKeys()
   rankingsState = createInitialRankingsState()
   activeDemoScan = null
@@ -7108,6 +7206,308 @@ export async function demoFetch<T>(
       },
     }
     return result as T
+  }
+
+  // ==================== 14.5. 版本更新、播放报表、2FA、邀请链接与 OIDC ====================
+  if (pathname === '/emby/System/UpdateInfo' && method === 'GET') {
+    requireDemoAdmin(caller)
+    return { ...demoUpdateInfo } as T
+  }
+
+  if (pathname === '/emby/System/CheckUpdate' && method === 'POST') {
+    requireDemoAdmin(caller)
+    demoUpdateInfo = {
+      ...demoUpdateInfo,
+      CheckedAt: new Date().toISOString(),
+    }
+    return { ...demoUpdateInfo } as T
+  }
+
+  if (pathname === '/emby/System/UpdatePreferences' && method === 'POST') {
+    requireDemoAdmin(caller)
+    const body = parseJsonBody(options)
+    if (typeof body.AutoCheckEnabled === 'boolean') {
+      demoUpdateInfo.AutoCheckEnabled = body.AutoCheckEnabled
+    }
+    if (typeof body.IgnoredVersion === 'string') {
+      demoUpdateInfo.IgnoredVersion = body.IgnoredVersion
+    }
+    if (typeof body.UpdateCheckUrl === 'string') {
+      demoUpdateInfo.UpdateCheckUrl = body.UpdateCheckUrl
+    }
+    return { ...demoUpdateInfo } as T
+  }
+
+  if (pathname === '/api/admin/reports/playback' && method === 'GET') {
+    requireDemoAdmin(caller)
+    const rawDays = Number(url.searchParams.get('days') || '30')
+    const days = rawDays === 7 || rawDays === 90 ? rawDays : 30
+    const daily = Array.from({ length: Math.min(days, 30) }, (_, idx) => {
+      const d = new Date(Date.now() - (Math.min(days, 30) - 1 - idx) * 86400_000)
+      const dateStr = d.toISOString().slice(0, 10)
+      const plays = 3 + ((idx * 5 + days) % 11)
+      return { Date: dateStr, Plays: plays, DurationSeconds: plays * 2400 }
+    })
+    const totalPlays = daily.reduce((sum, pt) => sum + pt.Plays, 0)
+    const totalDur = daily.reduce((sum, pt) => sum + pt.DurationSeconds, 0)
+    const directPlay = Math.round(totalPlays * 0.68)
+    const directStream = Math.round(totalPlays * 0.18)
+    const transcode = Math.max(0, totalPlays - directPlay - directStream)
+    return {
+      Days: days,
+      TotalPlays: totalPlays,
+      TotalDurationSeconds: totalDur,
+      Daily: daily,
+      TopUsers: [
+        {
+          UserId: store.users[0]?.user.Id || 'user-admin',
+          UserName: store.users[0]?.user.Name || 'admin',
+          Plays: Math.round(totalPlays * 0.65),
+          DurationSeconds: Math.round(totalDur * 0.65),
+        },
+        {
+          UserId: store.users[1]?.user.Id || 'user-guest',
+          UserName: store.users[1]?.user.Name || 'guest',
+          Plays: Math.max(1, totalPlays - Math.round(totalPlays * 0.65)),
+          DurationSeconds: Math.max(600, totalDur - Math.round(totalDur * 0.65)),
+        },
+      ],
+      TopItems: Array.from(store.items.values())
+        .filter((it) => it.Type === 'Movie' || it.Type === 'Episode')
+        .slice(0, 5)
+        .map((it, idx) => ({
+          ItemId: it.Id,
+          ItemName: it.Name,
+          ItemType: it.Type,
+          Plays: Math.max(2, 14 - idx * 2),
+          DurationSeconds: Math.max(1800, (14 - idx * 2) * 3200),
+        })),
+      PlayMethods: {
+        DirectPlay: directPlay,
+        DirectStream: directStream,
+        Transcode: transcode,
+      },
+      Clients: {
+        'Ambra Web': Math.round(totalPlays * 0.55),
+        'Infuse iOS': Math.round(totalPlays * 0.25),
+        'Android TV': Math.max(1, totalPlays - Math.round(totalPlays * 0.8)),
+      },
+    } as T
+  }
+
+  const twoFaMatch = pathname.match(/^\/emby\/Users\/([^/]+)\/2FA\/(Status|Setup|Verify|Disable)$/)
+  if (twoFaMatch) {
+    const userId = decodeURIComponent(twoFaMatch[1])
+    const action = twoFaMatch[2]
+    requireSelfOrAdmin(caller, userId)
+    const rec = demoTotpByUser.get(userId) || {
+      enabled: false,
+      secret: '',
+      recoveryCodes: [],
+    }
+    if (action === 'Status' && method === 'GET') {
+      return {
+        Enabled: rec.enabled,
+        RecoveryCodesRemaining: rec.recoveryCodes.length,
+      } as T
+    }
+    if (action === 'Setup' && method === 'POST') {
+      const secret = 'JBSWY3DPEHPK3PXP'
+      rec.pendingSecret = secret
+      demoTotpByUser.set(userId, rec)
+      const userObj = store.users.find((u) => u.user.Id === userId)?.user
+      const account = encodeURIComponent(userObj?.Name || userId)
+      const uri = `otpauth://totp/Ambra:${account}?secret=${secret}&issuer=Ambra`
+      return {
+        Secret: secret,
+        OtpAuthUri: uri,
+        OtpAuthUrl: uri,
+      } as T
+    }
+    if (action === 'Verify' && method === 'POST') {
+      const body = parseJsonBody(options)
+      const code = String(body.Code || '').trim()
+      if (!/^\d{6}$/.test(code)) {
+        throw new ApiError(400, '请输入 6 位数字验证码')
+      }
+      rec.enabled = true
+      rec.secret = rec.pendingSecret || 'JBSWY3DPEHPK3PXP'
+      rec.pendingSecret = undefined
+      rec.recoveryCodes = [
+        'AMBR-1001-DEMO',
+        'AMBR-2002-DEMO',
+        'AMBR-3003-DEMO',
+        'AMBR-4004-DEMO',
+      ]
+      demoTotpByUser.set(userId, rec)
+      return {
+        Enabled: true,
+        RecoveryCodes: [...rec.recoveryCodes],
+      } as T
+    }
+    if (action === 'Disable' && method === 'POST') {
+      rec.enabled = false
+      rec.secret = ''
+      rec.pendingSecret = undefined
+      rec.recoveryCodes = []
+      demoTotpByUser.set(userId, rec)
+      return undefined as T
+    }
+  }
+
+  if (pathname === '/api/admin/invites' && method === 'GET') {
+    requireDemoAdmin(caller)
+    return demoInvites.map((inv) => ({ ...inv })) as T
+  }
+
+  if (pathname === '/api/admin/invites' && method === 'POST') {
+    requireDemoAdmin(caller)
+    const body = parseJsonBody(options)
+    const nowSec = Math.floor(Date.now() / 1000)
+    const hours = Math.max(1, Math.min(720, Number(body.ExpiresInHours) || 72))
+    const maxUses = Math.max(1, Math.min(100, Number(body.MaxUses) || 1))
+    const code = `INV-${Math.random().toString(36).slice(2, 8).toUpperCase()}`
+    const created: DemoInviteRecord = {
+      Code: code,
+      Label: typeof body.Label === 'string' && body.Label.trim() ? body.Label.trim() : undefined,
+      CreatedBy: caller.userId || 'admin',
+      CreatedAt: nowSec,
+      ExpiresAt: nowSec + hours * 3600,
+      MaxUses: maxUses,
+      UsedCount: 0,
+    }
+    demoInvites = [created, ...demoInvites]
+    return { ...created } as T
+  }
+
+  const adminInviteDeleteMatch = pathname.match(/^\/api\/admin\/invites\/([^/]+)$/)
+  if (adminInviteDeleteMatch && method === 'DELETE') {
+    requireDemoAdmin(caller)
+    const code = decodeURIComponent(adminInviteDeleteMatch[1])
+    demoInvites = demoInvites.filter((inv) => inv.Code !== code)
+    return undefined as T
+  }
+
+  const publicInvitePreviewMatch = pathname.match(/^\/api\/invites\/([^/]+)$/)
+  if (publicInvitePreviewMatch && method === 'GET') {
+    const code = decodeURIComponent(publicInvitePreviewMatch[1])
+    const found = demoInvites.find((inv) => inv.Code === code)
+    const nowSec = Math.floor(Date.now() / 1000)
+    if (!found || found.ExpiresAt <= nowSec || found.UsedCount >= found.MaxUses) {
+      throw new ApiError(404, '邀请链接无效或已过期')
+    }
+    return {
+      Code: found.Code,
+      Valid: true,
+      Label: found.Label,
+      ServerName: demoServerConfig.ServerName || 'Ambra Media Server',
+      ExpiresAt: found.ExpiresAt,
+      MaxUses: found.MaxUses,
+      UsedCount: found.UsedCount,
+      RemainingUses: Math.max(0, found.MaxUses - found.UsedCount),
+    } as T
+  }
+
+  const publicInviteRegisterMatch = pathname.match(/^\/api\/invites\/([^/]+)\/[Rr]egister$/)
+  if (publicInviteRegisterMatch && method === 'POST') {
+    const code = decodeURIComponent(publicInviteRegisterMatch[1])
+    const found = demoInvites.find((inv) => inv.Code === code)
+    const nowSec = Math.floor(Date.now() / 1000)
+    if (!found || found.ExpiresAt <= nowSec || found.UsedCount >= found.MaxUses) {
+      throw new ApiError(404, '邀请链接无效或已过期')
+    }
+    const body = parseJsonBody(options)
+    const username = String(body.Username || '').trim()
+    const password = String(body.Password || '')
+    if (!username) throw new ApiError(400, '用户名不能为空')
+    if (store.users.some((u) => u.user.Name.toLowerCase() === username.toLowerCase())) {
+      throw new ApiError(409, `用户名「${username}」已存在`)
+    }
+    const id = `user-inv-${Date.now().toString(36)}`
+    const newUser: UserDto = {
+      Id: id,
+      Name: username,
+      ServerId: DEMO_SERVER_ID,
+      HasPassword: password.length > 0,
+      HasConfiguredPassword: password.length > 0,
+      PrimaryImageTag: 'demo-user',
+      LastActivityDate: new Date().toISOString(),
+      Policy: {
+        IsAdministrator: false,
+        IsDisabled: false,
+        EnableAllFolders: true,
+        EnabledFolders: [],
+        EnableMediaPlayback: true,
+        EnableRemoteAccess: true,
+      },
+    }
+    store.users.push({ user: newUser, password })
+    store.userDataByUser.set(id, new Map())
+    found.UsedCount += 1
+    return { ...newUser } as T
+  }
+
+  if (pathname === '/api/auth/oidc/status' && method === 'GET') {
+    return {
+      Enabled: demoOidcConfig.Enabled,
+      ProviderName: demoOidcConfig.ProviderName || 'SSO',
+    } as T
+  }
+
+  if (
+    (pathname === '/api/admin/auth/oidc' || pathname === '/api/auth/oidc/config') &&
+    method === 'GET'
+  ) {
+    requireDemoAdmin(caller)
+    return {
+      ...demoOidcConfig,
+      ClientSecret: demoOidcConfig.HasClientSecret ? '********' : '',
+    } as T
+  }
+
+  if (
+    (pathname === '/api/admin/auth/oidc' || pathname === '/api/auth/oidc/config') &&
+    method === 'POST'
+  ) {
+    requireDemoAdmin(caller)
+    const body = parseJsonBody(options)
+    const nextSecret =
+      typeof body.ClientSecret === 'string' && body.ClientSecret !== '********'
+        ? body.ClientSecret
+        : demoOidcConfig.ClientSecret
+    demoOidcConfig = {
+      Enabled: Boolean(body.Enabled),
+      ProviderName: String(body.ProviderName || 'SSO').trim() || 'SSO',
+      Issuer: String(body.Issuer || '').trim(),
+      ClientID: String(body.ClientID || '').trim(),
+      ClientSecret: nextSecret,
+      HasClientSecret: Boolean(nextSecret),
+      RedirectURL: String(body.RedirectURL || '').trim(),
+      AutoCreateUser: Boolean(body.AutoCreateUser),
+    }
+    return {
+      ...demoOidcConfig,
+      ClientSecret: demoOidcConfig.HasClientSecret ? '********' : '',
+    } as T
+  }
+
+  if (pathname === '/api/auth/oidc/exchange' && method === 'POST') {
+    const body = parseJsonBody(options)
+    const code = String(body.Code || '').trim()
+    if (!code) throw new ApiError(400, 'OIDC 授权码无效')
+    const rec = store.users.find((u) => u.user.Policy?.IsAdministrator) || store.users[0]
+    if (!rec) throw new ApiError(401, 'Demo 用户不存在')
+    const token = `demo_tok_oidc_${rec.user.Id}_${Date.now().toString(36)}`
+    demoTokenUserMap.set(token, rec.user.Id)
+    return {
+      User: { ...rec.user, Policy: { ...rec.user.Policy } },
+      AccessToken: token,
+      ServerId: DEMO_SERVER_ID,
+      SessionInfo: {
+        Id: `sess-oidc-${rec.user.Id}`,
+        DeviceId: 'dev-demo-web-01',
+      },
+    } as T
   }
 
   // ==================== 15. 单用户查询/删除（放在更具体路由之后） ====================

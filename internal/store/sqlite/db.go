@@ -270,6 +270,31 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 	}
+
+	var v8 int
+	if err := s.Writer.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 8`).Scan(&v8); err != nil {
+		return err
+	}
+	if v8 == 0 {
+		tx, err := s.Writer.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		histSQL, err := migrationsFS.ReadFile("migrations/008_playback_history.sql")
+		if err != nil {
+			return fmt.Errorf("read migration 008: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, string(histSQL)); err != nil {
+			return fmt.Errorf("migration 008 playback_history: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (8, ?)`, time.Now().Unix()); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

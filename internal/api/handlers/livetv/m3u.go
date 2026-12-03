@@ -9,25 +9,47 @@ import (
 
 // M3UChannel represents a single channel entry parsed from an M3U/M3U8 playlist.
 type M3UChannel struct {
-	TvgID      string `json:"TvgId,omitempty"`
-	TvgName    string `json:"TvgName,omitempty"`
-	TvgLogo    string `json:"TvgLogo,omitempty"`
-	GroupTitle string `json:"GroupTitle,omitempty"`
-	Number     string `json:"Number,omitempty"`
-	Name       string `json:"Name"`
-	URL        string `json:"Url"`
+	TvgID         string   `json:"TvgId,omitempty"`
+	TvgName       string   `json:"TvgName,omitempty"`
+	TvgLogo       string   `json:"TvgLogo,omitempty"`
+	GroupTitle    string   `json:"GroupTitle,omitempty"`
+	Number        string   `json:"Number,omitempty"`
+	Name          string   `json:"Name"`
+	URL           string   `json:"Url"`
+	Catchup       string   `json:"Catchup,omitempty"`
+	CatchupSource string   `json:"CatchupSource,omitempty"`
+	CatchupDays   int      `json:"CatchupDays,omitempty"`
+	BackupURLs    []string `json:"BackupUrls,omitempty"`
 }
 
 // maxM3UChannels caps the number of channels parsed from a single M3U playlist to prevent OOM.
 const maxM3UChannels = 10000
 
+// maxM3UBackupURLs caps backup failover stream URLs per channel.
+const maxM3UBackupURLs = 5
+
 // ParseM3U parses an M3U/M3U8 playlist from r and extracts channel metadata and stream URLs.
+// Entries sharing the same non-empty tvg-id with distinct URLs are merged into BackupURLs
+// (up to 5 backups) on the primary channel.
 func ParseM3U(r io.Reader) ([]M3UChannel, error) {
+	return parseM3U(r, false)
+}
+
+// ParseM3UWithFailover parses an M3U/M3U8 playlist from r and merges failover URLs into BackupURLs
+// both when entries share a non-empty tvg-id and when entries without a tvg-id share the exact
+// normalized Name and GroupTitle.
+func ParseM3UWithFailover(r io.Reader) ([]M3UChannel, error) {
+	return parseM3U(r, true)
+}
+
+func parseM3U(r io.Reader, mergeByNameGroup bool) ([]M3UChannel, error) {
 	scanner := bufio.NewScanner(r)
 	// Support long playlist lines (e.g. embedded logos or long query strings).
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
 	var channels []M3UChannel
+	byTvgID := make(map[string]int)
+	byNameGroup := make(map[string]int)
 	var pending *M3UChannel
 	autoNum := 1
 
@@ -62,16 +84,57 @@ func ParseM3U(r io.Reader) ([]M3UChannel, error) {
 				ch.Name = line
 			}
 		}
+
+		// Merge failover backup URLs when sharing a non-empty tvg-id (or normalized Name+Group in failover mode).
+		tvgKey := strings.ToLower(strings.TrimSpace(ch.TvgID))
+		if tvgKey != "" {
+			if idx, exists := byTvgID[tvgKey]; exists {
+				appendBackupURL(&channels[idx], ch.URL)
+				continue
+			}
+		} else if mergeByNameGroup {
+			ngKey := strings.ToLower(strings.TrimSpace(ch.Name)) + "\x00" + strings.ToLower(strings.TrimSpace(ch.GroupTitle))
+			if strings.TrimSpace(ch.Name) != "" {
+				if idx, exists := byNameGroup[ngKey]; exists {
+					appendBackupURL(&channels[idx], ch.URL)
+					continue
+				}
+			}
+		}
+
 		if ch.Number == "" {
 			ch.Number = strconv.Itoa(autoNum)
 		}
 		autoNum++
+		idx := len(channels)
 		channels = append(channels, ch)
+		if tvgKey != "" {
+			byTvgID[tvgKey] = idx
+		} else if mergeByNameGroup && strings.TrimSpace(ch.Name) != "" {
+			ngKey := strings.ToLower(strings.TrimSpace(ch.Name)) + "\x00" + strings.ToLower(strings.TrimSpace(ch.GroupTitle))
+			byNameGroup[ngKey] = idx
+		}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
 	return channels, nil
+}
+
+func appendBackupURL(primary *M3UChannel, candidate string) {
+	candidate = strings.TrimSpace(candidate)
+	if candidate == "" || candidate == strings.TrimSpace(primary.URL) {
+		return
+	}
+	if len(primary.BackupURLs) >= maxM3UBackupURLs {
+		return
+	}
+	for _, existing := range primary.BackupURLs {
+		if existing == candidate {
+			return
+		}
+	}
+	primary.BackupURLs = append(primary.BackupURLs, candidate)
 }
 
 // ParseM3UString parses an M3U playlist directly from a string.
@@ -107,6 +170,13 @@ parseAttrs:
 	ch.Number = attrs["tvg-chno"]
 	if ch.Number == "" {
 		ch.Number = attrs["channel-number"]
+	}
+	ch.Catchup = strings.TrimSpace(attrs["catchup"])
+	ch.CatchupSource = strings.TrimSpace(attrs["catchup-source"])
+	if rawDays := strings.TrimSpace(attrs["catchup-days"]); rawDays != "" {
+		if d, err := strconv.Atoi(rawDays); err == nil && d > 0 {
+			ch.CatchupDays = d
+		}
 	}
 	return ch
 }

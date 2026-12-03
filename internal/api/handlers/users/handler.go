@@ -60,6 +60,13 @@ type Handler struct {
 	authFailLogLast     map[string]time.Time
 	authFailLogIP       map[string][]time.Time
 	onUserDeleted       func(ctx context.Context, userID string)
+
+	twoFAMu        sync.Mutex
+	inviteMu       sync.Mutex
+	oidcMu         sync.Mutex
+	oidcHTTPClient *http.Client
+	oidcStates     map[string]oidcPendingState
+	oidcCodes      map[string]oidcExchangeEntry
 }
 
 func (h *Handler) now() time.Time {
@@ -655,6 +662,14 @@ func RegisterRoutes(r chi.Router, authMW *middleware.Auth, h *Handler) {
 	r.Get("/Users/Public", h.ListPublicUsers)
 	r.Post("/Users/AuthenticateByName", h.AuthenticateByName)
 
+	// Public invite link & OIDC SSO routes
+	r.Get("/api/invites/{Code}", h.GetInviteInfo)
+	r.Post("/api/invites/{Code}/Register", h.RegisterWithInvite)
+	r.Get("/api/auth/oidc/status", h.GetOIDCStatus)
+	r.Get("/api/auth/oidc/login", h.OIDCLogin)
+	r.Get("/api/auth/oidc/callback", h.OIDCCallback)
+	r.Post("/api/auth/oidc/exchange", h.OIDCExchange)
+
 	// Authenticated user, session, device & display preference routes
 	r.Group(func(pr chi.Router) {
 		pr.Use(authMW.RequireAuth)
@@ -663,6 +678,12 @@ func RegisterRoutes(r chi.Router, authMW *middleware.Auth, h *Handler) {
 		pr.Get("/Users/{Id}", h.GetUser)
 		pr.Post("/Users/{Id}/Password", h.UpdateUserPassword)
 		pr.Post("/Users/{Id}/Configuration", h.UpdateUserConfiguration)
+
+		// Per-user TOTP 2FA routes
+		pr.Get("/Users/{Id}/2FA/Status", h.Get2FAStatus)
+		pr.Post("/Users/{Id}/2FA/Setup", h.Setup2FA)
+		pr.Post("/Users/{Id}/2FA/Verify", h.Verify2FA)
+		pr.Post("/Users/{Id}/2FA/Disable", h.Disable2FA)
 
 		pr.Get("/Sessions", h.ListSessions)
 		pr.Post("/Sessions/Logout", h.Logout)
@@ -691,6 +712,13 @@ func RegisterRoutes(r chi.Router, authMW *middleware.Auth, h *Handler) {
 		ar.Delete("/Auth/Keys/{Key}", h.DeleteAPIKey)
 
 		ar.Delete("/Devices", h.DeleteDevice)
+
+		// Admin invite link & OIDC SSO configuration routes
+		ar.Get("/api/admin/invites", h.ListInvites)
+		ar.Post("/api/admin/invites", h.CreateInvite)
+		ar.Delete("/api/admin/invites/{Code}", h.DeleteInvite)
+		ar.Get("/api/admin/auth/oidc", h.GetOIDCConfig)
+		ar.Post("/api/admin/auth/oidc", h.UpdateOIDCConfig)
 	})
 }
 
@@ -744,6 +772,7 @@ type authenticateByNameRequest struct {
 	Username string `json:"Username"`
 	Pw       string `json:"Pw"`
 	Password string `json:"Password"` // Legacy SHA1 field
+	TotpCode string `json:"TotpCode,omitempty"`
 }
 
 const emptyPasswordSHA1 = "da39a3ee5e6b4b0d3255bfef95601890afd80709"
@@ -826,8 +855,7 @@ func (h *Handler) AuthenticateByName(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	client := middleware.ExtractClientInfo(r)
-	res, err := h.authSvc.AuthenticateByName(r.Context(), req.Username, req.Pw, req.Password, client)
+	u, err := h.authSvc.VerifyCredentials(r.Context(), req.Username, req.Pw, req.Password)
 	if err != nil {
 		switch {
 		case errors.Is(err, auth.ErrInvalidCredentials):
@@ -856,29 +884,63 @@ func (h *Handler) AuthenticateByName(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if !isLocal && !res.User.HasPassword {
-		_ = h.authSvc.RevokeToken(r.Context(), res.AccessToken)
+	if !isLocal && u.PasswordHash == "" {
 		httpx.Error(w, http.StatusUnauthorized, "Invalid username or password")
+		return
+	}
+
+	required2FA, valid2FA, twoFAErr := h.verify2FAForLogin(r.Context(), u.ID, req.TotpCode, now)
+	if twoFAErr != nil {
+		h.refundLoginAttempt(ip, req.Username, now)
+		httpx.Error(w, http.StatusInternalServerError, "Authentication failed")
+		return
+	}
+	if required2FA {
+		if strings.TrimSpace(req.TotpCode) == "" {
+			h.refundLoginAttempt(ip, req.Username, now)
+			w.Header().Set("X-Ambra-Requires-2FA", "true")
+			httpx.Error(w, http.StatusUnauthorized, "two-factor authentication code required")
+			return
+		}
+		if !valid2FA {
+			if h.userRepo != nil && h.shouldLogAuthFailure(ip, req.Username, now) {
+				_ = h.userRepo.CreateActivityLog(r.Context(), &sqlite.ActivityLogRecord{
+					Name:     sanitizeActivityUsername(u.Name) + " failed two-factor authentication",
+					Type:     "AuthenticationFailed",
+					UserID:   u.ID,
+					Severity: "Warning",
+				})
+			}
+			httpx.Error(w, http.StatusUnauthorized, "invalid two-factor authentication code")
+			return
+		}
+	}
+
+	client := middleware.ExtractClientInfo(r)
+	res, err := h.authSvc.IssueSessionForUser(r.Context(), u, client)
+	if err != nil {
+		h.refundLoginAttempt(ip, req.Username, now)
+		httpx.Error(w, http.StatusInternalServerError, "Authentication failed")
 		return
 	}
 	h.clearLoginFailures(ip, req.Username, now)
 
 	if h.sessionMgr != nil {
-		if u, err := h.userRepo.GetUserByID(r.Context(), res.User.Id); err == nil {
-			client.DeviceID = res.SessionInfo.DeviceId
-			client.Device = res.SessionInfo.DeviceName
-			client.Client = res.SessionInfo.Client
-			client.Version = res.SessionInfo.ApplicationVersion
-			res.SessionInfo = h.sessionMgr.TouchSession(u, client)
-		}
+		client.DeviceID = res.SessionInfo.DeviceId
+		client.Device = res.SessionInfo.DeviceName
+		client.Client = res.SessionInfo.Client
+		client.Version = res.SessionInfo.ApplicationVersion
+		res.SessionInfo = h.sessionMgr.TouchSession(u, client)
 	}
 
-	_ = h.userRepo.CreateActivityLog(r.Context(), &sqlite.ActivityLogRecord{
-		Name:     res.User.Name + " has logged in",
-		Type:     "AuthenticationSucceeded",
-		UserID:   res.User.Id,
-		Severity: "Info",
-	})
+	if h.userRepo != nil {
+		_ = h.userRepo.CreateActivityLog(r.Context(), &sqlite.ActivityLogRecord{
+			Name:     res.User.Name + " has logged in",
+			Type:     "AuthenticationSucceeded",
+			UserID:   res.User.Id,
+			Severity: "Info",
+		})
+	}
 
 	httpx.JSON(w, http.StatusOK, res)
 }

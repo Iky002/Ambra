@@ -172,8 +172,8 @@ func (s *Service) CreateUser(ctx context.Context, name, password string, isAdmin
 	return u, nil
 }
 
-// AuthenticateByName validates username/password and issues a new access token.
-func (s *Service) AuthenticateByName(ctx context.Context, username, password, legacySHA1 string, client ClientInfo) (*dto.AuthenticationResult, error) {
+// VerifyCredentials validates username and password without issuing a session token.
+func (s *Service) VerifyCredentials(ctx context.Context, username, password, legacySHA1 string) (*sqlite.UserRecord, error) {
 	u, err := s.repo.GetUserByName(ctx, strings.TrimSpace(username))
 	if err != nil {
 		if errors.Is(err, sqlite.ErrNotFound) {
@@ -206,7 +206,15 @@ func (s *Service) AuthenticateByName(ctx context.Context, username, password, le
 	if !ok {
 		return nil, ErrInvalidCredentials
 	}
+	return u, nil
+}
 
+// AuthenticateByName validates username/password and issues a new access token.
+func (s *Service) AuthenticateByName(ctx context.Context, username, password, legacySHA1 string, client ClientInfo) (*dto.AuthenticationResult, error) {
+	u, err := s.VerifyCredentials(ctx, username, password, legacySHA1)
+	if err != nil {
+		return nil, err
+	}
 	return s.IssueSessionForUser(ctx, u, client)
 }
 

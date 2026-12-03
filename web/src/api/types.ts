@@ -502,6 +502,22 @@ export interface PlayerStateInfo {
   RepeatMode?: string
 }
 
+export interface TranscodingInfo {
+  AudioCodec?: string
+  VideoCodec?: string
+  Container?: string
+  IsVideoDirect?: boolean
+  IsAudioDirect?: boolean
+  Bitrate?: number
+  Framerate?: number
+  CompletionPercentage?: number
+  Width?: number
+  Height?: number
+  AudioChannels?: number
+  HardwareAccelerationType?: string
+  TranscodeReasons?: string[]
+}
+
 export interface SessionInfo {
   Id: string
   ServerId?: string
@@ -512,9 +528,11 @@ export interface SessionInfo {
   DeviceName?: string
   DeviceId?: string
   ApplicationVersion?: string
+  RemoteEndPoint?: string
   SupportsRemoteControl?: boolean
   PlayState?: PlayerStateInfo
   NowPlayingItem?: BaseItemDto
+  TranscodingInfo?: TranscodingInfo
   PlayableMediaTypes?: string[]
   SupportedCommands?: string[]
 }
@@ -885,4 +903,136 @@ export interface UserTraktUpdate {
   AccessToken?: string
   ScrobblePlayback?: boolean
   SyncWatched?: boolean
+}
+
+export interface UpdateInfo {
+  CurrentVersion: string
+  LatestVersion: string
+  UpdateAvailable: boolean
+  IgnoredVersion?: string
+  ReleaseNotes?: string
+  ReleaseUrl?: string
+  AssetName?: string
+  AssetUrl?: string
+  DeploymentType?: 'docker' | 'binary' | string
+  RuntimeOS?: string
+  RuntimeArch?: string
+  PublishedAt?: string
+  CheckedAt?: string
+  LastCheckedAt?: string
+  AutoCheckEnabled?: boolean
+  UpdateCheckUrl?: string
+  LastError?: string
+}
+
+export interface PlaybackReportDailyPoint {
+  Date: string
+  Plays: number
+  DurationSeconds?: number
+  WatchSeconds?: number
+}
+
+export interface PlaybackReportUserStat {
+  UserId: string
+  UserName: string
+  Plays: number
+  DurationSeconds?: number
+  WatchSeconds?: number
+}
+
+export interface PlaybackReportItemStat {
+  ItemId: string
+  ItemName: string
+  ItemType?: string
+  Plays: number
+  DurationSeconds?: number
+  WatchSeconds?: number
+}
+
+export interface PlaybackReportBreakdownItem {
+  Name: string
+  Count: number
+}
+
+export interface PlaybackReport {
+  Days: number
+  TotalPlays: number
+  TotalDurationSeconds?: number
+  TotalWatchSeconds?: number
+  TotalWatchHours?: number
+  DirectPlayCount?: number
+  DirectStreamCount?: number
+  TranscodeCount?: number
+  DirectPlayPercent?: number
+  TranscodePercent?: number
+  Daily?: PlaybackReportDailyPoint[]
+  DailyPlays?: PlaybackReportDailyPoint[]
+  TopUsers: PlaybackReportUserStat[]
+  TopItems: PlaybackReportItemStat[]
+  PlayMethods?: Record<string, number> | PlaybackReportBreakdownItem[]
+  Clients?: Record<string, number> | PlaybackReportBreakdownItem[]
+}
+
+export interface UserInvite {
+  Code: string
+  Label?: string
+  Note?: string
+  CreatedBy?: string
+  CreatedAt?: number | string
+  ExpiresAt?: number | string
+  MaxUses: number
+  UsedCount: number
+  EnableAllFolders?: boolean
+  EnabledFolders?: string[]
+  EnableRemoteAccess?: boolean
+  IsAdministrator?: boolean
+  Expired?: boolean
+  Exhausted?: boolean
+}
+
+export interface InvitePreview {
+  Code: string
+  Valid?: boolean
+  Label?: string
+  ServerName?: string
+  ExpiresAt?: number | string
+  MaxUses?: number
+  UsedCount?: number
+  RemainingUses?: number
+  Note?: string
+}
+
+export interface TotpStatus {
+  Enabled: boolean
+  RecoveryCodesRemaining?: number
+}
+
+export interface TotpSetupResponse {
+  Secret: string
+  OtpAuthUri?: string
+  OtpAuthUrl?: string
+  Issuer?: string
+  AccountName?: string
+}
+
+export interface TotpVerifyResponse {
+  Enabled: boolean
+  RecoveryCodes?: string[]
+}
+
+export interface OidcPublicStatus {
+  Enabled: boolean
+  ProviderName?: string
+}
+
+export interface OidcConfig {
+  Enabled: boolean
+  ProviderName: string
+  Issuer: string
+  ClientID: string
+  ClientSecret?: string
+  HasClientSecret?: boolean
+  RedirectURL?: string
+  AutoCreateUser?: boolean
+  Scopes?: string | string[]
 }

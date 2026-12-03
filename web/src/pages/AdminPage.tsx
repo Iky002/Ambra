@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowRightLeft,
+  BarChart3,
   CalendarClock,
   FolderOpen,
   HeartPulse,
@@ -27,6 +28,7 @@ import { LiveTvTab } from './admin/LiveTvTab'
 import { MetadataTab } from './admin/MetadataTab'
 import { MigrationTab } from './admin/MigrationTab'
 import { PluginsTab } from './admin/PluginsTab'
+import { ReportsTab } from './admin/ReportsTab'
 import { SettingsTab } from './admin/SettingsTab'
 import { TasksLogsTab } from './admin/TasksLogsTab'
 import { UsersTab } from './admin/UsersTab'
@@ -39,6 +41,12 @@ const ADMIN_TABS = [
     labelKey: 'admin.tabDashboard',
     descKey: 'admin.tabDashboardDesc',
     icon: Activity,
+  },
+  {
+    path: 'reports',
+    labelKey: 'admin.tabReports',
+    descKey: 'admin.tabReportsDesc',
+    icon: BarChart3,
   },
   {
     path: 'settings',
@@ -282,6 +290,7 @@ export function AdminPage() {
             <Routes>
               <Route index element={<Navigate to="dashboard" replace />} />
               <Route path="dashboard" element={<DashboardTab />} />
+              <Route path="reports" element={<ReportsTab />} />
               <Route path="settings" element={<SettingsTab />} />
               <Route path="users" element={<UsersTab />} />
               <Route path="libraries" element={<LibrariesTab />} />

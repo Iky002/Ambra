@@ -60,6 +60,7 @@ import (
 	"github.com/ambra-media/ambra/internal/core/session"
 	"github.com/ambra-media/ambra/internal/core/ssdp"
 	"github.com/ambra-media/ambra/internal/core/transcode"
+	"github.com/ambra-media/ambra/internal/core/updater"
 	"github.com/ambra-media/ambra/internal/core/watcher"
 	"github.com/ambra-media/ambra/internal/pkg/eventbus"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
@@ -224,6 +225,14 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	transcodeMgr := transcode.NewManager(cfg)
 	transcodeMgr.SetStore(store)
 	transcodeMgr.ReloadEncodingOptions(ctx)
+	historyRepo := sqlite.NewPlaybackHistoryRepo(store)
+	sessionMgr.SetPlaybackHistoryRecorder(func(c context.Context, rec sqlite.PlaybackHistoryRecord) {
+		if err := historyRepo.Record(c, rec); err != nil {
+			slog.Warn("failed to record playback history", "error", err)
+		}
+	})
+	sessionMgr.SetTranscodingInfoProvider(transcodeMgr.ActiveTranscodingInfo)
+	updSvc := updater.New(store, config.AmbraVersion)
 	dvrRec := dvr.NewRecorder(dvr.Options{
 		DataDir:    snap.DataDir,
 		FFmpegPath: snap.FFmpegPath,
@@ -418,6 +427,8 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		},
 	})
 	systemHandler.SetWSHub(wsHub)
+	systemHandler.SetUpdater(updSvc)
+	systemHandler.SetPlaybackHistoryRepo(historyRepo)
 	usersHandler := users.NewHandler(authSvc, userRepo, sessionMgr, wsHub, cfg)
 	usersHandler.SetLibraryRepo(libRepo)
 
@@ -635,6 +646,27 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		},
 		Run: func(c context.Context, reportProgress func(float64)) error {
 			return runAutoDownloadSubtitles(c, store, libRepo, userRepo, registry, cfg, reportProgress)
+		},
+	})
+	updSvc.SetNotifyFunc(func(c context.Context, info updater.UpdateInfo) {
+		title := fmt.Sprintf("Ambra 新版本可用: %s", info.LatestVersion)
+		desc := fmt.Sprintf("当前版本 %s，最新版本 %s（%s）", info.CurrentVersion, info.LatestVersion, info.DeploymentType)
+		_ = notifH.NotifyAdmin(c, title, desc, info.ReleaseUrl, "ApplicationUpdateAvailable")
+	})
+	taskMgr.Register(scheduler.TaskDefinition{
+		ID:          "check-application-update",
+		Key:         "CheckApplicationUpdate",
+		Name:        "自动检查版本更新",
+		Category:    "Application",
+		Description: "定期向发布源检查 Ambra 是否有新版本，并在发现更新时推送管理员通知（支持手动关闭）",
+		Triggers: []scheduler.TaskTriggerInfo{
+			{Type: "IntervalTrigger", IntervalTicks: &dailyBackupTicks},
+		},
+		Run: func(c context.Context, reportProgress func(float64)) error {
+			reportProgress(10)
+			err := updSvc.RunScheduledCheck(c)
+			reportProgress(100)
+			return err
 		},
 	})
 

@@ -116,12 +116,19 @@ type UserDataChangedPayload struct {
 	UserDataList []UserDataChangedEntry `json:"UserDataList"`
 }
 
+const (
+	minRecordedPlaybackSeconds = 5
+	maxRecordedPlaybackSeconds = 24 * 60 * 60
+)
+
 type sessionEntry struct {
-	info            dto.SessionInfo
-	lastPersistAt   time.Time
-	lastPausedState bool
-	playSessionID   string
-	playQueueIDs    []string
+	info              dto.SessionInfo
+	lastPersistAt     time.Time
+	lastPausedState   bool
+	playSessionID     string
+	playQueueIDs      []string
+	playbackStartedAt time.Time
+	playMethod        string
 }
 
 type activityThrottleKey struct {
@@ -137,11 +144,13 @@ type Manager struct {
 	cfg     *config.Config
 	bus     *eventbus.Bus
 
-	mu                  sync.RWMutex
-	sessions            map[string]*sessionEntry // keyed by SessionInfo.Id
-	itemAccessChecker   func(ctx context.Context, user *sqlite.UserRecord, itemID string) bool
-	activityLogCooldown time.Duration
-	activityLogThrottle map[activityThrottleKey]time.Time
+	mu                      sync.RWMutex
+	sessions                map[string]*sessionEntry // keyed by SessionInfo.Id
+	itemAccessChecker       func(ctx context.Context, user *sqlite.UserRecord, itemID string) bool
+	playbackHistoryRecorder func(ctx context.Context, rec sqlite.PlaybackHistoryRecord)
+	transcodingInfoProvider func(deviceID, playSessionID string) *dto.TranscodingInfo
+	activityLogCooldown     time.Duration
+	activityLogThrottle     map[activityThrottleKey]time.Time
 }
 
 func NewManager(repo *sqlite.UserRepo, cfg *config.Config, bus *eventbus.Bus) *Manager {
@@ -171,6 +180,33 @@ func (m *Manager) SetLibraryRepo(libRepo *sqlite.LibraryRepo) {
 func (m *Manager) SetItemAccessChecker(fn func(ctx context.Context, user *sqlite.UserRecord, itemID string) bool) {
 	m.mu.Lock()
 	m.itemAccessChecker = fn
+	m.mu.Unlock()
+}
+
+// SetPlaybackHistoryRecorder configures a callback invoked when a playback session stops after >= 5s.
+func (m *Manager) SetPlaybackHistoryRecorder(fn func(ctx context.Context, rec sqlite.PlaybackHistoryRecord)) {
+	m.mu.Lock()
+	m.playbackHistoryRecorder = fn
+	m.mu.Unlock()
+}
+
+// SetTranscodingInfoProvider configures a callback used to populate live TranscodingInfo on active sessions.
+func (m *Manager) SetTranscodingInfoProvider(fn func(deviceID, playSessionID string) *dto.TranscodingInfo) {
+	m.mu.Lock()
+	m.transcodingInfoProvider = fn
+	m.mu.Unlock()
+}
+
+// SetSessionRemoteEndPoint records the remote client IP on an existing session.
+func (m *Manager) SetSessionRemoteEndPoint(sessionID, ip string) {
+	ip = strings.TrimSpace(ip)
+	if m == nil || sessionID == "" || ip == "" {
+		return
+	}
+	m.mu.Lock()
+	if entry, ok := m.sessions[sessionID]; ok {
+		entry.info.RemoteEndPoint = ip
+	}
 	m.mu.Unlock()
 }
 
@@ -612,6 +648,8 @@ func (m *Manager) ReportPlaybackStart(ctx context.Context, user *sqlite.UserReco
 	entry.lastPausedState = req.IsPaused
 	entry.lastPersistAt = now
 	entry.playQueueIDs = queueIDs
+	entry.playbackStartedAt = now
+	entry.playMethod = req.PlayMethod
 	if nowPlaying != nil {
 		entry.info.NowPlayingItem = nowPlaying
 	}
@@ -821,20 +859,43 @@ func (m *Manager) ReportPlaybackStopped(ctx context.Context, user *sqlite.UserRe
 	var audioIdx, subIdx *int
 	var nowPlayingRuntime int64
 	var additionalUsers []dto.SessionUserInfo
+	var (
+		startedAt   time.Time
+		playMethod  string
+		itemName    string
+		itemType    string
+		clientName  string
+		deviceName  string
+		remoteIP    string
+		historyRecs func(ctx context.Context, rec sqlite.PlaybackHistoryRecord)
+	)
 
 	m.mu.Lock()
+	historyRecs = m.playbackHistoryRecorder
 	entry := m.touchSessionLocked(user, client, now)
 	sessionID := entry.info.Id
 	deviceID := entry.info.DeviceId
+	clientName = entry.info.Client
+	deviceName = entry.info.DeviceName
+	remoteIP = entry.info.RemoteEndPoint
+	startedAt = entry.playbackStartedAt
+	playMethod = entry.playMethod
+	if playMethod == "" {
+		playMethod = entry.info.PlayState.PlayMethod
+	}
 	entry.info.LastActivityDate = now
 	if len(entry.info.AdditionalUsers) > 0 {
 		additionalUsers = append([]dto.SessionUserInfo(nil), entry.info.AdditionalUsers...)
 	}
-	if itemID == "" && entry.info.NowPlayingItem != nil {
-		itemID = guid.Normalize(entry.info.NowPlayingItem.Id)
-	}
-	if entry.info.NowPlayingItem != nil && entry.info.NowPlayingItem.RunTimeTicks != nil {
-		nowPlayingRuntime = *entry.info.NowPlayingItem.RunTimeTicks
+	if entry.info.NowPlayingItem != nil {
+		if itemID == "" {
+			itemID = guid.Normalize(entry.info.NowPlayingItem.Id)
+		}
+		if entry.info.NowPlayingItem.RunTimeTicks != nil {
+			nowPlayingRuntime = *entry.info.NowPlayingItem.RunTimeTicks
+		}
+		itemName = entry.info.NowPlayingItem.Name
+		itemType = entry.info.NowPlayingItem.Type
 	}
 	audioIdx = entry.info.PlayState.AudioStreamIndex
 	if req.AudioStreamIndex != nil {
@@ -851,7 +912,35 @@ func (m *Manager) ReportPlaybackStopped(ctx context.Context, user *sqlite.UserRe
 	}
 	entry.playSessionID = ""
 	entry.playQueueIDs = nil
+	entry.playbackStartedAt = time.Time{}
+	entry.playMethod = ""
 	m.mu.Unlock()
+
+	if historyRecs != nil && itemID != "" && !startedAt.IsZero() {
+		durSec := int64(now.Sub(startedAt).Seconds())
+		if durSec > maxRecordedPlaybackSeconds {
+			durSec = maxRecordedPlaybackSeconds
+		}
+		if durSec >= minRecordedPlaybackSeconds {
+			if strings.TrimSpace(playMethod) == "" {
+				playMethod = "DirectPlay"
+			}
+			historyRecs(ctx, sqlite.PlaybackHistoryRecord{
+				UserID:          user.ID,
+				UserName:        user.Name,
+				ItemID:          itemID,
+				ItemName:        itemName,
+				ItemType:        itemType,
+				PlayMethod:      playMethod,
+				ClientName:      clientName,
+				DeviceName:      deviceName,
+				RemoteIP:        remoteIP,
+				DurationSeconds: durSec,
+				StartedAt:       startedAt.Unix(),
+				EndedAt:         now.Unix(),
+			})
+		}
+	}
 
 	// Prefer authoritative DB runtime_ticks when available instead of trusting client-supplied req.RuntimeTicks.
 	var runtimeTicks int64
@@ -950,12 +1039,28 @@ func (m *Manager) ReportPlaybackStopped(ctx context.Context, user *sqlite.UserRe
 }
 
 func (m *Manager) ListSessions() []dto.SessionInfo {
+	type sessionSnapshot struct {
+		info          dto.SessionInfo
+		playSessionID string
+	}
 	m.mu.RLock()
-	out := make([]dto.SessionInfo, 0, len(m.sessions))
+	provider := m.transcodingInfoProvider
+	snaps := make([]sessionSnapshot, 0, len(m.sessions))
 	for _, entry := range m.sessions {
-		out = append(out, cloneSession(entry.info))
+		snaps = append(snaps, sessionSnapshot{
+			info:          cloneSession(entry.info),
+			playSessionID: entry.playSessionID,
+		})
 	}
 	m.mu.RUnlock()
+
+	out := make([]dto.SessionInfo, len(snaps))
+	for i, s := range snaps {
+		if provider != nil && s.info.NowPlayingItem != nil {
+			s.info.TranscodingInfo = cloneTranscodingInfo(provider(s.info.DeviceId, s.playSessionID))
+		}
+		out[i] = s.info
+	}
 
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].LastActivityDate.After(out[j].LastActivityDate)
@@ -970,8 +1075,14 @@ func (m *Manager) GetSession(sessionID string) (dto.SessionInfo, bool) {
 		m.mu.RUnlock()
 		return dto.SessionInfo{}, false
 	}
+	provider := m.transcodingInfoProvider
+	playSessionID := entry.playSessionID
 	out := cloneSession(entry.info)
 	m.mu.RUnlock()
+
+	if provider != nil && out.NowPlayingItem != nil {
+		out.TranscodingInfo = cloneTranscodingInfo(provider(out.DeviceId, playSessionID))
+	}
 	return out, true
 }
 
@@ -1342,6 +1453,17 @@ func cloneBaseItemDto(in *dto.BaseItemDto) *dto.BaseItemDto {
 	return &cp
 }
 
+func cloneTranscodingInfo(in *dto.TranscodingInfo) *dto.TranscodingInfo {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	if in.TranscodeReasons != nil {
+		cp.TranscodeReasons = append([]string(nil), in.TranscodeReasons...)
+	}
+	return &cp
+}
+
 func cloneSession(in dto.SessionInfo) dto.SessionInfo {
 	out := in
 	if in.PlayState.AudioStreamIndex != nil {
@@ -1354,6 +1476,9 @@ func cloneSession(in dto.SessionInfo) dto.SessionInfo {
 	}
 	if in.NowPlayingItem != nil {
 		out.NowPlayingItem = cloneBaseItemDto(in.NowPlayingItem)
+	}
+	if in.TranscodingInfo != nil {
+		out.TranscodingInfo = cloneTranscodingInfo(in.TranscodingInfo)
 	}
 	if in.PlayableMediaTypes != nil {
 		out.PlayableMediaTypes = append([]string(nil), in.PlayableMediaTypes...)

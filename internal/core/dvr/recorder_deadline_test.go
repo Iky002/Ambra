@@ -66,6 +66,10 @@ func TestAuditWave1_L06_DurationDeadlineMarksCompletedNotCancelled(t *testing.T)
 	if !strings.HasPrefix(gotInput, "http://127.0.0.1:") || !strings.Contains(gotInput, "/stream/") || gotInput == upstreamM3U8 {
 		t.Fatalf("H-06: expected .m3u8 stream to be routed via LoopbackStreamProxy, got %q", gotInput)
 	}
+	deadline := time.Now().Add(2 * time.Second)
+	for libChangedEvents.Load() != 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if libChangedEvents.Load() != 1 {
 		t.Fatalf("expected EventLibraryChanged on completed deadline recording, got %d", libChangedEvents.Load())
 	}

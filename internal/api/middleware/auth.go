@@ -178,7 +178,10 @@ func (a *Auth) resolve(r *http.Request) *AuthContext {
 
 	if a.sessions != nil && ac.User != nil {
 		if ac.IsAPIKey || netutil.IsLocalOrLANRequest(r) || (a.isGlobalRemoteAccessEnabled() && ac.User.Policy.EnableRemoteAccess) {
-			a.sessions.TouchSession(ac.User, ac.Client)
+			sess := a.sessions.TouchSession(ac.User, ac.Client)
+			if ip := netutil.ClientIP(r); ip != "" {
+				a.sessions.SetSessionRemoteEndPoint(sess.Id, ip)
+			}
 		}
 	}
 	return ac
