@@ -1037,7 +1037,7 @@ function createInitialDemoNotifications(): DemoNotificationRecord[] {
     {
       Id: 'notif-demo-01',
       Date: new Date(now - 15 * 60_000).toISOString(),
-      Name: '欢迎体验 Ambra v0.16.1',
+      Name: '欢迎体验 Ambra v0.16.2',
       Description: '已上线应用内通知中心、家长控制分级过滤与 Quick Connect 设备授权码登录。',
       Level: 'Normal',
       readByUsers: new Set(),
@@ -1170,14 +1170,14 @@ interface DemoOidcConfigState {
 
 function createInitialDemoUpdateInfo(): DemoUpdateInfoState {
   return {
-    CurrentVersion: 'v0.16.1',
-    LatestVersion: 'v0.16.1',
+    CurrentVersion: 'v0.16.2',
+    LatestVersion: 'v0.16.2',
     UpdateAvailable: true,
     IgnoredVersion: '',
     ReleaseNotes:
-      '### Ambra v0.16.1\n- Admin Update Checker & Playback Reports\n- TOTP 2FA, Invite Links & OIDC SSO\n- Mobile Player Gestures, Photo Lightbox & 2D EPG Guide',
-    ReleaseUrl: 'https://github.com/Iky002/Ambra/releases/tag/v0.16.1',
-    AssetUrl: 'https://github.com/Iky002/Ambra/releases/download/v0.16.1/ambra-linux-amd64.tar.gz',
+      '### Ambra v0.16.2\n- Admin Update Checker & Playback Reports\n- TOTP 2FA, Invite Links & OIDC SSO\n- Mobile Player Gestures, Photo Lightbox & 2D EPG Guide',
+    ReleaseUrl: 'https://github.com/Iky002/Ambra/releases/tag/v0.16.2',
+    AssetUrl: 'https://github.com/Iky002/Ambra/releases/download/v0.16.2/ambra-linux-amd64.tar.gz',
     DeploymentType: 'docker',
     PublishedAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
     CheckedAt: new Date().toISOString(),
@@ -3799,7 +3799,7 @@ export async function demoFetch<T>(
           UserId: sessionUserId,
           UserName: caller.user?.Name || sessionUserId,
           Client: 'Ambra Web',
-          ApplicationVersion: '0.16.1',
+          ApplicationVersion: '0.16.2',
           DeviceName: 'Web Browser (Demo)',
           DeviceId: `dev-web-${sessionUserId}`,
           LastActivityDate: new Date().toISOString(),
@@ -7112,7 +7112,7 @@ export async function demoFetch<T>(
       DeviceId: 'dev-demo-web-01',
       DeviceName: 'Ambra Web Demo',
       AppName: 'Ambra Web',
-      AppVersion: '0.16.1',
+      AppVersion: '0.16.2',
       DateAdded: new Date().toISOString(),
     }
     demoQuickConnectSessions.set(secret, session)
