@@ -34,4 +34,25 @@ describe('ScrollToTop', () => {
     expect(window.scrollY).toBe(0)
     expect(document.documentElement.scrollTop).toBe(0)
   })
+
+  it('preserves window scroll position when switching between Admin Console tabs', () => {
+    render(
+      <MemoryRouter initialEntries={['/admin/livetv']}>
+        <ScrollToTop />
+        <Routes>
+          <Route path="/admin/livetv" element={<Link to="/admin/settings">系统设置</Link>} />
+          <Route path="/admin/settings" element={<div>系统设置面板</div>} />
+        </Routes>
+      </MemoryRouter>,
+    )
+
+    Object.defineProperty(window, 'scrollY', { value: 420, writable: true, configurable: true })
+    document.documentElement.scrollTop = 420
+
+    fireEvent.click(screen.getByText('系统设置'))
+
+    expect(screen.getByText('系统设置面板')).toBeInTheDocument()
+    expect(window.scrollY).toBe(420)
+    expect(document.documentElement.scrollTop).toBe(420)
+  })
 })

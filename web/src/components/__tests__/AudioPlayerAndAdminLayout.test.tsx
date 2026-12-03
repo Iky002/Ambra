@@ -78,9 +78,14 @@ describe('Batch 4C Web UI 功能测试 (Admin Tab 滚动保持 + 全局音乐播
     )
 
     const tabNav = await screen.findByTestId('admin-tab-nav')
-    // 模拟用户在窄屏横向滑动标签栏到 260px
+    // 模拟用户在窄屏横向滑动标签栏到 260px，且在宽屏纵向滚动侧边栏到 180px
     Object.defineProperty(tabNav, 'scrollLeft', {
       value: 260,
+      writable: true,
+      configurable: true,
+    })
+    Object.defineProperty(tabNav, 'scrollTop', {
+      value: 180,
       writable: true,
       configurable: true,
     })
@@ -93,10 +98,11 @@ describe('Batch 4C Web UI 功能测试 (Admin Tab 滚动保持 + 全局音乐播
       expect(devicesLink).toHaveAttribute('aria-current', 'page')
     })
 
-    // 确认 AdminPage 未被卸载重挂（同一 DOM 节点且 scrollLeft 保持 260）
+    // 确认 AdminPage 未被卸载重挂（同一 DOM 节点且 scrollLeft / scrollTop 均保留）
     const tabNavAfter = screen.getByTestId('admin-tab-nav')
     expect(tabNavAfter).toBe(tabNav)
     expect(tabNavAfter.scrollLeft).toBe(260)
+    expect(tabNavAfter.scrollTop).toBe(180)
   })
 
   it('AudioPlayerBar + AudioPlayerProvider 支持队列播放、上一曲/下一曲切换及同步 LRC 歌词抽屉', async () => {
