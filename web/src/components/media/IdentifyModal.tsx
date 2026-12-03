@@ -46,6 +46,9 @@ export function IdentifyModal({
   const [year, setYear] = useState('')
   const [tmdbId, setTmdbId] = useState('')
   const [imdbId, setImdbId] = useState('')
+  const [tvdbId, setTvdbId] = useState('')
+  const [doubanId, setDoubanId] = useState('')
+  const [bangumiId, setBangumiId] = useState('')
   const [replaceAllImages, setReplaceAllImages] = useState(true)
   const [results, setResults] = useState<RemoteSearchResult[]>([])
   const [searched, setSearched] = useState(false)
@@ -57,6 +60,9 @@ export function IdentifyModal({
     setYear(item.ProductionYear != null ? String(item.ProductionYear) : '')
     setTmdbId(item.ProviderIds?.Tmdb || '')
     setImdbId(item.ProviderIds?.Imdb || '')
+    setTvdbId(item.ProviderIds?.Tvdb || '')
+    setDoubanId(item.ProviderIds?.Douban || '')
+    setBangumiId(item.ProviderIds?.Bangumi || '')
     setReplaceAllImages(true)
     setResults([])
     setSearched(false)
@@ -70,6 +76,9 @@ export function IdentifyModal({
       const providerIds: Record<string, string> = {}
       if (tmdbId.trim()) providerIds.Tmdb = tmdbId.trim()
       if (imdbId.trim()) providerIds.Imdb = imdbId.trim()
+      if (tvdbId.trim()) providerIds.Tvdb = tvdbId.trim()
+      if (doubanId.trim()) providerIds.Douban = doubanId.trim()
+      if (bangumiId.trim()) providerIds.Bangumi = bangumiId.trim()
       const trimmedYear = year.trim()
       const parsedYear = trimmedYear ? Number(trimmedYear) : undefined
       const validYear =
@@ -118,7 +127,14 @@ export function IdentifyModal({
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault()
-    if (!name.trim() && !tmdbId.trim() && !imdbId.trim()) {
+    if (
+      !name.trim() &&
+      !tmdbId.trim() &&
+      !imdbId.trim() &&
+      !tvdbId.trim() &&
+      !doubanId.trim() &&
+      !bangumiId.trim()
+    ) {
       setError(t('modal.identify.missingCriteria'))
       return
     }
@@ -185,29 +201,67 @@ export function IdentifyModal({
             </label>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-4">
-              <label className="flex items-center gap-2 text-xs text-zinc-300">
-                <span>{t('modal.identify.fieldImdbIdLabel')}</span>
-                <input
-                  type="text"
-                  value={imdbId}
-                  onChange={(e) => setImdbId(e.target.value)}
-                  placeholder="tt1375666"
-                  className="w-32 rounded-lg border border-white/10 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400/60"
-                />
-              </label>
+          <div className="grid gap-3 sm:grid-cols-4">
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-zinc-300">
+                {t('modal.identify.fieldImdbIdLabel')}
+              </span>
+              <input
+                type="text"
+                value={imdbId}
+                onChange={(e) => setImdbId(e.target.value)}
+                placeholder="tt1375666"
+                className="w-full rounded-xl border border-white/10 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400/60"
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-zinc-300">
+                {t('modal.identify.fieldTvdbId')}
+              </span>
+              <input
+                type="text"
+                value={tvdbId}
+                onChange={(e) => setTvdbId(e.target.value)}
+                placeholder="121361"
+                className="w-full rounded-xl border border-white/10 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400/60"
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-zinc-300">
+                {t('modal.identify.fieldDoubanId')}
+              </span>
+              <input
+                type="text"
+                value={doubanId}
+                onChange={(e) => setDoubanId(e.target.value)}
+                placeholder="1292052"
+                className="w-full rounded-xl border border-white/10 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400/60"
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-zinc-300">
+                {t('modal.identify.fieldBangumiId')}
+              </span>
+              <input
+                type="text"
+                value={bangumiId}
+                onChange={(e) => setBangumiId(e.target.value)}
+                placeholder="328609"
+                className="w-full rounded-xl border border-white/10 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400/60"
+              />
+            </label>
+          </div>
 
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
-                <input
-                  type="checkbox"
-                  checked={replaceAllImages}
-                  onChange={(e) => setReplaceAllImages(e.target.checked)}
-                  className="h-4 w-4 rounded border-white/20 bg-zinc-900 accent-amber-500"
-                />
-                <span>{t('modal.identify.replaceImages')}</span>
-              </label>
-            </div>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+              <input
+                type="checkbox"
+                checked={replaceAllImages}
+                onChange={(e) => setReplaceAllImages(e.target.checked)}
+                className="h-4 w-4 rounded border-white/20 bg-zinc-900 accent-amber-500"
+              />
+              <span>{t('modal.identify.replaceImages')}</span>
+            </label>
 
             <button
               type="submit"

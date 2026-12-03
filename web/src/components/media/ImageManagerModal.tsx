@@ -15,7 +15,26 @@ import { useI18n } from '../../i18n/I18nContext'
 import { AdminModal, FeedbackBanner } from '../../pages/admin/adminUtils'
 
 type ModalTab = 'current' | 'remote' | 'upload'
-type ImageKind = 'Primary' | 'Backdrop'
+export const IMAGE_KINDS = [
+  'Primary',
+  'Backdrop',
+  'Logo',
+  'Thumb',
+  'Banner',
+  'Art',
+  'Disc',
+] as const
+export type ImageKind = (typeof IMAGE_KINDS)[number]
+
+const IMAGE_KIND_LABEL_KEYS: Record<string, string> = {
+  primary: 'modal.images.typePrimaryParen',
+  backdrop: 'modal.images.typeBackdropParen',
+  logo: 'modal.images.typeLogo',
+  thumb: 'modal.images.typeThumb',
+  banner: 'modal.images.typeBanner',
+  art: 'modal.images.typeArt',
+  disc: 'modal.images.typeDisc',
+}
 
 const ALLOWED_IMAGE_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
 const MAX_POSTER_UPLOAD_BYTES = 15 * 1024 * 1024 // 15 MB
@@ -38,6 +57,11 @@ export function ImageManagerModal({
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const mountedRef = useRef(true)
   const activeReaderRef = useRef<FileReader | null>(null)
+
+  const getImageKindLabel = (kind: string): string => {
+    const key = IMAGE_KIND_LABEL_KEYS[kind.toLowerCase()]
+    return key ? t(key) : kind
+  }
 
   useEffect(() => {
     mountedRef.current = true
@@ -100,13 +124,7 @@ export function ImageManagerModal({
       api.deleteItemImage(itemId, type, index ?? 0),
     onSuccess: async (_, vars) => {
       await invalidateAll()
-      const lower = vars.type.toLowerCase()
-      const label =
-        lower === 'backdrop'
-          ? t('modal.images.typeBackdropParen')
-          : lower === 'primary'
-            ? t('modal.images.typePrimaryParen')
-            : vars.type
+      const label = getImageKindLabel(vars.type)
       const msg = t('modal.images.deleteSuccess', { label })
       setFeedback({ type: 'success', message: msg })
       onUpdated?.(msg)
@@ -127,7 +145,9 @@ export function ImageManagerModal({
       const msg =
         vars.type === 'Backdrop'
           ? t('modal.images.downloadSuccessBackdrop')
-          : t('modal.images.downloadSuccessPrimary')
+          : vars.type === 'Primary'
+            ? t('modal.images.downloadSuccessPrimary')
+            : t('modal.images.downloadSuccessGeneric', { label: getImageKindLabel(vars.type) })
       setFeedback({ type: 'success', message: msg })
       onUpdated?.(msg)
     },
@@ -154,7 +174,9 @@ export function ImageManagerModal({
       const msg =
         vars.type === 'Backdrop'
           ? t('modal.images.uploadSuccessBackdrop')
-          : t('modal.images.uploadSuccessPrimary')
+          : vars.type === 'Primary'
+            ? t('modal.images.uploadSuccessPrimary')
+            : t('modal.images.uploadSuccessGeneric', { label: getImageKindLabel(vars.type) })
       setFeedback({ type: 'success', message: msg })
       onUpdated?.(msg)
     },
@@ -175,7 +197,9 @@ export function ImageManagerModal({
       const msg =
         vars.type === 'Backdrop'
           ? t('modal.images.urlSuccessBackdrop')
-          : t('modal.images.urlSuccessPrimary')
+          : vars.type === 'Primary'
+            ? t('modal.images.urlSuccessPrimary')
+            : t('modal.images.urlSuccessGeneric', { label: getImageKindLabel(vars.type) })
       setFeedback({ type: 'success', message: msg })
       onUpdated?.(msg)
     },
@@ -374,25 +398,23 @@ export function ImageManagerModal({
           </div>
         )}
 
-        {/* Tab 2: 远端选取（TMDB 候选） */}
+        {/* Tab 2: 远端选取 */}
         {activeTab === 'remote' && (
           <div className="space-y-4">
-            <div className="flex items-center justify-between gap-3">
-              <div className="inline-flex rounded-xl border border-white/10 bg-zinc-950 p-1">
-                {(['Primary', 'Backdrop'] as const).map((kind) => (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="inline-flex flex-wrap gap-1 rounded-xl border border-white/10 bg-zinc-950 p-1">
+                {IMAGE_KINDS.map((kind) => (
                   <button
                     key={kind}
                     type="button"
                     onClick={() => setRemoteType(kind)}
-                    className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all ${
+                    className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-all ${
                       remoteType === kind
                         ? 'bg-amber-500 text-zinc-950'
                         : 'text-zinc-400 hover:text-zinc-100'
                     }`}
                   >
-                    {kind === 'Primary'
-                      ? t('modal.images.typePrimaryParen')
-                      : t('modal.images.typeBackdropParen')}
+                    {getImageKindLabel(kind)}
                   </button>
                 ))}
               </div>
@@ -412,7 +434,7 @@ export function ImageManagerModal({
             ) : (
               <div
                 className={`grid gap-4 ${
-                  remoteType === 'Primary'
+                  remoteType === 'Primary' || remoteType === 'Disc'
                     ? 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4'
                     : 'grid-cols-1 sm:grid-cols-2'
                 }`}
@@ -424,14 +446,22 @@ export function ImageManagerModal({
                   >
                     <div
                       className={`relative overflow-hidden bg-zinc-900 ${
-                        remoteType === 'Primary' ? 'aspect-[2/3]' : 'aspect-video'
+                        remoteType === 'Primary'
+                          ? 'aspect-[2/3]'
+                          : remoteType === 'Disc'
+                            ? 'aspect-square'
+                            : 'aspect-video'
                       }`}
                     >
                       <img
                         src={img.ThumbnailUrl || img.Url}
                         alt={t('modal.images.candidateAlt', { index: idx + 1 })}
                         loading="lazy"
-                        className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                        className={`h-full w-full transition-transform duration-300 group-hover:scale-105 ${
+                          remoteType === 'Logo' || remoteType === 'Disc'
+                            ? 'object-contain p-3'
+                            : 'object-cover'
+                        }`}
                       />
                       <div className="absolute inset-x-2 top-2 flex items-center justify-between gap-1">
                         {img.ProviderName && (
@@ -473,25 +503,23 @@ export function ImageManagerModal({
         {/* Tab 3: 上传 / URL 替换 */}
         {activeTab === 'upload' && (
           <div className="space-y-5">
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <span className="text-xs font-medium text-zinc-400">
                 {t('modal.images.targetTypeLabel')}
               </span>
-              <div className="inline-flex rounded-xl border border-white/10 bg-zinc-950 p-1">
-                {(['Primary', 'Backdrop'] as const).map((kind) => (
+              <div className="inline-flex flex-wrap gap-1 rounded-xl border border-white/10 bg-zinc-950 p-1">
+                {IMAGE_KINDS.map((kind) => (
                   <button
                     key={kind}
                     type="button"
                     onClick={() => setUploadType(kind)}
-                    className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all ${
+                    className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-all ${
                       uploadType === kind
                         ? 'bg-amber-500 text-zinc-950'
                         : 'text-zinc-400 hover:text-zinc-100'
                     }`}
                   >
-                    {kind === 'Primary'
-                      ? t('modal.images.typePrimaryParen')
-                      : t('modal.images.typeBackdropParen')}
+                    {getImageKindLabel(kind)}
                   </button>
                 ))}
               </div>

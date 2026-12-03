@@ -55,6 +55,7 @@ export function UsersTab() {
 
   const [policyTarget, setPolicyTarget] = useState<UserDto | null>(null)
   const [draftPolicy, setDraftPolicy] = useState<UserPolicy>({})
+  const [remoteBitrateMbpsInput, setRemoteBitrateMbpsInput] = useState('0')
   const [blockedTagsInput, setBlockedTagsInput] = useState('')
   const [allowedTagsInput, setAllowedTagsInput] = useState('')
   const [savingPolicy, setSavingPolicy] = useState(false)
@@ -231,8 +232,19 @@ export function UsersTab() {
     const blockedTags = Array.isArray(p.BlockedTags) ? [...p.BlockedTags] : []
     const allowedTags = Array.isArray(p.AllowedTags) ? [...p.AllowedTags] : []
     const blockUnrated = Array.isArray(p.BlockUnratedItems) ? [...p.BlockUnratedItems] : []
+    const streamLimit =
+      typeof p.SimultaneousStreamLimit === 'number' && p.SimultaneousStreamLimit > 0
+        ? Math.floor(p.SimultaneousStreamLimit)
+        : 0
+    const bitrateBps =
+      typeof p.RemoteClientBitrateLimit === 'number' && p.RemoteClientBitrateLimit > 0
+        ? p.RemoteClientBitrateLimit
+        : 0
     setModalError(null)
     setPolicyTarget(u)
+    setRemoteBitrateMbpsInput(
+      bitrateBps > 0 ? String(Math.round((bitrateBps / 1_000_000) * 100) / 100) : '0',
+    )
     setBlockedTagsInput(blockedTags.join(', '))
     setAllowedTagsInput(allowedTags.join(', '))
     setDraftPolicy({
@@ -255,6 +267,8 @@ export function UsersTab() {
       BlockUnratedItems: blockUnrated,
       BlockedTags: blockedTags,
       AllowedTags: allowedTags,
+      SimultaneousStreamLimit: streamLimit,
+      RemoteClientBitrateLimit: bitrateBps,
     })
   }
 
@@ -289,6 +303,12 @@ export function UsersTab() {
     setModalError(null)
     setFeedback(null)
     try {
+      const parsedStreamLimit = Math.max(
+        0,
+        Math.floor(Number(draftPolicy.SimultaneousStreamLimit) || 0),
+      )
+      const parsedBitrateMbps = Math.max(0, Number(remoteBitrateMbpsInput) || 0)
+      const parsedBitrateBps = Math.round(parsedBitrateMbps * 1_000_000)
       const nextPolicy: UserPolicy = {
         ...draftPolicy,
         MaxParentalRating: draftPolicy.MaxParentalRating,
@@ -297,6 +317,8 @@ export function UsersTab() {
           : [],
         BlockedTags: parseTagList(blockedTagsInput),
         AllowedTags: parseTagList(allowedTagsInput),
+        SimultaneousStreamLimit: parsedStreamLimit,
+        RemoteClientBitrateLimit: parsedBitrateBps,
       }
       await api.updateUserPolicy(policyTarget.Id, nextPolicy)
       await invalidateUsers()
@@ -863,6 +885,59 @@ export function UsersTab() {
             label={t('admin.users.liveTvManageLabel')}
             description={t('admin.users.liveTvManageDesc')}
           />
+
+          <div className="space-y-3 rounded-xl border border-white/8 bg-white/[0.02] p-4">
+            <p className="text-xs font-semibold text-amber-300">
+              {t('admin.users.quotaSectionTitle')}
+            </p>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="user-simultaneous-stream-limit"
+                  className="mb-1.5 block text-xs font-medium text-zinc-400"
+                >
+                  {t('admin.users.streamLimitLabel')}
+                </label>
+                <input
+                  id="user-simultaneous-stream-limit"
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={draftPolicy.SimultaneousStreamLimit ?? 0}
+                  onChange={(e) =>
+                    setDraftPolicy((p) => ({
+                      ...p,
+                      SimultaneousStreamLimit: Math.max(0, Math.floor(Number(e.target.value) || 0)),
+                    }))
+                  }
+                  className="w-full rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                />
+                <p className="mt-1 text-[11px] text-zinc-500">
+                  {t('admin.users.streamLimitHint')}
+                </p>
+              </div>
+              <div>
+                <label
+                  htmlFor="user-remote-bitrate-limit"
+                  className="mb-1.5 block text-xs font-medium text-zinc-400"
+                >
+                  {t('admin.users.remoteBitrateLabel')}
+                </label>
+                <input
+                  id="user-remote-bitrate-limit"
+                  type="number"
+                  min={0}
+                  step="0.5"
+                  value={remoteBitrateMbpsInput}
+                  onChange={(e) => setRemoteBitrateMbpsInput(e.target.value)}
+                  className="w-full rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-2 font-mono text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                />
+                <p className="mt-1 text-[11px] text-zinc-500">
+                  {t('admin.users.remoteBitrateHint')}
+                </p>
+              </div>
+            </div>
+          </div>
 
           <div className="space-y-3.5 rounded-xl border border-white/8 bg-white/[0.02] p-4">
             <p className="text-xs font-semibold text-amber-300">

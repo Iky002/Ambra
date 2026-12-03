@@ -37,24 +37,27 @@ import (
 // --- Item Metadata Update & Editor ---
 
 type itemUpdateRequest struct {
-	Name              string            `json:"Name"`
-	OriginalTitle     *string           `json:"OriginalTitle"`
-	SortName          string            `json:"SortName"`
-	Overview          *string           `json:"Overview"`
-	Taglines          []string          `json:"Taglines"`
-	OfficialRating    *string           `json:"OfficialRating"`
-	CommunityRating   *float64          `json:"CommunityRating"`
-	CriticRating      *float64          `json:"CriticRating"`
-	ProductionYear    *int              `json:"ProductionYear"`
-	IndexNumber       *int              `json:"IndexNumber"`
-	ParentIndexNumber *int              `json:"ParentIndexNumber"`
-	PremiereDate      string            `json:"PremiereDate"`
-	Genres            []string          `json:"Genres"`
-	Tags              []string          `json:"Tags"`
-	Studios           []dto.NameIdPair  `json:"Studios"`
-	ProviderIds       map[string]string `json:"ProviderIds"`
-	LockData          *bool             `json:"LockData"`
-	LockedFields      []string          `json:"LockedFields"`
+	Name              string               `json:"Name"`
+	OriginalTitle     *string              `json:"OriginalTitle"`
+	SortName          string               `json:"SortName"`
+	Overview          *string              `json:"Overview"`
+	Taglines          []string             `json:"Taglines"`
+	OfficialRating    *string              `json:"OfficialRating"`
+	CommunityRating   *float64             `json:"CommunityRating"`
+	CriticRating      *float64             `json:"CriticRating"`
+	ProductionYear    *int                 `json:"ProductionYear"`
+	IndexNumber       *int                 `json:"IndexNumber"`
+	ParentIndexNumber *int                 `json:"ParentIndexNumber"`
+	PremiereDate      string               `json:"PremiereDate"`
+	Status            *string              `json:"Status"`
+	Genres            []string             `json:"Genres"`
+	Tags              []string             `json:"Tags"`
+	Studios           []dto.NameIdPair     `json:"Studios"`
+	People            []dto.BaseItemPerson `json:"People"`
+	Chapters          []dto.ChapterInfo    `json:"Chapters"`
+	ProviderIds       map[string]string    `json:"ProviderIds"`
+	LockData          *bool                `json:"LockData"`
+	LockedFields      []string             `json:"LockedFields"`
 }
 
 func rawJSONKeyPresent(raw map[string]json.RawMessage, key string) (json.RawMessage, bool) {
@@ -180,6 +183,22 @@ func (h *Handler) handleUpdateItem(w http.ResponseWriter, r *http.Request) {
 			rec.PremiereDate = &ts
 		}
 	}
+	if rawVal, ok := rawJSONKeyPresent(rawFields, "Status"); ok && isNullOrEmptyJSON(rawVal) {
+		rec.Extra.Status = ""
+	} else if req.Status != nil {
+		rec.Extra.Status = strings.TrimSpace(*req.Status)
+	}
+	if req.Chapters != nil {
+		chapters := make([]sqlite.ChapterRecord, 0, len(req.Chapters))
+		for _, ch := range req.Chapters {
+			chapters = append(chapters, sqlite.ChapterRecord{
+				StartPositionTicks: ch.StartPositionTicks,
+				Name:               strings.TrimSpace(ch.Name),
+				MarkerType:         strings.TrimSpace(ch.MarkerType),
+			})
+		}
+		rec.Extra.Chapters = chapters
+	}
 	if req.ProviderIds != nil {
 		rec.Extra.ProviderIDs = req.ProviderIds
 	}
@@ -211,6 +230,26 @@ func (h *Handler) handleUpdateItem(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		_ = h.repo.ReplaceItemTaxonomies(r.Context(), rec.ID, "studio", names)
+	}
+	if req.People != nil {
+		peopleIn := make([]sqlite.PersonInput, 0, len(req.People))
+		for idx, p := range req.People {
+			name := strings.TrimSpace(p.Name)
+			if name == "" {
+				continue
+			}
+			pType := strings.TrimSpace(p.Type)
+			if pType == "" {
+				pType = "Actor"
+			}
+			peopleIn = append(peopleIn, sqlite.PersonInput{
+				Name:      name,
+				Role:      strings.TrimSpace(p.Role),
+				Type:      pType,
+				SortOrder: idx,
+			})
+		}
+		_ = h.repo.ReplaceItemPeople(r.Context(), rec.ID, peopleIn)
 	}
 	var peopleNames []string
 	if people, err := h.repo.GetPeopleByItemID(r.Context(), rec.ID); err == nil {

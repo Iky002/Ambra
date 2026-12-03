@@ -120,7 +120,7 @@ export function buildEmbyAuthHeader(token?: string): string {
     'Client="Ambra Web"',
     'Device="Web Browser"',
     `DeviceId="${deviceId}"`,
-    'Version="0.14.0"',
+    'Version="0.15.0"',
   ]
   if (token) {
     parts.push(`Token="${token}"`)
@@ -1202,7 +1202,10 @@ export const api = {
   getItemImages: (itemId: string) =>
     embyFetch<ItemImageInfo[]>(`/emby/Items/${encodeURIComponent(itemId)}/Images`),
 
-  getRemoteImages: (itemId: string, type?: 'Primary' | 'Backdrop') => {
+  getRemoteImages: (
+    itemId: string,
+    type?: 'Primary' | 'Backdrop' | 'Logo' | 'Thumb' | 'Banner' | 'Art' | 'Disc' | string,
+  ) => {
     const q = new URLSearchParams()
     if (type) q.set('Type', type)
     const qs = q.toString()
@@ -1467,6 +1470,53 @@ export const api = {
     embyFetch<BackupRestoreResult>('/emby/BackupRestore/Restore', {
       method: 'POST',
       body: JSON.stringify({ Name: name }),
+    }),
+
+  getBackupDownloadUrl: (name: string) =>
+    `/emby/BackupRestore/Backups/${encodeURIComponent(name)}`,
+
+  downloadBackup: async (name: string): Promise<Blob> => {
+    const path = `/emby/BackupRestore/Backups/${encodeURIComponent(name)}`
+    if (isDemoMode()) {
+      const demo = await loadDemoServer()
+      return demo.demoFetch<Blob>(path, { method: 'GET' }, true)
+    }
+    const auth = getStoredAuth()
+    const token = auth?.accessToken
+    if (!token) {
+      throw new ApiError(401, translateForLocale(getActiveLocale(), 'api.error.notAuthenticated'))
+    }
+    const res = await fetch(path, {
+      method: 'GET',
+      headers: {
+        Authorization: buildEmbyAuthHeader(token),
+        'Accept-Language': getActiveLocale(),
+      },
+    })
+    if (res.status === 401) {
+      const latestToken = getStoredAuth()?.accessToken
+      if (!latestToken || latestToken === token) {
+        clearAuth()
+        window.dispatchEvent(new CustomEvent('ambra:unauthorized'))
+      }
+      throw new ApiError(401, translateForLocale(getActiveLocale(), 'api.error.sessionExpired'))
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => '')
+      throw new ApiError(
+        res.status,
+        text ||
+          translateForLocale(getActiveLocale(), 'api.error.requestFailedStatus', {
+            status: res.status,
+          }),
+      )
+    }
+    return await res.blob()
+  },
+
+  deleteBackup: (name: string) =>
+    embyFetch<void>(`/emby/BackupRestore/Backups/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
     }),
 
   // ==================== v0.9.1 Theme Songs, ForgotPassword & Live TV Stream ====================

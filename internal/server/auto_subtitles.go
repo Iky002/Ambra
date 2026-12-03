@@ -1,0 +1,318 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/ambra-media/ambra/internal/config"
+	"github.com/ambra-media/ambra/internal/core/scanner"
+	"github.com/ambra-media/ambra/internal/pkg/guid"
+	"github.com/ambra-media/ambra/internal/plugins"
+	"github.com/ambra-media/ambra/internal/store/sqlite"
+)
+
+type autoSubtitleOptions struct {
+	DownloadMovieSubtitles   bool     `json:"DownloadMovieSubtitles"`
+	DownloadEpisodeSubtitles bool     `json:"DownloadEpisodeSubtitles"`
+	DownloadLanguages        []string `json:"DownloadLanguages"`
+	RequireHashMatch         bool     `json:"RequireHashMatch"`
+}
+
+var autoAllowedSubFormats = map[string]bool{
+	"srt": true,
+	"ass": true,
+	"ssa": true,
+	"vtt": true,
+	"sub": true,
+}
+
+const (
+	maxAutoSubtitleItemsPerRun = 100
+	maxAutoSubtitleBytes       = 5 << 20
+)
+
+func runAutoDownloadSubtitles(
+	ctx context.Context,
+	store *sqlite.Store,
+	libRepo *sqlite.LibraryRepo,
+	userRepo *sqlite.UserRepo,
+	registry *plugins.Registry,
+	cfg *config.Config,
+	reportProgress func(float64),
+) error {
+	if reportProgress != nil {
+		reportProgress(5)
+	}
+	if store == nil || libRepo == nil || userRepo == nil || registry == nil {
+		if reportProgress != nil {
+			reportProgress(100)
+		}
+		return nil
+	}
+	providers := registry.SubtitleProviders()
+	if len(providers) == 0 {
+		if reportProgress != nil {
+			reportProgress(100)
+		}
+		return nil
+	}
+
+	rawOpts, err := userRepo.GetServerConfig(ctx, "encoding_subtitle_options")
+	if err != nil || strings.TrimSpace(rawOpts) == "" {
+		if reportProgress != nil {
+			reportProgress(100)
+		}
+		return nil
+	}
+	var opts autoSubtitleOptions
+	if err := json.Unmarshal([]byte(rawOpts), &opts); err != nil {
+		if reportProgress != nil {
+			reportProgress(100)
+		}
+		return nil
+	}
+	var types []string
+	if opts.DownloadMovieSubtitles {
+		types = append(types, "Movie")
+	}
+	if opts.DownloadEpisodeSubtitles {
+		types = append(types, "Episode")
+	}
+	if len(types) == 0 {
+		if reportProgress != nil {
+			reportProgress(100)
+		}
+		return nil
+	}
+	langs := opts.DownloadLanguages
+	if len(langs) == 0 {
+		langs = []string{"zh-CN"}
+	}
+
+	items, _, err := libRepo.QueryItems(ctx, sqlite.ItemFilter{
+		IncludeItemTypes: types,
+		Limit:            maxAutoSubtitleItemsPerRun,
+		Recursive:        true,
+	})
+	if err != nil {
+		return err
+	}
+	if len(items) == 0 {
+		if reportProgress != nil {
+			reportProgress(100)
+		}
+		return nil
+	}
+
+	for idx, it := range items {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		if reportProgress != nil {
+			reportProgress(10 + 85*float64(idx+1)/float64(len(items)))
+		}
+		rec, rErr := libRepo.GetItemRecordByID(ctx, it.Id)
+		if rErr != nil || rec == nil {
+			continue
+		}
+		sources, _ := libRepo.GetMediaSourcesByItemID(ctx, rec.ID)
+		var msID, mediaPath string
+		var existingSubs []sqlite.MediaStreamRecord
+		if len(sources) > 0 {
+			msID = sources[0].ID
+			mediaPath = sources[0].Path
+			for _, st := range sources[0].Streams {
+				if strings.EqualFold(st.StreamType, "Subtitle") {
+					existingSubs = append(existingSubs, st)
+				}
+			}
+		} else {
+			mediaPath = rec.Path
+		}
+
+		for _, lang := range langs {
+			lang = strings.TrimSpace(lang)
+			if lang == "" || hasSubtitleForLang(existingSubs, lang) {
+				continue
+			}
+			sq := plugins.SubtitleSearchQuery{
+				ItemID:        rec.ID,
+				ItemType:      rec.Type,
+				Title:         rec.Name,
+				OriginalTitle: rec.OriginalTitle,
+				Language:      lang,
+				ProviderIDs:   rec.Extra.ProviderIDs,
+				MediaPath:     mediaPath,
+			}
+			if rec.ProductionYear != nil {
+				sq.Year = *rec.ProductionYear
+			}
+			if rec.ParentIndexNumber != nil {
+				sq.SeasonNumber = *rec.ParentIndexNumber
+			}
+			if rec.IndexNumber != nil {
+				sq.EpisodeNumber = *rec.IndexNumber
+			}
+
+			downloaded := false
+			for _, sp := range providers {
+				hits, sErr := sp.SearchSubtitles(ctx, sq)
+				if sErr != nil || len(hits) == 0 {
+					continue
+				}
+				var chosen *plugins.RemoteSubtitleInfo
+				for i := range hits {
+					if opts.RequireHashMatch && !hits[i].IsHashMatch {
+						continue
+					}
+					chosen = &hits[i]
+					break
+				}
+				if chosen == nil {
+					continue
+				}
+				dlRes, dErr := sp.DownloadSubtitle(ctx, chosen.ID)
+				if dErr != nil || dlRes == nil || len(dlRes.Content) == 0 || len(dlRes.Content) > maxAutoSubtitleBytes {
+					continue
+				}
+				format := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(dlRes.Format)), ".")
+				if format == "" {
+					format = "srt"
+				}
+				if !autoAllowedSubFormats[format] {
+					continue
+				}
+				subLang := sanitizeAutoSubLang(dlRes.Language)
+				if subLang == "" {
+					subLang = sanitizeAutoSubLang(lang)
+				}
+				if subLang == "" {
+					subLang = "und"
+				}
+				if saveErr := persistAutoDownloadedSubtitle(ctx, store, cfg, rec.ID, msID, subLang, format, dlRes.Content); saveErr != nil {
+					slog.Warn("auto-subtitle: failed to persist subtitle", "item_id", rec.ID, "error", saveErr)
+					continue
+				}
+				downloaded = true
+				break
+			}
+			if downloaded {
+				existingSubs = append(existingSubs, sqlite.MediaStreamRecord{StreamType: "Subtitle", Language: lang})
+			}
+		}
+	}
+	if reportProgress != nil {
+		reportProgress(100)
+	}
+	return nil
+}
+
+func hasSubtitleForLang(subs []sqlite.MediaStreamRecord, target string) bool {
+	want := normalizeAutoLangGroup(target)
+	for _, s := range subs {
+		if normalizeAutoLangGroup(s.Language) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeAutoLangGroup(lang string) string {
+	l := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(lang, "_", "-")))
+	switch {
+	case strings.HasPrefix(l, "zh"), l == "chi", l == "zho", l == "chs", l == "cht":
+		return "zh"
+	case strings.HasPrefix(l, "en"), l == "eng":
+		return "en"
+	case strings.HasPrefix(l, "ja"), l == "jpn":
+		return "ja"
+	case strings.HasPrefix(l, "ko"), l == "kor":
+		return "ko"
+	default:
+		return l
+	}
+}
+
+func sanitizeAutoSubLang(raw string) string {
+	raw = strings.ToLower(strings.TrimSpace(raw))
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			b.WriteRune(r)
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+func persistAutoDownloadedSubtitle(
+	ctx context.Context,
+	store *sqlite.Store,
+	cfg *config.Config,
+	itemID, mediaSourceID, lang, format string,
+	content []byte,
+) error {
+	cacheDir := filepath.Join(os.TempDir(), "ambra-subtitles", itemID)
+	if cfg != nil && strings.TrimSpace(cfg.SubtitleCacheDir()) != "" {
+		cacheDir = filepath.Join(cfg.SubtitleCacheDir(), "downloaded", itemID)
+	}
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		return err
+	}
+	destPath := filepath.Join(cacheDir, fmt.Sprintf("%s.%s.%s", itemID, lang, format))
+	tmpPath := destPath + ".tmp." + guid.New()[:8]
+	if err := os.WriteFile(tmpPath, content, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if mediaSourceID == "" {
+		_ = store.Reader.QueryRowContext(ctx,
+			`SELECT id FROM item_media_sources WHERE item_id = ? ORDER BY rowid ASC LIMIT 1`,
+			itemID,
+		).Scan(&mediaSourceID)
+	}
+	if mediaSourceID == "" {
+		mediaSourceID = itemID
+	}
+	cls := scanner.ClassifySubtitle(filepath.Base(destPath), format)
+	streamLang := lang
+	if cls.Language != "" && cls.Language != "und" {
+		streamLang = cls.Language
+	}
+	tx, err := store.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, _ = tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO item_media_sources (id, item_id, name, path, protocol, container)
+		VALUES (?, ?, '', '', 'File', '')`, mediaSourceID, itemID)
+	var maxIdx int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(stream_index), -1) FROM item_media_streams WHERE item_id = ?`,
+		itemID,
+	).Scan(&maxIdx); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO item_media_streams (
+			media_source_id, item_id, stream_index, stream_type, codec, language, sub_variant,
+			display_title, title, width, height, video_range, audio_layout, channels,
+			sample_rate, bitrate, is_default, is_forced, is_external, path
+		) VALUES (?, ?, ?, 'Subtitle', ?, ?, ?, ?, ?, 0, 0, NULL, NULL, 0, 0, 0, 0, 0, 1, ?)`,
+		mediaSourceID, itemID, maxIdx+1, format, streamLang, cls.SubVariant,
+		cls.DisplayTitle, filepath.Base(destPath), destPath,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

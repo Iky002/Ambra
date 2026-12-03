@@ -659,6 +659,9 @@ const DEMO_PLUGIN_DEFAULT_BASE_URLS: Record<string, string> = {
   'ambra.builtin.assrt': 'https://api.assrt.net/v1',
   'ambra.builtin.zimuku': 'https://srtku.com',
   'ambra.builtin.subhd': 'https://subhd.tv',
+  'ambra.builtin.douban': 'https://frodo.douban.com/api/v2',
+  'ambra.builtin.bangumi': 'https://api.bgm.tv/v0',
+  'ambra.builtin.fanart': 'https://webservice.fanart.tv/v3',
   'ambra.metadata.tmdb': 'https://api.themoviedb.org/3',
   'ambra.builtin.tvdb': 'https://api4.thetvdb.com/v4',
   'ambra.metadata.tvdb': 'https://api4.thetvdb.com/v4',
@@ -792,7 +795,7 @@ function mergePluginConfigForSave(
           (typeof effectivePrev[key] === 'string' && (effectivePrev[key] as string).trim() !== ''
             ? (effectivePrev[key] as string)
             : prevLowerMap.get(lower)) ||
-          (lower.includes('key')
+          (lower === 'api_key' || lower === 'apikey' || lower.endsWith('_api_key')
             ? prevLowerMap.get('apikey') || prevLowerMap.get('api_key')
             : undefined) ||
           (lower.includes('pin')
@@ -827,7 +830,7 @@ function mergePluginConfigForSave(
           typeof iv === 'string' &&
           iv.trim() === '' &&
           (ik.toLowerCase() === lower ||
-            (lower.includes('key') &&
+            ((lower === 'api_key' || lower === 'apikey' || lower.endsWith('_api_key')) &&
               (ik.toLowerCase() === 'api_key' || ik.toLowerCase() === 'apikey')) ||
             (lower.includes('pin') &&
               (ik.toLowerCase() === 'pin' || ik.toLowerCase() === 'tvdb_pin'))),
@@ -861,6 +864,7 @@ function createInitialDemoWebhooks(): WebhookInfo[] {
       Url: 'https://discord.com/api/webhooks/demo/ambra-notify',
       Secret: 'demo-hmac-secret',
       HasSecret: true,
+      Format: 'discord',
       Events: ['LibraryChanged', 'PlaybackStart'],
       Enabled: true,
       CreatedAt: Math.floor(Date.now() / 1000) - 86400,
@@ -1033,7 +1037,7 @@ function createInitialDemoNotifications(): DemoNotificationRecord[] {
     {
       Id: 'notif-demo-01',
       Date: new Date(now - 15 * 60_000).toISOString(),
-      Name: '欢迎体验 Ambra v0.14.0',
+      Name: '欢迎体验 Ambra v0.15.0',
       Description: '已上线应用内通知中心、家长控制分级过滤与 Quick Connect 设备授权码登录。',
       Level: 'Normal',
       readByUsers: new Set(),
@@ -3680,7 +3684,7 @@ export async function demoFetch<T>(
           UserId: sessionUserId,
           UserName: caller.user?.Name || sessionUserId,
           Client: 'Ambra Web',
-          ApplicationVersion: '0.14.0',
+          ApplicationVersion: '0.15.0',
           DeviceName: 'Web Browser (Demo)',
           DeviceId: `dev-web-${sessionUserId}`,
           LastActivityDate: new Date().toISOString(),
@@ -5520,6 +5524,8 @@ export async function demoFetch<T>(
       const clearSecret = Boolean(body.ClearSecret)
       const incomingSecret =
         typeof body.Secret === 'string' && body.Secret.trim() ? body.Secret.trim() : undefined
+      const formatVal =
+        typeof body.Format === 'string' && body.Format.trim() ? body.Format.trim().toLowerCase() : ''
       const enabledVal = body.Enabled !== undefined ? Boolean(body.Enabled) : true
       const existingId = typeof body.Id === 'string' ? body.Id.trim() : ''
       const existingIdx = existingId ? demoWebhooks.findIndex((w) => w.Id === existingId) : -1
@@ -5544,6 +5550,7 @@ export async function demoFetch<T>(
           Url: urlVal,
           Secret: nextSecret,
           HasSecret: Boolean(nextSecret),
+          Format: formatVal || prev.Format || 'ambra',
           Events: events.length > 0 ? events : ['*'],
           Enabled: enabledVal,
         }
@@ -5558,6 +5565,7 @@ export async function demoFetch<T>(
         Url: urlVal,
         Secret: incomingSecret,
         HasSecret: Boolean(incomingSecret),
+        Format: formatVal || 'ambra',
         Events: events.length > 0 ? events : ['*'],
         Enabled: enabledVal,
         CreatedAt: Math.floor(Date.now() / 1000),
@@ -6236,6 +6244,25 @@ export async function demoFetch<T>(
           Type: 'Backdrop',
         })
       }
+      const extraArtTypes = ['logo', 'thumb', 'banner', 'art', 'disc']
+      const normalizedFilter = filterType.toLowerCase()
+      if (extraArtTypes.includes(normalizedFilter)) {
+        const sampleUrl = normalizedFilter === 'disc' ? art.poster : art.backdrop || art.poster
+        if (sampleUrl && sampleUrl.startsWith('http') && !seenUrls.has(sampleUrl)) {
+          seenUrls.add(sampleUrl)
+          images.push({
+            ProviderName: 'Fanart.tv',
+            Url: sampleUrl,
+            ThumbnailUrl: sampleUrl,
+            Width: normalizedFilter === 'disc' ? 1000 : 1000,
+            Height: normalizedFilter === 'disc' ? 1000 : 562,
+            CommunityRating: 9.0,
+            VoteCount: 32,
+            Language: 'zh',
+            Type: filterType,
+          })
+        }
+      }
       if (images.length >= 12) break
     }
 
@@ -6587,6 +6614,21 @@ export async function demoFetch<T>(
     } else if (body.ProductionYear !== undefined) {
       item.ProductionYear = Number(body.ProductionYear)
     }
+    if (body.PremiereDate === null || body.PremiereDate === '') {
+      delete item.PremiereDate
+    } else if (typeof body.PremiereDate === 'string') {
+      item.PremiereDate = body.PremiereDate
+    }
+    if (body.ParentIndexNumber === null || body.ParentIndexNumber === '') {
+      delete item.ParentIndexNumber
+    } else if (body.ParentIndexNumber !== undefined) {
+      item.ParentIndexNumber = Number(body.ParentIndexNumber)
+    }
+    if (body.IndexNumber === null || body.IndexNumber === '') {
+      delete item.IndexNumber
+    } else if (body.IndexNumber !== undefined) {
+      item.IndexNumber = Number(body.IndexNumber)
+    }
     if (body.CommunityRating === null || body.CommunityRating === '') {
       delete item.CommunityRating
     } else if (body.CommunityRating !== undefined) {
@@ -6605,6 +6647,37 @@ export async function demoFetch<T>(
     }
     if (Array.isArray(body.Tags)) {
       item.Tags = body.Tags.map((t) => String(t).trim()).filter(Boolean)
+    }
+    if (Array.isArray(body.Studios)) {
+      item.Studios = body.Studios
+        .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+        .map((s) => ({ Name: String(s.Name ?? '').trim(), Id: String(s.Id ?? '') }))
+        .filter((s) => s.Name !== '')
+    }
+    if (Array.isArray(body.People)) {
+      item.People = body.People
+        .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
+        .map((p) => ({
+          Id: String(p.Id ?? ''),
+          Name: String(p.Name ?? '').trim(),
+          Role: String(p.Role ?? '').trim(),
+          Type: String(p.Type ?? 'Actor').trim() || 'Actor',
+        }))
+        .filter((p) => p.Name !== '')
+    }
+    if (Array.isArray(body.Chapters)) {
+      item.Chapters = body.Chapters
+        .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
+        .map((c) => ({
+          Name: String(c.Name ?? '').trim(),
+          StartPositionTicks: Math.max(0, Math.floor(Number(c.StartPositionTicks) || 0)),
+          ...(typeof c.MarkerType === 'string' && c.MarkerType.trim()
+            ? { MarkerType: c.MarkerType.trim() }
+            : {}),
+          ...(typeof c.ImageTag === 'string' && c.ImageTag.trim()
+            ? { ImageTag: c.ImageTag.trim() }
+            : {}),
+        }))
     }
     if (body.ProviderIds && typeof body.ProviderIds === 'object') {
       const nextProviders: Record<string, string> = {}
@@ -6747,6 +6820,26 @@ export async function demoFetch<T>(
       RequiresRestart: true,
     }
     return res as T
+  }
+
+  const backupItemMatch = pathname.match(/^\/emby\/BackupRestore\/Backups\/([^/]+)$/)
+  if (backupItemMatch) {
+    requireDemoAdmin(caller)
+    const name = decodeURIComponent(backupItemMatch[1])
+    const idx = demoBackups.findIndex((b) => b.Name === name)
+    if (idx < 0) {
+      throw new ApiError(404, `备份文件「${name}」不存在`)
+    }
+    if (method === 'GET') {
+      const target = demoBackups[idx]
+      const content = `Ambra Demo Backup Archive: ${target.Name}\nCreated: ${target.DateCreated}\nSize: ${target.Size}\n`
+      return new Blob([content], { type: 'application/zip' }) as T
+    }
+    if (method === 'DELETE') {
+      const [removed] = demoBackups.splice(idx, 1)
+      pushActivity(`已删除数据库备份「${removed.Name}」`, 'BackupDeleted', undefined, caller.userId)
+      return undefined as T
+    }
   }
 
   // ==================== 14.6 应用内通知中心 (Notifications) ====================
@@ -6904,7 +6997,7 @@ export async function demoFetch<T>(
       DeviceId: 'dev-demo-web-01',
       DeviceName: 'Ambra Web Demo',
       AppName: 'Ambra Web',
-      AppVersion: '0.14.0',
+      AppVersion: '0.15.0',
       DateAdded: new Date().toISOString(),
     }
     demoQuickConnectSessions.set(secret, session)

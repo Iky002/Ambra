@@ -66,6 +66,14 @@ export const WEBHOOK_EVENT_OPTIONS = [
   },
 ] as const
 
+export const WEBHOOK_FORMAT_OPTIONS = [
+  { id: 'ambra', labelKey: 'admin.webhooks.formatAmbra' },
+  { id: 'telegram', labelKey: 'admin.webhooks.formatTelegram' },
+  { id: 'bark', labelKey: 'admin.webhooks.formatBark' },
+  { id: 'wecom', labelKey: 'admin.webhooks.formatWecom' },
+  { id: 'discord', labelKey: 'admin.webhooks.formatDiscord' },
+] as const
+
 export function WebhooksTab() {
   const queryClient = useQueryClient()
   const { t, locale } = useI18n()
@@ -80,6 +88,7 @@ export function WebhooksTab() {
   const [editingHasSecret, setEditingHasSecret] = useState(false)
   const [name, setName] = useState('')
   const [url, setUrl] = useState('')
+  const [format, setFormat] = useState('ambra')
   const [secret, setSecret] = useState('')
   const [clearSecret, setClearSecret] = useState(false)
   const [enabled, setEnabled] = useState(true)
@@ -92,6 +101,12 @@ export function WebhooksTab() {
 
   const [deleteTarget, setDeleteTarget] = useState<WebhookInfo | null>(null)
   const [deleting, setDeleting] = useState(false)
+
+  const getFormatLabel = (raw?: string): string => {
+    const norm = (raw || 'ambra').trim().toLowerCase()
+    const match = WEBHOOK_FORMAT_OPTIONS.find((opt) => opt.id === norm)
+    return match ? t(match.labelKey) : raw || t('admin.webhooks.formatAmbra')
+  }
 
   const {
     data: webhooks = [],
@@ -114,6 +129,7 @@ export function WebhooksTab() {
     setEditingHasSecret(false)
     setName('')
     setUrl('')
+    setFormat('ambra')
     setSecret('')
     setClearSecret(false)
     setEnabled(true)
@@ -128,6 +144,7 @@ export function WebhooksTab() {
     setEditingHasSecret(Boolean(wh.HasSecret || wh.Secret))
     setName(wh.Name)
     setUrl(wh.Url)
+    setFormat((wh.Format || 'ambra').trim().toLowerCase() || 'ambra')
     setSecret('')
     setClearSecret(false)
     setEnabled(wh.Enabled)
@@ -189,6 +206,7 @@ export function WebhooksTab() {
         ...(editingId ? { Id: editingId } : {}),
         Name: trimmedName,
         Url: trimmedUrl,
+        Format: format || 'ambra',
         ...(clearSecret
           ? { Secret: '', ClearSecret: true }
           : secret.trim()
@@ -390,6 +408,12 @@ export function WebhooksTab() {
                           <span>{t('admin.webhooks.hmacBadge')}</span>
                         </span>
                       )}
+                      <span
+                        data-testid={`webhook-format-badge-${wh.Id}`}
+                        className="inline-flex items-center gap-1 rounded-md bg-sky-500/12 px-2 py-0.5 text-[11px] font-medium text-sky-300 ring-1 ring-sky-500/25"
+                      >
+                        {getFormatLabel(wh.Format)}
+                      </span>
                     </div>
 
                     <p className="truncate font-mono text-xs text-zinc-400" title={wh.Url}>
@@ -534,6 +558,27 @@ export function WebhooksTab() {
               placeholder="https://example.com/webhook"
               className="w-full rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-2.5 font-mono text-sm text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
             />
+          </div>
+
+          <div>
+            <label
+              htmlFor="webhook-format-select"
+              className="mb-1.5 block text-xs font-medium text-zinc-400"
+            >
+              {t('admin.webhooks.formatLabel')}
+            </label>
+            <select
+              id="webhook-format-select"
+              value={format}
+              onChange={(e) => setFormat(e.target.value)}
+              className="w-full rounded-xl border border-white/10 bg-[#14141c] px-3.5 py-2.5 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+            >
+              {WEBHOOK_FORMAT_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {t(opt.labelKey)}
+                </option>
+              ))}
+            </select>
           </div>
 
           <div>

@@ -191,6 +191,20 @@ func (h *Handler) callerPolicy(r *http.Request) (*dto.UserPolicy, string, bool) 
 	return nil, "", false
 }
 
+func effectiveStreamLimit(globalLimit, userLimit int) int {
+	if userLimit > 0 {
+		return userLimit
+	}
+	return globalLimit
+}
+
+func effectiveRemoteBitrateLimit(globalLimit, userLimit int) int {
+	if userLimit > 0 {
+		return userLimit
+	}
+	return globalLimit
+}
+
 func (h *Handler) canPlayMedia(r *http.Request) bool {
 	pol, _, isAdmin := h.callerPolicy(r)
 	if isAdmin || pol == nil {
@@ -374,12 +388,19 @@ func (h *Handler) handleDirectStream(w http.ResponseWriter, r *http.Request) {
 	if srcBitrate <= 0 && itemRec != nil && itemRec.FileSize != nil && *itemRec.FileSize > 0 && itemRec.RuntimeTicks != nil && *itemRec.RuntimeTicks > 0 {
 		srcBitrate = int((*itemRec.FileSize * 8 * ticksPerSecond) / *itemRec.RuntimeTicks)
 	}
-	if h.cfg != nil {
-		limit := h.cfg.Snapshot().RemoteClientBitrateLimit
-		if limit <= 0 {
-			limit = h.cfg.RemoteClientBitrateLimit
+	{
+		globalRemote := 0
+		if h.cfg != nil {
+			globalRemote = h.cfg.Snapshot().RemoteClientBitrateLimit
+			if globalRemote <= 0 {
+				globalRemote = h.cfg.RemoteClientBitrateLimit
+			}
 		}
-		if limit > 0 && srcBitrate > limit && !netutil.IsLocalOrLANRequest(r) {
+		userRemote := 0
+		if pol, _, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
+			userRemote = pol.RemoteClientBitrateLimit
+		}
+		if limit := effectiveRemoteBitrateLimit(globalRemote, userRemote); limit > 0 && srcBitrate > limit && !netutil.IsLocalOrLANRequest(r) {
 			httpx.Error(w, http.StatusForbidden, "direct stream exceeds remote bitrate limit; use universal audio endpoint")
 			return
 		}
@@ -404,8 +425,16 @@ func (h *Handler) handleDirectStream(w http.ResponseWriter, r *http.Request) {
 		}
 		mediaPath = resolved
 	}
-	if r.Method != http.MethodHead && h.cfg != nil && h.transcodeMgr != nil {
-		if limit := h.cfg.Snapshot().SimultaneousStreamLimit; limit > 0 {
+	if r.Method != http.MethodHead && h.transcodeMgr != nil {
+		globalLimit := 0
+		if h.cfg != nil {
+			globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
+		}
+		userLimit := 0
+		if pol, _, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
+			userLimit = pol.SimultaneousStreamLimit
+		}
+		if limit := effectiveStreamLimit(globalLimit, userLimit); limit > 0 {
 			releaseSlot, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, h.audioDirectStreamSlotKey(r, q, itemID))
 			if !allowed {
 				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
@@ -485,11 +514,21 @@ func (h *Handler) handleUniversal(w http.ResponseWriter, r *http.Request, urlExt
 	if maxBitrate <= 0 {
 		maxBitrate = q.Int("AudioBitrate", 0)
 	}
-	if h.cfg != nil {
-		snap := h.cfg.Snapshot()
-		if snap.RemoteClientBitrateLimit > 0 && !isLocalOrSubnetAudioRequest(r, snap.LocalNetworkSubnets) {
-			if maxBitrate <= 0 || maxBitrate > snap.RemoteClientBitrateLimit {
-				maxBitrate = snap.RemoteClientBitrateLimit
+	{
+		var globalRemote int
+		var localSubnets []string
+		if h.cfg != nil {
+			snap := h.cfg.Snapshot()
+			globalRemote = snap.RemoteClientBitrateLimit
+			localSubnets = snap.LocalNetworkSubnets
+		}
+		userRemote := 0
+		if pol, _, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
+			userRemote = pol.RemoteClientBitrateLimit
+		}
+		if remoteLimit := effectiveRemoteBitrateLimit(globalRemote, userRemote); remoteLimit > 0 && !isLocalOrSubnetAudioRequest(r, localSubnets) {
+			if maxBitrate <= 0 || maxBitrate > remoteLimit {
+				maxBitrate = remoteLimit
 			}
 		}
 	}
@@ -506,8 +545,16 @@ func (h *Handler) handleUniversal(w http.ResponseWriter, r *http.Request, urlExt
 			http.Redirect(w, r, mediaPath, http.StatusFound)
 			return
 		}
-		if r.Method != http.MethodHead && h.cfg != nil && h.transcodeMgr != nil {
-			if limit := h.cfg.Snapshot().SimultaneousStreamLimit; limit > 0 {
+		if r.Method != http.MethodHead && h.transcodeMgr != nil {
+			globalLimit := 0
+			if h.cfg != nil {
+				globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
+			}
+			userLimit := 0
+			if pol, _, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
+				userLimit = pol.SimultaneousStreamLimit
+			}
+			if limit := effectiveStreamLimit(globalLimit, userLimit); limit > 0 {
 				releaseSlot, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, h.audioDirectStreamSlotKey(r, q, itemID))
 				if !allowed {
 					httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
@@ -625,9 +672,17 @@ func (h *Handler) streamTranscodeAudioWithHeaders(w http.ResponseWriter, r *http
 		return
 	}
 
-	// [H-05] Enforce global SimultaneousStreamLimit across HLS and pipe transcodes.
-	if h.cfg != nil {
-		if limit := h.cfg.Snapshot().SimultaneousStreamLimit; limit > 0 {
+	// [H-05] Enforce SimultaneousStreamLimit across HLS and pipe transcodes.
+	{
+		globalLimit := 0
+		if h.cfg != nil {
+			globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
+		}
+		userLimit := 0
+		if pol, _, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
+			userLimit = pol.SimultaneousStreamLimit
+		}
+		if limit := effectiveStreamLimit(globalLimit, userLimit); limit > 0 {
 			if h.transcodeMgr != nil {
 				releaseSlot, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, "")
 				if !allowed {
@@ -962,10 +1017,20 @@ func (h *Handler) buildAudioHLSSessionParams(r *http.Request, itemID string) (tr
 	if bitrate > maxAudioBitrate {
 		bitrate = maxAudioBitrate
 	}
-	if h.cfg != nil {
-		snap := h.cfg.Snapshot()
-		if snap.RemoteClientBitrateLimit > 0 && !isLocalOrSubnetAudioRequest(r, snap.LocalNetworkSubnets) && bitrate > snap.RemoteClientBitrateLimit {
-			bitrate = snap.RemoteClientBitrateLimit
+	{
+		var globalRemote int
+		var localSubnets []string
+		if h.cfg != nil {
+			snap := h.cfg.Snapshot()
+			globalRemote = snap.RemoteClientBitrateLimit
+			localSubnets = snap.LocalNetworkSubnets
+		}
+		userRemote := 0
+		if pol, _, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
+			userRemote = pol.RemoteClientBitrateLimit
+		}
+		if remoteLimit := effectiveRemoteBitrateLimit(globalRemote, userRemote); remoteLimit > 0 && !isLocalOrSubnetAudioRequest(r, localSubnets) && bitrate > remoteLimit {
+			bitrate = remoteLimit
 		}
 	}
 	channels := q.Int("AudioChannels", 2)
@@ -1053,9 +1118,17 @@ func (h *Handler) handleAudioHLSPlaylist(w http.ResponseWriter, r *http.Request,
 		httpx.Error(w, http.StatusBadGateway, "failed to prepare audio hls stream")
 		return
 	}
-	if h.cfg != nil && h.transcodeMgr != nil {
+	if h.transcodeMgr != nil {
 		if r.Method != http.MethodHead {
-			if limit := h.cfg.Snapshot().SimultaneousStreamLimit; limit > 0 {
+			globalLimit := 0
+			if h.cfg != nil {
+				globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
+			}
+			userLimit := 0
+			if pol, _, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
+				userLimit = pol.SimultaneousStreamLimit
+			}
+			if limit := effectiveStreamLimit(globalLimit, userLimit); limit > 0 {
 				releaseSlot, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, transcode.SessionKey(params))
 				if !allowed {
 					httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
@@ -1179,8 +1252,16 @@ func (h *Handler) handleAudioHLSSegment(w http.ResponseWriter, r *http.Request) 
 	}
 
 	params.SegmentContainer = segExt
-	if h.cfg != nil {
-		if limit := h.cfg.Snapshot().SimultaneousStreamLimit; limit > 0 {
+	{
+		globalLimit := 0
+		if h.cfg != nil {
+			globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
+		}
+		userLimit := 0
+		if pol, _, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
+			userLimit = pol.SimultaneousStreamLimit
+		}
+		if limit := effectiveStreamLimit(globalLimit, userLimit); limit > 0 {
 			releaseSlot, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, transcode.SessionKey(params))
 			if !allowed {
 				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")

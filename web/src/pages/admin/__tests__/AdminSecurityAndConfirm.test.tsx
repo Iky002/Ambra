@@ -634,9 +634,9 @@ describe('Admin Console Wave 1 Audit Remediation & Feature Completeness', () => 
         'lib-tv',
         expect.objectContaining({
           MetadataFetchers: ['TheTVDB', 'TheMovieDb'],
-          DisabledMetadataFetchers: ['Nfo'],
+          DisabledMetadataFetchers: ['Nfo', 'Douban', 'Bangumi'],
           DisabledLocalMetadataReaders: ['Nfo'],
-          MetadataFetcherOrder: ['Nfo', 'TheTVDB', 'TheMovieDb'],
+          MetadataFetcherOrder: ['Nfo', 'TheTVDB', 'TheMovieDb', 'Douban', 'Bangumi'],
         }),
       )
     })

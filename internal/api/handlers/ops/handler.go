@@ -284,6 +284,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, auth AuthFuncs) {
 	handleAdmin("GET /BackupRestore/BackupInfo", h.handleBackupInfo)
 	handleAdmin("POST /BackupRestore/Backup", h.handleCreateBackup)
 	handleAdmin("POST /BackupRestore/Restore", h.handleRestoreBackup)
+	handleAdmin("GET /BackupRestore/Backups/{Name}/Download", h.handleDownloadBackup)
+	handleAdmin("DELETE /BackupRestore/Backups/{Name}", h.handleDeleteBackup)
 
 	// OpenAPI / Swagger / Robots (public)
 	mux.HandleFunc("GET /openapi.json", h.handleOpenAPIJSON)

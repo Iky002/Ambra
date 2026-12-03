@@ -903,7 +903,7 @@ func (h *Handler) handleRemoteImageProviders(w http.ResponseWriter, _ *http.Requ
 	for _, n := range names {
 		out = append(out, map[string]any{
 			"Name":            n,
-			"SupportedImages": []string{"Primary", "Backdrop", "Logo", "Thumb"},
+			"SupportedImages": []string{"Primary", "Backdrop", "Logo", "Thumb", "Banner", "Art", "Disc"},
 		})
 	}
 	httpx.JSON(w, http.StatusOK, out)

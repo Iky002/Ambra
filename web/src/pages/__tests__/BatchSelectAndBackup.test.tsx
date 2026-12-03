@@ -210,7 +210,7 @@ describe('Stream 4 (v0.9.0): Multi-Select Batch Actions, Backup & Restore UI, Re
     await screen.findByText(/已暂存恢复文件/)
   })
 
-  it('DashboardTab 发消息弹窗空内容展示内联校验错误且默认回退版本为 v0.14.0', async () => {
+  it('DashboardTab 发消息弹窗空内容展示内联校验错误且默认回退版本为 v0.15.0', async () => {
     vi.spyOn(api, 'getSystemInfo').mockResolvedValue({
       Id: 'srv-1',
       ServerName: 'Ambra Test',
@@ -219,7 +219,7 @@ describe('Stream 4 (v0.9.0): Multi-Select Batch Actions, Backup & Restore UI, Re
 
     renderWithProviders(<DashboardTab />, ['/admin/dashboard'])
 
-    await screen.findByText('v0.14.0')
+    await screen.findByText('v0.15.0')
 
     const msgBtns = await screen.findAllByRole('button', { name: '发消息' })
     fireEvent.click(msgBtns[0])
@@ -320,5 +320,42 @@ describe('Stream 4 (v0.9.0): Multi-Select Batch Actions, Backup & Restore UI, Re
     const extras2 = await api.getSpecialFeatures(uid, 'item-shawshank')
     expect(extras1.length).toBeGreaterThanOrEqual(1)
     expect(extras2.length).toBeGreaterThanOrEqual(1)
+  })
+
+  it('HealthAndAuditTab 支持下载备份（认证 Blob 下载）与确认删除备份文件', async () => {
+    const downloadSpy = vi.spyOn(api, 'downloadBackup')
+    const deleteSpy = vi.spyOn(api, 'deleteBackup')
+    const createObjectURLSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockReturnValue('blob:ambra-demo-backup')
+    const revokeObjectURLSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined)
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => undefined)
+
+    renderWithProviders(<HealthAndAuditTab />, ['/admin/health'])
+
+    const backupCard = await screen.findByTestId('backup-restore-card')
+    const downloadBtns = await within(backupCard).findAllByRole('button', { name: '下载' })
+    expect(downloadBtns.length).toBeGreaterThanOrEqual(1)
+
+    // 1. 下载备份
+    fireEvent.click(downloadBtns[0])
+    await waitFor(() => {
+      expect(downloadSpy).toHaveBeenCalledTimes(1)
+      expect(createObjectURLSpy).toHaveBeenCalledTimes(1)
+      expect(anchorClickSpy).toHaveBeenCalledTimes(1)
+      expect(revokeObjectURLSpy).toHaveBeenCalledWith('blob:ambra-demo-backup')
+    })
+
+    // 2. 删除备份（确认弹窗）
+    const deleteBtns = within(backupCard).getAllByRole('button', { name: '删除' })
+    fireEvent.click(deleteBtns[0])
+    await screen.findByText('确认删除备份文件')
+    fireEvent.click(screen.getByRole('button', { name: '确认删除' }))
+
+    await waitFor(() => {
+      expect(deleteSpy).toHaveBeenCalledTimes(1)
+    })
   })
 })
