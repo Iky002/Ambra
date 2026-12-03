@@ -1,4 +1,4 @@
-import { Component, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from 'react'
+import { Component, useLayoutEffect, useRef, useState, type ErrorInfo, type ReactNode } from 'react'
 import {
   Activity,
   AlertTriangle,
@@ -177,18 +177,22 @@ export function AdminPage() {
   const location = useLocation()
   const navRef = useRef<HTMLElement | null>(null)
   const savedScrollLeftRef = useRef<number>(0)
+  const savedScrollTopRef = useRef<number>(0)
   const [scanning, setScanning] = useState(false)
   const [scanFeedback, setScanFeedback] = useState<{
     type: 'success' | 'error'
     message: string
   } | null>(null)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const nav = navRef.current
     if (!nav) return
 
     if (savedScrollLeftRef.current > 0 && nav.scrollLeft === 0) {
       nav.scrollLeft = savedScrollLeftRef.current
+    }
+    if (savedScrollTopRef.current > 0 && nav.scrollTop === 0) {
+      nav.scrollTop = savedScrollTopRef.current
     }
 
     const activeEl = nav.querySelector('a[aria-current="page"]') as HTMLElement | null
@@ -196,10 +200,25 @@ export function AdminPage() {
 
     const navRect = nav.getBoundingClientRect()
     const elRect = activeEl.getBoundingClientRect()
-    const hasVisibleBox = navRect.width > 0 && elRect.width > 0
-    const isClipped = hasVisibleBox && (elRect.left < navRect.left || elRect.right > navRect.right)
-    if (isClipped && typeof activeEl.scrollIntoView === 'function') {
-      activeEl.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' })
+    const hasVisibleBox = navRect.width > 0 && elRect.width > 0 && navRect.height > 0 && elRect.height > 0
+    if (!hasVisibleBox) return
+
+    // Adjust ONLY the nav container's own scroll (never window via scrollIntoView)
+    if (nav.scrollWidth > nav.clientWidth + 1) {
+      if (elRect.left < navRect.left) {
+        nav.scrollLeft += elRect.left - navRect.left
+      } else if (elRect.right > navRect.right) {
+        nav.scrollLeft += elRect.right - navRect.right
+      }
+      savedScrollLeftRef.current = nav.scrollLeft
+    }
+    if (nav.scrollHeight > nav.clientHeight + 1) {
+      if (elRect.top < navRect.top) {
+        nav.scrollTop += elRect.top - navRect.top
+      } else if (elRect.bottom > navRect.bottom) {
+        nav.scrollTop += elRect.bottom - navRect.bottom
+      }
+      savedScrollTopRef.current = nav.scrollTop
     }
   }, [location.pathname])
 
@@ -248,14 +267,15 @@ export function AdminPage() {
       />
 
       <div className="flex flex-col gap-6 xl:flex-row">
-        <aside className="shrink-0 xl:w-60">
+        <aside className="shrink-0 xl:sticky xl:top-20 xl:w-60 xl:self-start">
           <nav
             ref={navRef}
             data-testid="admin-tab-nav"
             onScroll={(e) => {
               savedScrollLeftRef.current = e.currentTarget.scrollLeft
+              savedScrollTopRef.current = e.currentTarget.scrollTop
             }}
-            className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-4 pt-2 xl:mx-0 xl:flex-col xl:overflow-visible xl:p-0"
+            className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-4 pt-2 xl:mx-0 xl:max-h-[calc(100vh-6.5rem)] xl:flex-col xl:overflow-x-hidden xl:overflow-y-auto xl:p-0 xl:pr-1"
           >
             {ADMIN_TABS.map((tab) => {
               const Icon = tab.icon
@@ -285,7 +305,7 @@ export function AdminPage() {
         </aside>
 
         {/* 右侧面板内容 */}
-        <div className="min-w-0 flex-1 rounded-2xl border border-white/8 bg-white/[0.015] p-4 sm:p-6">
+        <div className="min-h-[60vh] min-w-0 flex-1 rounded-2xl border border-white/8 bg-white/[0.015] p-4 sm:p-6">
           <AdminTabErrorBoundary key={location.pathname}>
             <Routes>
               <Route index element={<Navigate to="dashboard" replace />} />
