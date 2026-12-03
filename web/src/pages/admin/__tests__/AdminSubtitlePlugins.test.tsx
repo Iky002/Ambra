@@ -530,4 +530,73 @@ describe('Built-in Online Subtitle Provider Plugins', () => {
     fireEvent.change(assrtUrlInput, { target: { value: '' } })
     expect(screen.getByTestId('plugin-baseurl-origin-warning')).toBeInTheDocument()
   })
+
+  it('STRM 302 插件支持加载与保存 allowed_loopback_hosts（剥离 extraJson 且 Demo 模式闭环持久化）', async () => {
+    const strmPlugin: PluginInfo = {
+      Id: 'ambra.stream.strm302',
+      Name: 'STRM 302 直链重定向',
+      Version: '1.0.0',
+      Description: 'STRM 302',
+      Status: 'Active',
+      Enabled: true,
+      Priority: 20,
+      BuiltIn: true,
+    }
+    vi.spyOn(api, 'getPlugins').mockResolvedValue([strmPlugin])
+    vi.spyOn(api, 'getPluginConfiguration').mockResolvedValue({
+      enabled: true,
+      priority: 20,
+      enable_302: true,
+      allowed_loopback_hosts: ['127.0.0.1:5244', 'localhost:19798'],
+    })
+    const updateSpy = vi.spyOn(api, 'updatePluginConfiguration').mockResolvedValue(undefined)
+
+    renderWithQueryClient(<PluginsTab />)
+
+    const strmCard = (await screen.findByText('STRM 302 直链重定向')).closest(
+      'div.rounded-2xl',
+    ) as HTMLElement
+    fireEvent.click(within(strmCard).getByRole('button', { name: '编辑配置' }))
+
+    const hostsInput = (await screen.findByLabelText(
+      /允许的本地云盘代理主机/,
+    )) as HTMLTextAreaElement
+    expect(hostsInput.id).toBe('strm-allowed-loopback-hosts')
+    expect(hostsInput.value).toBe('127.0.0.1:5244\nlocalhost:19798')
+
+    // extraJson 不应残留 allowed_loopback_hosts
+    const textareas = Array.from(document.querySelectorAll('textarea'))
+    const extraTextarea = textareas.find((el) => el.id !== 'strm-allowed-loopback-hosts')
+    expect(extraTextarea?.value).toBe('{}')
+
+    fireEvent.change(hostsInput, {
+      target: { value: '127.0.0.1:5244, localhost:19798\n[::1]:5244' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '保存配置' }))
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith(
+        'ambra.stream.strm302',
+        expect.objectContaining({
+          enable_302: true,
+          Enable302: true,
+          allowed_loopback_hosts: ['127.0.0.1:5244', 'localhost:19798', '[::1]:5244'],
+        }),
+      )
+    })
+
+    // Demo mockServer 闭环校验：默认配置包含 allowed_loopback_hosts 且保存后保留
+    vi.restoreAllMocks()
+    await loginDemoAdmin()
+    const initialDemoCfg = await api.getPluginConfiguration('ambra.stream.strm302')
+    expect(initialDemoCfg.allowed_loopback_hosts).toEqual([])
+
+    await api.updatePluginConfiguration('ambra.stream.strm302', {
+      enabled: true,
+      enable_302: true,
+      allowed_loopback_hosts: ['127.0.0.1:5244'],
+    })
+    const savedDemoCfg = await api.getPluginConfiguration('ambra.stream.strm302')
+    expect(savedDemoCfg.allowed_loopback_hosts).toEqual(['127.0.0.1:5244'])
+  })
 })

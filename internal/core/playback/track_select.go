@@ -266,6 +266,7 @@ func pickForcedSubtitle(streams []dto.MediaStream, targetLang string) *int {
 			idx := picked.Index
 			return &idx
 		}
+		return nil
 	}
 	idx := forced[0].Index
 	return &idx

@@ -5,9 +5,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
@@ -26,6 +31,9 @@ type Resolver struct {
 	enabled   atomic.Bool
 	enable302 atomic.Bool
 	priority  atomic.Int64
+
+	mu              sync.RWMutex
+	allowedLoopback map[string]struct{}
 }
 
 func New(enable302 bool) *Resolver {
@@ -52,9 +60,10 @@ func (r *Resolver) Manifest() plugins.Manifest {
 
 func (r *Resolver) DefaultConfig() map[string]any {
 	return map[string]any{
-		"enabled":    r.enabled.Load(),
-		"enable_302": r.enable302.Load(),
-		"priority":   int(r.priority.Load()),
+		"enabled":                r.enabled.Load(),
+		"enable_302":             r.enable302.Load(),
+		"priority":               int(r.priority.Load()),
+		"allowed_loopback_hosts": r.AllowedLoopbackHosts(),
 	}
 }
 
@@ -85,7 +94,177 @@ func (r *Resolver) Configure(cfg map[string]any) error {
 			break
 		}
 	}
+	for _, k := range []string{"allowed_loopback_hosts", "AllowedLoopbackHosts"} {
+		if raw, exists := cfg[k]; exists {
+			parsed := parseAllowedLoopbackHosts(raw)
+			r.mu.Lock()
+			r.allowedLoopback = parsed
+			r.mu.Unlock()
+			break
+		}
+	}
 	return nil
+}
+
+// AllowedLoopbackHosts returns a sorted copy of configured exact host:port loopback allowlist entries.
+func (r *Resolver) AllowedLoopbackHosts() []string {
+	if r == nil {
+		return []string{}
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if len(r.allowedLoopback) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(r.allowedLoopback))
+	for hp := range r.allowedLoopback {
+		out = append(out, hp)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// IsAllowedLoopbackHost reports whether rawURL is an http/https loopback URL whose exact
+// host:port matches the explicitly configured allowed_loopback_hosts allowlist.
+func (r *Resolver) IsAllowedLoopbackHost(rawURL string) bool {
+	if r == nil {
+		return false
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00") {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || !isLoopbackHostname(host) {
+		return false
+	}
+	port := strings.TrimSpace(u.Port())
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	key := net.JoinHostPort(host, port)
+	r.mu.RLock()
+	_, ok := r.allowedLoopback[key]
+	r.mu.RUnlock()
+	return ok
+}
+
+func isLoopbackHostname(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func normalizeLoopbackHostPort(entry string) (string, bool) {
+	e := strings.TrimSpace(entry)
+	if e == "" {
+		return "", false
+	}
+	host, port, err := net.SplitHostPort(e)
+	if err != nil {
+		return "", false
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	port = strings.TrimSpace(port)
+	if host == "" || !isLoopbackHostname(host) {
+		return "", false
+	}
+	pNum, err := strconv.Atoi(port)
+	if err != nil || pNum < 1 || pNum > 65535 {
+		return "", false
+	}
+	return net.JoinHostPort(host, strconv.Itoa(pNum)), true
+}
+
+func parseAllowedLoopbackHosts(raw any) map[string]struct{} {
+	out := make(map[string]struct{})
+	addEntry := func(s string) {
+		for _, tok := range strings.FieldsFunc(s, func(r rune) bool {
+			return r == ',' || r == '\n' || r == '\r' || r == ';'
+		}) {
+			if norm, ok := normalizeLoopbackHostPort(tok); ok {
+				out[norm] = struct{}{}
+			}
+		}
+	}
+	switch v := raw.(type) {
+	case string:
+		addEntry(v)
+	case []string:
+		for _, s := range v {
+			addEntry(s)
+		}
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				addEntry(s)
+			}
+		}
+	}
+	return out
+}
+
+func sanitizeHeaderValue(v string) string {
+	var b strings.Builder
+	b.Grow(len(v))
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c < 0x20 || c == 0x7f {
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func parseKodiPipeHeaders(raw string) map[string]string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	vals, err := url.ParseQuery(raw)
+	if err != nil || len(vals) == 0 {
+		return nil
+	}
+	headers := make(map[string]string)
+	for k, list := range vals {
+		if len(list) == 0 {
+			continue
+		}
+		var canonical string
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "user-agent":
+			canonical = "User-Agent"
+		case "referer":
+			canonical = "Referer"
+		case "origin":
+			canonical = "Origin"
+		default:
+			continue
+		}
+		if clean := sanitizeHeaderValue(list[0]); clean != "" {
+			headers[canonical] = clean
+		}
+	}
+	if len(headers) == 0 {
+		return nil
+	}
+	return headers
 }
 
 func resolveStrmSymlinkWithinDir(strmPath string) (string, bool) {
@@ -165,13 +344,26 @@ func (r *Resolver) ResolveStream(_ context.Context, rawPath string) (*plugins.St
 		return nil, nil
 	}
 
-	// Strictly enforce http/https remote URL validation; never allow local file paths, loopback, or unsafe protocols.
+	var headers map[string]string
+	if urlPart, pipePart, hasPipe := strings.Cut(target, "|"); hasPipe {
+		target = strings.TrimSpace(urlPart)
+		headers = parseKodiPipeHeaders(pipePart)
+	}
+	if target == "" {
+		return nil, nil
+	}
+
+	// Strictly enforce http/https remote URL validation; only allow loopback URLs when
+	// explicitly matched by exact host:port in allowed_loopback_hosts.
 	if err := netutil.ValidateRemoteURLNoLoopback(target, true); err != nil {
-		return nil, fmt.Errorf("strm: unsafe target url: %w", err)
+		if !r.IsAllowedLoopbackHost(target) {
+			return nil, fmt.Errorf("strm: unsafe target url: %w", err)
+		}
 	}
 
 	return &plugins.StreamResolveResult{
-		URL:   target,
-		Is302: r.enable302.Load(),
+		URL:     target,
+		Headers: headers,
+		Is302:   r.enable302.Load(),
 	}, nil
 }

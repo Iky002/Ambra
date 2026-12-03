@@ -61,9 +61,11 @@ import {
 import {
   DEFAULT_SUBTITLE_PREFS,
   formatSubtitleOffset,
+  getItemSubtitleOffset,
   loadSubtitlePrefs,
   resetSubtitlePrefs,
   saveSubtitlePrefs,
+  setItemSubtitleOffset,
   stepSubtitleOffset,
   SUBTITLE_PREFS_LIMITS,
   type SubtitlePrefs,
@@ -239,6 +241,7 @@ function parseNonNegativeIntParam(raw: string | null): number | undefined {
 }
 
 const INTRO_CHAPTER_RE = /^(intro|opening|op|片头|片頭|オープニング)/i
+const CREDITS_CHAPTER_RE = /^(credits|outro|ending|ed|片尾|エンディング)/i
 
 interface WasmProgressState {
   stage: WasmRemuxStage
@@ -447,28 +450,42 @@ export function PlayerPage() {
     }
   }, [id, userId])
 
-  // WebVTT / SRT 文本字幕状态 & 字幕微调偏好（按 userId 作用域隔离）
+  // WebVTT / SRT 文本字幕状态 & 字幕微调偏好（样式按 userId 隔离，时间轴偏移按 userId + itemId 独立记忆）
   const [textCues, setTextCues] = useState<TextSubtitleCue[]>([])
-  const [subtitlePrefs, setSubtitlePrefs] = useState<SubtitlePrefs>(() => loadSubtitlePrefs(userId))
+  const [subtitlePrefs, setSubtitlePrefs] = useState<SubtitlePrefs>(() => ({
+    ...loadSubtitlePrefs(userId),
+    offsetSec: getItemSubtitleOffset(userId, id),
+  }))
   const subtitlePrefsRef = useRef<SubtitlePrefs>(subtitlePrefs)
   subtitlePrefsRef.current = subtitlePrefs
   const [loadedFontCount, setLoadedFontCount] = useState(0)
   const [remoteSubModalOpen, setRemoteSubModalOpen] = useState(false)
 
   useEffect(() => {
-    setSubtitlePrefs(loadSubtitlePrefs(userId))
-  }, [userId])
+    setSubtitlePrefs({
+      ...loadSubtitlePrefs(userId),
+      offsetSec: getItemSubtitleOffset(userId, id),
+    })
+  }, [userId, id])
 
   const updateSubtitlePrefs = useCallback(
     (patch: Partial<SubtitlePrefs>) => {
-      setSubtitlePrefs((prev) => saveSubtitlePrefs({ ...prev, ...patch }, userId))
+      setSubtitlePrefs((prev) => {
+        const nextOffset =
+          patch.offsetSec !== undefined
+            ? setItemSubtitleOffset(userId, id, patch.offsetSec)
+            : prev.offsetSec
+        const savedGlobal = saveSubtitlePrefs({ ...prev, ...patch, offsetSec: 0 }, userId)
+        return { ...savedGlobal, offsetSec: nextOffset }
+      })
     },
-    [userId],
+    [userId, id],
   )
 
   const handleResetSubtitlePrefs = useCallback(() => {
-    setSubtitlePrefs(resetSubtitlePrefs(userId))
-  }, [userId])
+    setItemSubtitleOffset(userId, id, 0)
+    setSubtitlePrefs({ ...resetSubtitlePrefs(userId), offsetSec: 0 })
+  }, [userId, id])
 
   const { data: item } = useQuery({
     queryKey: ['item', userId, id],
@@ -2236,7 +2253,11 @@ export function PlayerPage() {
     if (chapters.length === 0) return null
     for (let i = 0; i < chapters.length; i++) {
       const name = (chapters[i].Name || '').trim()
-      if (!INTRO_CHAPTER_RE.test(name)) continue
+      const markerType = chapters[i].MarkerType
+      const isIntro =
+        markerType === 'IntroStart' ||
+        (markerType !== 'IntroEnd' && markerType !== 'CreditsStart' && INTRO_CHAPTER_RE.test(name))
+      if (!isIntro) continue
       const startSec = chapters[i].StartPositionTicks / 10_000_000
       if (!Number.isFinite(startSec) || startSec < 0) continue
       const nextChapter = chapters[i + 1]
@@ -2249,6 +2270,37 @@ export function PlayerPage() {
         return {
           targetTicks: nextChapter ? nextChapter.StartPositionTicks : Math.floor(endSec * 10_000_000),
           label: name || t('playerUi.introDefaultLabel'),
+        }
+      }
+    }
+    return null
+  }, [chapters, currentTime, effectiveDurationSec, t])
+
+  const creditsSkipTarget = useMemo(() => {
+    if (chapters.length === 0) return null
+    for (let i = 0; i < chapters.length; i++) {
+      const name = (chapters[i].Name || '').trim()
+      const markerType = chapters[i].MarkerType
+      const isCredits =
+        markerType === 'CreditsStart' ||
+        (markerType !== 'IntroStart' && markerType !== 'IntroEnd' && CREDITS_CHAPTER_RE.test(name))
+      if (!isCredits) continue
+      const startSec = chapters[i].StartPositionTicks / 10_000_000
+      if (!Number.isFinite(startSec) || startSec < 0) continue
+      const nextChapter = chapters[i + 1]
+      const endSec = nextChapter
+        ? nextChapter.StartPositionTicks / 10_000_000
+        : effectiveDurationSec > startSec
+          ? effectiveDurationSec
+          : Number.POSITIVE_INFINITY
+      if (currentTime >= startSec && currentTime < endSec) {
+        return {
+          targetTicks: nextChapter
+            ? nextChapter.StartPositionTicks
+            : effectiveDurationSec > 0
+              ? Math.floor(effectiveDurationSec * 10_000_000)
+              : null,
+          label: name || t('player.skipCredits'),
         }
       }
     }
@@ -2857,6 +2909,27 @@ export function PlayerPage() {
         </button>
       )}
 
+      {/* 跳过片尾 / 下一集 (Credits Skip) 浮层按钮 */}
+      {creditsSkipTarget && !introSkipTarget && nextUpCountdown === null && !playerError && !infoError && (
+        <button
+          type="button"
+          data-testid="skip-credits-btn"
+          onClick={(e) => {
+            e.stopPropagation()
+            if (nextQueueItem) {
+              setNextUpCountdown(null)
+              navigate(buildQueuePlayUrl(nextQueueItem.Id), { replace: true })
+            } else if (creditsSkipTarget.targetTicks !== null) {
+              seekToChapter(creditsSkipTarget.targetTicks)
+            }
+          }}
+          className="absolute bottom-24 right-6 z-30 inline-flex items-center gap-2 rounded-xl border border-amber-400/50 bg-zinc-950/90 px-4 py-2.5 text-xs font-semibold text-amber-300 shadow-2xl backdrop-blur-xl transition-all hover:bg-amber-500 hover:text-zinc-950"
+        >
+          <SkipForward className="h-4 w-4" />
+          <span>{t('player.skipCredits')}</span>
+        </button>
+      )}
+
       {/* 自动连播下一集 / 下一项 8 秒倒计时浮层 */}
       {nextUpCountdown !== null && nextQueueItem && (
         <div
@@ -2932,6 +3005,14 @@ export function PlayerPage() {
                 <PlayMethodBadge method={playMethod} />
               </dd>
             </div>
+            {Array.isArray(activeSource?.TranscodeReasons) &&
+              activeSource.TranscodeReasons.filter(Boolean).length > 0 && (
+                <StatRow
+                  label={t('player.statsTranscodeReasons')}
+                  value={activeSource.TranscodeReasons.filter(Boolean).join(', ')}
+                  highlight
+                />
+              )}
             <StatRow
               label={t('playerUi.statClientDemux')}
               value={
@@ -3000,6 +3081,23 @@ export function PlayerPage() {
                 highlight
               />
             )}
+            {(() => {
+              const quality = videoRef.current?.getVideoPlaybackQuality?.()
+              if (
+                !quality ||
+                typeof quality.droppedVideoFrames !== 'number' ||
+                typeof quality.totalVideoFrames !== 'number'
+              ) {
+                return null
+              }
+              return (
+                <StatRow
+                  label={t('player.statsDroppedFrames')}
+                  value={`${quality.droppedVideoFrames} / ${quality.totalVideoFrames}`}
+                  highlight={quality.droppedVideoFrames > 0}
+                />
+              )
+            })()}
             <StatRow
               label={t('playerUi.statBufferProgress')}
               value={`${formatSeconds(bufferedEnd)} / ${formatSeconds(effectiveDurationSec)}`}
@@ -3716,7 +3814,7 @@ export function PlayerPage() {
                           {formatSubtitleOffset(subtitlePrefs.offsetSec)}
                         </span>
                       </div>
-                      <div className="mb-2 grid grid-cols-3 gap-1.5">
+                      <div className="mb-2 grid grid-cols-5 gap-1">
                         <button
                           type="button"
                           onClick={() =>
@@ -3724,14 +3822,25 @@ export function PlayerPage() {
                               offsetSec: stepSubtitleOffset(subtitlePrefs.offsetSec, -0.5),
                             })
                           }
-                          className="rounded-lg bg-white/10 py-1.5 font-mono text-xs font-medium text-zinc-100 transition-colors hover:bg-white/20"
+                          className="rounded-lg bg-white/10 py-1.5 font-mono text-[11px] font-medium text-zinc-100 transition-colors hover:bg-white/20"
                         >
                           -0.5s
                         </button>
                         <button
                           type="button"
+                          onClick={() =>
+                            updateSubtitlePrefs({
+                              offsetSec: stepSubtitleOffset(subtitlePrefs.offsetSec, -0.1),
+                            })
+                          }
+                          className="rounded-lg bg-white/10 py-1.5 font-mono text-[11px] font-medium text-zinc-100 transition-colors hover:bg-white/20"
+                        >
+                          -0.1s
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => updateSubtitlePrefs({ offsetSec: 0 })}
-                          className={`rounded-lg py-1.5 font-mono text-xs font-medium transition-colors ${
+                          className={`rounded-lg py-1.5 font-mono text-[11px] font-medium transition-colors ${
                             subtitlePrefs.offsetSec === 0
                               ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40'
                               : 'bg-white/10 text-zinc-200 hover:bg-white/20'
@@ -3743,10 +3852,21 @@ export function PlayerPage() {
                           type="button"
                           onClick={() =>
                             updateSubtitlePrefs({
+                              offsetSec: stepSubtitleOffset(subtitlePrefs.offsetSec, 0.1),
+                            })
+                          }
+                          className="rounded-lg bg-white/10 py-1.5 font-mono text-[11px] font-medium text-zinc-100 transition-colors hover:bg-white/20"
+                        >
+                          +0.1s
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateSubtitlePrefs({
                               offsetSec: stepSubtitleOffset(subtitlePrefs.offsetSec, 0.5),
                             })
                           }
-                          className="rounded-lg bg-white/10 py-1.5 font-mono text-xs font-medium text-zinc-100 transition-colors hover:bg-white/20"
+                          className="rounded-lg bg-white/10 py-1.5 font-mono text-[11px] font-medium text-zinc-100 transition-colors hover:bg-white/20"
                         >
                           +0.5s
                         </button>

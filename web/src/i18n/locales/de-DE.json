@@ -2093,5 +2093,11 @@
   "subtitleMeta.variantBilingual": "Zweisprachig",
   "subtitleMeta.variantChsCht": "CHS/CHT",
   "subtitleMeta.variantChs": "CHS",
-  "subtitleMeta.variantCht": "CHT"
+  "subtitleMeta.variantCht": "CHT",
+  "admin.plugins.strmLoopbackHostsLabel": "Zulässige lokale Cloud-Proxy-Hosts",
+  "admin.plugins.strmLoopbackHostsPlaceholder": "127.0.0.1:5244\nlocalhost:19798",
+  "admin.plugins.strmLoopbackHostsHint": "Durch Komma oder Zeilenumbruch getrennt für lokal gehostete Alist- / OpenList- / CloudDrive2-Proxys, damit der SSRF-Schutz sie zulässt.",
+  "player.statsTranscodeReasons": "Transkodierungsgründe",
+  "player.statsDroppedFrames": "Verworfene / Gesamte Frames",
+  "player.skipCredits": "Abspann überspringen"
 }

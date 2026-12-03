@@ -39,9 +39,9 @@ const (
 	maxStderrBytes                = 64 * 1024
 	maxRemoteSubtitleBytes        = int64(16 << 20) // 16 MiB
 	remoteSubtitleDownloadTimeout = 15 * time.Second
-	defaultHTTPUserAgent      = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	softwareTonemapFilter     = "zscale=t=linear:npl=100,tonemap=hable,zscale=p=bt709:t=bt709:m=bt709,format=yuv420p"
-	qsvSoftwareTonemapFilter  = "zscale=t=linear:npl=100,tonemap=hable,zscale=p=bt709:t=bt709:m=bt709,format=nv12"
+	defaultHTTPUserAgent          = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	softwareTonemapFilter         = "zscale=t=linear:npl=100,tonemap=hable,zscale=p=bt709:t=bt709:m=bt709,format=yuv420p"
+	qsvSoftwareTonemapFilter      = "zscale=t=linear:npl=100,tonemap=hable,zscale=p=bt709:t=bt709:m=bt709,format=nv12"
 )
 
 type safeRingBuffer struct {
@@ -101,6 +101,7 @@ type SessionParams struct {
 	VideoBitrate          int    // bits/sec (e.g. 4000000)
 	AudioBitrate          int    // bits/sec (e.g. 192000)
 	AudioChannels         int    // default 2
+	SourceAudioChannels   int    // optional source audio channel count (triggers surround pan downmix when > 2 -> 2)
 	MaxWidth              int
 	MaxHeight             int
 	StartTimeTicks        int64 // optional initial seek offset in 100ns ticks
@@ -110,9 +111,10 @@ type SessionParams struct {
 	SubtitleMethod        string // "Encode" for burn-in
 	SubtitleCodec         string // e.g. "ass", "srt", "pgssub", "dvd_subtitle"
 	SubtitlePath          string // external subtitle path when IsExternal
-	IsHDR                 bool              // true when source video is HDR (enables tonemap filter when transcoding)
-	SegmentDuration       int               // seconds, default 6
-	SegmentContainer      string            // "ts" (default), "mp4", "m4s"
+	IsHDR                 bool   // true when source video is HDR (enables tonemap filter when transcoding)
+	VideoRangeType        string // optional Emby/Jellyfin range type: DOVI, DOVIWithHDR10, HDR10Plus, HDR10, HLG, SDR
+	SegmentDuration       int    // seconds, default 6
+	SegmentContainer      string // "ts" (default), "mp4", "m4s"
 	DurationSec           float64
 	InputHeaders          map[string]string // optional upstream HTTP headers (Cookie/Referer/User-Agent/Authorization)
 	SoftwareCRF           int               // optional x264/x265 CRF override (1..51)
@@ -153,6 +155,9 @@ func (p *SessionParams) normalize() {
 	} else if p.AudioChannels > MaxAudioChannels {
 		p.AudioChannels = MaxAudioChannels
 	}
+	if p.SourceAudioChannels < 0 {
+		p.SourceAudioChannels = 0
+	}
 	if p.MaxWidth < 0 {
 		p.MaxWidth = 0
 	} else if p.MaxWidth > MaxVideoDimension {
@@ -186,6 +191,66 @@ type SessionSnapshot struct {
 	Running       bool      `json:"Running"`
 	LastAccess    time.Time `json:"LastAccess"`
 	WorkDir       string    `json:"WorkDir"`
+}
+
+func hwAccelForEncoder(encoder string) string {
+	switch {
+	case strings.HasSuffix(encoder, "_vaapi"):
+		return "vaapi"
+	case strings.HasSuffix(encoder, "_qsv"):
+		return "qsv"
+	case strings.HasSuffix(encoder, "_nvenc"):
+		return "cuda"
+	case strings.HasSuffix(encoder, "_videotoolbox"):
+		return "videotoolbox"
+	case strings.HasSuffix(encoder, "_rkmpp"):
+		return "rkmpp"
+	default:
+		return ""
+	}
+}
+
+func isHDRSource(params SessionParams) bool {
+	if params.IsHDR {
+		return true
+	}
+	vrt := strings.ToUpper(strings.TrimSpace(params.VideoRangeType))
+	return strings.HasPrefix(vrt, "DOVI") || vrt == "HDR10" || vrt == "HDR10PLUS" || vrt == "HLG"
+}
+
+func normalizeVAAPITonemapAlgorithm(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "hable", "mobius", "reinhard", "clip", "bt2390":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return ""
+	}
+}
+
+func buildScaleFilter(maxW, maxH int, hwScale string) string {
+	if hwScale != "" {
+		switch {
+		case maxW > 0 && maxH > 0:
+			if hwScale == "scale_vaapi" {
+				return fmt.Sprintf("scale_vaapi=w='min(%d,iw)':h='min(%d,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2", maxW, maxH)
+			}
+			return fmt.Sprintf("%s=w='min(%d,iw)':h='min(%d,ih)':force_original_aspect_ratio=decrease", hwScale, maxW, maxH)
+		case maxW > 0:
+			return fmt.Sprintf("%s=w='min(%d,iw)':h=-2", hwScale, maxW)
+		case maxH > 0:
+			return fmt.Sprintf("%s=w=-2:h='min(%d,ih)'", hwScale, maxH)
+		}
+		return ""
+	}
+	switch {
+	case maxW > 0 && maxH > 0:
+		return fmt.Sprintf("scale='min(%d,iw)':'min(%d,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2", maxW, maxH)
+	case maxW > 0:
+		return fmt.Sprintf("scale='min(%d,iw)':-2", maxW)
+	case maxH > 0:
+		return fmt.Sprintf("scale=-2:'min(%d,ih)'", maxH)
+	}
+	return ""
 }
 
 // BuildFFmpegArgs constructs the FFmpeg command-line arguments for a dynamic HLS session.
@@ -247,18 +312,108 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 
 	isVideoCopy := !isAudioOnly && strings.EqualFold(params.VideoCodec, "copy") && !burnIn
 	var encoder string
+	var hwAccel string
 	if !isAudioOnly && !isVideoCopy {
 		vCodec := params.VideoCodec
 		if strings.EqualFold(vCodec, "copy") {
 			vCodec = "h264"
 		}
 		encoder = caps.SelectVideoEncoder(vCodec)
-		if strings.HasSuffix(encoder, "_vaapi") {
+		hwAccel = hwAccelForEncoder(encoder)
+	}
+
+	// Determine HDR tone-mapping and scaling strategy before emitting input -hwaccel flags.
+	needsTonemap := !isAudioOnly && !isVideoCopy && isHDRSource(params) && !params.DisableToneMapping
+	needsScale := !isAudioOnly && !isVideoCopy && (params.MaxWidth > 0 || params.MaxHeight > 0)
+	var tonemapFilter string
+	var hwTonemap bool
+	if needsTonemap {
+		tmAlgo := normalizeTonemapAlgorithm(params.ToneMappingAlgorithm)
+		isDVProfile5 := strings.EqualFold(strings.TrimSpace(params.VideoRangeType), "DOVI")
+		switch {
+		case isDVProfile5 && caps.HasFilter("libplacebo"):
+			tonemapFilter = fmt.Sprintf("libplacebo=tonemapping=%s:peak_detect=true:colorspace=bt709:color_primaries=bt709:color_trc=bt709:format=yuv420p", tmAlgo)
+			hwTonemap = false
+		case !burnIn && hwAccel == "vaapi":
+			vaTM := "tonemap_vaapi=format=nv12:matrix=bt709:primaries=bt709:transfer=bt709"
+			if vaAlg := normalizeVAAPITonemapAlgorithm(params.ToneMappingAlgorithm); vaAlg != "" {
+				vaTM += ":tonemap=" + vaAlg
+			}
+			tonemapFilter = vaTM
+			hwTonemap = true
+		case !burnIn && hwAccel == "qsv" && caps.HasFilter("vpp_qsv"):
+			tonemapFilter = "vpp_qsv=tonemap=1:format=nv12"
+			hwTonemap = true
+		case !burnIn && hwAccel == "cuda" && caps.HasFilter("tonemap_cuda"):
+			tonemapFilter = fmt.Sprintf("tonemap_cuda=format=nv12:tonemap=%s", tmAlgo)
+			hwTonemap = true
+		default:
+			pixFmt := "yuv420p"
+			if hwAccel == "qsv" || hwAccel == "rkmpp" {
+				pixFmt = "nv12"
+			}
+			tonemapFilter = buildSoftwareTonemapFilter(params.ToneMappingAlgorithm, params.ToneMappingPeak, pixFmt)
+			hwTonemap = false
+		}
+	}
+
+	var hwScaleFilter string
+	if needsScale && !burnIn && (!needsTonemap || hwTonemap) {
+		switch {
+		case hwAccel == "vaapi" && caps.HasFilter("scale_vaapi"):
+			hwScaleFilter = "scale_vaapi"
+		case hwAccel == "qsv" && caps.HasFilter("scale_qsv"):
+			hwScaleFilter = "scale_qsv"
+		case hwAccel == "cuda" && caps.HasFilter("scale_cuda"):
+			hwScaleFilter = "scale_cuda"
+		case hwAccel == "rkmpp" && caps.HasFilter("scale_rkrga"):
+			hwScaleFilter = "scale_rkrga"
+		}
+	}
+
+	needsCPUFilter := burnIn || (needsTonemap && !hwTonemap) || (needsScale && hwScaleFilter == "")
+	hwSurfacePipeline := !isAudioOnly && !isVideoCopy && hwAccel != "" && hwAccel != "videotoolbox" && !needsCPUFilter
+
+	// Emit hardware decoding input flags before -i.
+	if !isAudioOnly && !isVideoCopy && hwAccel != "" {
+		switch hwAccel {
+		case "vaapi":
 			vaapiDev := "/dev/dri/renderD128"
 			if caps != nil && caps.VAAPIDevice != "" {
 				vaapiDev = caps.VAAPIDevice
 			}
 			args = append(args, "-vaapi_device", vaapiDev)
+			if !burnIn {
+				args = append(args, "-hwaccel", "vaapi", "-hwaccel_device", vaapiDev)
+				if hwSurfacePipeline {
+					args = append(args, "-hwaccel_output_format", "vaapi")
+				}
+			}
+		case "qsv":
+			if !burnIn {
+				args = append(args, "-hwaccel", "qsv")
+				if hwSurfacePipeline {
+					args = append(args, "-hwaccel_output_format", "qsv")
+				}
+			}
+		case "cuda":
+			if !burnIn {
+				args = append(args, "-hwaccel", "cuda")
+				if hwSurfacePipeline {
+					args = append(args, "-hwaccel_output_format", "cuda")
+				}
+			}
+		case "videotoolbox":
+			if !burnIn {
+				args = append(args, "-hwaccel", "videotoolbox")
+			}
+		case "rkmpp":
+			if !burnIn {
+				args = append(args, "-hwaccel", "rkmpp")
+				if hwSurfacePipeline {
+					args = append(args, "-hwaccel_output_format", "drm_prime")
+				}
+			}
 		}
 	}
 
@@ -297,62 +452,64 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 		args = append(args, "-ss", startSeekArg)
 	}
 
-	// Build video filter parts for tonemapping, subtitle burn-in, scaling, and VAAPI hardware upload.
+	// Build video filter parts for tonemapping, subtitle burn-in, scaling, and hardware upload.
 	var vfParts []string
+	var bitmapPreFilters []string
+	var bitmapPostFilters []string
 	if !isAudioOnly && !isVideoCopy {
-		var vaapiTonemap string
-		if params.IsHDR && !params.DisableToneMapping {
-			customTM := strings.TrimSpace(params.ToneMappingAlgorithm) != "" || params.ToneMappingPeak > 0
-			swYuvTM := softwareTonemapFilter
-			swNv12TM := qsvSoftwareTonemapFilter
-			if customTM {
-				swYuvTM = buildSoftwareTonemapFilter(params.ToneMappingAlgorithm, params.ToneMappingPeak, "yuv420p")
-				swNv12TM = buildSoftwareTonemapFilter(params.ToneMappingAlgorithm, params.ToneMappingPeak, "nv12")
+		if isBitmapSub {
+			if needsTonemap && tonemapFilter != "" {
+				bitmapPreFilters = append(bitmapPreFilters, tonemapFilter)
 			}
-			tm := caps.TonemapFilterForEncoder(encoder)
-			switch {
-			case strings.HasSuffix(encoder, "_vaapi") && strings.Contains(tm, "vaapi"):
-				vaapiTonemap = tm
-			case strings.HasSuffix(encoder, "_nvenc") && (tm == "" || strings.Contains(tm, "tonemap_cuda") || strings.Contains(tm, "_cuda") || customTM):
-				// BuildFFmpegArgs uses CPU decode; use valid software zscale+tonemap before NVENC encode.
-				vfParts = append(vfParts, swYuvTM)
-			case strings.HasSuffix(encoder, "_qsv") && (tm == "" || strings.Contains(tm, "vpp_qsv") || strings.Contains(tm, "_qsv") || customTM):
-				// BuildFFmpegArgs uses CPU decode; use valid software zscale+tonemap -> nv12 for QSV encode.
-				vfParts = append(vfParts, swNv12TM)
-			case customTM:
-				vfParts = append(vfParts, swYuvTM)
-			case tm != "":
-				vfParts = append(vfParts, tm)
-			}
-		}
-		if burnIn && !isBitmapSub {
-			if subPath != "" {
-				if escaped, err := escapeFFmpegFilterPath(subPath); err == nil {
-					vfParts = append(vfParts, fmt.Sprintf("subtitles='%s'", escaped))
-				}
-			} else if params.SubtitleStreamIndex != nil && *params.SubtitleStreamIndex >= 0 {
-				si := params.SubtitleRelativeIndex
-				if si < 0 {
-					si = 0
-				}
-				if escaped, err := escapeFFmpegFilterPath(inputPath); err == nil {
-					vfParts = append(vfParts, fmt.Sprintf("subtitles='%s':si=%d", escaped, si))
+			if needsScale {
+				if sf := buildScaleFilter(params.MaxWidth, params.MaxHeight, ""); sf != "" {
+					bitmapPreFilters = append(bitmapPreFilters, sf)
 				}
 			}
-		}
-		switch {
-		case params.MaxWidth > 0 && params.MaxHeight > 0:
-			vfParts = append(vfParts, fmt.Sprintf("scale='min(%d,iw)':'min(%d,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2", params.MaxWidth, params.MaxHeight))
-		case params.MaxWidth > 0:
-			vfParts = append(vfParts, fmt.Sprintf("scale='min(%d,iw)':-2", params.MaxWidth))
-		case params.MaxHeight > 0:
-			vfParts = append(vfParts, fmt.Sprintf("scale=-2:'min(%d,ih)'", params.MaxHeight))
-		}
-		if strings.HasSuffix(encoder, "_vaapi") {
-			if vaapiTonemap != "" {
-				vfParts = append(vfParts, "format=p010,hwupload", vaapiTonemap)
+			if hwAccel == "vaapi" {
+				bitmapPostFilters = append(bitmapPostFilters, "format=nv12,hwupload")
+			}
+		} else {
+			if needsTonemap && !hwTonemap && tonemapFilter != "" {
+				vfParts = append(vfParts, tonemapFilter)
+			}
+			if burnIn {
+				if subPath != "" {
+					if escaped, err := escapeFFmpegFilterPath(subPath); err == nil {
+						vfParts = append(vfParts, fmt.Sprintf("subtitles='%s'", escaped))
+					}
+				} else if params.SubtitleStreamIndex != nil && *params.SubtitleStreamIndex >= 0 {
+					si := params.SubtitleRelativeIndex
+					if si < 0 {
+						si = 0
+					}
+					if escaped, err := escapeFFmpegFilterPath(inputPath); err == nil {
+						vfParts = append(vfParts, fmt.Sprintf("subtitles='%s':si=%d", escaped, si))
+					}
+				}
+			}
+			if hwSurfacePipeline {
+				if needsTonemap && hwTonemap && tonemapFilter != "" {
+					vfParts = append(vfParts, tonemapFilter)
+				}
+				if needsScale {
+					if sf := buildScaleFilter(params.MaxWidth, params.MaxHeight, hwScaleFilter); sf != "" {
+						vfParts = append(vfParts, sf)
+					}
+				}
 			} else {
-				vfParts = append(vfParts, "format=nv12,hwupload")
+				if needsScale {
+					if sf := buildScaleFilter(params.MaxWidth, params.MaxHeight, ""); sf != "" {
+						vfParts = append(vfParts, sf)
+					}
+				}
+				if hwAccel == "vaapi" {
+					if needsTonemap && hwTonemap && tonemapFilter != "" {
+						vfParts = append(vfParts, "format=p010,hwupload", tonemapFilter)
+					} else {
+						vfParts = append(vfParts, "format=nv12,hwupload")
+					}
+				}
 			}
 		}
 	}
@@ -367,9 +524,16 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 		args = append(args, "-vn", "-sn")
 	} else {
 		if isBitmapSub {
-			filterGraph := fmt.Sprintf("[0:v:0][0:%d]overlay", *params.SubtitleStreamIndex)
-			if len(vfParts) > 0 {
-				filterGraph += "," + strings.Join(vfParts, ",")
+			var filterGraph string
+			if len(bitmapPreFilters) > 0 {
+				filterGraph = fmt.Sprintf("[0:v:0]%s[vbase];[0:%d][vbase]scale2ref[sub][vbase];[vbase][sub]overlay=eof_action=pass",
+					strings.Join(bitmapPreFilters, ","), *params.SubtitleStreamIndex)
+			} else {
+				filterGraph = fmt.Sprintf("[0:%d][0:v:0]scale2ref[sub][vbase];[vbase][sub]overlay=eof_action=pass",
+					*params.SubtitleStreamIndex)
+			}
+			if len(bitmapPostFilters) > 0 {
+				filterGraph += "," + strings.Join(bitmapPostFilters, ",")
 			}
 			filterGraph += "[v]"
 			args = append(args, "-filter_complex", filterGraph, "-map", "[v]")
@@ -404,9 +568,14 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 			case strings.HasSuffix(encoder, "_videotoolbox"):
 				args = append(args, "-pix_fmt", "yuv420p")
 			case strings.HasSuffix(encoder, "_nvenc"):
-				args = append(args, "-preset", "p4", "-pix_fmt", "yuv420p")
-			case strings.HasSuffix(encoder, "_qsv"):
-				args = append(args, "-pix_fmt", "nv12")
+				args = append(args, "-preset", "p4")
+				if !hwSurfacePipeline {
+					args = append(args, "-pix_fmt", "yuv420p")
+				}
+			case strings.HasSuffix(encoder, "_qsv"), strings.HasSuffix(encoder, "_rkmpp"):
+				if !hwSurfacePipeline {
+					args = append(args, "-pix_fmt", "nv12")
+				}
 			}
 
 			vBitrate := params.VideoBitrate
@@ -433,14 +602,20 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 		args = append(args, "-c:a", "copy")
 	} else {
 		aCodec := strings.ToLower(params.AudioCodec)
-		if aCodec == "mp3" {
+		switch aCodec {
+		case "mp3":
 			aCodec = "libmp3lame"
+		case "opus":
+			aCodec = "libopus"
 		}
 		args = append(args,
 			"-c:a", aCodec,
 			"-b:a", strconv.Itoa(params.AudioBitrate),
 			"-ac", strconv.Itoa(params.AudioChannels),
 		)
+		if params.AudioChannels == 2 && params.SourceAudioChannels > 2 {
+			args = append(args, "-af", "pan=stereo|FL<1.0*FL+0.707*FC+0.707*BL|FR<1.0*FR+0.707*FC+0.707*BR")
+		}
 	}
 
 	// HLS muxer configuration
@@ -880,10 +1055,12 @@ func sessionParamsDiffer(a, b SessionParams) bool {
 		a.VideoBitrate != b.VideoBitrate ||
 		a.AudioBitrate != b.AudioBitrate ||
 		a.AudioChannels != b.AudioChannels ||
+		a.SourceAudioChannels != b.SourceAudioChannels ||
 		a.MaxWidth != b.MaxWidth ||
 		a.MaxHeight != b.MaxHeight ||
 		a.StartTimeTicks != b.StartTimeTicks ||
 		a.IsHDR != b.IsHDR ||
+		!strings.EqualFold(strings.TrimSpace(a.VideoRangeType), strings.TrimSpace(b.VideoRangeType)) ||
 		a.SubtitleRelativeIndex != b.SubtitleRelativeIndex ||
 		a.SegmentDuration != b.SegmentDuration ||
 		a.SoftwareCRF != b.SoftwareCRF ||
@@ -2520,7 +2697,7 @@ func hasControlChars(s string) bool {
 }
 
 // escapeFFmpegFilterPath performs two-level FFmpeg filtergraph escaping for paths placed inside
-// single quotes in subtitles='<escaped>'. In particular, single quotes must emit '\'' so stage 1
+// single quotes in subtitles='<escaped>'. In particular, single quotes must emit '\” so stage 1
 // (avfilter_graph_parse2) produces \' and stage 2 (av_opt_set_from_string) unescapes it to '.
 func escapeFFmpegFilterPath(p string) (string, error) {
 	if hasControlChars(p) {

@@ -148,7 +148,7 @@ func TestBuildFFmpegArgsSubtitleBurnIn(t *testing.T) {
 			if fcIdx < 0 || fcIdx+1 >= len(args) {
 				t.Fatalf("[%s] expected -filter_complex in args: %v", codec, args)
 			}
-			if args[fcIdx+1] != "[0:v:0][0:3]overlay[v]" {
+			if args[fcIdx+1] != "[0:3][0:v:0]scale2ref[sub][vbase];[vbase][sub]overlay=eof_action=pass[v]" {
 				t.Fatalf("[%s] got -filter_complex %q", codec, args[fcIdx+1])
 			}
 			if indexOf(args, "-vf") >= 0 {

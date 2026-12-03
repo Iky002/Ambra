@@ -2843,6 +2843,7 @@ export function createInitialDemoState(): DemoState {
         Priority: 20,
         Enable302: true,
         CacheTTLSeconds: 300,
+        allowed_loopback_hosts: [],
       },
     ],
     [

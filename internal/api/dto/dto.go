@@ -155,52 +155,63 @@ type UserItemDataDto struct {
 }
 
 type MediaStream struct {
-	Codec                  string  `json:"Codec,omitempty"`
-	Language               string  `json:"Language,omitempty"`
-	Title                  string  `json:"Title,omitempty"`
-	DisplayTitle           string  `json:"DisplayTitle,omitempty"`
-	DisplayLanguage        string  `json:"DisplayLanguage,omitempty"`
-	IsInterlaced           bool    `json:"IsInterlaced"`
-	BitRate                int     `json:"BitRate,omitempty"`
-	Channels               int     `json:"Channels,omitempty"`
-	SampleRate             int     `json:"SampleRate,omitempty"`
-	Height                 int     `json:"Height,omitempty"`
-	Width                  int     `json:"Width,omitempty"`
-	VideoRange             string  `json:"VideoRange,omitempty"`
-	IsDefault              bool    `json:"IsDefault"`
-	IsForced               bool    `json:"IsForced"`
-	IsExternal             bool    `json:"IsExternal"`
-	Type                   string  `json:"Type"` // Video / Audio / Subtitle
-	Index                  int     `json:"Index"`
-	Path                   string  `json:"Path,omitempty"`
-	DeliveryMethod         string  `json:"DeliveryMethod,omitempty"`
-	DeliveryUrl            string  `json:"DeliveryUrl,omitempty"`
-	IsExternalUrl          bool    `json:"IsExternalUrl,omitempty"`
-	SubVariant             string  `json:"SubVariant,omitempty"` // Ambra extension: chs / cht / bilingual
+	Codec                  string   `json:"Codec,omitempty"`
+	Language               string   `json:"Language,omitempty"`
+	Title                  string   `json:"Title,omitempty"`
+	DisplayTitle           string   `json:"DisplayTitle,omitempty"`
+	DisplayLanguage        string   `json:"DisplayLanguage,omitempty"`
+	IsInterlaced           bool     `json:"IsInterlaced"`
+	BitRate                int      `json:"BitRate,omitempty"`
+	BitDepth               int      `json:"BitDepth,omitempty"`
+	Channels               int      `json:"Channels,omitempty"`
+	ChannelLayout          string   `json:"ChannelLayout,omitempty"`
+	AudioSpatialFormat     string   `json:"AudioSpatialFormat,omitempty"`
+	SampleRate             int      `json:"SampleRate,omitempty"`
+	Height                 int      `json:"Height,omitempty"`
+	Width                  int      `json:"Width,omitempty"`
+	AspectRatio            string   `json:"AspectRatio,omitempty"`
+	AverageFrameRate       *float64 `json:"AverageFrameRate,omitempty"`
+	Profile                string   `json:"Profile,omitempty"`
+	Level                  *float64 `json:"Level,omitempty"`
+	VideoRange             string   `json:"VideoRange,omitempty"`
+	VideoRangeType         string   `json:"VideoRangeType,omitempty"`
+	IsDefault              bool     `json:"IsDefault"`
+	IsForced               bool     `json:"IsForced"`
+	IsExternal             bool     `json:"IsExternal"`
+	Type                   string   `json:"Type"` // Video / Audio / Subtitle
+	Index                  int      `json:"Index"`
+	Path                   string   `json:"Path,omitempty"`
+	DeliveryMethod         string   `json:"DeliveryMethod,omitempty"`
+	DeliveryUrl            string   `json:"DeliveryUrl,omitempty"`
+	IsExternalUrl          bool     `json:"IsExternalUrl,omitempty"`
+	SubVariant             string   `json:"SubVariant,omitempty"` // Ambra extension: chs / cht / bilingual
 }
 
 type MediaSourceInfo struct {
-	Protocol               string        `json:"Protocol"`
-	Id                     string        `json:"Id"`
-	Path                   string        `json:"Path,omitempty"`
-	Type                   string        `json:"Type"`
-	Container              string        `json:"Container,omitempty"`
-	Size                   int64         `json:"Size,omitempty"`
-	Name                   string        `json:"Name"`
-	IsRemote               bool          `json:"IsRemote"`
-	RunTimeTicks           int64         `json:"RunTimeTicks,omitempty"`
-	Bitrate                int           `json:"Bitrate,omitempty"`
-	SupportsTranscoding    bool          `json:"SupportsTranscoding"`
-	SupportsDirectStream   bool          `json:"SupportsDirectStream"`
-	SupportsDirectPlay     bool          `json:"SupportsDirectPlay"`
-	IsInfiniteStream       bool          `json:"IsInfiniteStream"`
-	RequiresOpening        bool          `json:"RequiresOpening"`
-	RequiresClosing        bool          `json:"RequiresClosing"`
-	DirectStreamUrl        string        `json:"DirectStreamUrl,omitempty"`
-	TranscodingUrl         string        `json:"TranscodingUrl,omitempty"`
-	MediaStreams           []MediaStream `json:"MediaStreams"`
-	DefaultAudioStreamIndex    *int      `json:"DefaultAudioStreamIndex,omitempty"`
-	DefaultSubtitleStreamIndex *int      `json:"DefaultSubtitleStreamIndex,omitempty"`
+	Protocol                   string        `json:"Protocol"`
+	Id                         string        `json:"Id"`
+	Path                       string        `json:"Path,omitempty"`
+	Type                       string        `json:"Type"`
+	Container                  string        `json:"Container,omitempty"`
+	Size                       int64         `json:"Size,omitempty"`
+	Name                       string        `json:"Name"`
+	IsRemote                   bool          `json:"IsRemote"`
+	RunTimeTicks               int64         `json:"RunTimeTicks,omitempty"`
+	Bitrate                    int           `json:"Bitrate,omitempty"`
+	SupportsTranscoding        bool          `json:"SupportsTranscoding"`
+	SupportsDirectStream       bool          `json:"SupportsDirectStream"`
+	SupportsDirectPlay         bool          `json:"SupportsDirectPlay"`
+	IsInfiniteStream           bool          `json:"IsInfiniteStream"`
+	RequiresOpening            bool          `json:"RequiresOpening"`
+	RequiresClosing            bool          `json:"RequiresClosing"`
+	DirectStreamUrl            string        `json:"DirectStreamUrl,omitempty"`
+	TranscodingUrl             string        `json:"TranscodingUrl,omitempty"`
+	TranscodingSubProtocol     string        `json:"TranscodingSubProtocol,omitempty"`
+	TranscodingContainer       string        `json:"TranscodingContainer,omitempty"`
+	TranscodeReasons           []string      `json:"TranscodeReasons,omitempty"`
+	MediaStreams               []MediaStream `json:"MediaStreams"`
+	DefaultAudioStreamIndex    *int          `json:"DefaultAudioStreamIndex,omitempty"`
+	DefaultSubtitleStreamIndex *int          `json:"DefaultSubtitleStreamIndex,omitempty"`
 }
 
 type BaseItemPerson struct {
@@ -220,6 +231,7 @@ type ChapterInfo struct {
 	StartPositionTicks int64  `json:"StartPositionTicks"`
 	Name               string `json:"Name,omitempty"`
 	ImageTag           string `json:"ImageTag,omitempty"`
+	MarkerType         string `json:"MarkerType,omitempty"`
 }
 
 // BaseItemDto is the central Emby media representation.
@@ -252,6 +264,9 @@ type BaseItemDto struct {
 	Type                    string            `json:"Type"`
 	MediaType               string            `json:"MediaType,omitempty"`
 	ExtraType               string            `json:"ExtraType,omitempty"`
+	Status                  string            `json:"Status,omitempty"`
+	CanDownload             bool              `json:"CanDownload,omitempty"`
+	CanDelete               bool              `json:"CanDelete,omitempty"`
 	LocalTrailerCount       int               `json:"LocalTrailerCount,omitempty"`
 	SpecialFeatureCount     int               `json:"SpecialFeatureCount,omitempty"`
 	CollectionType          string            `json:"CollectionType,omitempty"`
@@ -265,7 +280,9 @@ type BaseItemDto struct {
 	Album                   string            `json:"Album,omitempty"`
 	AlbumId                 string            `json:"AlbumId,omitempty"`
 	AlbumArtist             string            `json:"AlbumArtist,omitempty"`
+	AlbumArtists            []NameIdPair      `json:"AlbumArtists,omitempty"`
 	Artists                 []string          `json:"Artists,omitempty"`
+	ArtistItems             []NameIdPair      `json:"ArtistItems,omitempty"`
 	Studios                 []NameIdPair      `json:"Studios,omitempty"`
 	People                  []BaseItemPerson  `json:"People,omitempty"`
 	UserData                *UserItemDataDto  `json:"UserData,omitempty"`

@@ -2,11 +2,14 @@ package sqlite
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -67,6 +70,7 @@ func (l *LibraryRecord) SaveLocalMetadataEnabled() bool {
 type ChapterRecord struct {
 	StartPositionTicks int64  `json:"start_position_ticks"`
 	Name               string `json:"name,omitempty"`
+	MarkerType         string `json:"marker_type,omitempty"`
 }
 
 // ItemExtra is stored as JSON in items.extra_json.
@@ -83,6 +87,7 @@ type ItemExtra struct {
 	PrimaryImageAspectRatio *float64          `json:"primary_image_aspect_ratio,omitempty"`
 	CollectionType          string            `json:"collection_type,omitempty"`
 	ExtraType               string            `json:"extra_type,omitempty"`
+	Status                  string            `json:"status,omitempty"`
 	Chapters                []ChapterRecord   `json:"chapters,omitempty"`
 	LockedFields            []string          `json:"LockedFields,omitempty"`
 	LockData                bool              `json:"LockData,omitempty"`
@@ -144,26 +149,33 @@ type MediaSourceRecord struct {
 
 // MediaStreamRecord represents a row in item_media_streams.
 type MediaStreamRecord struct {
-	MediaSourceID string
-	ItemID        string
-	StreamIndex   int
-	StreamType    string
-	Codec         string
-	Language      string
-	SubVariant    string
-	DisplayTitle  string
-	Title         string
-	Width         int
-	Height        int
-	VideoRange    string
-	AudioLayout   string
-	Channels      int
-	SampleRate    int
-	Bitrate       int
-	IsDefault     bool
-	IsForced      bool
-	IsExternal    bool
-	Path          string
+	MediaSourceID      string
+	ItemID             string
+	StreamIndex        int
+	StreamType         string
+	Codec              string
+	Language           string
+	SubVariant         string
+	DisplayTitle       string
+	Title              string
+	Width              int
+	Height             int
+	VideoRange         string
+	VideoRangeType     string
+	BitDepth           int
+	Profile            string
+	Level              *float64
+	AverageFrameRate   *float64
+	AspectRatio        string
+	AudioLayout        string
+	AudioSpatialFormat string
+	Channels           int
+	SampleRate         int
+	Bitrate            int
+	IsDefault          bool
+	IsForced           bool
+	IsExternal         bool
+	Path               string
 }
 
 // ImageRecord represents a row in item_images.
@@ -243,6 +255,7 @@ type ItemFilter struct {
 	VideoRanges               []string
 	MinCommunityRating        *float64
 	MinPremiereDate           *int64
+	MinDateLastSaved          *int64
 	PersonIDs                 []string
 	Persons                   []string
 	Years                     []int
@@ -1822,10 +1835,7 @@ func (r *LibraryRepo) ReplaceMediaSourcesAndStreams(ctx context.Context, itemID 
 		if proto == "" {
 			proto = "File"
 		}
-		extra := src.ExtraJSON
-		if extra == "" {
-			extra = "{}"
-		}
+		extra := mergeStreamMetaIntoExtraJSON(src.ExtraJSON, src.Streams)
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO item_media_sources (
 				id, item_id, name, path, protocol, container, size, bitrate, runtime_ticks,
@@ -2561,6 +2571,7 @@ func queryItemsCountCacheKey(f ItemFilter) (string, bool) {
 		len(f.VideoRanges) > 0 ||
 		f.MinCommunityRating != nil ||
 		f.MinPremiereDate != nil ||
+		f.MinDateLastSaved != nil ||
 		len(f.PersonIDs) > 0 ||
 		len(f.Persons) > 0 ||
 		len(f.Years) > 0 ||
@@ -2627,6 +2638,7 @@ func hasCollectionGroupingNarrowingFilter(f ItemFilter) bool {
 		len(f.OfficialRatings) > 0 ||
 		f.MinCommunityRating != nil ||
 		f.MinPremiereDate != nil ||
+		f.MinDateLastSaved != nil ||
 		len(f.Containers) > 0 ||
 		len(f.PersonIDs) > 0 ||
 		len(f.Persons) > 0 ||
@@ -2985,6 +2997,10 @@ func (r *LibraryRepo) QueryItems(ctx context.Context, f ItemFilter) ([]dto.BaseI
 	if f.MinPremiereDate != nil {
 		where = append(where, `i.premiere_date IS NOT NULL AND i.premiere_date >= ?`)
 		args = append(args, *f.MinPremiereDate)
+	}
+	if f.MinDateLastSaved != nil {
+		where = append(where, `i.date_modified >= ?`)
+		args = append(args, *f.MinDateLastSaved)
 	}
 
 	if gClause, gArgs := appendSafeStringSetSQL("tx.name", f.Genres, false, false); gClause != "" {
@@ -4546,7 +4562,13 @@ func (r *LibraryRepo) GetMediaSourcesByItemID(ctx context.Context, itemID string
 			sources[idx].Streams = append(sources[idx].Streams, st)
 		}
 	}
-	return sources, sRows.Err()
+	if err := sRows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range sources {
+		applyStreamMetaFromExtraJSON(sources[i].ExtraJSON, sources[i].Streams)
+	}
+	return sources, nil
 }
 
 func (r *LibraryRepo) GetImageByItemAndType(ctx context.Context, itemID, imageType string, index int) (*ImageRecord, error) {
@@ -5133,6 +5155,26 @@ func (r *LibraryRepo) hydrateDTOsWithPolicy(
 		}
 	}
 
+	var userCanDownload, userCanDelete bool
+	if uid := guid.Normalize(userID); uid != "" {
+		var isAdmin int
+		var polRaw string
+		if err := r.store.Reader.QueryRowContext(ctx,
+			`SELECT is_admin, COALESCE(policy_json, '{}') FROM users WHERE id = ? OR id = ? LIMIT 1`,
+			uid, strings.TrimSpace(userID),
+		).Scan(&isAdmin, &polRaw); err == nil {
+			var up dto.UserPolicy
+			_ = json.Unmarshal([]byte(polRaw), &up)
+			if isAdmin == 1 || up.IsAdministrator {
+				userCanDownload = true
+				userCanDelete = true
+			} else {
+				userCanDownload = up.EnableContentDownloading
+				userCanDelete = up.EnableContentDeletion
+			}
+		}
+	}
+
 	dtos := make([]dto.BaseItemDto, len(recs))
 	for i, rec := range recs {
 		created := time.Unix(rec.DateCreated, 0).UTC()
@@ -5157,6 +5199,9 @@ func (r *LibraryRepo) hydrateDTOsWithPolicy(
 			Type:                    rec.Type,
 			MediaType:               rec.MediaType,
 			ExtraType:               rec.Extra.ExtraType,
+			Status:                  rec.Extra.Status,
+			CanDownload:             userCanDownload && !rec.IsFolder && rec.Path != "",
+			CanDelete:               userCanDelete,
 			CollectionType:          rec.Extra.CollectionType,
 			SeriesId:                rec.SeriesID,
 			SeriesName:              rec.Extra.SeriesName,
@@ -5171,6 +5216,26 @@ func (r *LibraryRepo) hydrateDTOsWithPolicy(
 			ImageTags:               map[string]string{},
 			BackdropImageTags:       []string{},
 			LocationType:            "FileSystem",
+		}
+		if len(rec.Extra.Artists) > 0 {
+			artistItems := make([]dto.NameIdPair, 0, len(rec.Extra.Artists))
+			for _, a := range rec.Extra.Artists {
+				if name := strings.TrimSpace(a); name != "" {
+					artistItems = append(artistItems, dto.NameIdPair{
+						Name: name,
+						Id:   deterministicArtistID(name),
+					})
+				}
+			}
+			if len(artistItems) > 0 {
+				d.ArtistItems = artistItems
+			}
+		}
+		if aa := strings.TrimSpace(rec.Extra.AlbumArtist); aa != "" {
+			d.AlbumArtists = []dto.NameIdPair{{
+				Name: aa,
+				Id:   deterministicArtistID(aa),
+			}}
 		}
 		if ec, ok := extrasMap[rec.ID]; ok && ec != nil {
 			d.LocalTrailerCount = ec.trailers
@@ -5201,6 +5266,7 @@ func (r *LibraryRepo) hydrateDTOsWithPolicy(
 					StartPositionTicks: ch.StartPositionTicks,
 					Name:               ch.Name,
 					ImageTag:           chapterTags[idx],
+					MarkerType:         ch.MarkerType,
 				}
 			}
 			d.Chapters = chapters
@@ -5385,6 +5451,11 @@ func (r *LibraryRepo) loadMediaSourcesBatch(ctx context.Context, itemIDs []strin
 		}
 		sRows.Close()
 	}
+	for itemID := range out {
+		for i := range out[itemID] {
+			applyStreamMetaFromExtraJSON(out[itemID][i].ExtraJSON, out[itemID][i].Streams)
+		}
+	}
 	return out, nil
 }
 
@@ -5522,6 +5593,124 @@ func (r *LibraryRepo) loadPeopleBatch(ctx context.Context, itemIDs []string) (ma
 	return out, nil
 }
 
+func deterministicArtistID(name string) string {
+	sum := sha256.Sum256([]byte("musicartist:" + strings.ToLower(strings.TrimSpace(name))))
+	return hex.EncodeToString(sum[:16])
+}
+
+type streamTechMeta struct {
+	VideoRangeType     string   `json:"video_range_type,omitempty"`
+	BitDepth           int      `json:"bit_depth,omitempty"`
+	Profile            string   `json:"profile,omitempty"`
+	Level              *float64 `json:"level,omitempty"`
+	AverageFrameRate   *float64 `json:"avg_fps,omitempty"`
+	AspectRatio        string   `json:"aspect_ratio,omitempty"`
+	AudioSpatialFormat string   `json:"spatial_format,omitempty"`
+}
+
+func (m streamTechMeta) isEmpty() bool {
+	return m.VideoRangeType == "" &&
+		m.BitDepth == 0 &&
+		m.Profile == "" &&
+		m.Level == nil &&
+		m.AverageFrameRate == nil &&
+		m.AspectRatio == "" &&
+		m.AudioSpatialFormat == ""
+}
+
+func mergeStreamMetaIntoExtraJSON(existingJSON string, streams []MediaStreamRecord) string {
+	metaMap := make(map[string]streamTechMeta)
+	for _, st := range streams {
+		m := streamTechMeta{
+			VideoRangeType:     st.VideoRangeType,
+			BitDepth:           st.BitDepth,
+			Profile:            st.Profile,
+			Level:              st.Level,
+			AverageFrameRate:   st.AverageFrameRate,
+			AspectRatio:        st.AspectRatio,
+			AudioSpatialFormat: st.AudioSpatialFormat,
+		}
+		if !m.isEmpty() {
+			metaMap[strconv.Itoa(st.StreamIndex)] = m
+		}
+	}
+	base := strings.TrimSpace(existingJSON)
+	if base == "" {
+		base = "{}"
+	}
+	if len(metaMap) == 0 {
+		return base
+	}
+	obj := make(map[string]any)
+	_ = json.Unmarshal([]byte(base), &obj)
+	obj["stream_meta"] = metaMap
+	encoded, err := json.Marshal(obj)
+	if err != nil {
+		return base
+	}
+	return string(encoded)
+}
+
+func applyStreamMetaFromExtraJSON(extraJSON string, streams []MediaStreamRecord) {
+	if len(streams) == 0 || strings.TrimSpace(extraJSON) == "" || extraJSON == "{}" {
+		return
+	}
+	var env struct {
+		StreamMeta map[string]streamTechMeta `json:"stream_meta"`
+	}
+	if err := json.Unmarshal([]byte(extraJSON), &env); err != nil || len(env.StreamMeta) == 0 {
+		return
+	}
+	for i := range streams {
+		m, ok := env.StreamMeta[strconv.Itoa(streams[i].StreamIndex)]
+		if !ok {
+			continue
+		}
+		if streams[i].VideoRangeType == "" {
+			streams[i].VideoRangeType = m.VideoRangeType
+		}
+		if streams[i].BitDepth == 0 {
+			streams[i].BitDepth = m.BitDepth
+		}
+		if streams[i].Profile == "" {
+			streams[i].Profile = m.Profile
+		}
+		if streams[i].Level == nil && m.Level != nil {
+			v := *m.Level
+			streams[i].Level = &v
+		}
+		if streams[i].AverageFrameRate == nil && m.AverageFrameRate != nil {
+			v := *m.AverageFrameRate
+			streams[i].AverageFrameRate = &v
+		}
+		if streams[i].AspectRatio == "" {
+			streams[i].AspectRatio = m.AspectRatio
+		}
+		if streams[i].AudioSpatialFormat == "" {
+			streams[i].AudioSpatialFormat = m.AudioSpatialFormat
+		}
+	}
+}
+
+func inferVideoRangeType(videoRange string) string {
+	switch strings.ToLower(strings.TrimSpace(videoRange)) {
+	case "dolbyvision", "dovi":
+		return "DOVI"
+	case "doviwithhdr10":
+		return "DOVIWithHDR10"
+	case "hdr10plus", "hdr10+":
+		return "HDR10Plus"
+	case "hdr10":
+		return "HDR10"
+	case "hlg":
+		return "HLG"
+	case "sdr":
+		return "SDR"
+	default:
+		return strings.TrimSpace(videoRange)
+	}
+}
+
 // MediaSourceRecordsToDTO converts MediaSourceRecord slices into Emby DTOs
 // and populates base DefaultAudioStreamIndex (first IsDefault audio -> else first audio)
 // and DefaultSubtitleStreamIndex (first IsDefault subtitle).
@@ -5531,24 +5720,40 @@ func MediaSourceRecordsToDTO(srcs []MediaSourceRecord) []dto.MediaSourceInfo {
 		streams := make([]dto.MediaStream, len(s.Streams))
 		var defaultAudioIdx, firstAudioIdx, defaultSubIdx *int
 		for j, st := range s.Streams {
+			videoRangeType := st.VideoRangeType
+			if videoRangeType == "" && strings.EqualFold(st.StreamType, "Video") && st.VideoRange != "" {
+				videoRangeType = inferVideoRangeType(st.VideoRange)
+			}
+			spatialFmt := st.AudioSpatialFormat
+			if spatialFmt == "" && strings.EqualFold(st.StreamType, "Audio") && strings.Contains(strings.ToLower(st.AudioLayout), "atmos") {
+				spatialFmt = "DolbyAtmos"
+			}
 			streams[j] = dto.MediaStream{
-				Codec:        st.Codec,
-				Language:     st.Language,
-				Title:        st.Title,
-				DisplayTitle: st.DisplayTitle,
-				BitRate:      st.Bitrate,
-				Channels:     st.Channels,
-				SampleRate:   st.SampleRate,
-				Height:       st.Height,
-				Width:        st.Width,
-				VideoRange:   st.VideoRange,
-				IsDefault:    st.IsDefault,
-				IsForced:     st.IsForced,
-				IsExternal:   st.IsExternal,
-				Type:         st.StreamType,
-				Index:        st.StreamIndex,
-				Path:         st.Path,
-				SubVariant:   st.SubVariant,
+				Codec:              st.Codec,
+				Language:           st.Language,
+				Title:              st.Title,
+				DisplayTitle:       st.DisplayTitle,
+				BitRate:            st.Bitrate,
+				BitDepth:           st.BitDepth,
+				Channels:           st.Channels,
+				ChannelLayout:      st.AudioLayout,
+				AudioSpatialFormat: spatialFmt,
+				SampleRate:         st.SampleRate,
+				Height:             st.Height,
+				Width:              st.Width,
+				AspectRatio:        st.AspectRatio,
+				AverageFrameRate:   st.AverageFrameRate,
+				Profile:            st.Profile,
+				Level:              st.Level,
+				VideoRange:         st.VideoRange,
+				VideoRangeType:     videoRangeType,
+				IsDefault:          st.IsDefault,
+				IsForced:           st.IsForced,
+				IsExternal:         st.IsExternal,
+				Type:               st.StreamType,
+				Index:              st.StreamIndex,
+				Path:               st.Path,
+				SubVariant:         st.SubVariant,
 			}
 			switch {
 			case strings.EqualFold(st.StreamType, "Audio"):

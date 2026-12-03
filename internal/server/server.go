@@ -437,6 +437,8 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	streamH.SetExtractor(subExtractor)
 	streamH.SetUserRepo(userRepo)
 	streamH.SetTranscodeManager(transcodeMgr)
+	streamH.SetPluginRegistry(registry)
+	streamH.SetDataDir(snap.DataDir)
 	streamH.RegisterRoutes(mediaMux, streaming.AuthFuncs{
 		RequireAuth:   authMW.RequireAuth,
 		RequireAdmin:  authMW.RequireAdmin,
@@ -493,6 +495,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	}
 	hlsH := hls.New(libRepo, transcodeMgr, cfg)
 	hlsH.SetUserRepo(userRepo)
+	hlsH.SetPluginRegistry(registry)
 	hlsH.SetStreamResolver(resolveStreamURL)
 	hlsH.SetStreamResolverWithHeaders(func(c context.Context, rawPath string) (string, map[string]string, error) {
 		res, rErr := pb.ResolveStream(c, rawPath)
@@ -1245,9 +1248,12 @@ func buildWSLibraryChangeFilter(userRepo *sqlite.UserRepo, libRepo *sqlite.Libra
 			if !anyVisibleID && !keepRemovedSignal {
 				return nil, false
 			}
-			out := make(map[string]any, len(filteredLists)+1)
+			out := make(map[string]any, len(filteredLists)+2)
 			if libID != "" {
 				out["LibraryId"] = libID
+			}
+			if phase, ok := m["Phase"].(string); ok && phase != "" {
+				out["Phase"] = phase
 			}
 			for k, v := range filteredLists {
 				out[k] = v

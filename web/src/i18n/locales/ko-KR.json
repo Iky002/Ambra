@@ -2093,5 +2093,11 @@
   "subtitleMeta.variantBilingual": "이중 자막",
   "subtitleMeta.variantChsCht": "간체/번체",
   "subtitleMeta.variantChs": "간체",
-  "subtitleMeta.variantCht": "번체"
+  "subtitleMeta.variantCht": "번체",
+  "admin.plugins.strmLoopbackHostsLabel": "허용된 로컬 클라우드 프록시 호스트",
+  "admin.plugins.strmLoopbackHostsPlaceholder": "127.0.0.1:5244\nlocalhost:19798",
+  "admin.plugins.strmLoopbackHostsHint": "쉼표 또는 줄바꿈으로 구분합니다. 같은 호스트에서 실행 중인 Alist / OpenList / CloudDrive2 로컬 프록시를 SSRF 보호에서 허용합니다.",
+  "player.statsTranscodeReasons": "트랜스코딩 사유",
+  "player.statsDroppedFrames": "드롭 / 전체 프레임",
+  "player.skipCredits": "엔딩 건너뛰기"
 }
