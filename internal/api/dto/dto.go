@@ -119,6 +119,22 @@ type SessionUserInfo struct {
 	UserName string `json:"UserName,omitempty"`
 }
 
+type TranscodingInfo struct {
+	AudioCodec               string   `json:"AudioCodec,omitempty"`
+	VideoCodec               string   `json:"VideoCodec,omitempty"`
+	Container                string   `json:"Container,omitempty"`
+	IsVideoDirect            bool     `json:"IsVideoDirect"`
+	IsAudioDirect            bool     `json:"IsAudioDirect"`
+	Bitrate                  int      `json:"Bitrate,omitempty"`
+	Framerate                float64  `json:"Framerate,omitempty"`
+	CompletionPercentage     float64  `json:"CompletionPercentage,omitempty"`
+	Width                    int      `json:"Width,omitempty"`
+	Height                   int      `json:"Height,omitempty"`
+	AudioChannels            int      `json:"AudioChannels,omitempty"`
+	HardwareAccelerationType string   `json:"HardwareAccelerationType,omitempty"`
+	TranscodeReasons         []string `json:"TranscodeReasons,omitempty"`
+}
+
 type SessionInfo struct {
 	Id                    string            `json:"Id"`
 	ServerId              string            `json:"ServerId"`
@@ -129,9 +145,11 @@ type SessionInfo struct {
 	DeviceName            string            `json:"DeviceName"`
 	DeviceId              string            `json:"DeviceId"`
 	ApplicationVersion    string            `json:"ApplicationVersion"`
+	RemoteEndPoint        string            `json:"RemoteEndPoint,omitempty"`
 	SupportsRemoteControl bool              `json:"SupportsRemoteControl"`
 	PlayState             PlayerStateInfo   `json:"PlayState"`
 	NowPlayingItem        *BaseItemDto      `json:"NowPlayingItem,omitempty"`
+	TranscodingInfo       *TranscodingInfo  `json:"TranscodingInfo,omitempty"`
 	PlayableMediaTypes    []string          `json:"PlayableMediaTypes"`
 	SupportedCommands     []string          `json:"SupportedCommands"`
 	AdditionalUsers       []SessionUserInfo `json:"AdditionalUsers,omitempty"`

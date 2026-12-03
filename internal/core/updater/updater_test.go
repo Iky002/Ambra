@@ -1,0 +1,433 @@
+package updater
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ambra-media/ambra/internal/store/sqlite"
+)
+
+func openTestStore(t *testing.T) *sqlite.Store {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "updater_test.db")
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func TestCompareSemVer(t *testing.T) {
+	tests := []struct {
+		a, b    string
+		wantCmp int
+		wantOK  bool
+	}{
+		{"v0.15.0", "v0.16.0", -1, true},
+		{"0.16.0", "v0.15.0", 1, true},
+		{"v1.2.3", "1.2.3", 0, true},
+		{"V1.2.3+build.42", "v1.2.3+other", 0, true},
+		{"1.2.3", "2.0.0", -1, true},
+		{"2.0.0", "1.9.9", 1, true},
+		{"1.2.3", "1.2.4", -1, true},
+		{"1.2.4", "1.2.3", 1, true},
+		{"1.0.0-alpha", "1.0.0", -1, true},
+		{"1.0.0", "1.0.0-alpha", 1, true},
+		{"1.0.0-alpha.1", "1.0.0-alpha.2", -1, true},
+		{"1.0.0-alpha.10", "1.0.0-alpha.2", 1, true},
+		{"1.0.0-1", "1.0.0-alpha", -1, true},
+		{"1.0.0-alpha", "1.0.0-1", 1, true},
+		{"1.0.0-alpha", "1.0.0-beta", -1, true},
+		{"1.0.0-beta", "1.0.0-alpha", 1, true},
+		{"1.0.0-alpha", "1.0.0-alpha.1", -1, true},
+		{"1.0.0-alpha.1", "1.0.0-alpha", 1, true},
+		{"1.0.0-alpha.1", "1.0.0-alpha.1", 0, true},
+		{"dev", "v0.16.0", 0, false},
+		{"v0.16.0", "dev", 0, false},
+		{"", "v0.16.0", 0, false},
+		{"1.2", "1.2.0", 0, false},
+		{"1.a.0", "1.2.0", 0, false},
+		{"1.2.a", "1.2.0", 0, false},
+		{"a.2.0", "1.2.0", 0, false},
+		{"1.2.3-", "1.2.3", 0, false},
+		{"1.2.3-alpha..1", "1.2.3", 0, false},
+	}
+	for _, tc := range tests {
+		gotCmp, gotOK := CompareSemVer(tc.a, tc.b)
+		if gotCmp != tc.wantCmp || gotOK != tc.wantOK {
+			t.Errorf("CompareSemVer(%q, %q) = (%d, %v), want (%d, %v)",
+				tc.a, tc.b, gotCmp, gotOK, tc.wantCmp, tc.wantOK)
+		}
+	}
+}
+
+func TestCheckNow_HappyPath_ETag_304_Notify_Persistence(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	var hits atomic.Int32
+	var gotAccept, gotUA, gotIfNoneMatch string
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		mu.Lock()
+		gotAccept = r.Header.Get("Accept")
+		gotUA = r.Header.Get("User-Agent")
+		gotIfNoneMatch = r.Header.Get("If-None-Match")
+		mu.Unlock()
+
+		if r.Header.Get("If-None-Match") == `"etag-v0160"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"etag-v0160"`)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name":     "v0.16.0",
+			"html_url":     "https://github.com/Iky002/Ambra/releases/tag/v0.16.0",
+			"published_at": "2026-12-03T00:00:00Z",
+			"body":         "Release notes for v0.16.0",
+			"assets": []map[string]any{
+				{"name": "ambra-lite-linux-amd64.tar.gz", "browser_download_url": "https://example.com/lite.tar.gz"},
+				{"name": "ambra-full-linux-amd64.tar.gz", "browser_download_url": "https://example.com/full.tar.gz"},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	svc := New(st, "v0.15.0")
+	svc.goos = "linux"
+	svc.goarch = "amd64"
+	svc.dockerEnvPath = filepath.Join(t.TempDir(), "nonexistent")
+	svc.SetHTTPClient(srv.Client())
+	svc.SetCooldown(0)
+
+	var notified []UpdateInfo
+	svc.SetNotifyFunc(func(_ context.Context, info UpdateInfo) {
+		notified = append(notified, info)
+	})
+
+	u := srv.URL
+	if _, err := svc.UpdatePreferences(ctx, nil, &u, nil); err != nil {
+		t.Fatalf("UpdatePreferences: %v", err)
+	}
+
+	info, err := svc.CheckNow(ctx, false)
+	if err != nil {
+		t.Fatalf("CheckNow: %v", err)
+	}
+	if !info.UpdateAvailable {
+		t.Fatalf("expected UpdateAvailable=true")
+	}
+	if info.LatestVersion != "v0.16.0" {
+		t.Fatalf("LatestVersion = %q, want v0.16.0", info.LatestVersion)
+	}
+	if info.AssetName != "ambra-full-linux-amd64.tar.gz" || info.AssetUrl != "https://example.com/full.tar.gz" {
+		t.Fatalf("unexpected asset: %q %q", info.AssetName, info.AssetUrl)
+	}
+	if info.DeploymentType != "binary" {
+		t.Fatalf("DeploymentType = %q, want binary", info.DeploymentType)
+	}
+	if len(notified) != 1 || notified[0].LatestVersion != "v0.16.0" {
+		t.Fatalf("expected 1 notification, got %d", len(notified))
+	}
+
+	mu.Lock()
+	if gotAccept != "application/vnd.github+json" || gotUA != "Ambra/v0.15.0" {
+		t.Fatalf("unexpected headers: Accept=%q UA=%q", gotAccept, gotUA)
+	}
+	mu.Unlock()
+
+	// Ensure ETag is NOT serialized in UpdateInfo JSON
+	rawJSON, _ := json.Marshal(info)
+	if json.Valid(rawJSON) {
+		var m map[string]any
+		_ = json.Unmarshal(rawJSON, &m)
+		if _, exists := m["ETag"]; exists {
+			t.Fatalf("ETag must not be exposed in UpdateInfo JSON")
+		}
+	}
+
+	// Second check should send If-None-Match and receive 304 Not Modified
+	info2, err := svc.CheckNow(ctx, true)
+	if err != nil {
+		t.Fatalf("CheckNow 304: %v", err)
+	}
+	if !info2.UpdateAvailable || info2.LastError != "" {
+		t.Fatalf("unexpected 304 info: %+v", info2)
+	}
+	mu.Lock()
+	if gotIfNoneMatch != `"etag-v0160"` {
+		t.Fatalf("If-None-Match = %q, want %q", gotIfNoneMatch, `"etag-v0160"`)
+	}
+	mu.Unlock()
+	if len(notified) != 1 {
+		t.Fatalf("notify should not fire again on 304, got %d", len(notified))
+	}
+
+	// New Service instance reading from the same SQLite store should hydrate cached state & ETag
+	svc2 := New(st, "v0.15.0")
+	svc2.goos = "linux"
+	svc2.goarch = "amd64"
+	svc2.SetHTTPClient(srv.Client())
+	svc2.SetCooldown(0)
+	cached := svc2.GetCachedInfo(ctx)
+	if cached.LatestVersion != "v0.16.0" || !cached.UpdateAvailable || cached.ETag != `"etag-v0160"` {
+		t.Fatalf("hydrated cache mismatch: %+v", cached)
+	}
+}
+
+func TestDeploymentTypeDockerAndLiteAssetFallback(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	dockerFile := filepath.Join(t.TempDir(), ".dockerenv")
+	if err := os.WriteFile(dockerFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name": "v0.16.1",
+			"assets": []map[string]any{
+				{"name": "ambra-lite-darwin-arm64.tar.gz", "browser_download_url": "https://example.com/lite-arm64.tar.gz"},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	svc := New(st, "v0.16.0")
+	svc.goos = "darwin"
+	svc.goarch = "arm64"
+	svc.dockerEnvPath = dockerFile
+	svc.SetHTTPClient(srv.Client())
+	svc.SetCooldown(-1)
+
+	u := srv.URL
+	_, _ = svc.UpdatePreferences(ctx, nil, &u, nil)
+	info, err := svc.CheckNow(ctx, false)
+	if err != nil {
+		t.Fatalf("CheckNow: %v", err)
+	}
+	if info.DeploymentType != "docker" {
+		t.Fatalf("DeploymentType = %q, want docker", info.DeploymentType)
+	}
+	if info.AssetName != "ambra-lite-darwin-arm64.tar.gz" {
+		t.Fatalf("AssetName = %q", info.AssetName)
+	}
+
+	// Dev version should report UpdateAvailable=false
+	devSvc := New(st, "")
+	devInfo := devSvc.GetCachedInfo(ctx)
+	if devInfo.CurrentVersion != "dev" || devInfo.UpdateAvailable {
+		t.Fatalf("dev version should not report update available: %+v", devInfo)
+	}
+}
+
+func TestCooldownSingleflightAndScheduledCheck(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	var hits atomic.Int32
+	gate := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		if n == 1 {
+			<-gate
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name": "v0.17.0",
+		})
+	}))
+	defer srv.Close()
+
+	svc := New(st, "v0.16.0")
+	svc.SetHTTPClient(srv.Client())
+	svc.SetCooldown(60 * time.Second)
+
+	u := srv.URL
+	_, _ = svc.UpdatePreferences(ctx, nil, &u, nil)
+
+	// Launch 5 concurrent CheckNow calls -> singleflight coalesces to 1 HTTP request
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = svc.CheckNow(ctx, false)
+		}()
+	}
+	time.Sleep(30 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected 1 coalesced HTTP hit, got %d", got)
+	}
+
+	// Immediate non-forced check should hit cooldown (no new HTTP request)
+	if _, err := svc.CheckNow(ctx, false); err != nil {
+		t.Fatalf("cooldown CheckNow: %v", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected cooldown to prevent second hit, got %d", got)
+	}
+
+	// Forced check bypasses cooldown
+	if _, err := svc.CheckNow(ctx, true); err != nil {
+		t.Fatalf("forced CheckNow: %v", err)
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("expected forced check to issue hit 2, got %d", got)
+	}
+
+	// Disable AutoCheckEnabled -> RunScheduledCheck skips
+	disabled := false
+	if _, err := svc.UpdatePreferences(ctx, &disabled, nil, nil); err != nil {
+		t.Fatalf("UpdatePreferences disable: %v", err)
+	}
+	svc.SetCooldown(0)
+	if err := svc.RunScheduledCheck(ctx); err != nil {
+		t.Fatalf("RunScheduledCheck disabled: %v", err)
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("expected scheduled check to skip when disabled, got %d", got)
+	}
+
+	// Enable AutoCheckEnabled -> RunScheduledCheck runs
+	enabled := true
+	if _, err := svc.UpdatePreferences(ctx, &enabled, nil, nil); err != nil {
+		t.Fatalf("UpdatePreferences enable: %v", err)
+	}
+	if err := svc.RunScheduledCheck(ctx); err != nil {
+		t.Fatalf("RunScheduledCheck enabled: %v", err)
+	}
+	if got := hits.Load(); got != 3 {
+		t.Fatalf("expected scheduled check to run when enabled, got %d", got)
+	}
+}
+
+func TestPreferencesValidationAndIgnoredVersion(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	// Default SSRF-safe client rejects loopback URLs
+	svc := New(st, "v0.15.0")
+	badLoopback := "http://127.0.0.1:8080/releases"
+	if _, err := svc.UpdatePreferences(ctx, nil, &badLoopback, nil); err == nil {
+		t.Fatalf("expected SSRF validation error for loopback URL")
+	}
+
+	// Custom client still rejects non-http schemes and empty hosts
+	svc.SetHTTPClient(&http.Client{})
+	badScheme := "ftp://example.com/releases"
+	if _, err := svc.UpdatePreferences(ctx, nil, &badScheme, nil); err == nil {
+		t.Fatalf("expected error for ftp scheme")
+	}
+	badHost := "https:///no-host"
+	if _, err := svc.UpdatePreferences(ctx, nil, &badHost, nil); err == nil {
+		t.Fatalf("expected error for empty host")
+	}
+	// Resetting to nil restores default safe client
+	svc.SetHTTPClient(nil)
+	if _, err := svc.UpdatePreferences(ctx, nil, &badLoopback, nil); err == nil {
+		t.Fatalf("expected SSRF validation error after SetHTTPClient(nil)")
+	}
+
+	// IgnoredVersion suppresses UpdateAvailable
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": "v0.16.0"})
+	}))
+	defer srv.Close()
+
+	svc.SetHTTPClient(srv.Client())
+	svc.SetCooldown(0)
+	u := srv.URL
+	if _, err := svc.UpdatePreferences(ctx, nil, &u, nil); err != nil {
+		t.Fatalf("UpdatePreferences url: %v", err)
+	}
+	info, err := svc.CheckNow(ctx, true)
+	if err != nil || !info.UpdateAvailable {
+		t.Fatalf("expected UpdateAvailable=true before ignore, got %+v err=%v", info, err)
+	}
+
+	ignored := "v0.16.0"
+	info, err = svc.UpdatePreferences(ctx, nil, nil, &ignored)
+	if err != nil {
+		t.Fatalf("UpdatePreferences ignore: %v", err)
+	}
+	if info.UpdateAvailable {
+		t.Fatalf("expected UpdateAvailable=false when version is ignored")
+	}
+
+	// Clearing UpdateCheckUrl resets to empty
+	emptyURL := ""
+	info, err = svc.UpdatePreferences(ctx, nil, &emptyURL, nil)
+	if err != nil || info.UpdateCheckUrl != "" {
+		t.Fatalf("expected cleared UpdateCheckUrl, got %q err=%v", info.UpdateCheckUrl, err)
+	}
+}
+
+func TestCheckNow_ErrorPaths(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	// HTTP 500
+	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv500.Close()
+
+	svc := New(st, "v0.15.0")
+	svc.SetHTTPClient(srv500.Client())
+	svc.SetCooldown(0)
+	u500 := srv500.URL
+	_, _ = svc.UpdatePreferences(ctx, nil, &u500, nil)
+	info, err := svc.CheckNow(ctx, true)
+	if err == nil || info.LastError == "" {
+		t.Fatalf("expected error on HTTP 500, got info=%+v err=%v", info, err)
+	}
+
+	// Malformed JSON
+	srvBadJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{not-json`))
+	}))
+	defer srvBadJSON.Close()
+
+	uBad := srvBadJSON.URL
+	_, _ = svc.UpdatePreferences(ctx, nil, &uBad, nil)
+	info, err = svc.CheckNow(ctx, true)
+	if err == nil || info.LastError == "" {
+		t.Fatalf("expected error on bad JSON, got info=%+v err=%v", info, err)
+	}
+
+	// Closed server -> transport error
+	srvClosed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	uClosed := srvClosed.URL
+	srvClosed.Close()
+	_, _ = svc.UpdatePreferences(ctx, nil, &uClosed, nil)
+	info, err = svc.CheckNow(ctx, true)
+	if err == nil || info.LastError == "" {
+		t.Fatalf("expected transport error on closed server")
+	}
+
+	// Nil store works in-memory without panicking
+	memSvc := New(nil, "v0.15.0")
+	memSvc.SetHTTPClient(srv500.Client())
+	if _, err := memSvc.UpdatePreferences(ctx, nil, &u500, nil); err != nil {
+		t.Fatalf("nil-store UpdatePreferences: %v", err)
+	}
+	if _, err := memSvc.CheckNow(ctx, true); err == nil {
+		t.Fatalf("expected HTTP 500 error with nil store")
+	}
+}

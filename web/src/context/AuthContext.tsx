@@ -14,7 +14,7 @@ interface AuthContextValue {
   isAdmin: boolean
   userLoading: boolean
   userError?: string | null
-  login: (username: string, password: string) => Promise<void>
+  login: (username: string, password: string, totpCode?: string) => Promise<void>
   applyAuthResult: (res: AuthenticationResult) => void
   logout: () => void
   refreshUser: () => Promise<void>
@@ -142,8 +142,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   )
 
   const login = useCallback(
-    async (username: string, password: string) => {
-      const res = await api.authenticateByName(username, password)
+    async (username: string, password: string, totpCode?: string) => {
+      const res = totpCode
+        ? await api.authenticateByName(username, password, totpCode)
+        : await api.authenticateByName(username, password)
       applyAuthResult(res)
     },
     [applyAuthResult],

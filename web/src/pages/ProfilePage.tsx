@@ -29,6 +29,7 @@ import {
 } from '../player/playbackPrefs'
 import { FeedbackBanner } from './admin/adminUtils'
 import { TraktSettings } from '../components/TraktSettings'
+import { TwoFactorSettings } from '../components/TwoFactorSettings'
 
 const ALLOWED_AVATAR_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
 const MAX_AVATAR_UPLOAD_BYTES = 5 * 1024 * 1024 // 5 MB
@@ -594,6 +595,9 @@ export function ProfilePage() {
           </div>
         </section>
       </div>
+
+      {/* 两步验证 (TOTP 2FA) */}
+      <TwoFactorSettings key={`2fa-${userId}`} userId={userId} />
 
       {/* Quick Connect 授权新设备 */}
       <TraktSettings key={userId} userId={userId} />

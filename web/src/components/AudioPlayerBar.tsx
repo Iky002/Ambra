@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
   AlertCircle,
+  ArrowDown,
+  ArrowUp,
   FileText,
   ListMusic,
   Loader2,
@@ -183,6 +185,7 @@ export function AudioPlayerBar() {
     toggleShuffle,
     selectTrackAt,
     removeFromQueue,
+    moveQueueItem,
     retry,
     clearError,
     close,
@@ -380,14 +383,34 @@ export function AudioPlayerBar() {
                       {formatAudioTime(track.RunTimeTicks / 10_000_000)}
                     </span>
                   ) : null}
-                  <button
-                    type="button"
-                    onClick={() => removeFromQueue(idx)}
-                    aria-label={t('audioBar.removeFromQueue', { name: track.Name })}
-                    className="rounded-md p-1 text-zinc-500 opacity-70 transition-opacity hover:bg-red-500/15 hover:text-red-400 sm:opacity-0 sm:group-hover:opacity-100"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      disabled={idx === 0}
+                      onClick={() => moveQueueItem(idx, idx - 1)}
+                      aria-label={t('audioBar.moveUp', { name: track.Name })}
+                      className="rounded-md p-1 text-zinc-500 transition-colors hover:bg-white/10 hover:text-zinc-200 disabled:opacity-25"
+                    >
+                      <ArrowUp className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === queue.length - 1}
+                      onClick={() => moveQueueItem(idx, idx + 1)}
+                      aria-label={t('audioBar.moveDown', { name: track.Name })}
+                      className="rounded-md p-1 text-zinc-500 transition-colors hover:bg-white/10 hover:text-zinc-200 disabled:opacity-25"
+                    >
+                      <ArrowDown className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => removeFromQueue(idx)}
+                      aria-label={t('audioBar.removeFromQueue', { name: track.Name })}
+                      className="rounded-md p-1 text-zinc-500 opacity-70 transition-opacity hover:bg-red-500/15 hover:text-red-400 sm:opacity-0 sm:group-hover:opacity-100"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
               )
             })}

@@ -610,6 +610,19 @@ func (h *Handler) appendNotification(ctx context.Context, n Notification) error 
 	return h.appendNotificationWithEvent(ctx, n, "")
 }
 
+// NotifyAdmin records an admin-only notification and dispatches matching configured notification services/webhooks.
+func (h *Handler) NotifyAdmin(ctx context.Context, name, description, urlStr, eventName string) error {
+	return h.appendNotificationWithEvent(ctx, Notification{
+		Id:          guid.New(),
+		Date:        time.Now().UTC(),
+		Name:        strings.TrimSpace(name),
+		Description: strings.TrimSpace(description),
+		Url:         strings.TrimSpace(urlStr),
+		Level:       "Normal",
+		AdminOnly:   true,
+	}, strings.TrimSpace(eventName))
+}
+
 // SendTestNotification records a test notification for userID (or AdminOnly when userID is empty)
 // and dispatches any matching configured HTTP notification channels.
 func (h *Handler) SendTestNotification(ctx context.Context, userID, title, description string) error {

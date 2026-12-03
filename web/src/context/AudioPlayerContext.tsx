@@ -8,13 +8,48 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { api, getAudioStreamUrl, getStoredAuth } from '../api/client'
+import { api, getAudioStreamUrl, getImageUrl, getStoredAuth } from '../api/client'
 import type { BaseItemDto } from '../api/types'
 import { useI18n } from '../i18n/I18nContext'
 import { useAuth } from './AuthContext'
 import { useWebSocket } from './WebSocketContext'
 
 export type RepeatMode = 'off' | 'all' | 'one'
+
+const AUDIO_QUEUE_STORAGE_PREFIX = 'ambra_audio_queue_v1_'
+
+function getQueueStorageKey(userId: string): string {
+  return `${AUDIO_QUEUE_STORAGE_PREFIX}${userId}`
+}
+
+function loadPersistedAudioQueue(userId: string | null): {
+  queue: BaseItemDto[]
+  currentIndex: number
+} {
+  if (!userId || typeof window === 'undefined') return { queue: [], currentIndex: -1 }
+  try {
+    const raw = window.localStorage.getItem(getQueueStorageKey(userId))
+    if (!raw) return { queue: [], currentIndex: -1 }
+    const parsed = JSON.parse(raw) as { queue?: unknown; currentIndex?: unknown }
+    if (!Array.isArray(parsed.queue) || parsed.queue.length === 0) {
+      return { queue: [], currentIndex: -1 }
+    }
+    const validQueue = parsed.queue.filter(
+      (item): item is BaseItemDto =>
+        Boolean(item && typeof item === 'object' && typeof (item as BaseItemDto).Id === 'string'),
+    )
+    if (validQueue.length === 0) return { queue: [], currentIndex: -1 }
+    const idx =
+      typeof parsed.currentIndex === 'number' &&
+      parsed.currentIndex >= 0 &&
+      parsed.currentIndex < validQueue.length
+        ? parsed.currentIndex
+        : 0
+    return { queue: validQueue, currentIndex: idx }
+  } catch {
+    return { queue: [], currentIndex: -1 }
+  }
+}
 
 export interface AudioPlayerContextValue {
   queue: BaseItemDto[]
@@ -30,6 +65,8 @@ export interface AudioPlayerContextValue {
   playbackError: string | null
   playTrack: (track: BaseItemDto, queue?: BaseItemDto[]) => void
   playQueue: (tracks: BaseItemDto[], startIndex?: number) => void
+  playNext: (track: BaseItemDto) => void
+  moveQueueItem: (fromIdx: number, toIdx: number) => void
   togglePlay: () => void
   pause: () => void
   next: () => void
@@ -62,6 +99,8 @@ const DEFAULT_AUDIO_CONTEXT: AudioPlayerContextValue = {
   playbackError: null,
   playTrack: NOOP,
   playQueue: NOOP,
+  playNext: NOOP,
+  moveQueueItem: NOOP,
   togglePlay: NOOP,
   pause: NOOP,
   next: NOOP,
@@ -107,8 +146,10 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     userId: string | null
     accessToken: string | null
   } | null>(null)
-  const [queue, setQueue] = useState<BaseItemDto[]>([])
-  const [currentIndex, setCurrentIndex] = useState<number>(-1)
+  const initialPersisted = useMemo(() => loadPersistedAudioQueue(authUserId), []) // eslint-disable-line react-hooks/exhaustive-deps
+  const suppressAutoPlayRef = useRef<boolean>(initialPersisted.queue.length > 0)
+  const [queue, setQueue] = useState<BaseItemDto[]>(initialPersisted.queue)
+  const [currentIndex, setCurrentIndex] = useState<number>(initialPersisted.currentIndex)
   const [isPlaying, setIsPlaying] = useState<boolean>(false)
   const [currentTime, setCurrentTime] = useState<number>(0)
   const [duration, setDuration] = useState<number>(0)
@@ -291,6 +332,11 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     setCurrentTime(0)
     setDuration(currentTrackFallbackDurationRef.current)
     setPlaybackError(null)
+
+    if (suppressAutoPlayRef.current) {
+      suppressAutoPlayRef.current = false
+      return
+    }
 
     if (!activeSessionRef.current || activeSessionRef.current.itemId !== currentTrackId) {
       reportActiveStart(currentTrackId)
@@ -545,6 +591,51 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     [restartSameTrack],
   )
 
+  const playNext = useCallback(
+    (track: BaseItemDto) => {
+      if (!track || !track.Id) return
+      const { queue: prevQueue, currentIndex: prevIdx } = stateRef.current
+      if (prevQueue.length === 0 || prevIdx < 0) {
+        suppressAutoPlayRef.current = false
+        playQueue([track], 0)
+        return
+      }
+      const insertAt = Math.min(prevQueue.length, prevIdx + 1)
+      const nextQueue = [...prevQueue]
+      nextQueue.splice(insertAt, 0, track)
+      setQueue(nextQueue)
+    },
+    [playQueue],
+  )
+
+  const moveQueueItem = useCallback((fromIdx: number, toIdx: number) => {
+    const { queue: prevQueue, currentIndex: prevIdx } = stateRef.current
+    if (
+      fromIdx === toIdx ||
+      fromIdx < 0 ||
+      toIdx < 0 ||
+      fromIdx >= prevQueue.length ||
+      toIdx >= prevQueue.length
+    ) {
+      return
+    }
+    const nextQueue = [...prevQueue]
+    const [moved] = nextQueue.splice(fromIdx, 1)
+    nextQueue.splice(toIdx, 0, moved)
+
+    let nextIdx = prevIdx
+    if (prevIdx === fromIdx) {
+      nextIdx = toIdx
+    } else if (fromIdx < prevIdx && toIdx >= prevIdx) {
+      nextIdx = prevIdx - 1
+    } else if (fromIdx > prevIdx && toIdx <= prevIdx) {
+      nextIdx = prevIdx + 1
+    }
+
+    setQueue(nextQueue)
+    setCurrentIndex(nextIdx)
+  }, [])
+
   const close = useCallback(() => {
     reportActiveStopped()
     playSeqRef.current++
@@ -560,17 +651,140 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     setCurrentTime(0)
     setDuration(0)
     setPlaybackError(null)
+    if (authUserIdRef.current && typeof window !== 'undefined') {
+      try {
+        window.localStorage.removeItem(getQueueStorageKey(authUserIdRef.current))
+      } catch {
+        // ignore storage errors
+      }
+    }
   }, [reportActiveStopped])
 
-  // 用户退出登录或切换账号时停止播放并清空队列
+  // 持久化当前用户的播放队列到 localStorage
+  useEffect(() => {
+    if (!authUserId || typeof window === 'undefined') return
+    try {
+      const key = getQueueStorageKey(authUserId)
+      if (queue.length === 0) {
+        window.localStorage.removeItem(key)
+      } else {
+        window.localStorage.setItem(
+          key,
+          JSON.stringify({ queue: queue.slice(0, 200), currentIndex }),
+        )
+      }
+    } catch {
+      // ignore quota / storage errors
+    }
+  }, [authUserId, queue, currentIndex])
+
+  // 用户退出登录或切换账号时停止播放并清空队列（退出登录时清除本地缓存）
   const prevUserIdRef = useRef<string | null>(authUserId)
   useEffect(() => {
     const prevUserId = prevUserIdRef.current
     prevUserIdRef.current = authUserId
-    if (prevUserId !== authUserId && (!authUserId || prevUserId !== null)) {
-      close()
+    if (prevUserId !== authUserId) {
+      if (prevUserId && typeof window !== 'undefined' && !authUserId) {
+        try {
+          window.localStorage.removeItem(getQueueStorageKey(prevUserId))
+        } catch {
+          // ignore storage errors
+        }
+      }
+      if (!authUserId || prevUserId !== null) {
+        close()
+      }
+      if (authUserId && prevUserId !== null) {
+        const restored = loadPersistedAudioQueue(authUserId)
+        if (restored.queue.length > 0) {
+          suppressAutoPlayRef.current = true
+          setQueue(restored.queue)
+          setCurrentIndex(restored.currentIndex)
+        }
+      }
     }
   }, [authUserId, close])
+
+  // 集成浏览器 / 系统级 Media Session API
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator) || !navigator.mediaSession) {
+      return
+    }
+    const ms = navigator.mediaSession
+    if (!currentTrack) {
+      ms.metadata = null
+      ms.playbackState = 'none'
+      return
+    }
+
+    const artist =
+      currentTrack.Artists && currentTrack.Artists.length > 0
+        ? currentTrack.Artists.join(', ')
+        : currentTrack.AlbumArtist || ''
+    const artworkSrc = currentTrack.ImageTags?.Primary
+      ? getImageUrl(currentTrack.Id, 'Primary', {
+          maxWidth: 512,
+          tag: currentTrack.ImageTags.Primary,
+        })
+      : currentTrack.AlbumId
+        ? getImageUrl(currentTrack.AlbumId, 'Primary', {
+            maxWidth: 512,
+            tag: currentTrack.AlbumPrimaryImageTag,
+          })
+        : ''
+
+    if (typeof MediaMetadata !== 'undefined') {
+      try {
+        ms.metadata = new MediaMetadata({
+          title: currentTrack.Name || '',
+          artist,
+          album: currentTrack.Album || '',
+          artwork: artworkSrc ? [{ src: artworkSrc, sizes: '512x512', type: 'image/jpeg' }] : [],
+        })
+      } catch {
+        // ignore environments where MediaMetadata constructor throws
+      }
+    }
+    ms.playbackState = isPlaying ? 'playing' : 'paused'
+  }, [currentTrack, isPlaying])
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator) || !navigator.mediaSession) {
+      return
+    }
+    const ms = navigator.mediaSession
+    const safeSet = (
+      action: MediaSessionAction,
+      handler: MediaSessionActionHandler | null,
+    ) => {
+      try {
+        ms.setActionHandler(action, handler)
+      } catch {
+        // ignore unsupported action handlers
+      }
+    }
+    safeSet('play', () => {
+      const audio = audioRef.current
+      if (audio && audio.paused) {
+        triggerAudioPlay(audio)
+      }
+    })
+    safeSet('pause', () => pause())
+    safeSet('previoustrack', () => prev())
+    safeSet('nexttrack', () => next())
+    safeSet('seekto', (details) => {
+      if (details && typeof details.seekTime === 'number' && Number.isFinite(details.seekTime)) {
+        seek(details.seekTime)
+      }
+    })
+    return () => {
+      safeSet('play', null)
+      safeSet('pause', null)
+      safeSet('previoustrack', null)
+      safeSet('nexttrack', null)
+      safeSet('seekto', null)
+    }
+  }, [next, pause, prev, seek, triggerAudioPlay])
 
   const handleEnded = useCallback(() => {
     const { repeatMode: rep, queue: q, currentIndex: idx } = stateRef.current
@@ -678,6 +892,8 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
       playbackError,
       playTrack,
       playQueue,
+      playNext,
+      moveQueueItem,
       togglePlay,
       pause,
       next,
@@ -707,6 +923,8 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
       playbackError,
       playTrack,
       playQueue,
+      playNext,
+      moveQueueItem,
       togglePlay,
       pause,
       next,

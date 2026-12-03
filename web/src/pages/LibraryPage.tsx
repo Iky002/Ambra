@@ -34,6 +34,7 @@ import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { api, getFallbackImageUrl, getImageUrl } from '../api/client'
 import type { BaseItemDto, NameIdPair } from '../api/types'
 import { MediaCard } from '../components/MediaCard'
+import { PhotoLightboxModal } from '../components/PhotoLightboxModal'
 import { AddToCollectionModal } from '../components/media/AddToCollectionModal'
 import { QueryErrorState } from '../components/QueryErrorState'
 import { useAudioPlayer } from '../context/AudioPlayerContext'
@@ -227,10 +228,15 @@ export function LibraryPage() {
     staleTime: 60_000,
   })
 
-  const isMusicLibrary = (libraryInfo?.CollectionType || '').toLowerCase() === 'music'
+  const collectionTypeLower = (libraryInfo?.CollectionType || '').toLowerCase()
+  const isMusicLibrary = collectionTypeLower === 'music'
+  const isPhotoLibrary = collectionTypeLower === 'homevideos' || collectionTypeLower === 'photos'
   const includeItemTypes = isMusicLibrary
     ? musicSubTab
-    : 'Movie,Series,MusicAlbum,Video'
+    : isPhotoLibrary
+      ? 'Photo,Video,Movie'
+      : 'Movie,Series,MusicAlbum,Video'
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null)
 
   const { data: filters2Data } = useQuery({
     queryKey: ['itemFilters2', userId, id, includeItemTypes],
@@ -1016,16 +1022,49 @@ export function LibraryPage() {
           data-testid="library-grid-view"
           className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7"
         >
-          {items.map((item) => (
-            <MediaCard
-              key={item.Id}
-              item={item}
-              selectable={selectMode}
-              selected={selectedIds.has(item.Id)}
-              onToggleSelect={toggleSelectItem}
-            />
-          ))}
+          {items.map((item) => {
+            if (item.Type === 'Photo' && !selectMode) {
+              const photoList = items.filter((i) => i.Type === 'Photo')
+              const photoIdx = photoList.findIndex((p) => p.Id === item.Id)
+              return (
+                <div
+                  key={item.Id}
+                  data-testid={`photo-card-${item.Id}`}
+                  onClickCapture={(e) => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setLightboxIndex(photoIdx >= 0 ? photoIdx : 0)
+                  }}
+                >
+                  <MediaCard
+                    item={item}
+                    selectable={false}
+                    selected={false}
+                    onToggleSelect={toggleSelectItem}
+                  />
+                </div>
+              )
+            }
+            return (
+              <MediaCard
+                key={item.Id}
+                item={item}
+                selectable={selectMode}
+                selected={selectedIds.has(item.Id)}
+                onToggleSelect={toggleSelectItem}
+              />
+            )
+          })}
         </div>
+      )}
+
+      {lightboxIndex !== null && (
+        <PhotoLightboxModal
+          photos={items.filter((i) => i.Type === 'Photo')}
+          activeIndex={lightboxIndex}
+          onChangeIndex={setLightboxIndex}
+          onClose={() => setLightboxIndex(null)}
+        />
       )}
 
       {/* 分页控件 */}

@@ -738,8 +738,9 @@ func (s *Scanner) ScanPath(ctx context.Context, libraryID, targetPath string) (S
 	var tasks []enrichTask
 	if !info.IsDir() {
 		if !strings.HasPrefix(filepath.Base(cleanTarget), ".") {
-			if IsVideoFile(cleanTarget) || IsStrmFile(cleanTarget) || IsAudioFile(cleanTarget) {
-				if !strings.EqualFold(lib.CollectionType, "music") {
+			isPhoto := isPhotoLibrary(lib) && IsImageFile(cleanTarget) && !isSidecarArtworkForSiblingVideo(cleanTarget)
+			if IsVideoFile(cleanTarget) || IsStrmFile(cleanTarget) || IsAudioFile(cleanTarget) || isPhoto {
+				if !strings.EqualFold(lib.CollectionType, "music") && !isPhoto {
 					if _, isExtra := ClassifyExtraFile(root, cleanTarget); isExtra {
 						if err := s.waitIfPaused(ctx); err != nil {
 							return stats, err
@@ -1047,10 +1048,14 @@ func (s *Scanner) runPhaseAWithRootAndDepth(ctx context.Context, lib *sqlite.Lib
 		if strings.HasPrefix(name, ".") {
 			return nil
 		}
-		if !IsVideoFile(path) && !IsStrmFile(path) && !IsAudioFile(path) {
+		isPhoto := isPhotoLibrary(lib) && IsImageFile(path)
+		if !IsVideoFile(path) && !IsStrmFile(path) && !IsAudioFile(path) && !isPhoto {
 			return nil
 		}
-		if !strings.EqualFold(lib.CollectionType, "music") {
+		if isPhoto && isSidecarArtworkForSiblingVideo(path) {
+			return nil
+		}
+		if !strings.EqualFold(lib.CollectionType, "music") && !isPhoto {
 			if _, isExtra := ClassifyExtraFile(logicalRoot, path); isExtra {
 				if discovered != nil {
 					discovered[filepath.Clean(path)] = struct{}{}
@@ -1119,7 +1124,9 @@ func (s *Scanner) processDiscoveredFileWithProgress(
 		tasks    []enrichTask
 		err      error
 	)
-	if IsAudioFile(path) {
+	if isPhotoLibrary(lib) && IsImageFile(path) {
+		changed, err = s.indexPhoto(ctx, lib, path)
+	} else if IsAudioFile(path) {
 		var task *enrichTask
 		changed, task, err = s.indexAudio(ctx, lib, root, path, artistCache, albumCache)
 		if task != nil {
@@ -1810,3 +1817,149 @@ func applyOnlineMetadataToItem(rec *sqlite.ItemRecord, meta *plugins.MetadataRes
 		rec.Extra.LockData = true
 	}
 }
+
+var photoSidecarBasenames = map[string]bool{
+	"poster":   true,
+	"folder":   true,
+	"backdrop": true,
+	"fanart":   true,
+	"banner":   true,
+	"logo":     true,
+	"thumb":    true,
+}
+
+func isPhotoLibrary(lib *sqlite.LibraryRecord) bool {
+	if lib == nil {
+		return false
+	}
+	return strings.EqualFold(lib.CollectionType, "homevideos") || strings.EqualFold(lib.CollectionType, "photos")
+}
+
+// isSidecarArtworkForSiblingVideo reports whether imagePath has a sidecar artwork filename
+// (poster.*, folder.*, backdrop.*, fanart.*, banner.*, logo.*, thumb.*) alongside a video
+// file in the same directory so video artwork is not indexed as a standalone Photo item.
+func isSidecarArtworkForSiblingVideo(imagePath string) bool {
+	ext := filepath.Ext(imagePath)
+	stem := strings.ToLower(strings.TrimSuffix(filepath.Base(imagePath), ext))
+	if !photoSidecarBasenames[stem] {
+		return false
+	}
+	entries, err := os.ReadDir(filepath.Dir(imagePath))
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if IsVideoFile(entry.Name()) || IsStrmFile(entry.Name()) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Scanner) indexPhoto(ctx context.Context, lib *sqlite.LibraryRecord, mediaPath string) (bool, error) {
+	info, err := os.Stat(mediaPath)
+	if err != nil {
+		return false, err
+	}
+	mtime := info.ModTime().Unix()
+	size := info.Size()
+
+	existing, err := s.repo.FindItemByMediaSourcePath(ctx, lib.ID, mediaPath)
+	if err == nil && existing != nil {
+		if s.isMediaSourceUnchanged(ctx, existing, mediaPath, size, mtime) && !s.isMissingPrimaryImage(ctx, existing.ID) {
+			return false, nil
+		}
+	}
+
+	exif, _ := ExtractImageEXIF(mediaPath)
+
+	dateTaken := info.ModTime().UTC()
+	if exif != nil && exif.DateTaken != nil {
+		dateTaken = exif.DateTaken.UTC()
+	}
+	premiereUnix := dateTaken.Unix()
+	prodYear := dateTaken.Year()
+
+	itemID := guid.New()
+	if existing != nil {
+		itemID = existing.ID
+	}
+
+	container := strings.TrimPrefix(strings.ToLower(filepath.Ext(mediaPath)), ".")
+	title := strings.TrimSuffix(filepath.Base(mediaPath), filepath.Ext(mediaPath))
+	overview := ""
+	var tags []string
+	if exif != nil {
+		overview = exif.Summary()
+		tags = exif.Tags()
+	}
+
+	rec := &sqlite.ItemRecord{
+		ID:             itemID,
+		LibraryID:      lib.ID,
+		ParentID:       lib.ID,
+		Type:           "Photo",
+		MediaType:      "Photo",
+		IsFolder:       false,
+		Name:           title,
+		SortName:       strings.ToLower(title),
+		ProductionYear: &prodYear,
+		PremiereDate:   &premiereUnix,
+		Container:      container,
+		Path:           mediaPath,
+		FileSize:       &size,
+		FileMtime:      &mtime,
+		Etag:           computeEtag(mediaPath, size, mtime),
+		Extra: sqlite.ItemExtra{
+			Overview: overview,
+		},
+	}
+	if exif != nil && exif.Width > 0 && exif.Height > 0 {
+		ar := float64(exif.Width) / float64(exif.Height)
+		rec.Extra.PrimaryImageAspectRatio = &ar
+	}
+	if existing != nil {
+		rec.DateCreated = existing.DateCreated
+		preserveExistingItemOnRescan(existing, rec)
+	}
+
+	if err := s.repo.UpsertItem(ctx, rec); err != nil {
+		return false, err
+	}
+	if err := s.repo.ReplaceItemAncestors(ctx, rec.ID, []sqlite.AncestorLink{{AncestorID: lib.ID, Depth: 1}}); err != nil {
+		return false, err
+	}
+
+	ms := s.buildMediaSource(rec, mediaPath, size, mtime, false, container, nil)
+	if err := s.repo.UpsertMediaSourceAndStreams(ctx, rec.ID, ms); err != nil {
+		return false, err
+	}
+
+	imgRec := &sqlite.ImageRecord{
+		ItemID:     rec.ID,
+		ImageType:  "Primary",
+		ImageIndex: 0,
+		Path:       mediaPath,
+		Tag:        computeEtag(mediaPath, size, mtime),
+	}
+	if exif != nil {
+		imgRec.Width = exif.Width
+		imgRec.Height = exif.Height
+	}
+	if err := s.repo.UpsertImage(ctx, imgRec); err != nil {
+		return false, err
+	}
+
+	if len(tags) > 0 && !isFieldLocked(rec, "Tags") {
+		_ = s.repo.ReplaceItemTaxonomies(ctx, rec.ID, "tag", tags)
+	}
+
+	titleTokens := TokenizeForFTS(rec.Name, overview, strings.Join(tags, " "))
+	_ = s.repo.UpsertSearchFTS(ctx, rec.ID, rec.Name, titleTokens, "", "", "")
+
+	return true, nil
+}
+
