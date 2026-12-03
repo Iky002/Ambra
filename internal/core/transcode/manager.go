@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ambra-media/ambra/internal/api/dto"
 	"github.com/ambra-media/ambra/internal/config"
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
@@ -45,9 +46,10 @@ const (
 )
 
 type safeRingBuffer struct {
-	mu   sync.Mutex
-	data []byte
-	max  int
+	mu      sync.Mutex
+	data    []byte
+	max     int
+	onWrite func([]byte)
 }
 
 func newSafeRingBuffer(maxBytes int) *safeRingBuffer {
@@ -56,21 +58,24 @@ func newSafeRingBuffer(maxBytes int) *safeRingBuffer {
 
 func (b *safeRingBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.max <= 0 {
-		return len(p), nil
+	cb := b.onWrite
+	if b.max > 0 {
+		if len(p) >= b.max {
+			b.data = append(b.data[:0], p[len(p)-b.max:]...)
+		} else {
+			total := len(b.data) + len(p)
+			if total > b.max {
+				drop := total - b.max
+				copy(b.data, b.data[drop:])
+				b.data = b.data[:len(b.data)-drop]
+			}
+			b.data = append(b.data, p...)
+		}
 	}
-	if len(p) >= b.max {
-		b.data = append(b.data[:0], p[len(p)-b.max:]...)
-		return len(p), nil
+	b.mu.Unlock()
+	if cb != nil && len(p) > 0 {
+		cb(p)
 	}
-	total := len(b.data) + len(p)
-	if total > b.max {
-		drop := total - b.max
-		copy(b.data, b.data[drop:])
-		b.data = b.data[:len(b.data)-drop]
-	}
-	b.data = append(b.data, p...)
 	return len(p), nil
 }
 
@@ -78,6 +83,43 @@ func (b *safeRingBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return string(b.data)
+}
+
+// parseFFmpegFPS extracts the last "fps=<num>" value from an FFmpeg stderr chunk.
+func parseFFmpegFPS(chunk []byte) (float64, bool) {
+	s := string(chunk)
+	idx := strings.LastIndex(s, "fps=")
+	if idx < 0 {
+		return 0, false
+	}
+	rest := s[idx+4:]
+	i := 0
+	for i < len(rest) && rest[i] == ' ' {
+		i++
+	}
+	start := i
+	seenDot := false
+	for i < len(rest) {
+		ch := rest[i]
+		if ch >= '0' && ch <= '9' {
+			i++
+			continue
+		}
+		if ch == '.' && !seenDot {
+			seenDot = true
+			i++
+			continue
+		}
+		break
+	}
+	if i == start {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(rest[start:i], 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0, false
+	}
+	return v, true
 }
 
 const (
@@ -1296,6 +1338,102 @@ func (m *Manager) ActiveSessions() []SessionSnapshot {
 	return out
 }
 
+// ActiveTranscodingInfo returns live transcoding telemetry for an active session matching
+// playSessionID and/or deviceID, or nil if no matching session is active.
+func (m *Manager) ActiveTranscodingInfo(deviceID, playSessionID string) *dto.TranscodingInfo {
+	if m == nil {
+		return nil
+	}
+	dev := strings.TrimSpace(deviceID)
+	psID := strings.TrimSpace(playSessionID)
+	if dev == "" && psID == "" {
+		return nil
+	}
+
+	m.mu.Lock()
+	var matched *transcodeSession
+	var bestAccess int64 = -1
+	for _, s := range m.sessions {
+		if psID != "" {
+			if s.params.PlaySessionID == psID && (dev == "" || s.params.DeviceID == "" || s.params.DeviceID == dev) {
+				matched = s
+				break
+			}
+			continue
+		}
+		if dev != "" && s.params.DeviceID == dev {
+			la := s.lastAccess.Load()
+			if matched == nil || la > bestAccess {
+				matched = s
+				bestAccess = la
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	if matched == nil {
+		return nil
+	}
+
+	matched.mu.Lock()
+	if matched.destroyed {
+		matched.mu.Unlock()
+		return nil
+	}
+	params := matched.params
+	hwAccel := matched.hwAccelType
+	matched.mu.Unlock()
+
+	fps := math.Float64frombits(matched.fpsBits.Load())
+	isVideoDirect := !params.AudioOnly &&
+		strings.EqualFold(params.VideoCodec, "copy") &&
+		!strings.EqualFold(strings.TrimSpace(params.SubtitleMethod), "Encode")
+	isAudioDirect := strings.EqualFold(params.AudioCodec, "copy")
+
+	videoCodec := params.VideoCodec
+	bitrate := params.AudioBitrate
+	if params.AudioOnly {
+		videoCodec = ""
+	} else {
+		bitrate += params.VideoBitrate
+	}
+	if hwAccel == "" {
+		hwAccel = "none"
+	}
+
+	return &dto.TranscodingInfo{
+		VideoCodec:               videoCodec,
+		AudioCodec:               params.AudioCodec,
+		Container:                params.SegmentContainer,
+		IsVideoDirect:            isVideoDirect,
+		IsAudioDirect:            isAudioDirect,
+		Bitrate:                  bitrate,
+		Framerate:                fps,
+		Width:                    params.MaxWidth,
+		Height:                   params.MaxHeight,
+		AudioChannels:            params.AudioChannels,
+		HardwareAccelerationType: hwAccel,
+		TranscodeReasons:         buildTranscodeReasons(params, isVideoDirect, isAudioDirect),
+	}
+}
+
+func buildTranscodeReasons(params SessionParams, isVideoDirect, isAudioDirect bool) []string {
+	var reasons []string
+	if strings.EqualFold(strings.TrimSpace(params.SubtitleMethod), "Encode") {
+		reasons = append(reasons, "SubtitleCodecNotSupported")
+	}
+	if !params.AudioOnly && !isVideoDirect {
+		reasons = append(reasons, "VideoCodecNotSupported")
+	}
+	if !isAudioDirect {
+		reasons = append(reasons, "AudioCodecNotSupported")
+	}
+	if len(reasons) == 0 {
+		reasons = append(reasons, "ContainerNotSupported")
+	}
+	return reasons
+}
+
 // ActiveWorkDirs returns the working directories of all currently active transcoding sessions.
 func (m *Manager) ActiveWorkDirs() []string {
 	m.mu.Lock()
@@ -1507,8 +1645,10 @@ type transcodeSession struct {
 	running          bool
 	destroyed        bool
 	usingHW          bool
+	hwAccelType      string
 	forceSoftware    bool
 	lastAccess       atomic.Int64
+	fpsBits          atomic.Uint64
 }
 
 func (s *transcodeSession) isDestroyed() bool {
@@ -2588,6 +2728,11 @@ func (s *transcodeSession) startProcessWithStagedLocked(startSeg int, caps *HWCa
 	cmd := exec.CommandContext(procCtx, s.ffmpegPath, args...)
 
 	stderrBuf := newSafeRingBuffer(maxStderrBytes)
+	stderrBuf.onWrite = func(p []byte) {
+		if fps, ok := parseFFmpegFPS(p); ok {
+			s.fpsBits.Store(math.Float64bits(fps))
+		}
+	}
 	cmd.Stderr = stderrBuf
 
 	if err := cmd.Start(); err != nil {
@@ -2596,6 +2741,11 @@ func (s *transcodeSession) startProcessWithStagedLocked(startSeg int, caps *HWCa
 		}
 		cancel()
 		return fmt.Errorf("start ffmpeg: %w", err)
+	}
+
+	hwAccelType := "none"
+	if usingHW && effectiveCaps != nil && strings.TrimSpace(effectiveCaps.PreferredHWAccel) != "" {
+		hwAccelType = strings.TrimSpace(effectiveCaps.PreferredHWAccel)
 	}
 
 	doneCh := make(chan struct{})
@@ -2608,6 +2758,8 @@ func (s *transcodeSession) startProcessWithStagedLocked(startSeg int, caps *HWCa
 	s.throttled = false
 	s.running = true
 	s.usingHW = usingHW
+	s.hwAccelType = hwAccelType
+	s.fpsBits.Store(0)
 	s.lastErr = nil
 	s.touch()
 

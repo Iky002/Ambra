@@ -37,6 +37,9 @@ export function LoginPage() {
     rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') ? rawRedirect : '/'
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
+  const [totpRequired, setTotpRequired] = useState(false)
+  const [totpCode, setTotpCode] = useState('')
+  const [oidcExchanging, setOidcExchanging] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
   const [resetSuccessMessage, setResetSuccessMessage] = useState('')
@@ -343,6 +346,44 @@ export function LoginPage() {
     retry: false,
   })
 
+  const { data: oidcStatus } = useQuery({
+    queryKey: ['oidcPublicStatus'],
+    queryFn: async () => {
+      try {
+        return await api.getOidcPublicStatus()
+      } catch {
+        return { Enabled: false }
+      }
+    },
+    retry: false,
+  })
+
+  // 处理 OIDC 回调 ?oidc_code=...
+  const oidcHandledRef = useRef<string | null>(null)
+  useEffect(() => {
+    const code =
+      searchParams.get('oidc_code') ||
+      (typeof window !== 'undefined'
+        ? new URLSearchParams(window.location.search).get('oidc_code')
+        : null)
+    if (!code || oidcHandledRef.current === code) return
+    oidcHandledRef.current = code
+    setOidcExchanging(true)
+    setError('')
+    void api
+      .exchangeOidcCode(code)
+      .then((res) => {
+        applyAuthResult(res)
+        navigate(safeRedirect, { replace: true })
+      })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : t('loginUi.oidcExchangeFailed'))
+      })
+      .finally(() => {
+        setOidcExchanging(false)
+      })
+  }, [searchParams, applyAuthResult, navigate, safeRedirect, t])
+
   const showQuickConnect = Boolean(quickConnectEnabled || demoActive)
 
   if (!demoActive && setupStatus && setupStatus.completed === false && !setupStatus.has_users) {
@@ -355,13 +396,35 @@ export function LoginPage() {
       setError(t('loginUi.usernameRequired'))
       return
     }
+    if (totpRequired && !totpCode.trim()) {
+      setError(t('loginUi.totpCodeRequired'))
+      return
+    }
     setError('')
     setSubmitting(true)
     try {
-      await login(username.trim(), password)
+      if (totpRequired) {
+        await login(username.trim(), password, totpCode.trim())
+      } else {
+        await login(username.trim(), password)
+      }
       navigate(safeRedirect, { replace: true })
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('loginUi.loginFailed'))
+      const msg = err instanceof Error ? err.message : t('loginUi.loginFailed')
+      const lower = msg.toLowerCase()
+      const looksLike2FA =
+        lower.includes('two-factor') ||
+        lower.includes('2fa') ||
+        lower.includes('totp') ||
+        lower.includes('two factor') ||
+        lower.includes('两步验证') ||
+        lower.includes('兩步驗證')
+      if (looksLike2FA && !totpRequired) {
+        setTotpRequired(true)
+        setError(t('loginUi.totpPromptHint'))
+      } else {
+        setError(msg)
+      }
     } finally {
       setSubmitting(false)
     }
@@ -391,7 +454,7 @@ export function LoginPage() {
             <Server className="h-3.5 w-3.5 text-amber-400/80" />
             <span>
               {sysInfo?.ProductName || 'Ambra'}{' '}
-              {sysInfo?.AmbraVersion || (sysInfo?.Version ? `v${sysInfo.Version}` : 'v0.15.0')}
+              {sysInfo?.AmbraVersion || (sysInfo?.Version ? `v${sysInfo.Version}` : 'v0.16.0')}
             </span>
           </p>
         </div>
@@ -480,6 +543,33 @@ export function LoginPage() {
               </div>
             </div>
 
+            {totpRequired && (
+              <div data-testid="login-totp-step" className="space-y-1.5">
+                <label
+                  htmlFor="login-totp-code"
+                  className="block text-xs font-medium text-amber-300"
+                >
+                  {t('loginUi.totpCodeLabel')}
+                </label>
+                <div className="relative">
+                  <ShieldCheck className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-amber-400" />
+                  <input
+                    id="login-totp-code"
+                    data-testid="login-totp-input"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={12}
+                    autoFocus
+                    value={totpCode}
+                    onChange={(e) => setTotpCode(e.target.value)}
+                    placeholder={t('loginUi.totpCodePlaceholder')}
+                    className="w-full rounded-xl border border-amber-400/40 bg-amber-500/[0.06] py-2.5 pl-10 pr-4 font-mono text-sm tracking-[0.2em] text-zinc-100 placeholder-zinc-500 outline-none transition-colors focus:border-amber-400"
+                  />
+                </div>
+              </div>
+            )}
+
             {resetSuccessMessage && (
               <div className="flex items-start gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-300">
                 <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
@@ -496,10 +586,10 @@ export function LoginPage() {
 
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || oidcExchanging}
               className="mt-2 flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 py-2.5 text-sm font-semibold text-zinc-950 shadow-lg shadow-amber-500/25 transition-all hover:from-amber-400 hover:to-orange-400 disabled:opacity-60"
             >
-              {submitting ? (
+              {submitting || oidcExchanging ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
                   <span>{t('loginUi.connectingCinema')}</span>
@@ -513,6 +603,24 @@ export function LoginPage() {
             </button>
           </div>
         </form>
+
+        {/* OIDC / SSO 单点登录入口 */}
+        {oidcStatus?.Enabled && (
+          <div className="mt-4">
+            <a
+              href="/api/auth/oidc/login"
+              data-testid="oidc-login-btn"
+              className="flex w-full items-center justify-center gap-2 rounded-xl border border-sky-400/30 bg-sky-500/10 py-2.5 text-sm font-semibold text-sky-200 transition-colors hover:border-sky-400/50 hover:bg-sky-500/20"
+            >
+              <ShieldCheck className="h-4 w-4 text-sky-300" />
+              <span>
+                {t('loginUi.oidcLoginBtn', {
+                  provider: oidcStatus.ProviderName || 'SSO',
+                })}
+              </span>
+            </a>
+          </div>
+        )}
 
         {/* Quick Connect 授权码登录入口 */}
         {showQuickConnect && (

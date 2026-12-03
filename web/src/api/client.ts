@@ -14,6 +14,7 @@ import type {
   ChannelMappingOptionsResponse,
   DeviceInfo,
   FileSystemEntry,
+  InvitePreview,
   ItemFilters2Response,
   ItemImageInfo,
   ItemMetadataUpdatePayload,
@@ -30,8 +31,11 @@ import type {
   NotificationItem,
   NotificationResult,
   NotificationsSummary,
+  OidcConfig,
+  OidcPublicStatus,
   ParentalRatingOption,
   PlaybackInfoResponse,
+  PlaybackReport,
   PluginInfo,
   PublicSystemInfo,
   QueryResult,
@@ -54,8 +58,13 @@ import type {
   SystemInfo,
   TaskTriggerInfo,
   ThumbnailSetResponse,
+  TotpSetupResponse,
+  TotpStatus,
+  TotpVerifyResponse,
+  UpdateInfo,
   UserConfiguration,
   UserDto,
+  UserInvite,
   UserItemDataDto,
   UserPolicy,
   UserTraktStatus,
@@ -120,7 +129,7 @@ export function buildEmbyAuthHeader(token?: string): string {
     'Client="Ambra Web"',
     'Device="Web Browser"',
     `DeviceId="${deviceId}"`,
-    'Version="0.15.0"',
+    'Version="0.16.0"',
   ]
   if (token) {
     parts.push(`Token="${token}"`)
@@ -331,18 +340,23 @@ export const api = {
 
   getPublicUsers: () => embyFetch<UserDto[]>('/emby/Users/Public', {}, false),
 
-  authenticateByName: (username: string, password: string) =>
-    embyFetch<AuthenticationResult>(
+  authenticateByName: (username: string, password: string, totpCode?: string) => {
+    const payload: Record<string, string> = {
+      Username: username,
+      Pw: password,
+    }
+    if (totpCode && totpCode.trim()) {
+      payload.TotpCode = totpCode.trim()
+    }
+    return embyFetch<AuthenticationResult>(
       '/emby/Users/AuthenticateByName',
       {
         method: 'POST',
-        body: JSON.stringify({
-          Username: username,
-          Pw: password,
-        }),
+        body: JSON.stringify(payload),
       },
       false,
-    ),
+    )
+  },
 
   logout: () =>
     embyFetch<void>('/emby/Sessions/Logout', {
@@ -1811,6 +1825,113 @@ export const api = {
       `/emby/Items/${encodeURIComponent(itemId)}/ThumbnailSet?${q.toString()}`,
     )
   },
+
+  // ==================== Update Checker APIs ====================
+
+  getUpdateInfo: () => embyFetch<UpdateInfo>('/emby/System/UpdateInfo'),
+
+  checkForUpdate: (force = false) =>
+    embyFetch<UpdateInfo>(`/emby/System/CheckUpdate${force ? '?force=true' : ''}`, {
+      method: 'POST',
+      body: JSON.stringify({ Force: force }),
+    }),
+
+  updateUpdatePreferences: (body: {
+    AutoCheckEnabled?: boolean
+    IgnoredVersion?: string
+    UpdateCheckUrl?: string
+  }) =>
+    embyFetch<UpdateInfo>('/emby/System/UpdatePreferences', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  // ==================== Playback Reports APIs ====================
+
+  getPlaybackReport: (days = 30) =>
+    embyFetch<PlaybackReport>(`/api/admin/reports/playback?days=${encodeURIComponent(String(days))}`),
+
+  // ==================== 2FA (TOTP) APIs ====================
+
+  get2FAStatus: (userId: string) =>
+    embyFetch<TotpStatus>(`/emby/Users/${encodeURIComponent(userId)}/2FA/Status`),
+
+  setup2FA: (userId: string) =>
+    embyFetch<TotpSetupResponse>(`/emby/Users/${encodeURIComponent(userId)}/2FA/Setup`, {
+      method: 'POST',
+    }),
+
+  verify2FA: (userId: string, code: string) =>
+    embyFetch<TotpVerifyResponse>(`/emby/Users/${encodeURIComponent(userId)}/2FA/Verify`, {
+      method: 'POST',
+      body: JSON.stringify({ Code: code.trim() }),
+    }),
+
+  disable2FA: (userId: string, currentPw?: string) =>
+    embyFetch<void>(`/emby/Users/${encodeURIComponent(userId)}/2FA/Disable`, {
+      method: 'POST',
+      body: JSON.stringify(currentPw ? { CurrentPw: currentPw } : {}),
+    }),
+
+  // ==================== User Invites APIs ====================
+
+  getInvites: () => embyFetch<UserInvite[]>('/api/admin/invites'),
+
+  createInvite: (body: {
+    ExpiresInHours?: number
+    MaxUses?: number
+    Label?: string
+    Note?: string
+    IsAdministrator?: boolean
+  }) =>
+    embyFetch<UserInvite>('/api/admin/invites', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...body,
+        Label: body.Label ?? body.Note,
+      }),
+    }),
+
+  deleteInvite: (code: string) =>
+    embyFetch<void>(`/api/admin/invites/${encodeURIComponent(code)}`, {
+      method: 'DELETE',
+    }),
+
+  previewInvite: (code: string) =>
+    embyFetch<InvitePreview>(`/api/invites/${encodeURIComponent(code)}`, {}, false),
+
+  registerWithInvite: (code: string, username: string, password: string) =>
+    embyFetch<UserDto>(
+      `/api/invites/${encodeURIComponent(code)}/Register`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ Username: username, Password: password }),
+      },
+      false,
+    ),
+
+  // ==================== OIDC / SSO APIs ====================
+
+  getOidcPublicStatus: () =>
+    embyFetch<OidcPublicStatus>('/api/auth/oidc/status', {}, false),
+
+  getOidcConfig: () => embyFetch<OidcConfig>('/api/admin/auth/oidc'),
+
+  updateOidcConfig: (body: Partial<OidcConfig>) =>
+    embyFetch<OidcConfig>('/api/admin/auth/oidc', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  exchangeOidcCode: (code: string) =>
+    embyFetch<AuthenticationResult>(
+      '/api/auth/oidc/exchange',
+      {
+        method: 'POST',
+        body: JSON.stringify({ Code: code }),
+      },
+      false,
+    ),
 }
 
 export function getBifUrl(

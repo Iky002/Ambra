@@ -24,6 +24,7 @@ import (
 	"github.com/ambra-media/ambra/internal/api/middleware"
 	"github.com/ambra-media/ambra/internal/api/ws"
 	"github.com/ambra-media/ambra/internal/config"
+	"github.com/ambra-media/ambra/internal/core/updater"
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
 	"github.com/ambra-media/ambra/internal/plugins"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
@@ -110,6 +111,8 @@ type Handler struct {
 	onRestart           func()
 	onShutdown          func()
 	onDLNAConfigChanged func(enabled bool, defaultUserID string)
+	updater             *updater.Service
+	historyRepo         *sqlite.PlaybackHistoryRepo
 	pendingRestart      atomic.Bool
 	shuttingDown        atomic.Bool
 
@@ -152,6 +155,20 @@ func (h *Handler) SetLifecycleHooks(onRestart, onShutdown func()) {
 func (h *Handler) SetOnDLNAConfigChanged(fn func(enabled bool, defaultUserID string)) {
 	h.lifecycleMu.Lock()
 	h.onDLNAConfigChanged = fn
+	h.lifecycleMu.Unlock()
+}
+
+// SetUpdater attaches the update checker service for admin update endpoints.
+func (h *Handler) SetUpdater(u *updater.Service) {
+	h.lifecycleMu.Lock()
+	h.updater = u
+	h.lifecycleMu.Unlock()
+}
+
+// SetPlaybackHistoryRepo attaches the playback history repository for admin reporting endpoints.
+func (h *Handler) SetPlaybackHistoryRepo(r *sqlite.PlaybackHistoryRepo) {
+	h.lifecycleMu.Lock()
+	h.historyRepo = r
 	h.lifecycleMu.Unlock()
 }
 
@@ -198,6 +215,10 @@ func RegisterRoutes(r chi.Router, authMW *middleware.Auth, h *Handler) {
 		ar.Post("/System/Configuration/{Key}", h.UpdateNamedConfiguration)
 		ar.Post("/System/Restart", h.RestartServer)
 		ar.Post("/System/Shutdown", h.ShutdownServer)
+		ar.Get("/System/UpdateInfo", h.GetUpdateInfo)
+		ar.Post("/System/CheckUpdate", h.CheckUpdate)
+		ar.Post("/System/UpdatePreferences", h.UpdatePreferences)
+		ar.Get("/api/admin/reports/playback", h.GetPlaybackReport)
 	})
 }
 
@@ -1238,3 +1259,99 @@ func osDisplayName(goos string) string {
 		return goos
 	}
 }
+
+func (h *Handler) getUpdater() *updater.Service {
+	h.lifecycleMu.RLock()
+	u := h.updater
+	h.lifecycleMu.RUnlock()
+	return u
+}
+
+func (h *Handler) getHistoryRepo() *sqlite.PlaybackHistoryRepo {
+	h.lifecycleMu.RLock()
+	r := h.historyRepo
+	h.lifecycleMu.RUnlock()
+	return r
+}
+
+func (h *Handler) GetUpdateInfo(w http.ResponseWriter, r *http.Request) {
+	u := h.getUpdater()
+	if u == nil {
+		httpx.Error(w, http.StatusServiceUnavailable, "updater service not configured")
+		return
+	}
+	httpx.JSON(w, http.StatusOK, u.GetCachedInfo(r.Context()))
+}
+
+func (h *Handler) CheckUpdate(w http.ResponseWriter, r *http.Request) {
+	u := h.getUpdater()
+	if u == nil {
+		httpx.Error(w, http.StatusServiceUnavailable, "updater service not configured")
+		return
+	}
+	force := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("force")), "true") ||
+		strings.TrimSpace(r.URL.Query().Get("force")) == "1"
+	if !force && r.Body != nil {
+		var body struct {
+			Force bool `json:"Force"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err == nil && body.Force {
+			force = true
+		}
+	}
+	info, err := u.CheckNow(r.Context(), force)
+	if err != nil {
+		httpx.JSON(w, http.StatusBadGateway, info)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, info)
+}
+
+func (h *Handler) UpdatePreferences(w http.ResponseWriter, r *http.Request) {
+	u := h.getUpdater()
+	if u == nil {
+		httpx.Error(w, http.StatusServiceUnavailable, "updater service not configured")
+		return
+	}
+	var req struct {
+		AutoCheckEnabled *bool   `json:"AutoCheckEnabled"`
+		UpdateCheckUrl   *string `json:"UpdateCheckUrl"`
+		IgnoredVersion   *string `json:"IgnoredVersion"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+		httpx.Error(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	info, err := u.UpdatePreferences(r.Context(), req.AutoCheckEnabled, req.UpdateCheckUrl, req.IgnoredVersion)
+	if err != nil {
+		httpx.Error(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	httpx.JSON(w, http.StatusOK, info)
+}
+
+func (h *Handler) GetPlaybackReport(w http.ResponseWriter, r *http.Request) {
+	repo := h.getHistoryRepo()
+	if repo == nil {
+		httpx.Error(w, http.StatusServiceUnavailable, "playback history repository not configured")
+		return
+	}
+	days := 30
+	if raw := strings.TrimSpace(r.URL.Query().Get("days")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil {
+			days = parsed
+		}
+	}
+	if days < 1 {
+		days = 1
+	} else if days > 365 {
+		days = 365
+	}
+	report, err := repo.GetReport(r.Context(), days)
+	if err != nil {
+		httpx.Error(w, http.StatusInternalServerError, "failed to load playback report")
+		return
+	}
+	httpx.JSON(w, http.StatusOK, report)
+}
+

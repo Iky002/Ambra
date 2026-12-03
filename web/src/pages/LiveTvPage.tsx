@@ -22,6 +22,7 @@ import {
   Settings,
   Trash2,
   Tv,
+  LayoutGrid,
   X,
 } from 'lucide-react'
 import { Link, useSearchParams } from 'react-router-dom'
@@ -40,6 +41,7 @@ import {
   EpgChannelCombobox,
   type EpgProviderChannelOption,
 } from '../components/EpgChannelCombobox'
+import { EpgGuideGrid } from '../components/EpgGuideGrid'
 import { QueryErrorState } from '../components/QueryErrorState'
 import { useAudioPlayer } from '../context/AudioPlayerContext'
 import { useAuth } from '../context/AuthContext'
@@ -47,7 +49,7 @@ import { getCachedDemoServer, loadDemoServer } from '../demo/demoLoader'
 import { isDemoMode } from '../demo/demoMode'
 import { getActiveLocale, translateForLocale, useI18n } from '../i18n/I18nContext'
 
-type LiveTvSubTab = 'channels' | 'timers' | 'seriesTimers' | 'recordings' | 'mappings'
+type LiveTvSubTab = 'channels' | 'guide' | 'timers' | 'seriesTimers' | 'recordings' | 'mappings'
 type MappingStatusFilter = 'all' | 'mapped' | 'unmapped'
 const MAPPING_PAGE_SIZE = 25
 
@@ -1004,6 +1006,11 @@ export function LiveTvPage() {
                   icon: Tv,
                 },
                 {
+                  key: 'guide' as LiveTvSubTab,
+                  label: t('liveTvUi.tabGuideGrid'),
+                  icon: LayoutGrid,
+                },
+                {
                   key: 'timers' as LiveTvSubTab,
                   label: t('liveTvUi.tabTimers'),
                   icon: CalendarClock,
@@ -1506,6 +1513,18 @@ export function LiveTvPage() {
             </div>
           </aside>
         </div>
+      )}
+
+      {activeSubTab === 'guide' && (
+        <EpgGuideGrid
+          channels={channels}
+          programs={programs}
+          nowMs={nowMs}
+          onSelectChannel={(channelId) => {
+            setSearchParams({ channel: channelId }, { replace: true })
+            setActiveSubTab('channels')
+          }}
+        />
       )}
 
       {activeSubTab === 'timers' && (

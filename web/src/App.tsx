@@ -14,6 +14,7 @@ import { AdminPage } from './pages/AdminPage'
 import { CollectionsPage } from './pages/CollectionsPage'
 import { FavoritesPage } from './pages/FavoritesPage'
 import { HomePage } from './pages/HomePage'
+import { InviteRegisterPage } from './pages/InviteRegisterPage'
 import { ItemDetailPage } from './pages/ItemDetailPage'
 import { LibraryPage } from './pages/LibraryPage'
 import { LiveTvPage } from './pages/LiveTvPage'
@@ -125,6 +126,7 @@ function AppRoutes() {
   return (
     <Routes>
       <Route path="/setup" element={<SetupWizardPage />} />
+      <Route path="/invite/:code" element={<InviteRegisterPage />} />
       <Route
         path="/login"
         element={

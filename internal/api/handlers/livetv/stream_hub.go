@@ -153,6 +153,7 @@ type liveStreamBroadcaster struct {
 	hub         *LiveStreamHub
 	key         string
 	streamURL   string
+	backupURLs  []string
 	userAgent   string
 	client      *http.Client
 	idleTimeout time.Duration
@@ -162,6 +163,7 @@ type liveStreamBroadcaster struct {
 	doneCh      chan struct{}
 	contentType string
 	baseURL     *url.URL
+	activeURL   string
 	isHLS       bool
 	hlsRaw      []byte
 	initErr     error
@@ -216,42 +218,78 @@ func (b *liveStreamBroadcaster) startUpstream() {
 		b.hub.removeBroadcaster(b.key, b)
 	}()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.streamURL, nil)
-	if err != nil {
-		b.initErr = err
-		close(b.readyCh)
-		b.stop()
-		return
-	}
-	if b.userAgent != "" {
-		req.Header.Set("User-Agent", b.userAgent)
-	}
+	candidates := make([]string, 0, 1+len(b.backupURLs))
+	candidates = append(candidates, b.streamURL)
+	candidates = append(candidates, b.backupURLs...)
 
-	// Enforce idle timeout even before headers/first bytes arrive via a watchdog timer.
-	watchdog := newIdleWatchdog(b.idleTimeout, cancel)
-	defer watchdog.Stop()
+	var (
+		resp       *http.Response
+		req        *http.Request
+		watchdog   *idleWatchdog
+		activeURL  string
+		lastErr    error
+		lastStatus int
+	)
 
-	resp, err := b.client.Do(req)
-	if err != nil {
-		if watchdog.TimedOut() {
-			b.initErr = errUpstreamIdleTimeout
-		} else {
-			b.initErr = err
+	for _, candURL := range candidates {
+		attemptCtx, attemptCancel := context.WithCancel(ctx)
+		attemptReq, reqErr := http.NewRequestWithContext(attemptCtx, http.MethodGet, candURL, nil)
+		if reqErr != nil {
+			attemptCancel()
+			lastErr = reqErr
+			continue
 		}
+		if b.userAgent != "" {
+			attemptReq.Header.Set("User-Agent", b.userAgent)
+		}
+
+		// Enforce idle timeout even before headers/first bytes arrive via a watchdog timer.
+		wd := newIdleWatchdog(b.idleTimeout, attemptCancel)
+		attemptResp, doErr := b.client.Do(attemptReq)
+		if doErr != nil {
+			timedOut := wd.TimedOut()
+			wd.Stop()
+			attemptCancel()
+			if timedOut {
+				lastErr = errUpstreamIdleTimeout
+			} else {
+				lastErr = doErr
+			}
+			b.mu.Lock()
+			isClosed := b.closed
+			b.mu.Unlock()
+			if isClosed {
+				break
+			}
+			continue
+		}
+		wd.Touch()
+		if attemptResp.StatusCode >= 400 {
+			lastStatus = attemptResp.StatusCode
+			lastErr = fmt.Errorf("upstream stream returned status %d", attemptResp.StatusCode)
+			_ = attemptResp.Body.Close()
+			wd.Stop()
+			attemptCancel()
+			continue
+		}
+
+		resp = attemptResp
+		req = attemptReq
+		watchdog = wd
+		activeURL = candURL
+		defer attemptCancel()
+		defer wd.Stop()
+		break
+	}
+
+	if resp == nil {
+		b.statusErr = lastStatus
+		b.initErr = lastErr
 		close(b.readyCh)
 		b.stop()
 		return
 	}
 	defer resp.Body.Close()
-	watchdog.Touch()
-
-	if resp.StatusCode >= 400 {
-		b.statusErr = resp.StatusCode
-		b.initErr = fmt.Errorf("upstream stream returned status %d", resp.StatusCode)
-		close(b.readyCh)
-		b.stop()
-		return
-	}
 
 	baseURL := req.URL
 	if resp.Request != nil && resp.Request.URL != nil {
@@ -260,6 +298,7 @@ func (b *liveStreamBroadcaster) startUpstream() {
 	ct := resp.Header.Get("Content-Type")
 	b.contentType = ct
 	b.baseURL = baseURL
+	b.activeURL = activeURL
 
 	wdReader := &watchdogReader{r: resp.Body, wd: watchdog}
 	br := bufio.NewReaderSize(wdReader, streamReadChunkBytes)
@@ -482,6 +521,10 @@ func (hub *LiveStreamHub) removeBroadcaster(key string, target *liveStreamBroadc
 }
 
 func (hub *LiveStreamHub) acquireOrCreate(key, streamURL, userAgent string, client *http.Client) (*liveStreamBroadcaster, *liveStreamSubscriber, error) {
+	return hub.acquireOrCreateWithBackups(key, streamURL, nil, userAgent, client)
+}
+
+func (hub *LiveStreamHub) acquireOrCreateWithBackups(key, streamURL string, backupURLs []string, userAgent string, client *http.Client) (*liveStreamBroadcaster, *liveStreamSubscriber, error) {
 	idleTimeout, gracePeriod := hub.getTimings()
 
 	for attempt := 0; attempt < 3; attempt++ {
@@ -496,6 +539,7 @@ func (hub *LiveStreamHub) acquireOrCreate(key, streamURL, userAgent string, clie
 				hub:         hub,
 				key:         key,
 				streamURL:   streamURL,
+				backupURLs:  append([]string(nil), backupURLs...),
 				userAgent:   userAgent,
 				client:      client,
 				idleTimeout: idleTimeout,

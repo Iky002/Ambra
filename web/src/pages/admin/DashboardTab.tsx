@@ -1,11 +1,18 @@
 import { useMemo, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
   AlertTriangle,
+  ArrowUpCircle,
+  Check,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Cpu,
+  Download,
+  ExternalLink,
+  FileText,
+  Globe,
   HardDrive,
   Loader2,
   MessageSquare,
@@ -22,9 +29,10 @@ import {
   ShieldCheck,
   Square,
   Terminal,
+  Zap,
 } from 'lucide-react'
 import { api, embyFetch } from '../../api/client'
-import type { ActivityLogEntry, QueryResult, SessionInfo } from '../../api/types'
+import type { ActivityLogEntry, QueryResult, SessionInfo, UpdateInfo } from '../../api/types'
 import { QueryErrorState } from '../../components/QueryErrorState'
 import { ScanProgressBar } from '../../components/ScanProgressBar'
 import { useI18n } from '../../i18n/I18nContext'
@@ -50,6 +58,7 @@ function matchesSeverity(severity: string | undefined, filter: SeverityFilter): 
 
 export function DashboardTab() {
   const { t, locale } = useI18n()
+  const queryClient = useQueryClient()
   const [autoRefresh, setAutoRefresh] = useState(true)
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
     null,
@@ -63,6 +72,12 @@ export function DashboardTab() {
   const [powerAction, setPowerAction] = useState<'restart' | 'shutdown' | null>(null)
   const [executingPower, setExecutingPower] = useState(false)
   const [powerError, setPowerError] = useState<string | null>(null)
+
+  // 版本更新检查状态
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
+  const [ignoringUpdate, setIgnoringUpdate] = useState(false)
+  const [releaseNotesOpen, setReleaseNotesOpen] = useState(false)
+  const [copiedUpgradeCmd, setCopiedUpgradeCmd] = useState(false)
 
   // 系统活动日志服务端过滤与分页
   const [logPage, setLogPage] = useState(0)
@@ -80,6 +95,91 @@ export function DashboardTab() {
     queryKey: ['admin', 'systemInfo'],
     queryFn: () => api.getSystemInfo(),
   })
+
+  const { data: updateInfo } = useQuery<UpdateInfo | null>({
+    queryKey: ['admin', 'updateInfo'],
+    queryFn: async () => {
+      try {
+        return await api.getUpdateInfo()
+      } catch {
+        return null
+      }
+    },
+    staleTime: 60_000,
+    retry: false,
+  })
+
+  const showUpdateBanner = Boolean(
+    updateInfo?.UpdateAvailable &&
+      updateInfo.LatestVersion &&
+      updateInfo.LatestVersion !== updateInfo.IgnoredVersion,
+  )
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true)
+    setFeedback(null)
+    try {
+      const info = await api.checkForUpdate(true)
+      queryClient.setQueryData(['admin', 'updateInfo'], info)
+      if (info?.UpdateAvailable && info.LatestVersion !== info.IgnoredVersion) {
+        setFeedback({
+          type: 'success',
+          message: t('admin.dashboard.updateFoundFeedback', { version: info.LatestVersion }),
+        })
+      } else {
+        setFeedback({
+          type: 'success',
+          message: t('admin.dashboard.upToDateFeedback', {
+            version: info?.CurrentVersion || sysInfo?.AmbraVersion || 'v0.16.0',
+          }),
+        })
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : t('admin.dashboard.updateCheckFailed'),
+      })
+    } finally {
+      setCheckingUpdate(false)
+    }
+  }
+
+  const handleIgnoreVersion = async () => {
+    if (!updateInfo?.LatestVersion) return
+    setIgnoringUpdate(true)
+    setFeedback(null)
+    try {
+      const updated = await api.updateUpdatePreferences({
+        IgnoredVersion: updateInfo.LatestVersion,
+      })
+      queryClient.setQueryData(['admin', 'updateInfo'], updated ?? {
+        ...updateInfo,
+        IgnoredVersion: updateInfo.LatestVersion,
+      })
+      setFeedback({
+        type: 'success',
+        message: t('admin.dashboard.updateIgnoredFeedback', { version: updateInfo.LatestVersion }),
+      })
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : t('admin.dashboard.updateIgnoreFailed'),
+      })
+    } finally {
+      setIgnoringUpdate(false)
+    }
+  }
+
+  const handleCopyDockerUpgrade = async () => {
+    const cmd = 'docker compose pull && docker compose up -d'
+    try {
+      await navigator.clipboard.writeText(cmd)
+      setCopiedUpgradeCmd(true)
+      window.setTimeout(() => setCopiedUpgradeCmd(false), 2000)
+    } catch {
+      // ignore clipboard errors in restricted contexts
+    }
+  }
 
   const {
     data: sessions = [],
@@ -285,6 +385,97 @@ export function DashboardTab() {
         onClose={() => setFeedback(null)}
       />
 
+      {showUpdateBanner && updateInfo && (
+        <div
+          data-testid="update-available-banner"
+          className="rounded-2xl border border-amber-500/35 bg-gradient-to-r from-amber-500/15 via-amber-500/10 to-orange-500/10 p-4 shadow-lg shadow-amber-500/5"
+        >
+          <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex items-start gap-3">
+              <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/35">
+                <ArrowUpCircle className="h-5 w-5" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-semibold text-amber-200">
+                    {t('admin.dashboard.updateBannerTitle')}
+                  </h3>
+                  <span className="rounded-md bg-amber-500/20 px-2 py-0.5 font-mono text-xs font-semibold text-amber-300 ring-1 ring-amber-400/30">
+                    {updateInfo.CurrentVersion} → {updateInfo.LatestVersion}
+                  </span>
+                </div>
+                {updateInfo.DeploymentType === 'docker' ? (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <span className="text-xs text-zinc-300">
+                      {t('admin.dashboard.updateDockerHint')}
+                    </span>
+                    <code className="rounded-lg border border-white/10 bg-zinc-950/80 px-2.5 py-1 font-mono text-[11px] text-amber-200">
+                      docker compose pull && docker compose up -d
+                    </code>
+                    <button
+                      type="button"
+                      data-testid="copy-docker-upgrade-btn"
+                      onClick={() => void handleCopyDockerUpgrade()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-amber-400/30 bg-amber-500/15 px-2 py-1 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/25"
+                    >
+                      {copiedUpgradeCmd ? (
+                        <Check className="h-3 w-3 text-emerald-300" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      <span>
+                        {copiedUpgradeCmd
+                          ? t('admin.dashboard.copied')
+                          : t('admin.dashboard.copyCommand')}
+                      </span>
+                    </button>
+                  </div>
+                ) : (
+                  (updateInfo.AssetUrl || updateInfo.ReleaseUrl) && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <a
+                        href={updateInfo.AssetUrl || updateInfo.ReleaseUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-500/20 px-2.5 py-1 text-xs font-semibold text-amber-200 transition-colors hover:bg-amber-500/30"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>{t('admin.dashboard.downloadUpdate')}</span>
+                        <ExternalLink className="h-3 w-3 opacity-80" />
+                      </a>
+                    </div>
+                  )
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {updateInfo.ReleaseNotes && (
+                <button
+                  type="button"
+                  data-testid="open-release-notes-btn"
+                  onClick={() => setReleaseNotesOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/30 bg-zinc-950/60 px-3 py-1.5 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-500/20"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  <span>{t('admin.dashboard.releaseNotesBtn')}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="ignore-update-btn"
+                disabled={ignoringUpdate}
+                onClick={() => void handleIgnoreVersion()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/[0.06] px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/12 disabled:opacity-50"
+              >
+                {ignoringUpdate && <Loader2 className="h-3 w-3 animate-spin" />}
+                <span>{t('admin.dashboard.ignoreVersionBtn')}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <ScanProgressBar variant="card" />
 
       {/* 服务器状态卡片 */}
@@ -368,12 +559,33 @@ export function DashboardTab() {
               <StatusTile
                 label={t('admin.dashboard.tileVersion')}
                 value={
-                  sysInfo?.AmbraVersion || (sysInfo?.Version ? `v${sysInfo.Version}` : 'v0.15.0')
+                  sysInfo?.AmbraVersion || (sysInfo?.Version ? `v${sysInfo.Version}` : 'v0.16.0')
                 }
-                sub={t('admin.dashboard.tileCompatPort', {
-                  version: sysInfo?.Version || '4.10.2.0',
-                  port: sysInfo?.HttpServerPortNumber || 8096,
-                })}
+                sub={
+                  updateInfo?.CheckedAt || updateInfo?.LastCheckedAt
+                    ? `${t('admin.dashboard.tileCompatPort', {
+                        version: sysInfo?.Version || '4.10.2.0',
+                        port: sysInfo?.HttpServerPortNumber || 8096,
+                      })} · ${t('admin.dashboard.lastChecked', {
+                        time: formatRelativeTime(updateInfo.CheckedAt || updateInfo.LastCheckedAt),
+                      })}`
+                    : t('admin.dashboard.tileCompatPort', {
+                        version: sysInfo?.Version || '4.10.2.0',
+                        port: sysInfo?.HttpServerPortNumber || 8096,
+                      })
+                }
+                action={
+                  <button
+                    type="button"
+                    data-testid="check-update-btn"
+                    disabled={checkingUpdate}
+                    onClick={() => void handleCheckUpdate()}
+                    className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-300 transition-colors hover:bg-amber-500/20 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${checkingUpdate ? 'animate-spin' : ''}`} />
+                    <span>{t('admin.dashboard.checkUpdateBtn')}</span>
+                  </button>
+                }
               />
               <StatusTile
                 label="Server ID"
@@ -902,6 +1114,50 @@ export function DashboardTab() {
           </div>
         </div>
       </AdminModal>
+
+      <AdminModal
+        open={releaseNotesOpen && Boolean(updateInfo)}
+        title={t('admin.dashboard.releaseNotesTitle', {
+          version: updateInfo?.LatestVersion || '',
+        })}
+        subtitle={
+          updateInfo?.PublishedAt
+            ? formatDateTime(updateInfo.PublishedAt)
+            : updateInfo?.CurrentVersion
+              ? `${updateInfo.CurrentVersion} → ${updateInfo.LatestVersion}`
+              : undefined
+        }
+        maxWidthClass="max-w-lg"
+        onClose={() => setReleaseNotesOpen(false)}
+      >
+        <div className="space-y-4">
+          <div className="max-h-72 overflow-y-auto rounded-xl border border-white/10 bg-zinc-900/80 p-4 text-xs leading-relaxed whitespace-pre-wrap text-zinc-200">
+            {updateInfo?.ReleaseNotes || t('admin.dashboard.noReleaseNotes')}
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            {updateInfo?.ReleaseUrl ? (
+              <a
+                href={updateInfo.ReleaseUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-300 hover:text-amber-200"
+              >
+                <span>{t('admin.dashboard.viewOnGithub')}</span>
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            ) : (
+              <span />
+            )}
+            <button
+              type="button"
+              onClick={() => setReleaseNotesOpen(false)}
+              className="rounded-xl border border-white/10 bg-white/[0.06] px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-white/12"
+            >
+              {t('common.close')}
+            </button>
+          </div>
+        </div>
+      </AdminModal>
     </div>
   )
 }
@@ -911,15 +1167,20 @@ function StatusTile({
   value,
   sub,
   mono,
+  action,
 }: {
   label: string
   value: string
   sub?: string
   mono?: boolean
+  action?: React.ReactNode
 }) {
   return (
     <div className="rounded-2xl border border-white/8 bg-white/[0.03] p-4">
-      <p className="text-xs text-zinc-500">{label}</p>
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-xs text-zinc-500">{label}</p>
+        {action}
+      </div>
       <p
         className={`mt-1.5 truncate text-base font-semibold text-zinc-100 ${mono ? 'font-mono text-sm' : ''}`}
         title={value}
@@ -952,6 +1213,7 @@ function SessionCard({
   const runTicks = item?.RunTimeTicks ?? 0
   const pct = runTicks > 0 ? Math.min(100, Math.max(0, (posTicks / runTicks) * 100)) : 0
   const isPaused = Boolean(session.PlayState?.IsPaused)
+  const tc = session.TranscodingInfo
 
   return (
     <div className="rounded-2xl border border-white/8 bg-white/[0.03] p-4 transition-colors hover:border-white/15">
@@ -969,9 +1231,20 @@ function SessionCard({
                 {session.Client || 'Client'} {session.ApplicationVersion || ''}
               </span>
             </div>
-            <p className="mt-0.5 truncate text-xs text-zinc-400">
-              {session.DeviceName || session.DeviceId || t('admin.dashboard.unknownDevice')}
-            </p>
+            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+              <span className="truncate">
+                {session.DeviceName || session.DeviceId || t('admin.dashboard.unknownDevice')}
+              </span>
+              {session.RemoteEndPoint && (
+                <span
+                  data-testid="session-remote-endpoint"
+                  className="inline-flex items-center gap-1 rounded bg-white/6 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400"
+                >
+                  <Globe className="h-2.5 w-2.5 text-zinc-500" />
+                  {session.RemoteEndPoint}
+                </span>
+              )}
+            </div>
           </div>
         </div>
         <span className="shrink-0 text-[11px] text-zinc-500">
@@ -999,6 +1272,40 @@ function SessionCard({
               </span>
             )}
           </div>
+
+          {tc && (
+            <div
+              data-testid="session-transcoding-badges"
+              className="mt-2 flex flex-wrap items-center gap-1.5"
+            >
+              {tc.VideoCodec && (
+                <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase text-sky-300 ring-1 ring-sky-500/25">
+                  {tc.VideoCodec}
+                </span>
+              )}
+              {tc.AudioCodec && (
+                <span className="rounded bg-violet-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase text-violet-300 ring-1 ring-violet-500/25">
+                  {tc.AudioCodec}
+                </span>
+              )}
+              {tc.HardwareAccelerationType && (
+                <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-emerald-300 ring-1 ring-emerald-500/25">
+                  <Zap className="h-2.5 w-2.5" />
+                  {tc.HardwareAccelerationType}
+                </span>
+              )}
+              {typeof tc.Framerate === 'number' && tc.Framerate > 0 && (
+                <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-zinc-200">
+                  {Math.round(tc.Framerate)} FPS
+                </span>
+              )}
+              {tc.TranscodeReasons && tc.TranscodeReasons.length > 0 && (
+                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-200 ring-1 ring-amber-500/25">
+                  {tc.TranscodeReasons.join(', ')}
+                </span>
+              )}
+            </div>
+          )}
 
           <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
             <div

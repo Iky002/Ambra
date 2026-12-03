@@ -2,8 +2,12 @@ import { useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Ban,
+  Check,
+  Copy,
   KeyRound,
+  Link2,
   Loader2,
+  Plus,
   Shield,
   ShieldCheck,
   Trash2,
@@ -11,7 +15,7 @@ import {
   Users,
 } from 'lucide-react'
 import { api, ApiError } from '../../api/client'
-import type { UserDto, UserPolicy } from '../../api/types'
+import type { UserDto, UserInvite, UserPolicy } from '../../api/types'
 import { QueryErrorState } from '../../components/QueryErrorState'
 import { useAuth } from '../../context/AuthContext'
 import { useI18n } from '../../i18n/I18nContext'
@@ -63,6 +67,14 @@ export function UsersTab() {
   const [deleteTarget, setDeleteTarget] = useState<UserDto | null>(null)
   const [deleting, setDeleting] = useState(false)
 
+  // 邀请链接管理状态
+  const [inviteExpiryHours, setInviteExpiryHours] = useState(72)
+  const [inviteMaxUses, setInviteMaxUses] = useState(1)
+  const [inviteNote, setInviteNote] = useState('')
+  const [creatingInvite, setCreatingInvite] = useState(false)
+  const [revokingCode, setRevokingCode] = useState<string | null>(null)
+  const [copiedInviteCode, setCopiedInviteCode] = useState<string | null>(null)
+
   const {
     data: users = [],
     isLoading,
@@ -73,6 +85,77 @@ export function UsersTab() {
     queryKey: ['admin', 'users'],
     queryFn: () => api.getUsers(),
   })
+
+  const { data: invites = [] } = useQuery<UserInvite[]>({
+    queryKey: ['admin', 'invites'],
+    queryFn: async () => {
+      try {
+        return await api.getInvites()
+      } catch {
+        return []
+      }
+    },
+    retry: false,
+  })
+
+  const handleCreateInvite = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setCreatingInvite(true)
+    setFeedback(null)
+    try {
+      const created = await api.createInvite({
+        ExpiresInHours: Math.max(1, Math.floor(Number(inviteExpiryHours) || 72)),
+        MaxUses: Math.max(1, Math.floor(Number(inviteMaxUses) || 1)),
+        Note: inviteNote.trim() || undefined,
+      })
+      setInviteNote('')
+      await queryClient.invalidateQueries({ queryKey: ['admin', 'invites'] })
+      setFeedback({
+        type: 'success',
+        message: t('admin.users.inviteCreatedSuccess', { code: created.Code }),
+      })
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : t('admin.users.inviteCreateFailed'),
+      })
+    } finally {
+      setCreatingInvite(false)
+    }
+  }
+
+  const handleRevokeInvite = async (code: string) => {
+    setRevokingCode(code)
+    setFeedback(null)
+    try {
+      await api.deleteInvite(code)
+      await queryClient.invalidateQueries({ queryKey: ['admin', 'invites'] })
+      setFeedback({
+        type: 'success',
+        message: t('admin.users.inviteRevokedSuccess'),
+      })
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : t('admin.users.inviteRevokeFailed'),
+      })
+    } finally {
+      setRevokingCode(null)
+    }
+  }
+
+  const handleCopyInviteLink = async (code: string) => {
+    const url = `${window.location.origin}/invite/${code}`
+    try {
+      await navigator.clipboard.writeText(url)
+      setCopiedInviteCode(code)
+      window.setTimeout(() => {
+        setCopiedInviteCode((prev) => (prev === code ? null : prev))
+      }, 2000)
+    } catch {
+      // ignore clipboard errors
+    }
+  }
 
   const { data: libraries = [] } = useQuery({
     queryKey: ['admin', 'virtualFolders'],
@@ -534,6 +617,161 @@ export function UsersTab() {
           })}
         </div>
       )}
+
+      {/* 邀请链接管理 */}
+      <section
+        data-testid="invite-links-section"
+        className="space-y-4 rounded-2xl border border-white/8 bg-white/[0.02] p-5"
+      >
+        <div>
+          <h3 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+            <Link2 className="h-4 w-4 text-amber-400" />
+            <span>{t('admin.users.invitesTitle')}</span>
+          </h3>
+          <p className="mt-1 text-xs text-zinc-400">{t('admin.users.invitesDesc')}</p>
+        </div>
+
+        <form
+          onSubmit={handleCreateInvite}
+          className="grid gap-3 rounded-xl border border-white/8 bg-zinc-950/60 p-4 sm:grid-cols-4 sm:items-end"
+        >
+          <div>
+            <label
+              htmlFor="invite-expiry-hours"
+              className="mb-1.5 block text-xs font-medium text-zinc-400"
+            >
+              {t('admin.users.inviteExpiryHoursLabel')}
+            </label>
+            <input
+              id="invite-expiry-hours"
+              type="number"
+              min={1}
+              max={8760}
+              value={inviteExpiryHours}
+              onChange={(e) => setInviteExpiryHours(Number(e.target.value))}
+              className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3 py-2 font-mono text-xs text-zinc-100 outline-none focus:border-amber-400/60"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor="invite-max-uses"
+              className="mb-1.5 block text-xs font-medium text-zinc-400"
+            >
+              {t('admin.users.inviteMaxUsesLabel')}
+            </label>
+            <input
+              id="invite-max-uses"
+              type="number"
+              min={1}
+              max={1000}
+              value={inviteMaxUses}
+              onChange={(e) => setInviteMaxUses(Number(e.target.value))}
+              className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3 py-2 font-mono text-xs text-zinc-100 outline-none focus:border-amber-400/60"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor="invite-note"
+              className="mb-1.5 block text-xs font-medium text-zinc-400"
+            >
+              {t('admin.users.inviteNoteLabel')}
+            </label>
+            <input
+              id="invite-note"
+              type="text"
+              value={inviteNote}
+              onChange={(e) => setInviteNote(e.target.value)}
+              placeholder={t('admin.users.inviteNotePlaceholder')}
+              className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+            />
+          </div>
+          <button
+            type="submit"
+            data-testid="create-invite-btn"
+            disabled={creatingInvite}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-400 disabled:opacity-60"
+          >
+            {creatingInvite ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Plus className="h-3.5 w-3.5" />
+            )}
+            <span>{t('admin.users.generateInviteBtn')}</span>
+          </button>
+        </form>
+
+        {invites.length === 0 ? (
+          <p className="py-4 text-center text-xs text-zinc-500">{t('admin.users.noInvites')}</p>
+        ) : (
+          <div className="space-y-2">
+            {invites.map((inv) => {
+              const inviteUrl = `${window.location.origin}/invite/${inv.Code}`
+              const isCopied = copiedInviteCode === inv.Code
+              return (
+                <div
+                  key={inv.Code}
+                  data-testid={`invite-row-${inv.Code}`}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/8 bg-white/[0.025] px-4 py-3"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <code className="truncate font-mono text-xs text-amber-300">{inviteUrl}</code>
+                      <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+                        {inv.UsedCount} / {inv.MaxUses}
+                      </span>
+                      {(inv.Label || inv.Note) && (
+                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-200">
+                          {inv.Label || inv.Note}
+                        </span>
+                      )}
+                    </div>
+                    {inv.ExpiresAt && (
+                      <p className="text-[11px] text-zinc-500">
+                        {t('admin.users.inviteExpiresAt', {
+                          time: formatDateTime(
+                            typeof inv.ExpiresAt === 'number'
+                              ? new Date(inv.ExpiresAt * 1000).toISOString()
+                              : inv.ExpiresAt,
+                          ),
+                        })}
+                      </p>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid={`copy-invite-${inv.Code}`}
+                      onClick={() => void handleCopyInviteLink(inv.Code)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.05] px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-amber-400/40 hover:text-amber-300"
+                    >
+                      {isCopied ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-400" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      <span>{isCopied ? t('admin.dashboard.copied') : t('admin.users.copyLinkBtn')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`revoke-invite-${inv.Code}`}
+                      disabled={revokingCode === inv.Code}
+                      onClick={() => void handleRevokeInvite(inv.Code)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-red-500/25 bg-red-500/10 px-2.5 py-1.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/20 disabled:opacity-50"
+                    >
+                      {revokingCode === inv.Code ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3.5 w-3.5" />
+                      )}
+                      <span>{t('admin.users.revokeInviteBtn')}</span>
+                    </button>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </section>
 
       {/* 新建用户弹窗 */}
       <AdminModal

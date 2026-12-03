@@ -2,10 +2,12 @@ import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
+  ArrowUpCircle,
   Cpu,
   Eye,
   EyeOff,
   Globe,
+  KeyRound,
   Loader2,
   RefreshCw,
   RotateCcw,
@@ -109,6 +111,24 @@ export function SettingsTab() {
   const [transcodingTempPath, setTranscodingTempPath] = useState('')
   const [savingEncoding, setSavingEncoding] = useState(false)
 
+  // 版本更新检查偏好
+  const [autoCheckUpdate, setAutoCheckUpdate] = useState(true)
+  const [updateCheckUrl, setUpdateCheckUrl] = useState('')
+  const [savingUpdatePrefs, setSavingUpdatePrefs] = useState(false)
+
+  // OIDC / SSO 配置状态（默认关闭）
+  const [oidcEnabled, setOidcEnabled] = useState(false)
+  const [oidcProviderName, setOidcProviderName] = useState('SSO')
+  const [oidcIssuer, setOidcIssuer] = useState('')
+  const [oidcClientId, setOidcClientId] = useState('')
+  const [oidcClientSecret, setOidcClientSecret] = useState('')
+  const [oidcSecretConfigured, setOidcSecretConfigured] = useState(false)
+  const [oidcSecretCleared, setOidcSecretCleared] = useState(false)
+  const [showOidcSecret, setShowOidcSecret] = useState(false)
+  const [oidcRedirectUrl, setOidcRedirectUrl] = useState('')
+  const [oidcAutoCreateUser, setOidcAutoCreateUser] = useState(false)
+  const [savingOidc, setSavingOidc] = useState(false)
+
   const {
     data: config,
     isLoading,
@@ -119,6 +139,30 @@ export function SettingsTab() {
   } = useQuery({
     queryKey: ['admin', 'serverConfig'],
     queryFn: () => api.getServerConfig(),
+  })
+
+  const { data: updateInfo, refetch: refetchUpdateInfo } = useQuery({
+    queryKey: ['admin', 'updateInfo'],
+    queryFn: async () => {
+      try {
+        return await api.getUpdateInfo()
+      } catch {
+        return null
+      }
+    },
+    retry: false,
+  })
+
+  const { data: oidcConfig, refetch: refetchOidcConfig } = useQuery({
+    queryKey: ['admin', 'oidcConfig'],
+    queryFn: async () => {
+      try {
+        return await api.getOidcConfig()
+      } catch {
+        return null
+      }
+    },
+    retry: false,
   })
 
   const { data: users = [] } = useQuery({
@@ -243,10 +287,104 @@ export function SettingsTab() {
     }
   }, [toneMapOptions])
 
+  useEffect(() => {
+    if (!updateInfo) return
+    if (typeof updateInfo.AutoCheckEnabled === 'boolean') {
+      setAutoCheckUpdate(updateInfo.AutoCheckEnabled)
+    }
+    if (typeof updateInfo.UpdateCheckUrl === 'string') {
+      setUpdateCheckUrl(updateInfo.UpdateCheckUrl)
+    }
+  }, [updateInfo])
+
+  useEffect(() => {
+    if (!oidcConfig) return
+    setOidcEnabled(Boolean(oidcConfig.Enabled))
+    setOidcProviderName(oidcConfig.ProviderName || 'SSO')
+    setOidcIssuer(oidcConfig.Issuer || '')
+    setOidcClientId(oidcConfig.ClientID || '')
+    const rawSecret = oidcConfig.ClientSecret || ''
+    if (rawSecret === MASKED_SECRET || Boolean(oidcConfig.HasClientSecret && !rawSecret)) {
+      setOidcClientSecret('')
+      setOidcSecretConfigured(true)
+      setOidcSecretCleared(false)
+    } else if (!rawSecret && !oidcConfig.HasClientSecret) {
+      setOidcClientSecret('')
+      setOidcSecretConfigured(false)
+      setOidcSecretCleared(false)
+    } else {
+      setOidcClientSecret(rawSecret)
+      setOidcSecretConfigured(Boolean(oidcConfig.HasClientSecret || rawSecret))
+      setOidcSecretCleared(false)
+    }
+    setOidcRedirectUrl(oidcConfig.RedirectURL || '')
+    setOidcAutoCreateUser(Boolean(oidcConfig.AutoCreateUser))
+  }, [oidcConfig])
+
   const handleRefreshAll = () => {
     void refetch()
     void refetchFfmpeg()
     void refetchToneMap()
+    void refetchUpdateInfo()
+    void refetchOidcConfig()
+  }
+
+  const handleSaveUpdatePrefs = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setSavingUpdatePrefs(true)
+    setFeedback(null)
+    try {
+      await api.updateUpdatePreferences({
+        AutoCheckEnabled: autoCheckUpdate,
+        UpdateCheckUrl: updateCheckUrl.trim(),
+      })
+      await queryClient.invalidateQueries({ queryKey: ['admin', 'updateInfo'] })
+      setFeedback({ type: 'success', message: t('admin.settings.updatePrefsSaved') })
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : t('admin.settings.updatePrefsSaveError'),
+      })
+    } finally {
+      setSavingUpdatePrefs(false)
+    }
+  }
+
+  const resolveNextOidcSecret = (): string => {
+    const trimmed = oidcClientSecret.trim()
+    if (trimmed !== '') return trimmed
+    if (oidcSecretCleared) return ''
+    if (oidcSecretConfigured) return MASKED_SECRET
+    return ''
+  }
+
+  const handleSaveOidc = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setSavingOidc(true)
+    setFeedback(null)
+    try {
+      await api.updateOidcConfig({
+        Enabled: oidcEnabled,
+        ProviderName: oidcProviderName.trim() || 'SSO',
+        Issuer: oidcIssuer.trim(),
+        ClientID: oidcClientId.trim(),
+        ClientSecret: resolveNextOidcSecret(),
+        RedirectURL: oidcRedirectUrl.trim(),
+        AutoCreateUser: oidcAutoCreateUser,
+      })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['admin', 'oidcConfig'] }),
+        queryClient.invalidateQueries({ queryKey: ['oidcPublicStatus'] }),
+      ])
+      setFeedback({ type: 'success', message: t('admin.settings.oidcSaved') })
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : t('admin.settings.oidcSaveError'),
+      })
+    } finally {
+      setSavingOidc(false)
+    }
   }
 
   const resolveNextTmdbKey = (): string => {
@@ -985,6 +1123,234 @@ export function SettingsTab() {
                 <span>
                   {savingEncoding ? t('common.saving') : t('admin.settings.saveEncodingBtn')}
                 </span>
+              </button>
+            </div>
+          </form>
+
+          {/* 卡片 4：版本更新检查 */}
+          <form
+            onSubmit={handleSaveUpdatePrefs}
+            noValidate
+            data-testid="update-checking-section"
+            className="space-y-5 rounded-2xl border border-white/8 bg-white/[0.02] p-5"
+          >
+            <div>
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <ArrowUpCircle className="h-4 w-4 text-amber-400" />
+                <span>{t('admin.settings.updateCheckTitle')}</span>
+              </h3>
+              <p className="mt-1 text-xs text-zinc-400">
+                {t('admin.settings.updateCheckDesc')}
+              </p>
+            </div>
+
+            <ToggleSwitch
+              checked={autoCheckUpdate}
+              onChange={setAutoCheckUpdate}
+              label={t('admin.settings.autoCheckLabel')}
+              description={t('admin.settings.autoCheckDesc')}
+            />
+
+            <div>
+              <label
+                htmlFor="settings-update-check-url"
+                className="mb-1.5 block text-xs font-medium text-zinc-300"
+              >
+                {t('admin.settings.updateCheckUrlLabel')}
+              </label>
+              <input
+                id="settings-update-check-url"
+                type="url"
+                value={updateCheckUrl}
+                onChange={(e) => setUpdateCheckUrl(e.target.value)}
+                placeholder={t('admin.settings.updateCheckUrlPlaceholder')}
+                className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3.5 py-2.5 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+              />
+            </div>
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="submit"
+                data-testid="save-update-prefs-btn"
+                disabled={savingUpdatePrefs}
+                className="inline-flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/15 px-5 py-2.5 text-sm font-semibold text-amber-300 transition-all hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {savingUpdatePrefs ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Save className="h-4 w-4" />
+                )}
+                <span>
+                  {savingUpdatePrefs ? t('common.saving') : t('admin.settings.saveUpdatePrefsBtn')}
+                </span>
+              </button>
+            </div>
+          </form>
+
+          {/* 卡片 5：OIDC / SSO 单点登录 */}
+          <form
+            onSubmit={handleSaveOidc}
+            noValidate
+            data-testid="oidc-settings-section"
+            className="space-y-5 rounded-2xl border border-white/8 bg-white/[0.02] p-5"
+          >
+            <div>
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <KeyRound className="h-4 w-4 text-amber-400" />
+                <span>{t('admin.settings.oidcTitle')}</span>
+              </h3>
+              <p className="mt-1 text-xs text-zinc-400">{t('admin.settings.oidcDesc')}</p>
+            </div>
+
+            <div className="grid gap-3 md:grid-cols-2">
+              <ToggleSwitch
+                checked={oidcEnabled}
+                onChange={setOidcEnabled}
+                label={t('admin.settings.oidcEnabledLabel')}
+                description={t('admin.settings.oidcEnabledDesc')}
+              />
+              <ToggleSwitch
+                checked={oidcAutoCreateUser}
+                onChange={setOidcAutoCreateUser}
+                label={t('admin.settings.oidcAutoCreateLabel')}
+                description={t('admin.settings.oidcAutoCreateDesc')}
+              />
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="oidc-provider-name"
+                  className="mb-1.5 block text-xs font-medium text-zinc-300"
+                >
+                  {t('admin.settings.oidcProviderNameLabel')}
+                </label>
+                <input
+                  id="oidc-provider-name"
+                  type="text"
+                  value={oidcProviderName}
+                  onChange={(e) => setOidcProviderName(e.target.value)}
+                  placeholder="Authentik / Keycloak / Authelia"
+                  className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="oidc-issuer"
+                  className="mb-1.5 block text-xs font-medium text-zinc-300"
+                >
+                  {t('admin.settings.oidcIssuerLabel')}
+                </label>
+                <input
+                  id="oidc-issuer"
+                  type="url"
+                  value={oidcIssuer}
+                  onChange={(e) => setOidcIssuer(e.target.value)}
+                  placeholder="https://sso.example.com/application/o/ambra/"
+                  className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3.5 py-2.5 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                />
+              </div>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="oidc-client-id"
+                  className="mb-1.5 block text-xs font-medium text-zinc-300"
+                >
+                  {t('admin.settings.oidcClientIdLabel')}
+                </label>
+                <input
+                  id="oidc-client-id"
+                  type="text"
+                  value={oidcClientId}
+                  onChange={(e) => setOidcClientId(e.target.value)}
+                  placeholder="ambra-web-client"
+                  className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3.5 py-2.5 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                />
+              </div>
+
+              <div>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="oidc-client-secret"
+                    className="block text-xs font-medium text-zinc-300"
+                  >
+                    {t('admin.settings.oidcClientSecretLabel')}
+                  </label>
+                  {oidcSecretConfigured && !oidcSecretCleared && !oidcClientSecret.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOidcClientSecret('')
+                        setOidcSecretCleared(true)
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-red-500/30 bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-300 transition-colors hover:bg-red-500/20"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      <span>{t('common.clear')}</span>
+                    </button>
+                  )}
+                </div>
+                <div className="relative">
+                  <input
+                    id="oidc-client-secret"
+                    type={showOidcSecret ? 'text' : 'password'}
+                    value={oidcClientSecret}
+                    onChange={(e) => {
+                      setOidcClientSecret(e.target.value)
+                      if (oidcSecretCleared) setOidcSecretCleared(false)
+                    }}
+                    placeholder={
+                      oidcSecretConfigured && !oidcSecretCleared
+                        ? MASKED_SECRET
+                        : t('admin.settings.oidcClientSecretPlaceholder')
+                    }
+                    className="w-full rounded-xl border border-white/10 bg-zinc-900/90 py-2.5 pl-3.5 pr-10 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowOidcSecret((v) => !v)}
+                    aria-label={showOidcSecret ? t('common.hide') : t('common.show')}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md p-1 text-zinc-400 hover:text-zinc-200"
+                  >
+                    {showOidcSecret ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label
+                htmlFor="oidc-redirect-url"
+                className="mb-1.5 block text-xs font-medium text-zinc-300"
+              >
+                {t('admin.settings.oidcRedirectUrlLabel')}
+              </label>
+              <input
+                id="oidc-redirect-url"
+                type="url"
+                value={oidcRedirectUrl}
+                onChange={(e) => setOidcRedirectUrl(e.target.value)}
+                placeholder={`${typeof window !== 'undefined' ? window.location.origin : 'https://media.example.com'}/api/auth/oidc/callback`}
+                className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3.5 py-2.5 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+              />
+            </div>
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="submit"
+                data-testid="save-oidc-btn"
+                disabled={savingOidc}
+                className="inline-flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/15 px-5 py-2.5 text-sm font-semibold text-amber-300 transition-all hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {savingOidc ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Save className="h-4 w-4" />
+                )}
+                <span>{savingOidc ? t('common.saving') : t('admin.settings.saveOidcBtn')}</span>
               </button>
             </div>
           </form>

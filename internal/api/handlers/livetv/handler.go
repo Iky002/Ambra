@@ -72,21 +72,25 @@ type LiveTvInfo struct {
 }
 
 type ChannelInfo struct {
-	Id           string `json:"Id"`
-	Name         string `json:"Name"`
-	ServerId     string `json:"ServerId,omitempty"`
-	Type         string `json:"Type"`
-	ChannelType  string `json:"ChannelType"`
-	Number       string `json:"Number,omitempty"`
-	TvgId        string `json:"TvgId,omitempty"`
-	LogoUrl      string `json:"LogoUrl,omitempty"`
-	GroupTitle   string `json:"GroupTitle,omitempty"`
-	StreamUrl    string `json:"StreamUrl,omitempty"`
-	IsHls        bool   `json:"IsHls"`
-	StreamFormat string `json:"StreamFormat,omitempty"`
-	TunerHostId  string `json:"TunerHostId,omitempty"`
-	Disabled     bool   `json:"Disabled,omitempty"`
-	SortIndex    int    `json:"SortIndex,omitempty"`
+	Id            string   `json:"Id"`
+	Name          string   `json:"Name"`
+	ServerId      string   `json:"ServerId,omitempty"`
+	Type          string   `json:"Type"`
+	ChannelType   string   `json:"ChannelType"`
+	Number        string   `json:"Number,omitempty"`
+	TvgId         string   `json:"TvgId,omitempty"`
+	LogoUrl       string   `json:"LogoUrl,omitempty"`
+	GroupTitle    string   `json:"GroupTitle,omitempty"`
+	StreamUrl     string   `json:"StreamUrl,omitempty"`
+	Catchup       string   `json:"Catchup,omitempty"`
+	CatchupSource string   `json:"CatchupSource,omitempty"`
+	CatchupDays   int      `json:"CatchupDays,omitempty"`
+	BackupURLs    []string `json:"BackupUrls,omitempty"`
+	IsHls         bool     `json:"IsHls"`
+	StreamFormat  string   `json:"StreamFormat,omitempty"`
+	TunerHostId   string   `json:"TunerHostId,omitempty"`
+	Disabled      bool     `json:"Disabled,omitempty"`
+	SortIndex     int      `json:"SortIndex,omitempty"`
 }
 
 type ProgramInfo struct {
@@ -1103,6 +1107,11 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, auth AuthFuncs) {
 	handleLiveTvAccess("GET /LiveTv/Channels", h.handleListChannels)
 	handleLiveTvAccess("GET /LiveTv/Channels/{Id}", h.handleGetChannel)
 	mux.Handle("GET /LiveTv/Channels/{Id}/Stream", h.requireLiveTvStreamAccess(wrapAuth)(http.HandlerFunc(h.handleStreamChannel)))
+	mux.Handle("GET /LiveTv/Channels/{Id}/stream", h.requireLiveTvStreamAccess(wrapAuth)(http.HandlerFunc(h.handleStreamChannel)))
+	mux.Handle("GET /LiveTv/Channels/{Id}/hls/master.m3u8", h.requireLiveTvStreamAccess(wrapAuth)(http.HandlerFunc(h.handleChannelHLSMaster)))
+	mux.Handle("GET /LiveTv/Channels/{Id}/hls/main.m3u8", h.requireLiveTvStreamAccess(wrapAuth)(http.HandlerFunc(h.handleChannelHLSMedia)))
+	mux.Handle("GET /LiveTv/Channels/{Id}/hls/hls1/main/{Segment}", h.requireLiveTvStreamAccess(wrapAuth)(http.HandlerFunc(h.handleChannelHLSSegment)))
+	mux.Handle("GET /LiveTv/Channels/{Id}/hls/{Segment}", h.requireLiveTvStreamAccess(wrapAuth)(http.HandlerFunc(h.handleChannelHLSSegment)))
 	handleLiveTvAccess("GET /LiveTv/Programs", h.handleListPrograms)
 	handleLiveTvAccess("POST /LiveTv/Programs", h.handleQueryProgramsPost)
 	handleLiveTvAccess("GET /LiveTv/Programs/Recommended", h.handleRecommendedPrograms)
@@ -1965,6 +1974,10 @@ func (h *Handler) handleStreamChannel(w http.ResponseWriter, r *http.Request) {
 			httpx.Error(w, http.StatusForbidden, "Remote access is disabled")
 			return
 		}
+		if isTranscodeRequested(r) && h.transcodeMgr != nil {
+			h.serveTranscodedChannelHLSMaster(w, r, ch, true)
+			return
+		}
 		sessionIAT = h.nowUTC().Unix()
 		if callerID, _, hasAuth := h.callerAuthInfo(r); hasAuth && callerID != "" {
 			streamUID = guid.Normalize(callerID)
@@ -1972,6 +1985,226 @@ func (h *Handler) handleStreamChannel(w http.ResponseWriter, r *http.Request) {
 		streamTH = h.callerStreamTokenHash(r)
 	}
 	h.proxyChannelStreamWithSessionUserAndTH(w, r, id, streamURL, allowPrivateLAN, sessionIAT, maxExp, streamUID, streamTH)
+}
+
+func isTranscodeRequested(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	v := strings.TrimSpace(r.URL.Query().Get("transcode"))
+	return strings.EqualFold(v, "true") || v == "1"
+}
+
+func (h *Handler) canCallerTranscodeVideo(r *http.Request) bool {
+	pol, isAdmin, hasAuth := h.callerUserPolicy(r)
+	if !hasAuth || isAdmin {
+		return true
+	}
+	return pol.EnableVideoPlaybackTranscoding
+}
+
+func (h *Handler) handleChannelHLSMaster(w http.ResponseWriter, r *http.Request) {
+	if !isTranscodeRequested(r) || h.transcodeMgr == nil {
+		h.handleStreamChannel(w, r)
+		return
+	}
+	ch, params, childQ, ok := h.prepareChannelTranscodeRequest(w, r)
+	if !ok {
+		return
+	}
+	h.serveTranscodedChannelHLSMasterWithParams(w, ch, params, childQ, false)
+}
+
+func (h *Handler) prepareChannelTranscodeRequest(w http.ResponseWriter, r *http.Request) (*ChannelInfo, transcode.SessionParams, url.Values, bool) {
+	if h.transcodeMgr == nil {
+		httpx.Error(w, http.StatusNotFound, "transcoding is not available")
+		return nil, transcode.SessionParams{}, nil, false
+	}
+	id := r.PathValue("Id")
+	ch, ok := h.GetChannelByID(id)
+	if !ok {
+		httpx.Error(w, http.StatusNotFound, "channel not found")
+		return nil, transcode.SessionParams{}, nil, false
+	}
+	if ch.Disabled {
+		httpx.Error(w, http.StatusForbidden, "channel is disabled")
+		return nil, transcode.SessionParams{}, nil, false
+	}
+	if !h.isCallerRemoteAllowed(r) {
+		httpx.Error(w, http.StatusForbidden, "Remote access is disabled")
+		return nil, transcode.SessionParams{}, nil, false
+	}
+	if !h.canCallerTranscodeVideo(r) {
+		httpx.Error(w, http.StatusForbidden, "Video transcoding is disabled for this user")
+		return nil, transcode.SessionParams{}, nil, false
+	}
+	allowLAN := h.channelAllowsPrivateLANForChannel(ch)
+	if err := h.validateStreamURL(strings.TrimSpace(ch.StreamUrl), allowLAN); err != nil {
+		httpx.Error(w, http.StatusBadRequest, "unsafe channel stream url")
+		return nil, transcode.SessionParams{}, nil, false
+	}
+	params, childQ := h.buildChannelTranscodeParams(r, ch)
+	if !h.touchOrAcquireLiveStreamLease(r, ch.Id, h.nowUTC().Unix(), params.UserID) {
+		httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
+		return nil, transcode.SessionParams{}, nil, false
+	}
+	return ch, params, childQ, true
+}
+
+func (h *Handler) buildChannelTranscodeParams(r *http.Request, ch *ChannelInfo) (transcode.SessionParams, url.Values) {
+	q := r.URL.Query()
+	playSessionID := strings.TrimSpace(q.Get("PlaySessionId"))
+	if playSessionID == "" {
+		playSessionID = strings.TrimSpace(q.Get("playSessionId"))
+	}
+	if playSessionID == "" {
+		playSessionID = guid.New()
+	}
+	deviceID := strings.TrimSpace(q.Get("DeviceId"))
+	if deviceID == "" {
+		deviceID = "web"
+	}
+	var userID string
+	if callerID, _, hasAuth := h.callerAuthInfo(r); hasAuth && callerID != "" {
+		userID = guid.Normalize(callerID)
+	}
+	vBitrate := 4_000_000
+	if raw := strings.TrimSpace(q.Get("VideoBitrate")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 && v <= transcode.MaxVideoBitrate {
+			vBitrate = v
+		}
+	}
+	aBitrate := 192_000
+	if raw := strings.TrimSpace(q.Get("AudioBitrate")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 && v <= transcode.MaxAudioBitrate {
+			aBitrate = v
+		}
+	}
+	params := transcode.SessionParams{
+		PlaySessionID:    playSessionID,
+		DeviceID:         deviceID,
+		UserID:           userID,
+		ItemID:           "livetv-" + ch.Id,
+		MediaSourceID:    ch.Id,
+		InputPath:        strings.TrimSpace(ch.StreamUrl),
+		VideoCodec:       "h264",
+		AudioCodec:       "aac",
+		VideoBitrate:     vBitrate,
+		AudioBitrate:     aBitrate,
+		AudioChannels:    2,
+		SegmentDuration:  4,
+		SegmentContainer: "ts",
+		DurationSec:      3600,
+	}
+	if ua := h.channelUserAgent(ch.Id); ua != "" {
+		params.InputHeaders = map[string]string{"User-Agent": ua}
+	}
+
+	childQ := url.Values{}
+	childQ.Set("transcode", "true")
+	childQ.Set("PlaySessionId", playSessionID)
+	childQ.Set("DeviceId", deviceID)
+	if raw := strings.TrimSpace(q.Get("VideoBitrate")); raw != "" {
+		childQ.Set("VideoBitrate", raw)
+	}
+	if raw := strings.TrimSpace(q.Get("AudioBitrate")); raw != "" {
+		childQ.Set("AudioBitrate", raw)
+	}
+	for _, k := range []string{"api_key", "ApiKey", "token"} {
+		if v := strings.TrimSpace(q.Get(k)); v != "" {
+			childQ.Set(k, v)
+		}
+	}
+	return params, childQ
+}
+
+func (h *Handler) serveTranscodedChannelHLSMaster(w http.ResponseWriter, r *http.Request, ch *ChannelInfo, fromStreamEndpoint bool) {
+	ch, params, childQ, ok := h.prepareChannelTranscodeRequest(w, r)
+	if !ok {
+		return
+	}
+	h.serveTranscodedChannelHLSMasterWithParams(w, ch, params, childQ, fromStreamEndpoint)
+}
+
+func (h *Handler) serveTranscodedChannelHLSMasterWithParams(w http.ResponseWriter, _ *ChannelInfo, params transcode.SessionParams, childQ url.Values, fromStreamEndpoint bool) {
+	if _, err := h.transcodeMgr.RegisterSession(params); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "limit") {
+			httpx.Error(w, http.StatusTooManyRequests, err.Error())
+			return
+		}
+		httpx.Error(w, http.StatusBadGateway, fmt.Sprintf("failed to initialize live transcode session: %v", err))
+		return
+	}
+
+	master := transcode.BuildMasterPlaylist(transcode.PlaylistParams{
+		ItemID:           params.ItemID,
+		PlaylistID:       "main",
+		DurationSec:      params.DurationSec,
+		SegmentDuration:  params.SegmentDuration,
+		SegmentContainer: params.SegmentContainer,
+		Bandwidth:        params.VideoBitrate + params.AudioBitrate,
+		VideoCodec:       params.VideoCodec,
+		AudioCodec:       params.AudioCodec,
+		Query:            childQ,
+	})
+	if fromStreamEndpoint {
+		master = strings.Replace(master, "\nmain.m3u8", "\nhls/main.m3u8", 1)
+	}
+	writeLiveTVHLSResponse(w, master)
+}
+
+func writeLiveTVHLSResponse(w http.ResponseWriter, playlist string) {
+	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("Cache-Control", "no-cache, no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(playlist)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, playlist)
+}
+
+func (h *Handler) handleChannelHLSMedia(w http.ResponseWriter, r *http.Request) {
+	_, params, childQ, ok := h.prepareChannelTranscodeRequest(w, r)
+	if !ok {
+		return
+	}
+	media := transcode.BuildMediaPlaylist(transcode.PlaylistParams{
+		ItemID:           params.ItemID,
+		PlaylistID:       "main",
+		DurationSec:      params.DurationSec,
+		SegmentDuration:  params.SegmentDuration,
+		SegmentContainer: params.SegmentContainer,
+		VideoCodec:       params.VideoCodec,
+		AudioCodec:       params.AudioCodec,
+		Query:            childQ,
+	})
+	writeLiveTVHLSResponse(w, media)
+}
+
+func (h *Handler) handleChannelHLSSegment(w http.ResponseWriter, r *http.Request) {
+	segName := strings.TrimSpace(r.PathValue("Segment"))
+	if !strings.HasSuffix(segName, ".ts") {
+		httpx.Error(w, http.StatusBadRequest, "invalid segment name")
+		return
+	}
+	idxStr := strings.TrimPrefix(strings.TrimSuffix(segName, ".ts"), "seg")
+	segIdx, err := strconv.Atoi(idxStr)
+	if err != nil || segIdx < 0 {
+		httpx.Error(w, http.StatusBadRequest, "invalid segment index")
+		return
+	}
+	_, params, _, ok := h.prepareChannelTranscodeRequest(w, r)
+	if !ok {
+		return
+	}
+	segPath, err := h.transcodeMgr.GetSegment(r.Context(), params, segIdx)
+	if err != nil {
+		httpx.Error(w, http.StatusBadGateway, fmt.Sprintf("failed to transcode live segment: %v", err))
+		return
+	}
+	w.Header().Set("Content-Type", "video/mp2t")
+	w.Header().Set("Cache-Control", "no-cache, no-store")
+	http.ServeFile(w, r, segPath)
 }
 
 type flushWriter struct {
@@ -2139,9 +2372,14 @@ func (h *Handler) proxyChannelStreamWithSessionUserAndTH(w http.ResponseWriter, 
 	client, closeClient := h.acquireStreamHTTPClient(allowPrivateLAN)
 	defer closeClient()
 
+	var backupURLs []string
+	if !isSignedSubTarget && strings.TrimSpace(channelID) != "" {
+		backupURLs = h.channelFailoverURLs(channelID, trimmed, allowPrivateLAN)
+	}
+
 	// Multiplex continuous named channel streams across concurrent viewers via LiveStreamHub.
 	if h.streamHub != nil && strings.TrimSpace(channelID) != "" && !isSignedSubTarget && !isHLSStreamURLForHub(trimmed) {
-		h.serveMultiplexedStream(w, r, channelID, trimmed, ua, allowPrivateLAN, sessionIAT, maxExp, streamUID, streamTH, client)
+		h.serveMultiplexedStream(w, r, channelID, trimmed, backupURLs, ua, allowPrivateLAN, sessionIAT, maxExp, streamUID, streamTH, client)
 		return
 	}
 
@@ -2149,38 +2387,79 @@ func (h *Handler) proxyChannelStreamWithSessionUserAndTH(w http.ResponseWriter, 
 	if h.streamHub != nil {
 		idleTimeout, _ = h.streamHub.getTimings()
 	}
-	upCtx, cancelUp := context.WithCancel(r.Context())
-	defer cancelUp()
-	watchdog := newIdleWatchdog(idleTimeout, cancelUp)
-	defer watchdog.Stop()
 
-	req, err := http.NewRequestWithContext(upCtx, http.MethodGet, trimmed, nil)
-	if err != nil {
-		slog.Warn("livetv: invalid channel stream url", "channel_id", channelID, "host", redactStreamURLHost(trimmed))
-		httpx.Error(w, http.StatusBadRequest, "invalid channel stream url")
-		return
-	}
-	if ua != "" {
-		req.Header.Set("User-Agent", ua)
+	candidates := make([]string, 0, 1+len(backupURLs))
+	candidates = append(candidates, trimmed)
+	candidates = append(candidates, backupURLs...)
+
+	var (
+		resp       *http.Response
+		req        *http.Request
+		watchdog   *idleWatchdog
+		originURL  *url.URL
+		lastStatus int
+		lastErr    error
+	)
+
+	for _, candURL := range candidates {
+		upCtx, cancelUp := context.WithCancel(r.Context())
+		wd := newIdleWatchdog(idleTimeout, cancelUp)
+
+		attemptReq, reqErr := http.NewRequestWithContext(upCtx, http.MethodGet, candURL, nil)
+		if reqErr != nil {
+			wd.Stop()
+			cancelUp()
+			lastErr = reqErr
+			continue
+		}
+		if ua != "" {
+			attemptReq.Header.Set("User-Agent", ua)
+		}
+
+		attemptResp, doErr := client.Do(attemptReq)
+		if doErr != nil {
+			timedOut := wd.TimedOut()
+			wd.Stop()
+			cancelUp()
+			if r.Context().Err() != nil && !timedOut {
+				return
+			}
+			lastErr = doErr
+			slog.Warn("livetv: upstream stream error", "channel_id", channelID, "host", redactStreamURLHost(candURL))
+			continue
+		}
+		wd.Touch()
+		if attemptResp.StatusCode >= 400 {
+			lastStatus = attemptResp.StatusCode
+			_ = attemptResp.Body.Close()
+			wd.Stop()
+			cancelUp()
+			slog.Warn("livetv: upstream stream bad status", "channel_id", channelID, "host", redactStreamURLHost(candURL), "status", lastStatus)
+			continue
+		}
+
+		resp = attemptResp
+		req = attemptReq
+		watchdog = wd
+		originURL, _ = url.Parse(candURL)
+		defer cancelUp()
+		defer wd.Stop()
+		break
 	}
 
-	originURL, _ := url.Parse(trimmed)
-	resp, err := client.Do(req)
-	if err != nil {
-		if r.Context().Err() != nil && !watchdog.TimedOut() {
+	if resp == nil {
+		if lastStatus >= 400 {
+			httpx.Error(w, http.StatusBadGateway, fmt.Sprintf("upstream stream returned status %d", lastStatus))
 			return
 		}
-		slog.Warn("livetv: upstream stream error", "channel_id", channelID, "host", redactStreamURLHost(trimmed))
+		if lastErr != nil {
+			httpx.Error(w, http.StatusBadGateway, "upstream stream error")
+			return
+		}
 		httpx.Error(w, http.StatusBadGateway, "upstream stream error")
 		return
 	}
 	defer resp.Body.Close()
-	watchdog.Touch()
-
-	if resp.StatusCode >= 400 {
-		httpx.Error(w, http.StatusBadGateway, fmt.Sprintf("upstream stream returned status %d", resp.StatusCode))
-		return
-	}
 
 	baseURL := req.URL
 	if resp.Request != nil && resp.Request.URL != nil {
@@ -2273,17 +2552,45 @@ func isHLSStreamURLForHub(rawURL string) bool {
 	return isHLS
 }
 
+func (h *Handler) channelFailoverURLs(channelID, primaryURL string, allowPrivateLAN bool) []string {
+	ch, ok := h.GetChannelByID(channelID)
+	if !ok || len(ch.BackupURLs) == 0 {
+		return nil
+	}
+	primaryTrimmed := strings.TrimSpace(primaryURL)
+	var out []string
+	seen := map[string]struct{}{primaryTrimmed: {}}
+	for _, raw := range ch.BackupURLs {
+		bu := strings.TrimSpace(raw)
+		if bu == "" {
+			continue
+		}
+		if _, dup := seen[bu]; dup {
+			continue
+		}
+		if err := h.validateStreamURL(bu, allowPrivateLAN); err != nil {
+			slog.Warn("livetv: skipping unsafe backup stream url", "channel_id", channelID, "host", redactStreamURLHost(bu))
+			continue
+		}
+		seen[bu] = struct{}{}
+		out = append(out, bu)
+	}
+	return out
+}
+
 func (h *Handler) serveMultiplexedStream(
 	w http.ResponseWriter,
 	r *http.Request,
-	channelID, streamURL, userAgent string,
+	channelID, streamURL string,
+	backupURLs []string,
+	userAgent string,
 	allowPrivateLAN bool,
 	sessionIAT, maxExp int64,
 	streamUID, streamTH string,
 	client *http.Client,
 ) {
 	key := streamKeyForChannel(channelID, streamURL, allowPrivateLAN)
-	b, sub, err := h.streamHub.acquireOrCreate(key, streamURL, userAgent, client)
+	b, sub, err := h.streamHub.acquireOrCreateWithBackups(key, streamURL, backupURLs, userAgent, client)
 	if err != nil {
 		slog.Warn("livetv: live stream hub error", "channel_id", channelID, "host", redactStreamURLHost(streamURL))
 		httpx.Error(w, http.StatusBadGateway, "upstream stream error")
@@ -2312,7 +2619,11 @@ func (h *Handler) serveMultiplexedStream(
 			return
 		}
 		if channelID != "" {
-			originURL, _ := url.Parse(strings.TrimSpace(streamURL))
+			effectiveOrigin := strings.TrimSpace(b.activeURL)
+			if effectiveOrigin == "" {
+				effectiveOrigin = strings.TrimSpace(streamURL)
+			}
+			originURL, _ := url.Parse(effectiveOrigin)
 			proxyBase := computeHLSProxyBase(r, channelID)
 			rewritten := h.rewriteHLSPlaylistWithSessionUserAndTH(string(b.hlsRaw), originURL, b.baseURL, channelID, proxyBase, "", allowPrivateLAN, sessionIAT, maxExp, streamUID, streamTH)
 			safeCT := "application/vnd.apple.mpegurl"
@@ -3903,17 +4214,21 @@ func (h *Handler) mergeTunerHostChannelsLocked(hostID string, parsed []M3UChanne
 			chID = deterministicChannelID(hostID, m, seq)
 		}
 		ch := ChannelInfo{
-			Id:          chID,
-			Name:        m.Name,
-			ServerId:    h.serverID(),
-			Type:        "TvChannel",
-			ChannelType: "TV",
-			Number:      m.Number,
-			TvgId:       m.TvgID,
-			LogoUrl:     m.TvgLogo,
-			GroupTitle:  m.GroupTitle,
-			StreamUrl:   m.URL,
-			TunerHostId: hostID,
+			Id:            chID,
+			Name:          m.Name,
+			ServerId:      h.serverID(),
+			Type:          "TvChannel",
+			ChannelType:   "TV",
+			Number:        m.Number,
+			TvgId:         m.TvgID,
+			LogoUrl:       m.TvgLogo,
+			GroupTitle:    m.GroupTitle,
+			StreamUrl:     m.URL,
+			Catchup:       m.Catchup,
+			CatchupSource: m.CatchupSource,
+			CatchupDays:   m.CatchupDays,
+			BackupURLs:    append([]string(nil), m.BackupURLs...),
+			TunerHostId:   hostID,
 		}
 		if prev, ok := prevByID[chID]; ok {
 			ch.Disabled = prev.Disabled
@@ -5635,6 +5950,11 @@ func cloneLiveTVState(st liveTVState) liveTVState {
 		SeriesTimers:     make([]SeriesTimerInfo, len(st.SeriesTimers)),
 		TunerHosts:       append([]TunerHostInfo(nil), st.TunerHosts...),
 		ListingProviders: append([]ListingProviderInfo(nil), st.ListingProviders...),
+	}
+	for i := range out.Channels {
+		if st.Channels[i].BackupURLs != nil {
+			out.Channels[i].BackupURLs = append([]string(nil), st.Channels[i].BackupURLs...)
+		}
 	}
 	copy(out.SeriesTimers, st.SeriesTimers)
 	for i := range out.SeriesTimers {

@@ -11,6 +11,7 @@ import {
   HelpCircle,
   Layers,
   Loader2,
+  Lock,
   Maximize,
   Maximize2,
   Minimize,
@@ -26,6 +27,8 @@ import {
   SlidersHorizontal,
   Sparkles,
   Subtitles,
+  Sun,
+  Unlock,
   Volume2,
   VolumeX,
   X,
@@ -2538,32 +2541,233 @@ export function PlayerPage() {
     return matched
   }, [hoverSeek, chapters, t])
 
+  // 移动端触控手势与防误触锁屏状态
+  const [touchLocked, setTouchLocked] = useState(false)
+  const [lockPromptVisible, setLockPromptVisible] = useState(false)
+  const [screenBrightness, setScreenBrightness] = useState(1)
+  const [doubleTapRipple, setDoubleTapRipple] = useState<{
+    side: 'left' | 'right'
+    label: string
+  } | null>(null)
+  const [gestureHud, setGestureHud] = useState<{
+    type: 'brightness' | 'volume'
+    value: number
+  } | null>(null)
+  const lastTapRef = useRef<{ time: number; side: 'left' | 'center' | 'right' } | null>(null)
+  const touchDragRef = useRef<{
+    startX: number
+    startY: number
+    half: 'left' | 'right'
+    initialBrightness: number
+    initialVolume: number
+    dragging: boolean
+  } | null>(null)
+  const rippleTimerRef = useRef<number | null>(null)
+  const lockPromptTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (rippleTimerRef.current !== null) window.clearTimeout(rippleTimerRef.current)
+      if (lockPromptTimerRef.current !== null) window.clearTimeout(lockPromptTimerRef.current)
+    }
+  }, [])
+
+  const flashLockPrompt = useCallback(() => {
+    setLockPromptVisible(true)
+    if (lockPromptTimerRef.current !== null) window.clearTimeout(lockPromptTimerRef.current)
+    lockPromptTimerRef.current = window.setTimeout(() => setLockPromptVisible(false), 2600)
+  }, [])
+
+  const handleContainerTouchStart = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      if (e.touches.length !== 1) return
+      if (touchLocked) {
+        flashLockPrompt()
+        return
+      }
+      const touch = e.touches[0]
+      const rect = e.currentTarget.getBoundingClientRect()
+      const relX = rect.width > 0 ? (touch.clientX - rect.left) / rect.width : 0.5
+      touchDragRef.current = {
+        startX: touch.clientX,
+        startY: touch.clientY,
+        half: relX < 0.5 ? 'left' : 'right',
+        initialBrightness: screenBrightness,
+        initialVolume: volume,
+        dragging: false,
+      }
+    },
+    [touchLocked, flashLockPrompt, screenBrightness, volume],
+  )
+
+  const handleContainerTouchMove = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      if (touchLocked || !touchDragRef.current || e.touches.length !== 1) return
+      const touch = e.touches[0]
+      const state = touchDragRef.current
+      const dx = touch.clientX - state.startX
+      const dy = touch.clientY - state.startY
+      if (!state.dragging) {
+        if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) {
+          state.dragging = true
+        } else {
+          return
+        }
+      }
+      const rect = e.currentTarget.getBoundingClientRect()
+      const height = Math.max(200, rect.height || 400)
+      const delta = -dy / (height * 0.65)
+      if (state.half === 'left') {
+        const nextB = Math.min(1, Math.max(0.3, state.initialBrightness + delta))
+        setScreenBrightness(nextB)
+        setGestureHud({ type: 'brightness', value: Math.round(nextB * 100) })
+      } else {
+        const nextV = Math.min(1, Math.max(0, state.initialVolume + delta))
+        setVolume(nextV)
+        setMuted(nextV === 0)
+        if (videoRef.current) {
+          videoRef.current.volume = nextV
+          videoRef.current.muted = nextV === 0
+        }
+        if (hybridAudioRef.current) {
+          hybridAudioRef.current.volume = nextV
+          hybridAudioRef.current.muted = nextV === 0
+        }
+        setGestureHud({ type: 'volume', value: Math.round(nextV * 100) })
+      }
+    },
+    [touchLocked],
+  )
+
+  const handleContainerTouchEnd = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      const drag = touchDragRef.current
+      touchDragRef.current = null
+      if (drag?.dragging) {
+        setGestureHud(null)
+        return
+      }
+      if (touchLocked) return
+      const touch = e.changedTouches[0]
+      if (!touch) return
+      const rect = e.currentTarget.getBoundingClientRect()
+      const relX = rect.width > 0 ? (touch.clientX - rect.left) / rect.width : 0.5
+      const side: 'left' | 'center' | 'right' =
+        relX < 1 / 3 ? 'left' : relX > 2 / 3 ? 'right' : 'center'
+      const now = Date.now()
+      const prev = lastTapRef.current
+      if (prev && prev.side === side && now - prev.time < 320 && side !== 'center') {
+        lastTapRef.current = null
+        const deltaSec = side === 'left' ? -10 : 10
+        seekBy(deltaSec)
+        setDoubleTapRipple({ side, label: side === 'left' ? '-10s' : '+10s' })
+        if (rippleTimerRef.current !== null) window.clearTimeout(rippleTimerRef.current)
+        rippleTimerRef.current = window.setTimeout(() => setDoubleTapRipple(null), 650)
+      } else {
+        lastTapRef.current = { time: now, side }
+      }
+    },
+    [touchLocked, seekBy],
+  )
+
   return (
     <div
       ref={containerRef}
-      onMouseMove={pokeOsd}
+      onMouseMove={touchLocked ? undefined : pokeOsd}
+      onTouchStart={handleContainerTouchStart}
+      onTouchMove={handleContainerTouchMove}
+      onTouchEnd={handleContainerTouchEnd}
       onClick={() => {
+        if (touchLocked) {
+          flashLockPrompt()
+          return
+        }
         if (activePanel !== 'none') {
           setActivePanel('none')
         }
       }}
       className={`relative flex h-screen w-screen select-none items-center justify-center overflow-hidden bg-black ${
-        osdVisible ? 'cursor-default' : 'cursor-none'
+        osdVisible && !touchLocked ? 'cursor-default' : 'cursor-none'
       }`}
     >
+      {/* 移动端滑动调节亮度遮罩 */}
+      {screenBrightness < 0.99 && (
+        <div
+          data-testid="brightness-overlay"
+          className="pointer-events-none absolute inset-0 z-10 bg-black"
+          style={{ opacity: Math.min(0.7, Math.max(0, 1 - screenBrightness)) }}
+        />
+      )}
+
+      {/* 双击快进/快退涟漪反馈 */}
+      {doubleTapRipple && (
+        <div
+          data-testid="double-tap-seek-ripple"
+          className={`pointer-events-none absolute inset-y-0 z-30 flex w-1/3 items-center justify-center ${
+            doubleTapRipple.side === 'left' ? 'left-0' : 'right-0'
+          }`}
+        >
+          <div className="flex h-20 w-20 animate-ping items-center justify-center rounded-full bg-amber-500/25 ring-1 ring-amber-400/50" />
+          <span className="absolute rounded-full bg-black/75 px-3 py-1 font-mono text-sm font-bold text-amber-300 backdrop-blur-md">
+            {doubleTapRipple.label}
+          </span>
+        </div>
+      )}
+
+      {/* 垂直滑动亮度/音量 HUD */}
+      {gestureHud && (
+        <div
+          data-testid="touch-gesture-hud"
+          className="pointer-events-none absolute left-1/2 top-1/2 z-30 flex -translate-x-1/2 -translate-y-1/2 items-center gap-2 rounded-2xl border border-white/15 bg-black/80 px-4 py-2.5 text-xs font-semibold text-zinc-100 backdrop-blur-md"
+        >
+          {gestureHud.type === 'brightness' ? (
+            <Sun className="h-4 w-4 text-amber-400" />
+          ) : (
+            <Volume2 className="h-4 w-4 text-amber-400" />
+          )}
+          <span className="font-mono">{gestureHud.value}%</span>
+        </div>
+      )}
+
+      {/* 触控锁屏解锁按钮 */}
+      {touchLocked && (
+        <div className="absolute left-4 top-1/2 z-30 -translate-y-1/2">
+          <button
+            type="button"
+            data-testid="unlock-screen-btn"
+            onClick={(e) => {
+              e.stopPropagation()
+              setTouchLocked(false)
+              setLockPromptVisible(false)
+              setOsdVisible(true)
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-full border border-amber-400/45 bg-black/80 px-3.5 py-2 text-xs font-semibold text-amber-300 shadow-lg backdrop-blur-md transition-opacity ${
+              lockPromptVisible ? 'opacity-100' : 'opacity-80 hover:opacity-100'
+            }`}
+          >
+            <Unlock className="h-4 w-4" />
+            <span>{t('playerUi.unlockScreenBtn')}</span>
+          </button>
+        </div>
+      )}
+
       {/* 主视频元素（不设 crossOrigin，避免 STRM 302 重定向到无 ACAO 响应头的网盘/CDN 时被浏览器 CORS 拦截） */}
       <video
         ref={videoRef}
         playsInline
         onClick={(e) => {
           e.stopPropagation()
+          if (touchLocked) {
+            flashLockPrompt()
+            return
+          }
           if (activePanel !== 'none') {
             setActivePanel('none')
           } else {
             togglePlay()
           }
         }}
-        onDoubleClick={toggleFullscreen}
+        onDoubleClick={touchLocked ? undefined : toggleFullscreen}
         onPlay={() => {
           stopReportedRef.current = false
           setPlaying(true)
@@ -3161,7 +3365,7 @@ export function PlayerPage() {
       <div
         onClick={(e) => e.stopPropagation()}
         className={`absolute inset-x-0 top-0 z-20 flex items-center justify-between bg-gradient-to-b from-black/85 via-black/45 to-transparent px-5 py-4 transition-opacity duration-300 ${
-          osdVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+          osdVisible && !touchLocked ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
       >
         <div className="flex min-w-0 items-center gap-3">
@@ -3190,6 +3394,22 @@ export function PlayerPage() {
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            data-testid="touch-lock-btn"
+            onClick={() => {
+              setTouchLocked(true)
+              setActivePanel('none')
+              setOsdVisible(false)
+              flashLockPrompt()
+            }}
+            className="flex items-center gap-1.5 rounded-xl bg-white/10 px-2.5 py-2 text-xs font-medium text-zinc-200 backdrop-blur-md transition-colors hover:bg-white/20"
+            title={t('playerUi.lockScreenBtn')}
+            aria-label={t('playerUi.lockScreenBtn')}
+          >
+            <Lock className="h-4 w-4" />
+          </button>
+
           <button
             type="button"
             onClick={() => setShowShortcuts((s) => !s)}
@@ -3225,7 +3445,7 @@ export function PlayerPage() {
       <div
         onClick={(e) => e.stopPropagation()}
         className={`absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/90 via-black/60 to-transparent px-5 pb-5 pt-12 transition-opacity duration-300 ${
-          osdVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+          osdVisible && !touchLocked ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
       >
         {/* 进度条 */}
