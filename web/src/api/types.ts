@@ -73,6 +73,7 @@ export interface UserPolicy {
   EnablePlaybackRemuxing?: boolean
   EnableContentDeletion?: boolean
   EnableContentDownloading?: boolean
+  EnableSyncTranscoding?: boolean
   EnableRemoteAccess?: boolean
   EnableLiveTvAccess?: boolean
   EnableLiveTvManagement?: boolean
@@ -243,6 +244,9 @@ export interface LiveTvChannelInfo {
   StreamUrl?: string
   IsHls?: boolean
   StreamFormat?: string
+  Catchup?: string
+  CatchupSource?: string
+  CatchupDays?: number
 }
 
 export interface LiveTvInfo {
@@ -422,6 +426,8 @@ export interface BaseItemDto {
   PlaylistItemId?: string
   LockedFields?: string[]
   LockData?: boolean
+  IsPublic?: boolean
+  OwnerUserId?: string
 }
 
 export interface MediaAttachmentInfo {
@@ -590,6 +596,8 @@ export interface ApiKeyInfo {
 export type RemoteSearchItemType =
   | 'Movie'
   | 'Series'
+  | 'Season'
+  | 'Episode'
   | 'BoxSet'
   | 'MusicAlbum'
   | 'MusicArtist'
@@ -1036,3 +1044,93 @@ export interface OidcConfig {
   AutoCreateUser?: boolean
   Scopes?: string | string[]
 }
+
+export interface PartyState {
+  ItemId?: string
+  PositionTicks: number
+  IsPaused: boolean
+  PlaybackRate: number
+  UpdatedAt: string
+}
+
+export interface PartyMessage {
+  Id: string
+  PartyId: string
+  UserId: string
+  UserName?: string
+  Text: string
+  SentAt: string
+}
+
+export interface Party {
+  Id: string
+  Name: string
+  HostUserId?: string
+  Members: string[]
+  IsPublic: boolean
+  InviteCode?: string
+  State: PartyState
+  Messages?: PartyMessage[]
+  DateCreated: string
+}
+
+export interface PartyInfoResponse {
+  InParty: boolean
+  Party?: Party
+}
+
+export interface SyncJob {
+  Id: string
+  TargetId: string
+  TargetName?: string
+  Quality?: string
+  Bitrate?: number
+  Profile?: string
+  Category?: string
+  ParentId?: string
+  Progress: number
+  Name: string
+  Status: string
+  UserId?: string
+  UnwatchedOnly?: boolean
+  SyncNewContent?: boolean
+  ItemLimit?: number
+  RequestedItemIds?: string[]
+  DateCreated: string
+  DateLastModified?: string
+  ItemCount: number
+}
+
+export interface SyncJobItem {
+  Id: string
+  JobId: string
+  ItemId: string
+  ItemName: string
+  TargetId: string
+  Status: string
+  Progress: number
+  OutputPath?: string
+  SourcePath?: string
+  MediaType?: string
+  Transcoded?: boolean
+  MediaSourceId?: string
+}
+
+export interface SyncJobCreationResult {
+  Job: SyncJob
+  JobItems: SyncJobItem[]
+}
+
+export interface RecommendationCategory {
+  Items: BaseItemDto[]
+  RecommendationType: string
+  BaselineItemName?: string
+  CategoryId: string
+}
+
+export interface ThemeMediaResult {
+  Items: BaseItemDto[]
+  TotalRecordCount: number
+  OwnerId?: string
+}
+

@@ -461,6 +461,10 @@ func TestV0110_AudioHLSPlaylistsSegmentsAndPolicies(t *testing.T) {
 
 	admin, _ := authSvc.CreateUser(ctx, "admin", "adminpass", true)
 	alice, _ := authSvc.CreateUser(ctx, "alice", "alicepass", false)
+	alicePol := alice.Policy
+	alicePol.EnableAudioPlaybackTranscoding = true
+	_ = userRepo.UpdateUserPolicy(ctx, alice.ID, alicePol)
+	alice.Policy = alicePol
 	noTrans, _ := authSvc.CreateUser(ctx, "notrans", "pass1234", false)
 	restricted, _ := authSvc.CreateUser(ctx, "restricted", "pass1234", false)
 
@@ -475,6 +479,7 @@ func TestV0110_AudioHLSPlaylistsSegmentsAndPolicies(t *testing.T) {
 	resPol := sqlite.DefaultUserPolicy(false)
 	resPol.EnableAllFolders = false
 	resPol.EnabledFolders = []string{libMusic.ID}
+	resPol.EnableAudioPlaybackTranscoding = true
 	resPol.BlockUnratedItems = []string{"Music"}
 	resPol.AllowedTags = []string{"approved"}
 	_ = userRepo.UpdateUserPolicy(ctx, restricted.ID, resPol)
@@ -961,6 +966,7 @@ func TestAudioLyricsContainmentPlayPolicyFMP4InitAndRegularFileGuards(t *testing
 	_, _ = libRepo.CreateLibrary(ctx, "OtherMusic", "music", []string{otherLibDir})
 
 	alicePol := sqlite.DefaultUserPolicy(false)
+	alicePol.EnableAudioPlaybackTranscoding = true
 	alice := &sqlite.UserRecord{ID: guid.New(), Name: "alice", Policy: alicePol, Config: sqlite.DefaultUserConfig()}
 	noPlayPol := sqlite.DefaultUserPolicy(false)
 	noPlayPol.EnableMediaPlayback = false

@@ -329,6 +329,7 @@ var trackedFFmpegFilters = map[string]bool{
 	"tonemap_cuda":   true,
 	"tonemap_opencl": true,
 	"zscale":         true,
+	"tonemap":        true,
 	"scale_vaapi":    true,
 	"scale_qsv":      true,
 	"scale_cuda":     true,

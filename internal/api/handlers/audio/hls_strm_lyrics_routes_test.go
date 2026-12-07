@@ -219,7 +219,9 @@ func TestCovV0112_AudioHLSSegmentsStrmAndLyricsRoutes(t *testing.T) {
 	noTranscodePol := sqlite.DefaultUserPolicy(false)
 	noTranscodePol.EnableAudioPlaybackTranscoding = false
 	noTCUser := &sqlite.UserRecord{ID: guid.New(), Name: "notc", Policy: noTranscodePol, Config: sqlite.DefaultUserConfig()}
-	viewer := &sqlite.UserRecord{ID: guid.New(), Name: "viewer", Policy: sqlite.DefaultUserPolicy(false), Config: sqlite.DefaultUserConfig()}
+	viewerPol := sqlite.DefaultUserPolicy(false)
+	viewerPol.EnableAudioPlaybackTranscoding = true
+	viewer := &sqlite.UserRecord{ID: guid.New(), Name: "viewer", Policy: viewerPol, Config: sqlite.DefaultUserConfig()}
 	_ = userRepo.CreateUser(ctx, noTCUser)
 	_ = userRepo.CreateUser(ctx, viewer)
 

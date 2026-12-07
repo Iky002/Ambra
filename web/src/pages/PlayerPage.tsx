@@ -29,6 +29,7 @@ import {
   Subtitles,
   Sun,
   Unlock,
+  Users,
   Volume2,
   VolumeX,
   X,
@@ -44,8 +45,9 @@ import {
   isSameOriginUrl,
   resolveApiUrl,
 } from '../api/client'
-import type { MediaSourceInfo, MediaStream } from '../api/types'
+import type { MediaSourceInfo, MediaStream, Party } from '../api/types'
 import { AmbraLogo } from '../components/AmbraLogo'
+import { WatchTogetherDrawer } from '../components/WatchTogetherDrawer'
 import { RemoteSubtitleModal } from '../components/media/RemoteSubtitleModal'
 import { useAudioPlayer } from '../context/AudioPlayerContext'
 import { useAuth } from '../context/AuthContext'
@@ -256,7 +258,7 @@ export function PlayerPage() {
   const { id } = useParams<{ id: string }>()
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
-  const { auth, isAdmin } = useAuth()
+  const { auth, user, isAdmin } = useAuth()
   const { locale, t } = useI18n()
   const tRef = useRef(t)
   tRef.current = t
@@ -265,6 +267,37 @@ export function PlayerPage() {
   const userId = auth!.userId
   const authAccessTokenRef = useRef<string | undefined>(auth?.accessToken)
   authAccessTokenRef.current = auth?.accessToken
+  const canServerTranscode =
+    isAdmin || user?.Policy?.EnableVideoPlaybackTranscoding !== false
+  const partyParam = searchParams.get('party')
+  const [watchTogetherOpen, setWatchTogetherOpen] = useState(
+    () => partyParam === 'create' || Boolean(partyParam),
+  )
+  const [activeParty, setActiveParty] = useState<Party | null>(null)
+  const activePartyRef = useRef<Party | null>(null)
+  activePartyRef.current = activeParty
+  const suppressPartyEmitUntilRef = useRef<number>(0)
+
+  const emitPartyState = useCallback(
+    (isPausedState: boolean, posSec?: number) => {
+      const party = activePartyRef.current
+      if (!party) return
+      if (Date.now() < suppressPartyEmitUntilRef.current) return
+      const sec =
+        posSec !== undefined && Number.isFinite(posSec)
+          ? posSec
+          : videoRef.current?.currentTime || 0
+      const ticks = Math.max(0, Math.floor(sec * 10_000_000))
+      void api
+        .updatePartyState(party.Id, {
+          ItemId: id,
+          PositionTicks: ticks,
+          IsPaused: isPausedState,
+        })
+        .catch(() => undefined)
+    },
+    [id],
+  )
 
   // 进入视频播放页时自动暂停全局音乐播放器，避免音视频同时出声
   const audioPlayerRef = useRef(audioPlayer)
@@ -2174,7 +2207,48 @@ export function PlayerPage() {
   // 订阅 WebSocket 远端播控指令 (Pause / Unpause / PlayPause / Stop / Seek)，校验 PlaySessionId 与 ItemId
   useEffect(() => {
     return subscribePlaystate((cmd) => {
-      if (cmd.PartyId) return
+      if (cmd.PartyId) {
+        const party = activePartyRef.current
+        if (!party || cmd.PartyId !== party.Id) return
+        if (cmd.ItemId && cmd.ItemId !== id) return
+        const v = videoRef.current
+        if (!v) return
+        suppressPartyEmitUntilRef.current = Date.now() + 1200
+        const rawTicks = cmd.SeekPositionTicks
+        const ticks = Number(rawTicks)
+        if (
+          rawTicks !== undefined &&
+          rawTicks !== null &&
+          rawTicks !== '' &&
+          Number.isFinite(ticks) &&
+          ticks >= 0
+        ) {
+          const targetSec = ticks / 10_000_000
+          if (Math.abs((v.currentTime || 0) - targetSec) > 1.5) {
+            v.currentTime = targetSec
+            setCurrentTime(targetSec)
+          }
+        }
+        switch (cmd.Command) {
+          case 'Pause':
+            if (!v.paused) v.pause()
+            pokeOsd()
+            break
+          case 'Unpause':
+            if (v.paused) v.play().catch(() => undefined)
+            pokeOsd()
+            break
+          case 'PlayPause':
+            togglePlay()
+            break
+          case 'Seek':
+            pokeOsd()
+            break
+          default:
+            break
+        }
+        return
+      }
       if (
         (cmd.PlaySessionId && cmd.PlaySessionId !== playbackMetaRef.current.playSessionId) ||
         (cmd.ItemId && cmd.ItemId !== id)
@@ -2226,6 +2300,9 @@ export function PlayerPage() {
 
   const handleSelectQuality = useCallback(
     (presetId: QualityPresetId) => {
+      if (!canServerTranscode && presetId !== 'auto') {
+        return
+      }
       if (presetId !== qualityPreset) {
         captureResumePosition()
         setQualityPreset(presetId)
@@ -2236,7 +2313,7 @@ export function PlayerPage() {
       setActivePanel('none')
       pokeOsd()
     },
-    [qualityPreset, captureResumePosition, pokeOsd],
+    [canServerTranscode, qualityPreset, captureResumePosition, pokeOsd],
   )
 
   const chapters = item?.Chapters || []
@@ -2796,6 +2873,7 @@ export function PlayerPage() {
             hybridAudioRef.current.play().catch(() => undefined)
           }
           reportState('progress', 'Unpause')
+          emitPartyState(false)
         }}
         onPause={(e) => {
           setPlaying(false)
@@ -2805,6 +2883,7 @@ export function PlayerPage() {
           }
           if (!e.currentTarget.ended) {
             reportState('progress', 'Pause')
+            emitPartyState(true, e.currentTarget.currentTime)
           }
         }}
         onWaiting={() => {
@@ -2825,6 +2904,7 @@ export function PlayerPage() {
           if (Number.isFinite(targetSec)) {
             lastVideoTimeSecRef.current = targetSec
           }
+          emitPartyState(Boolean(e.currentTarget.paused), targetSec)
           if (!isHybridVideoOnly || !hybridAudioRef.current || !id) return
           const a = hybridAudioRef.current
           const localSec = targetSec - hybridAudioBaseSecRef.current
@@ -3853,25 +3933,36 @@ export function PlayerPage() {
               </button>
 
               {activePanel === 'quality' && (
-                <div className="absolute bottom-12 right-0 z-30 w-52 overflow-hidden rounded-2xl border border-white/15 bg-zinc-950/95 p-2 shadow-2xl backdrop-blur-xl">
+                <div className="absolute bottom-12 right-0 z-30 w-56 overflow-hidden rounded-2xl border border-white/15 bg-zinc-950/95 p-2 shadow-2xl backdrop-blur-xl">
                   <p className="px-2.5 py-1.5 text-[11px] font-semibold text-zinc-400">
                     {t('playerUi.qualityBitrateLimitHeader')}
                   </p>
+                  {!canServerTranscode && (
+                    <p className="mx-1.5 mb-1.5 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-300">
+                      {t('player.transcodePermissionRequired')}
+                    </p>
+                  )}
                   <div className="space-y-1">
-                    {QUALITY_PRESETS.map((preset) => (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        onClick={() => handleSelectQuality(preset.id)}
-                        className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-xs transition-colors ${
-                          qualityPreset === preset.id
-                            ? 'bg-amber-500/20 font-semibold text-amber-300'
-                            : 'text-zinc-200 hover:bg-white/8'
-                        }`}
-                      >
-                        <span>{preset.labelKey ? t(preset.labelKey) : preset.label}</span>
-                      </button>
-                    ))}
+                    {QUALITY_PRESETS.map((preset) => {
+                      const disabled = !canServerTranscode && preset.id !== 'auto'
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => handleSelectQuality(preset.id)}
+                          className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-xs transition-colors ${
+                            disabled
+                              ? 'cursor-not-allowed text-zinc-500 opacity-50'
+                              : qualityPreset === preset.id
+                                ? 'bg-amber-500/20 font-semibold text-amber-300'
+                                : 'text-zinc-200 hover:bg-white/8'
+                          }`}
+                        >
+                          <span>{preset.labelKey ? t(preset.labelKey) : preset.label}</span>
+                        </button>
+                      )
+                    })}
                   </div>
                 </div>
               )}
@@ -4321,6 +4412,26 @@ export function PlayerPage() {
               </span>
             </button>
 
+            {/* 一起看 (Watch Together) */}
+            <button
+              type="button"
+              onClick={() => setWatchTogetherOpen((v) => !v)}
+              className={`flex items-center gap-1 rounded-xl p-2 transition-colors ${
+                watchTogetherOpen || activeParty
+                  ? 'bg-amber-500 text-zinc-950'
+                  : 'bg-white/10 text-zinc-200 hover:bg-white/20'
+              }`}
+              title={t('watchTogether.title')}
+              aria-label={t('watchTogether.title')}
+            >
+              <Users className="h-4 w-4" />
+              {activeParty && (
+                <span className="text-[11px] font-semibold">
+                  {activeParty.Members?.length ?? 1}
+                </span>
+              )}
+            </button>
+
             {/* 画中画 (PiP) */}
             {pipSupported && (
               <button
@@ -4350,6 +4461,21 @@ export function PlayerPage() {
           </div>
         </div>
       </div>
+
+      <WatchTogetherDrawer
+        open={watchTogetherOpen}
+        onClose={() => setWatchTogetherOpen(false)}
+        itemId={id || ''}
+        itemName={item?.Name || ''}
+        currentUserId={userId}
+        currentUserName={user?.Name}
+        isAdmin={isAdmin}
+        currentPositionTicks={Math.floor((videoRef.current?.currentTime || currentTime) * 10_000_000)}
+        isPaused={!playing}
+        activeParty={activeParty}
+        onPartyChange={setActiveParty}
+        autoCreate={partyParam === 'create'}
+      />
 
       {isAdmin && (
         <RemoteSubtitleModal

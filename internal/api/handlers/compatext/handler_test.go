@@ -103,12 +103,14 @@ var all59Routes = []routeSpec{
 func makeAuthFuncs() AuthFuncs {
 	attachRole := func(r *http.Request, role string) *http.Request {
 		isAdmin := role == "admin"
+		pol := sqlite.DefaultUserPolicy(isAdmin)
+		pol.EnableContentDownloading = true
 		ac := &middleware.AuthContext{
 			User: &sqlite.UserRecord{
 				ID:      guid.Normalize("user-ctx-1"),
 				Name:    role,
 				IsAdmin: isAdmin,
-				Policy:  sqlite.DefaultUserPolicy(isAdmin),
+				Policy:  pol,
 			},
 		}
 		return r.WithContext(middleware.WithAuthContext(r.Context(), ac))

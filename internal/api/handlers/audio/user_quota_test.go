@@ -64,10 +64,15 @@ func TestPerUserAudioBitrateAndStreamQuotas(t *testing.T) {
 	})
 
 	pol := sqlite.DefaultUserPolicy(false)
+	pol.EnableAudioPlaybackTranscoding = true
 	pol.SimultaneousStreamLimit = 1
 	pol.RemoteClientBitrateLimit = 128_000
 	u := &sqlite.UserRecord{ID: guid.New(), Name: "audio_quota_user", Policy: pol, Config: sqlite.DefaultUserConfig()}
 	if err := userRepo.CreateUser(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	defaultUser := &sqlite.UserRecord{ID: guid.New(), Name: "audio_default_no_tc", Policy: sqlite.DefaultUserPolicy(false), Config: sqlite.DefaultUserConfig()}
+	if err := userRepo.CreateUser(ctx, defaultUser); err != nil {
 		t.Fatal(err)
 	}
 
@@ -125,5 +130,14 @@ func TestPerUserAudioBitrateAndStreamQuotas(t *testing.T) {
 		if rec.Code != http.StatusTooManyRequests {
 			t.Fatalf("expected 429 for %s when per-user SimultaneousStreamLimit=1 is occupied, got %d", uPath, rec.Code)
 		}
+	}
+
+	// 4. Default regular user (EnableAudioPlaybackTranscoding=false) gets 403 on audio HLS transcode
+	reqDefault := httptest.NewRequest(http.MethodGet, "/Audio/"+song.ID+"/master.m3u8?AudioBitrate=128000", nil)
+	reqDefault = reqDefault.WithContext(middleware.WithAuthContext(reqDefault.Context(), &middleware.AuthContext{User: defaultUser}))
+	recDefault := httptest.NewRecorder()
+	mux.ServeHTTP(recDefault, reqDefault)
+	if recDefault.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for default regular user on audio HLS transcode, got %d body=%s", recDefault.Code, recDefault.Body.String())
 	}
 }

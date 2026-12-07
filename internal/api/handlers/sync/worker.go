@@ -67,11 +67,69 @@ func (h *Handler) SetFFmpegPath(path string) {
 	h.mu.Unlock()
 }
 
+// SetTranscodeManager attaches a transcode.Manager so offline sync transcoding can use detected hardware encoders.
+func (h *Handler) SetTranscodeManager(mgr *transcode.Manager) {
+	h.mu.Lock()
+	h.transcodeMgr = mgr
+	h.mu.Unlock()
+}
+
+// SetHWCapabilities injects hardware capabilities directly for offline sync transcoding (primarily for tests/overrides).
+func (h *Handler) SetHWCapabilities(caps *transcode.HWCapabilities) {
+	h.mu.Lock()
+	h.hwCaps = caps
+	h.mu.Unlock()
+}
+
 // SetStreamResolverWithHeaders attaches an optional stream resolver for remote sources.
 func (h *Handler) SetStreamResolverWithHeaders(fn func(ctx context.Context, rawPath string) (*plugins.StreamResolveResult, error)) {
 	h.mu.Lock()
 	h.streamResolverWithHeaders = fn
 	h.mu.Unlock()
+}
+
+func (h *Handler) resolveHWCapabilities(ctx context.Context) *transcode.HWCapabilities {
+	h.mu.RLock()
+	caps := h.hwCaps
+	mgr := h.transcodeMgr
+	h.mu.RUnlock()
+	if caps != nil {
+		return caps
+	}
+	if mgr != nil {
+		return mgr.Capabilities(ctx)
+	}
+	return nil
+}
+
+func (h *Handler) isSyncItemHDR(ctx context.Context, itemID string) bool {
+	libRepo := h.getLibraryRepo()
+	if libRepo == nil || strings.TrimSpace(itemID) == "" {
+		return false
+	}
+	sources, err := libRepo.GetMediaSourcesByItemID(ctx, itemID)
+	if err != nil {
+		return false
+	}
+	for _, src := range sources {
+		for _, st := range src.Streams {
+			if !strings.EqualFold(st.StreamType, "Video") {
+				continue
+			}
+			if isSyncHDRVideoRange(st.VideoRange) || isSyncHDRVideoRange(st.VideoRangeType) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isSyncHDRVideoRange(val string) bool {
+	up := strings.ToUpper(strings.TrimSpace(val))
+	if up == "" || up == "SDR" {
+		return false
+	}
+	return strings.Contains(up, "HDR") || strings.Contains(up, "HLG") || strings.Contains(up, "DOVI") || strings.Contains(up, "PQ")
 }
 
 func (h *Handler) getBudgetPool() *budget.Pool {
@@ -590,14 +648,36 @@ func (h *Handler) processQueuedSyncItem(ctx context.Context, work *queuedSyncWor
 		ffInput = absPath
 	}
 
-	args := netutil.FilterFFmpegArgs(ffmpegBin, buildSyncFFmpegArgs(ffInput, tmpOut, work.mediaType, work.bitrate))
-	cmd := exec.CommandContext(itemCtx, ffmpegBin, args...)
-	cmd.WaitDelay = 500 * time.Millisecond
-	outBuf := &limitedSyncOutputBuffer{limit: 64 * 1024}
-	cmd.Stdout = outBuf
-	cmd.Stderr = outBuf
-	runErr := cmd.Run()
-	outBytes := outBuf.Bytes()
+	isAudio := strings.EqualFold(strings.TrimSpace(work.mediaType), "Audio")
+	var caps *transcode.HWCapabilities
+	isHDR := false
+	if !isAudio {
+		caps = h.resolveHWCapabilities(itemCtx)
+		isHDR = h.isSyncItemHDR(itemCtx, work.jobItem.ItemId)
+	}
+
+	args := netutil.FilterFFmpegArgs(ffmpegBin, buildSyncFFmpegArgsWithHW(ffInput, tmpOut, work.mediaType, work.bitrate, caps, isHDR))
+	runFFmpeg := func(ffArgs []string) ([]byte, error) {
+		cmd := exec.CommandContext(itemCtx, ffmpegBin, ffArgs...)
+		cmd.WaitDelay = 500 * time.Millisecond
+		outBuf := &limitedSyncOutputBuffer{limit: 64 * 1024}
+		cmd.Stdout = outBuf
+		cmd.Stderr = outBuf
+		err := cmd.Run()
+		return outBuf.Bytes(), err
+	}
+	outBytes, runErr := runFFmpeg(args)
+	if runErr != nil && itemCtx.Err() == nil && !isAudio && caps != nil && caps.SelectVideoEncoder("h264") != "libx264" {
+		_ = os.Remove(tmpOut)
+		slog.Warn("sync: hardware ffmpeg transcode failed, retrying with software libx264",
+			"job_id", work.job.Id,
+			"job_item_id", work.jobItem.Id,
+			"encoder", caps.SelectVideoEncoder("h264"),
+			"err", runErr,
+		)
+		swArgs := netutil.FilterFFmpegArgs(ffmpegBin, buildSyncFFmpegArgsWithHW(ffInput, tmpOut, work.mediaType, work.bitrate, nil, isHDR))
+		outBytes, runErr = runFFmpeg(swArgs)
+	}
 	if itemCtx.Err() != nil {
 		_ = os.Remove(tmpOut)
 		_ = os.Remove(finalOut)
@@ -673,8 +753,96 @@ func (h *Handler) markSyncItemFailed(ctx context.Context, jobID, jobItemID, reas
 	h.mu.Unlock()
 }
 
+func syncHWAccelForEncoder(encoder string) string {
+	switch {
+	case strings.HasSuffix(encoder, "_vaapi"):
+		return "vaapi"
+	case strings.HasSuffix(encoder, "_nvenc"):
+		return "cuda"
+	case strings.HasSuffix(encoder, "_qsv"):
+		return "qsv"
+	case strings.HasSuffix(encoder, "_videotoolbox"):
+		return "videotoolbox"
+	case strings.HasSuffix(encoder, "_rkmpp"):
+		return "rkmpp"
+	case strings.HasSuffix(encoder, "_amf"):
+		return "d3d11va"
+	default:
+		return ""
+	}
+}
+
 func buildSyncFFmpegArgs(inputPath, outPath, mediaType string, targetBitrate int) []string {
+	return buildSyncFFmpegArgsWithHW(inputPath, outPath, mediaType, targetBitrate, nil, false)
+}
+
+func buildSyncFFmpegArgsWithHW(inputPath, outPath, mediaType string, targetBitrate int, caps *transcode.HWCapabilities, isHDR bool) []string {
 	args := []string{"-hide_banner", "-loglevel", "error", "-y"}
+
+	isAudio := strings.EqualFold(strings.TrimSpace(mediaType), "Audio")
+	encoder := "libx264"
+	hwAccel := ""
+	tonemapFilter := ""
+	hwTonemap := false
+	hwSurfacePipeline := false
+
+	if !isAudio {
+		if caps != nil {
+			if sel := caps.SelectVideoEncoder("h264"); sel != "" {
+				encoder = sel
+			}
+		}
+		hwAccel = syncHWAccelForEncoder(encoder)
+		if isHDR {
+			switch {
+			case hwAccel == "vaapi" && caps != nil && (len(caps.Filters) == 0 || caps.HasFilter("tonemap_vaapi")):
+				tonemapFilter = "tonemap_vaapi=format=nv12:matrix=bt709:primaries=bt709:transfer=bt709"
+				hwTonemap = true
+			case hwAccel == "qsv" && caps != nil && caps.HasFilter("vpp_qsv"):
+				tonemapFilter = "vpp_qsv=tonemap=1:format=nv12"
+				hwTonemap = true
+			case hwAccel == "cuda" && caps != nil && caps.HasFilter("tonemap_cuda"):
+				tonemapFilter = "tonemap_cuda=format=nv12:tonemap=hable"
+				hwTonemap = true
+			default:
+				pixFmt := "yuv420p"
+				if hwAccel == "vaapi" || hwAccel == "qsv" || hwAccel == "rkmpp" {
+					pixFmt = "nv12"
+				}
+				tonemapFilter = "zscale=t=linear:npl=100,tonemap=hable,zscale=p=bt709:t=bt709:m=bt709,format=" + pixFmt
+				hwTonemap = false
+			}
+		}
+
+		hwSurfacePipeline = hwAccel != "" && hwAccel != "videotoolbox" && hwAccel != "d3d11va" && (!isHDR || hwTonemap)
+
+		switch hwAccel {
+		case "vaapi":
+			vaapiDev := "/dev/dri/renderD128"
+			if caps != nil && strings.TrimSpace(caps.VAAPIDevice) != "" {
+				vaapiDev = caps.VAAPIDevice
+			}
+			args = append(args, "-vaapi_device", vaapiDev)
+			if hwSurfacePipeline {
+				args = append(args, "-hwaccel", "vaapi", "-hwaccel_device", vaapiDev, "-hwaccel_output_format", "vaapi")
+			}
+		case "cuda":
+			if hwSurfacePipeline {
+				args = append(args, "-hwaccel", "cuda", "-hwaccel_output_format", "cuda")
+			}
+		case "qsv":
+			if hwSurfacePipeline {
+				args = append(args, "-hwaccel", "qsv", "-hwaccel_output_format", "qsv")
+			}
+		case "videotoolbox":
+			args = append(args, "-hwaccel", "videotoolbox")
+		case "rkmpp":
+			if hwSurfacePipeline {
+				args = append(args, "-hwaccel", "rkmpp", "-hwaccel_output_format", "drm_prime")
+			}
+		}
+	}
+
 	if isSyncHTTPURL(inputPath) {
 		args = append(args,
 			"-protocol_whitelist", "http,https,tcp,tls,crypto",
@@ -686,7 +854,6 @@ func buildSyncFFmpegArgs(inputPath, outPath, mediaType string, targetBitrate int
 	}
 	args = append(args, "-i", inputPath)
 
-	isAudio := strings.EqualFold(strings.TrimSpace(mediaType), "Audio")
 	if isAudio {
 		audioBR := targetBitrate
 		if audioBR <= 0 || audioBR > 320_000 {
@@ -711,11 +878,40 @@ func buildSyncFFmpegArgs(inputPath, outPath, mediaType string, targetBitrate int
 	if videoBitrate < 250_000 {
 		videoBitrate = 250_000
 	}
+
+	var vfParts []string
+	if isHDR && tonemapFilter != "" {
+		vfParts = append(vfParts, tonemapFilter)
+	}
+	if hwAccel == "vaapi" && !hwSurfacePipeline {
+		vfParts = append(vfParts, "format=nv12,hwupload")
+	}
+
+	args = append(args, "-sn", "-c:v", encoder)
+	if len(vfParts) > 0 {
+		args = append(args, "-vf", strings.Join(vfParts, ","))
+	}
+	switch {
+	case strings.HasPrefix(encoder, "libx"):
+		args = append(args, "-preset", "veryfast", "-pix_fmt", "yuv420p")
+	case strings.HasSuffix(encoder, "_nvenc"):
+		args = append(args, "-preset", "p4")
+		if !hwSurfacePipeline {
+			args = append(args, "-pix_fmt", "yuv420p")
+		}
+	case strings.HasSuffix(encoder, "_videotoolbox"):
+		args = append(args, "-pix_fmt", "yuv420p")
+	case strings.HasSuffix(encoder, "_qsv"), strings.HasSuffix(encoder, "_rkmpp"):
+		if !hwSurfacePipeline {
+			args = append(args, "-pix_fmt", "nv12")
+		}
+	case strings.HasSuffix(encoder, "_vaapi"):
+		// VAAPI hardware surfaces carry their own pixel format.
+	default:
+		args = append(args, "-pix_fmt", "yuv420p")
+	}
+
 	args = append(args,
-		"-sn",
-		"-c:v", "libx264",
-		"-preset", "veryfast",
-		"-pix_fmt", "yuv420p",
 		"-b:v", strconv.Itoa(videoBitrate),
 		"-maxrate", strconv.Itoa(videoBitrate),
 		"-bufsize", strconv.Itoa(videoBitrate*2),

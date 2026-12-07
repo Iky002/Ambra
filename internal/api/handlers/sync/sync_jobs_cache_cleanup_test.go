@@ -60,6 +60,7 @@ func TestSyncV0109AuditM24M25L20(t *testing.T) {
 	user.Policy.EnableAllFolders = false
 	user.Policy.EnabledFolders = []string{libAllowed.ID}
 	user.Policy.EnableContentDownloading = true
+	user.Policy.EnableSyncTranscoding = true
 	if err := userRepo.CreateUser(ctx, user); err != nil {
 		t.Fatal(err)
 	}
@@ -176,6 +177,9 @@ func TestSyncBackgroundWorkerFiltersNewContentAndCacheCleanup(t *testing.T) {
 		Config: sqlite.DefaultUserConfig(),
 	}
 	user.Policy.EnableContentDownloading = true
+	user.Policy.EnableSyncTranscoding = true
+	user.Policy.EnableVideoPlaybackTranscoding = true
+	user.Policy.EnableAudioPlaybackTranscoding = true
 	if err := userRepo.CreateUser(ctx, user); err != nil {
 		t.Fatal(err)
 	}

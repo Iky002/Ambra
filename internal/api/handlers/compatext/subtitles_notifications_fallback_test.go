@@ -128,6 +128,7 @@ exit 0
 	alice.Policy.BlockUnratedItems = []string{"Movie"}
 	alice.Policy.AllowedTags = []string{"ceok"}
 	alice.Policy.EnableContentDownloading = true
+	alice.Policy.EnableVideoPlaybackTranscoding = true
 	alice.Policy.EnableLiveTvAccess = true
 	alice.Policy.EnableLiveTvManagement = true
 	_ = userRepo.UpdateUserPolicy(ctx, alice.ID, alice.Policy)

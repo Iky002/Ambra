@@ -60,7 +60,9 @@ func TestAuditWave1_H03_H04_H07_AudioHLSApiKeyCodecsAndHEAD(t *testing.T) {
 	noLivePol.EnableLiveTvAccess = false
 	noLiveUser := &sqlite.UserRecord{ID: guid.New(), Name: "nolive", Policy: noLivePol, Config: sqlite.DefaultUserConfig()}
 
-	viewer := &sqlite.UserRecord{ID: guid.New(), Name: "viewer", Policy: sqlite.DefaultUserPolicy(false), Config: sqlite.DefaultUserConfig()}
+	viewerPol := sqlite.DefaultUserPolicy(false)
+	viewerPol.EnableAudioPlaybackTranscoding = true
+	viewer := &sqlite.UserRecord{ID: guid.New(), Name: "viewer", Policy: viewerPol, Config: sqlite.DefaultUserConfig()}
 	for _, u := range []*sqlite.UserRecord{noPlayUser, noLiveUser, viewer} {
 		_ = userRepo.CreateUser(ctx, u)
 	}
@@ -149,7 +151,9 @@ printf 'AUDIO-TS-SEG-0' > "$dir/seg_0.ts"
 	}
 	_ = libRepo.UpsertItem(ctx, song)
 
-	viewer := &sqlite.UserRecord{ID: guid.New(), Name: "viewer", Policy: sqlite.DefaultUserPolicy(false), Config: sqlite.DefaultUserConfig()}
+	viewerPol := sqlite.DefaultUserPolicy(false)
+	viewerPol.EnableAudioPlaybackTranscoding = true
+	viewer := &sqlite.UserRecord{ID: guid.New(), Name: "viewer", Policy: viewerPol, Config: sqlite.DefaultUserConfig()}
 	_ = userRepo.CreateUser(ctx, viewer)
 
 	h := New(libRepo, cfg)

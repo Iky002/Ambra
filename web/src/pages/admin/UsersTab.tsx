@@ -343,10 +343,13 @@ export function UsersTab() {
       EnableAllFolders: p.EnableAllFolders ?? true,
       EnabledFolders: Array.isArray(p.EnabledFolders) ? [...p.EnabledFolders] : [],
       EnableMediaPlayback: p.EnableMediaPlayback ?? true,
-      EnableAudioPlaybackTranscoding: p.EnableAudioPlaybackTranscoding ?? true,
-      EnableVideoPlaybackTranscoding: p.EnableVideoPlaybackTranscoding ?? true,
+      EnableAudioPlaybackTranscoding:
+        p.EnableAudioPlaybackTranscoding ?? Boolean(p.IsAdministrator),
+      EnableVideoPlaybackTranscoding:
+        p.EnableVideoPlaybackTranscoding ?? Boolean(p.IsAdministrator),
       EnablePlaybackRemuxing: p.EnablePlaybackRemuxing ?? true,
-      EnableContentDownloading: Boolean(p.EnableContentDownloading),
+      EnableContentDownloading: p.EnableContentDownloading ?? Boolean(p.IsAdministrator),
+      EnableSyncTranscoding: p.EnableSyncTranscoding ?? Boolean(p.IsAdministrator),
       EnableContentDeletion: Boolean(p.EnableContentDeletion),
       EnableRemoteAccess: p.EnableRemoteAccess ?? true,
       EnableLiveTvAccess: p.EnableLiveTvAccess ?? true,
@@ -543,7 +546,7 @@ export function UsersTab() {
                       : t('admin.users.libLimited', { count: folderCount })}
                   </span>
                   <span className="rounded-md bg-white/[0.04] px-2 py-0.5">
-                    {u.Policy?.EnableVideoPlaybackTranscoding !== false
+                    {u.Policy?.IsAdministrator || u.Policy?.EnableVideoPlaybackTranscoding
                       ? t('admin.users.transcodeAllow')
                       : t('admin.users.transcodeDeny')}
                   </span>
@@ -1056,6 +1059,10 @@ export function UsersTab() {
             )}
           />
 
+          <div className="rounded-xl border border-amber-500/20 bg-amber-500/[0.06] px-3.5 py-2.5 text-xs text-amber-200/90">
+            {t('admin.users.transcodeDownloadDefaultHint')}
+          </div>
+
           <ToggleSwitch
             checked={Boolean(draftPolicy.EnableVideoPlaybackTranscoding)}
             onChange={(v) => setDraftPolicy((p) => ({ ...p, EnableVideoPlaybackTranscoding: v }))}
@@ -1064,7 +1071,7 @@ export function UsersTab() {
           />
 
           <ToggleSwitch
-            checked={draftPolicy.EnableAudioPlaybackTranscoding !== false}
+            checked={Boolean(draftPolicy.EnableAudioPlaybackTranscoding)}
             onChange={(v) => setDraftPolicy((p) => ({ ...p, EnableAudioPlaybackTranscoding: v }))}
             label={adminLabel(
               t,
@@ -1080,6 +1087,20 @@ export function UsersTab() {
               '当客户端不支持原始音轨编码（如 TrueHD / DTS）时允许服务端实时转码音频',
               'Allow real-time audio transcoding when client does not support original audio codec',
             )}
+          />
+
+          <ToggleSwitch
+            checked={Boolean(draftPolicy.EnableContentDownloading)}
+            onChange={(v) => setDraftPolicy((p) => ({ ...p, EnableContentDownloading: v }))}
+            label={t('admin.users.contentDownloadLabel')}
+            description={t('admin.users.contentDownloadDesc')}
+          />
+
+          <ToggleSwitch
+            checked={Boolean(draftPolicy.EnableSyncTranscoding)}
+            onChange={(v) => setDraftPolicy((p) => ({ ...p, EnableSyncTranscoding: v }))}
+            label={t('admin.users.syncTranscodeLabel')}
+            description={t('admin.users.syncTranscodeDesc')}
           />
 
           <ToggleSwitch
@@ -1099,13 +1120,6 @@ export function UsersTab() {
               '允许在不重新编码视频流的前提下将 MKV / TS 等容器实时重封装为客户端兼容格式',
               'Allow lossless container remuxing without video re-encoding',
             )}
-          />
-
-          <ToggleSwitch
-            checked={Boolean(draftPolicy.EnableContentDownloading)}
-            onChange={(v) => setDraftPolicy((p) => ({ ...p, EnableContentDownloading: v }))}
-            label={t('admin.users.contentDownloadLabel')}
-            description={t('admin.users.contentDownloadDesc')}
           />
 
           <ToggleSwitch

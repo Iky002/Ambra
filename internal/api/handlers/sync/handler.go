@@ -20,6 +20,7 @@ import (
 	"github.com/ambra-media/ambra/internal/api/middleware"
 	"github.com/ambra-media/ambra/internal/config"
 	"github.com/ambra-media/ambra/internal/core/budget"
+	"github.com/ambra-media/ambra/internal/core/transcode"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/plugins"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
@@ -163,6 +164,8 @@ type Handler struct {
 	libRepo                   *sqlite.LibraryRepo
 	userRepo                  *sqlite.UserRepo
 	budgetPool                *budget.Pool
+	transcodeMgr              *transcode.Manager
+	hwCaps                    *transcode.HWCapabilities
 	ffmpegPath                string
 	transcodeTimeout          time.Duration
 	streamResolverWithHeaders func(ctx context.Context, rawPath string) (*plugins.StreamResolveResult, error)
@@ -743,9 +746,15 @@ func (h *Handler) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 			httpx.Error(w, http.StatusForbidden, "forbidden")
 			return
 		}
-		if !u.IsAdmin && !u.Policy.IsAdministrator && !u.Policy.EnableContentDownloading {
-			httpx.Error(w, http.StatusForbidden, "content downloading is disabled")
-			return
+		if !u.IsAdmin && !u.Policy.IsAdministrator {
+			if !u.Policy.EnableSyncTranscoding {
+				httpx.Error(w, http.StatusForbidden, "offline sync transcoding is disabled for this user")
+				return
+			}
+			if !u.Policy.EnableContentDownloading {
+				httpx.Error(w, http.StatusForbidden, "content downloading is disabled")
+				return
+			}
 		}
 		callerUser = u
 		req.UserId = callerID
@@ -1141,6 +1150,11 @@ func (h *Handler) handleUpdateJob(w http.ResponseWriter, r *http.Request) {
 			}
 			if callerUser != nil && !callerUser.IsAdmin && !callerUser.Policy.IsAdministrator {
 				if wantTC, _ := needsSyncTranscode(effQuality, effBitrate); wantTC {
+					if !callerUser.Policy.EnableSyncTranscoding {
+						h.mu.Unlock()
+						httpx.Error(w, http.StatusForbidden, "offline sync transcoding is disabled for this user")
+						return
+					}
 					if !callerUser.Policy.EnableVideoPlaybackTranscoding && !callerUser.Policy.EnableAudioPlaybackTranscoding {
 						h.mu.Unlock()
 						httpx.Error(w, http.StatusForbidden, "transcoding is disabled by user policy")
@@ -1458,6 +1472,10 @@ func (h *Handler) handleEnableJobItem(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if wantTC, _ := needsSyncTranscode(parentJob.Quality, parentJob.Bitrate); wantTC {
+			if !callerUser.Policy.EnableSyncTranscoding {
+				httpx.Error(w, http.StatusForbidden, "offline sync transcoding is disabled for this user")
+				return
+			}
 			if !canUserTranscodeSyncMedia(callerUser, itemMediaType) {
 				httpx.Error(w, http.StatusForbidden, "transcoding is disabled by user policy")
 				return
@@ -1593,6 +1611,9 @@ func (h *Handler) resolveCallerUserForSync(r *http.Request, callerID string) (*s
 func canUserTranscodeSyncMedia(u *sqlite.UserRecord, mediaType string) bool {
 	if u == nil || u.IsAdmin || u.Policy.IsAdministrator {
 		return true
+	}
+	if !u.Policy.EnableSyncTranscoding {
+		return false
 	}
 	if strings.EqualFold(strings.TrimSpace(mediaType), "Audio") {
 		return u.Policy.EnableAudioPlaybackTranscoding

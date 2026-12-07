@@ -36,6 +36,11 @@ func TestCompatExtV0107AuditSecurityAndSnapshotReuse(t *testing.T) {
 	authSvc := auth.NewService(userRepo, cfg)
 
 	alice, _ := authSvc.CreateUser(ctx, "alice_107", "pass1234", false)
+	alicePol := alice.Policy
+	alicePol.EnableSyncTranscoding = true
+	alicePol.EnableContentDownloading = true
+	_ = userRepo.UpdateUserPolicy(ctx, alice.ID, alicePol)
+	alice.Policy = alicePol
 	_, _ = authSvc.CreateUser(ctx, "admin_107", "pass1234", true)
 	aliceAuth, _ := authSvc.AuthenticateByName(ctx, "alice_107", "pass1234", "", auth.ClientInfo{DeviceID: "d-a"})
 	adminAuth, _ := authSvc.AuthenticateByName(ctx, "admin_107", "pass1234", "", auth.ClientInfo{DeviceID: "d-adm"})

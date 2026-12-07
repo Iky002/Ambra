@@ -111,3 +111,73 @@ func TestDLNAModeScopedTokensBoundedSemaphoreAndSharedRangeSlot(t *testing.T) {
 		t.Fatal("expected different LAN IP to be blocked when SimultaneousStreamLimit=1 is occupied")
 	}
 }
+
+func TestBuildDLNAFFmpegArgsHWAccelerationAndFallback(t *testing.T) {
+	join := func(args []string) string {
+		out := ""
+		for i, a := range args {
+			if i > 0 {
+				out += " "
+			}
+			out += a
+		}
+		return out
+	}
+	contains := func(haystack, needle string) bool {
+		return len(needle) == 0 || (len(haystack) >= len(needle) && func() bool {
+			for i := 0; i <= len(haystack)-len(needle); i++ {
+				if haystack[i:i+len(needle)] == needle {
+					return true
+				}
+			}
+			return false
+		}())
+	}
+
+	// 1. nil capabilities -> software libx264 fallback
+	sw := join(buildDLNAFFmpegArgs("/media/movie.mkv", false, nil))
+	if !contains(sw, "-c:v libx264 -preset veryfast -pix_fmt yuv420p") {
+		t.Fatalf("expected libx264 fallback, got: %s", sw)
+	}
+
+	// 2. Audio ignores HW capabilities
+	aud := join(buildDLNAFFmpegArgs("/media/song.flac", true, &transcode.HWCapabilities{PreferredH264Encoder: "h264_nvenc"}))
+	if !contains(aud, "-vn -c:a libmp3lame") || contains(aud, "nvenc") {
+		t.Fatalf("expected audio-only mp3 args, got: %s", aud)
+	}
+
+	// 3. VAAPI hardware acceleration
+	vaapi := join(buildDLNAFFmpegArgs("/media/movie.mkv", false, &transcode.HWCapabilities{
+		PreferredH264Encoder: "h264_vaapi",
+		VAAPIDevice:          "/dev/dri/renderD129",
+	}))
+	if !contains(vaapi, "-vaapi_device /dev/dri/renderD129") || !contains(vaapi, "-hwaccel_output_format vaapi") || !contains(vaapi, "-c:v h264_vaapi") {
+		t.Fatalf("expected VAAPI args, got: %s", vaapi)
+	}
+
+	// 4. NVENC hardware acceleration (and HTTP input)
+	nvenc := join(buildDLNAFFmpegArgs("http://127.0.0.1:8080/live.ts", false, &transcode.HWCapabilities{
+		PreferredH264Encoder: "h264_nvenc",
+	}))
+	if !contains(nvenc, "-hwaccel cuda -hwaccel_output_format cuda") || !contains(nvenc, "-c:v h264_nvenc -preset p4") || !contains(nvenc, "-max_redirects 0") {
+		t.Fatalf("expected NVENC + HTTP args, got: %s", nvenc)
+	}
+
+	// 5. QSV, VideoToolbox, RKMPP, and AMF/default hardware encoders
+	qsv := join(buildDLNAFFmpegArgs("/media/m.mkv", false, &transcode.HWCapabilities{PreferredH264Encoder: "h264_qsv"}))
+	if !contains(qsv, "-hwaccel qsv -hwaccel_output_format qsv") || !contains(qsv, "-c:v h264_qsv") {
+		t.Fatalf("expected QSV args, got: %s", qsv)
+	}
+	vt := join(buildDLNAFFmpegArgs("/media/m.mkv", false, &transcode.HWCapabilities{PreferredH264Encoder: "h264_videotoolbox"}))
+	if !contains(vt, "-hwaccel videotoolbox") || !contains(vt, "-c:v h264_videotoolbox -pix_fmt yuv420p") {
+		t.Fatalf("expected VideoToolbox args, got: %s", vt)
+	}
+	rkmpp := join(buildDLNAFFmpegArgs("/media/m.mkv", false, &transcode.HWCapabilities{PreferredH264Encoder: "h264_rkmpp"}))
+	if !contains(rkmpp, "-hwaccel rkmpp -hwaccel_output_format drm_prime") || !contains(rkmpp, "-c:v h264_rkmpp") {
+		t.Fatalf("expected RKMPP args, got: %s", rkmpp)
+	}
+	amf := join(buildDLNAFFmpegArgs("/media/m.mkv", false, &transcode.HWCapabilities{PreferredH264Encoder: "h264_amf"}))
+	if !contains(amf, "-c:v h264_amf -pix_fmt yuv420p") {
+		t.Fatalf("expected AMF args, got: %s", amf)
+	}
+}

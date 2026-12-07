@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ChevronLeft,
@@ -9,6 +9,7 @@ import {
   FolderHeart,
   Heart,
   Home,
+  Keyboard,
   Library,
   LogOut,
   Menu,
@@ -44,6 +45,13 @@ function libraryIcon(view: BaseItemDto) {
   return Clapperboard
 }
 
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  return target.isContentEditable
+}
+
 export function Layout() {
   const { auth, user, isAdmin, logout, switchDemoRole } = useAuth()
   const { currentTrack } = useAudioPlayer()
@@ -55,8 +63,10 @@ export function Layout() {
   const [collapsed, setCollapsed] = useState(false)
   const [mobileOpen, setMobileOpen] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
+  const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const [switchingRole, setSwitchingRole] = useState(false)
   const [avatarFailed, setAvatarFailed] = useState(false)
+  const pendingGAtRef = useRef<number>(0)
   const demoActive = isDemoMode()
 
   useEffect(() => {
@@ -90,17 +100,50 @@ export function Layout() {
 
   const views = viewsData?.Items || []
 
-  // Cmd/Ctrl + K 唤起全局即时搜索
+  // 全局浏览快捷键: Cmd/Ctrl+K, /, ?, g then h
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setSearchOpen((prev) => !prev)
+        return
       }
+      if (e.key === 'Escape' && shortcutsOpen) {
+        setShortcutsOpen(false)
+        return
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return
+      if (isEditableElement(e.target)) return
+
+      const now = Date.now()
+      if (e.key === '/') {
+        e.preventDefault()
+        pendingGAtRef.current = 0
+        setSearchOpen(true)
+        return
+      }
+      if (e.key === '?') {
+        e.preventDefault()
+        pendingGAtRef.current = 0
+        setShortcutsOpen((prev) => !prev)
+        return
+      }
+      const lower = e.key.toLowerCase()
+      if (lower === 'g') {
+        pendingGAtRef.current = now
+        return
+      }
+      if (lower === 'h' && pendingGAtRef.current > 0 && now - pendingGAtRef.current <= 1000) {
+        e.preventDefault()
+        pendingGAtRef.current = 0
+        navigate('/')
+        return
+      }
+      pendingGAtRef.current = 0
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+  }, [navigate, shortcutsOpen])
 
   // 路由切换关闭移动端抽屉
   useEffect(() => {
@@ -388,6 +431,59 @@ export function Layout() {
 
       <AudioPlayerBar />
       <SearchModal open={searchOpen} onClose={() => setSearchOpen(false)} />
+
+      {shortcutsOpen && (
+        <div
+          data-testid="keyboard-shortcuts-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('shortcuts.title')}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onClick={() => setShortcutsOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-white/10 bg-zinc-950 p-5 text-zinc-100 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-4 flex items-center justify-between border-b border-white/10 pb-3">
+              <div className="flex items-center gap-2">
+                <Keyboard className="h-4 w-4 text-amber-400" />
+                <h2 className="text-sm font-semibold">{t('shortcuts.title')}</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShortcutsOpen(false)}
+                aria-label={t('common.close')}
+                className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-2.5 text-xs">
+              <div className="flex items-center justify-between rounded-lg bg-white/[0.03] px-3 py-2">
+                <span className="text-zinc-300">{t('shortcuts.focusSearch')}</span>
+                <div className="flex items-center gap-1">
+                  <kbd className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-zinc-200">/</kbd>
+                  <span className="text-zinc-500">/</span>
+                  <kbd className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-zinc-200">⌘K</kbd>
+                </div>
+              </div>
+              <div className="flex items-center justify-between rounded-lg bg-white/[0.03] px-3 py-2">
+                <span className="text-zinc-300">{t('shortcuts.goHome')}</span>
+                <div className="flex items-center gap-1">
+                  <kbd className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-zinc-200">g</kbd>
+                  <span className="text-zinc-500">→</span>
+                  <kbd className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-zinc-200">h</kbd>
+                </div>
+              </div>
+              <div className="flex items-center justify-between rounded-lg bg-white/[0.03] px-3 py-2">
+                <span className="text-zinc-300">{t('shortcuts.showHelp')}</span>
+                <kbd className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-zinc-200">?</kbd>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
