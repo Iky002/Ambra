@@ -380,6 +380,12 @@ export function createInitialDemoState(): DemoState {
       CollectionType: 'music',
       Locations: ['/data/music'],
     },
+    {
+      ItemId: 'lib-photos',
+      Name: '家庭相册',
+      CollectionType: 'homevideos',
+      Locations: ['/data/photos'],
+    },
   ]
 
   artById.set('lib-movies', {
@@ -419,6 +425,18 @@ export function createInitialDemoState(): DemoState {
     backdrop: makeLibraryThumbDataUrl('无损音乐', 'HI-RES FLAC · OST', [
       '#1e1b4b',
       '#4c1d95',
+      '#f59e0b',
+    ]),
+  })
+  artById.set('lib-photos', {
+    poster: makeLibraryThumbDataUrl('家庭相册', 'PHOTOS · GPS MAP', [
+      '#0c4a6e',
+      '#0f766e',
+      '#f59e0b',
+    ]),
+    backdrop: makeLibraryThumbDataUrl('家庭相册', 'PHOTOS · GPS MAP', [
+      '#0c4a6e',
+      '#0f766e',
       '#f59e0b',
     ]),
   })
@@ -2533,6 +2551,85 @@ export function createInitialDemoState(): DemoState {
     ],
   ])
 
+  // ==================== 4.5 演示照片（含 GPS 坐标与时间轴元数据） ====================
+  const demoPhotos: Array<{
+    id: string
+    name: string
+    date: string
+    lat: number
+    lon: number
+    palette: [string, string, string]
+    subtitle: string
+  }> = [
+    {
+      id: 'photo-tokyo-sunset',
+      name: '东京塔日落',
+      date: '2025-11-18T09:42:00.000Z',
+      lat: 35.6586,
+      lon: 139.7454,
+      palette: ['#312e81', '#9d174d', '#f59e0b'],
+      subtitle: 'TOKYO · 35.659°N 139.745°E',
+    },
+    {
+      id: 'photo-paris-seine',
+      name: '塞纳河黄昏',
+      date: '2025-11-06T17:15:00.000Z',
+      lat: 48.8584,
+      lon: 2.2945,
+      palette: ['#1e293b', '#334155', '#fbbf24'],
+      subtitle: 'PARIS · 48.858°N 2.295°E',
+    },
+    {
+      id: 'photo-sf-bridge',
+      name: '金门大桥晨雾',
+      date: '2025-10-22T15:30:00.000Z',
+      lat: 37.8199,
+      lon: -122.4783,
+      palette: ['#0f172a', '#9a3412', '#fb923c'],
+      subtitle: 'SAN FRANCISCO · 37.820°N 122.478°W',
+    },
+    {
+      id: 'photo-sydney-harbour',
+      name: '悉尼歌剧院夜景',
+      date: '2025-10-08T10:05:00.000Z',
+      lat: -33.8568,
+      lon: 151.2153,
+      palette: ['#0c4a6e', '#1e3a8a', '#38bdf8'],
+      subtitle: 'SYDNEY · 33.857°S 151.215°E',
+    },
+  ]
+
+  for (const p of demoPhotos) {
+    items.set(p.id, {
+      Id: p.id,
+      Name: p.name,
+      SortName: p.name,
+      Type: 'Photo',
+      MediaType: 'Photo',
+      ParentId: 'lib-photos',
+      PremiereDate: p.date,
+      DateCreated: p.date,
+      ProductionYear: Number(p.date.slice(0, 4)),
+      Orientation: 1,
+      Latitude: p.lat,
+      Longitude: p.lon,
+      ImageTags: { Primary: `demo-${p.id}` },
+      PrimaryImageAspectRatio: 1.5,
+      UserData: {
+        PlaybackPositionTicks: 0,
+        PlayCount: 0,
+        IsFavorite: false,
+        Played: false,
+      },
+    })
+    const artUrl = makeLibraryThumbDataUrl(p.name, p.subtitle, p.palette)
+    artById.set(p.id, { poster: artUrl, backdrop: artUrl })
+  }
+  libraryItems.set(
+    'lib-photos',
+    demoPhotos.map((p) => p.id),
+  )
+
   // ==================== 5. 用户列表 ====================
   const users: DemoUserRecord[] = [
     {
@@ -2599,8 +2696,8 @@ export function createInitialDemoState(): DemoState {
     Id: DEMO_SERVER_ID,
     ServerName: 'Ambra Serverless Demo',
     ProductName: 'Ambra',
-    Version: '0.17.1-demo',
-    AmbraVersion: '0.17.1-demo',
+    Version: '0.18.0-demo',
+    AmbraVersion: '0.18.0-demo',
     LocalAddress: 'https://demo.ambra.local (Browser Memory)',
     OperatingSystem: 'WebAssembly / Browser Sandbox',
     OperatingSystemDisplayName: 'Serverless Demo Engine',
@@ -2625,7 +2722,7 @@ export function createInitialDemoState(): DemoState {
       UserId: 'user-demo-admin',
       UserName: 'admin',
       Client: 'Ambra Web',
-      ApplicationVersion: '0.17.1',
+      ApplicationVersion: '0.18.0',
       DeviceName: 'Chrome on macOS (Demo)',
       DeviceId: 'dev-demo-web-01',
       LastActivityDate: isoAgo(1),
@@ -2659,7 +2756,7 @@ export function createInitialDemoState(): DemoState {
       Id: 'dev-demo-web-01',
       Name: 'Chrome on macOS (Demo)',
       AppName: 'Ambra Web',
-      AppVersion: '0.17.1',
+      AppVersion: '0.18.0',
       LastUserId: 'user-demo-admin',
       LastUserName: 'admin',
       DateLastActivity: isoAgo(1),
@@ -3108,7 +3205,7 @@ export function createInitialDemoState(): DemoState {
     [
       'ambra-server-2026-11-24.log',
       [
-        '2026-11-24T08:00:01Z INFO  [server] Ambra Media Server v0.17.1-demo starting (Serverless Memory Engine)',
+        '2026-11-24T08:00:01Z INFO  [server] Ambra Media Server v0.18.0-demo starting (Serverless Memory Engine)',
         '2026-11-24T08:00:01Z INFO  [db]     Loaded 3 virtual folders, 14 curated titles, 2 users (admin, guest)',
         '2026-11-24T08:00:02Z INFO  [search] Chinese out-of-order fuzzy search index ready (CJK + Pinyin + Cast)',
         '2026-11-24T08:00:02Z INFO  [plugin] Enabled: ambra.metadata.tmdb (priority=10), ambra.stream.strm302 (priority=20)',

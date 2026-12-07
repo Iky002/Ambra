@@ -171,6 +171,16 @@ type SessionParams struct {
 	DisallowPrivateLAN    bool              // when true, remote HTTP(S) inputs/subtitles disallow private/LAN IPs
 }
 
+var allowedVideoCodecs = map[string]bool{
+	"copy": true,
+	"h264": true,
+	"hevc": true,
+	"h265": true,
+	"av1":  true,
+	"av01": true,
+	"none": true,
+}
+
 func (p *SessionParams) normalize() {
 	if p.SegmentDuration <= 0 {
 		p.SegmentDuration = DefaultSegmentDuration
@@ -178,9 +188,14 @@ func (p *SessionParams) normalize() {
 		p.SegmentDuration = MaxSegmentDuration
 	}
 	p.SegmentContainer = normalizeSegmentExt(p.SegmentContainer)
-	if strings.TrimSpace(p.VideoCodec) == "" {
-		p.VideoCodec = "h264"
+	vc := strings.ToLower(strings.TrimSpace(p.VideoCodec))
+	if vc == "av01" {
+		vc = "av1"
 	}
+	if !allowedVideoCodecs[vc] {
+		vc = "h264"
+	}
+	p.VideoCodec = vc
 	switch strings.ToLower(strings.TrimSpace(p.AudioCodec)) {
 	case "aac", "mp3", "opus", "ac3", "eac3", "flac", "copy":
 		p.AudioCodec = strings.ToLower(strings.TrimSpace(p.AudioCodec))
@@ -631,6 +646,11 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 				if params.SoftwareCRF > 0 && params.SoftwareCRF <= 51 {
 					args = append(args, "-crf", strconv.Itoa(params.SoftwareCRF))
 				}
+			case encoder == "libsvtav1":
+				args = append(args, "-preset", "8", "-pix_fmt", "yuv420p")
+				if params.SoftwareCRF > 0 && params.SoftwareCRF <= 63 {
+					args = append(args, "-crf", strconv.Itoa(params.SoftwareCRF))
+				}
 			case strings.HasSuffix(encoder, "_videotoolbox"):
 				args = append(args, "-pix_fmt", "yuv420p")
 			case strings.HasSuffix(encoder, "_nvenc"):
@@ -639,9 +659,14 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 					args = append(args, "-pix_fmt", "yuv420p")
 				}
 			case strings.HasSuffix(encoder, "_qsv"), strings.HasSuffix(encoder, "_rkmpp"):
+				if strings.HasSuffix(encoder, "_qsv") && strings.HasPrefix(encoder, "av1_") {
+					args = append(args, "-preset", "medium")
+				}
 				if !hwSurfacePipeline {
 					args = append(args, "-pix_fmt", "nv12")
 				}
+			case strings.HasSuffix(encoder, "_amf"):
+				args = append(args, "-quality", "balanced", "-pix_fmt", "yuv420p")
 			}
 
 			vBitrate := params.VideoBitrate
@@ -2174,7 +2199,7 @@ func isHardwareEncoder(enc string) bool {
 	if enc == "" || strings.EqualFold(enc, "copy") {
 		return false
 	}
-	return !strings.HasPrefix(strings.ToLower(enc), "libx")
+	return !strings.HasPrefix(strings.ToLower(enc), "lib")
 }
 
 func safeBurnSubExt(subPath, subCodec string) string {

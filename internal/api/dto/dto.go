@@ -259,6 +259,9 @@ type ChapterInfo struct {
 type BaseItemDto struct {
 	Name                    string            `json:"Name"`
 	IsPublic                *bool             `json:"IsPublic,omitempty"`
+	Orientation             int               `json:"Orientation,omitempty"`
+	Latitude                *float64          `json:"Latitude,omitempty"`
+	Longitude               *float64          `json:"Longitude,omitempty"`
 	OriginalTitle           string            `json:"OriginalTitle,omitempty"`
 	ServerId                string            `json:"ServerId"`
 	Id                      string            `json:"Id"`

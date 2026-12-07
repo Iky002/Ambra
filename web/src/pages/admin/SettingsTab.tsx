@@ -102,6 +102,7 @@ export function SettingsTab() {
   const [hwAccelMode, setHwAccelMode] = useState(0)
   const [enableHwEncoding, setEnableHwEncoding] = useState(false)
   const [allowHevcEncoding, setAllowHevcEncoding] = useState(false)
+  const [enableAv1Encoding, setEnableAv1Encoding] = useState(false)
   const [h264Crf, setH264Crf] = useState(23)
   const [h264Preset, setH264Preset] = useState('veryfast')
   const [enableToneMapping, setEnableToneMapping] = useState(false)
@@ -259,6 +260,9 @@ export function SettingsTab() {
     }
     if (typeof ffmpegOptions.AllowHevcEncoding === 'boolean') {
       setAllowHevcEncoding(ffmpegOptions.AllowHevcEncoding)
+    }
+    if (typeof ffmpegOptions.EnableAV1Encoding === 'boolean') {
+      setEnableAv1Encoding(ffmpegOptions.EnableAV1Encoding)
     }
     if (typeof ffmpegOptions.H264Crf === 'number') {
       setH264Crf(ffmpegOptions.H264Crf)
@@ -460,6 +464,7 @@ export function SettingsTab() {
         HardwareAccelerationMode: Number(hwAccelMode) || 0,
         EnableHardwareEncoding: enableHwEncoding,
         AllowHevcEncoding: allowHevcEncoding,
+        EnableAV1Encoding: enableAv1Encoding,
         H264Crf: Math.min(51, Math.max(0, Math.round(Number.isFinite(Number(h264Crf)) ? Number(h264Crf) : 23))),
         H264Preset: h264Preset,
         EnableThrottling: enableThrottling,
@@ -1020,7 +1025,7 @@ export function SettingsTab() {
               </div>
             </div>
 
-            <div className="grid gap-3 md:grid-cols-2">
+            <div className="grid gap-3 md:grid-cols-3">
               <ToggleSwitch
                 checked={enableHwEncoding}
                 onChange={setEnableHwEncoding}
@@ -1032,6 +1037,12 @@ export function SettingsTab() {
                 onChange={setAllowHevcEncoding}
                 label={t('admin.settings.allowHevcLabel')}
                 description={t('admin.settings.allowHevcDesc')}
+              />
+              <ToggleSwitch
+                checked={enableAv1Encoding}
+                onChange={setEnableAv1Encoding}
+                label={t('admin.settings.allowAv1Label')}
+                description={t('admin.settings.allowAv1Desc')}
               />
             </div>
 

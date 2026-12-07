@@ -16,6 +16,7 @@ import {
   Shuffle,
   SkipBack,
   SkipForward,
+  SlidersHorizontal,
   Trash2,
   Volume2,
   VolumeX,
@@ -24,7 +25,7 @@ import {
 import { Link } from 'react-router-dom'
 import { api, getFallbackImageUrl, getImageUrl } from '../api/client'
 import type { AudioLyricsResponse, BaseItemDto } from '../api/types'
-import { useAudioPlayer } from '../context/AudioPlayerContext'
+import { useAudioPlayer, type CrossfadeDuration } from '../context/AudioPlayerContext'
 import { useI18n } from '../i18n/I18nContext'
 
 export interface ParsedLyricLine {
@@ -174,6 +175,8 @@ export function AudioPlayerBar() {
     muted,
     repeatMode,
     shuffle,
+    normalizeVolume,
+    crossfadeSeconds,
     playbackError,
     togglePlay,
     next,
@@ -183,6 +186,8 @@ export function AudioPlayerBar() {
     toggleMute,
     cycleRepeatMode,
     toggleShuffle,
+    toggleNormalizeVolume,
+    setCrossfadeSeconds,
     selectTrackAt,
     removeFromQueue,
     moveQueueItem,
@@ -193,6 +198,7 @@ export function AudioPlayerBar() {
 
   const [queueOpen, setQueueOpen] = useState(false)
   const [lyricsOpen, setLyricsOpen] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
   const [coverFailed, setCoverFailed] = useState(false)
   const activeLyricRef = useRef<HTMLButtonElement | null>(null)
 
@@ -418,6 +424,86 @@ export function AudioPlayerBar() {
         </div>
       )}
 
+      {/* 音频高级设置弹层（响度均衡与无缝/淡入淡出） */}
+      {settingsOpen && (
+        <div
+          data-testid="audio-settings-popover"
+          className="fixed bottom-24 right-4 z-50 w-72 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-white/12 bg-[#11111a]/98 p-4 shadow-2xl backdrop-blur-2xl"
+        >
+          <div className="mb-3 flex items-center justify-between border-b border-white/8 pb-2">
+            <div className="flex items-center gap-2">
+              <SlidersHorizontal className="h-4 w-4 text-amber-400" />
+              <span className="text-sm font-semibold text-zinc-100">
+                {t('audioBar.audioSettingsTitle')}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(false)}
+              aria-label={t('common.close')}
+              className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-100"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-zinc-100">
+                  {t('audioBar.normalizeVolumeLabel')}
+                </p>
+                <p className="mt-0.5 text-[11px] text-zinc-400">
+                  {t('audioBar.normalizeVolumeDesc')}
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={normalizeVolume}
+                data-testid="audio-normalize-toggle"
+                onClick={toggleNormalizeVolume}
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                  normalizeVolume ? 'bg-amber-500' : 'bg-zinc-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                    normalizeVolume ? 'translate-x-4.5' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div>
+              <p className="text-xs font-medium text-zinc-100">{t('audioBar.crossfadeLabel')}</p>
+              <p className="mt-0.5 text-[11px] text-zinc-400">{t('audioBar.crossfadeDesc')}</p>
+              <div className="mt-2 grid grid-cols-4 gap-1.5">
+                {([0, 2, 4, 6] as CrossfadeDuration[]).map((sec) => {
+                  const active = crossfadeSeconds === sec
+                  return (
+                    <button
+                      key={sec}
+                      type="button"
+                      data-testid={`audio-crossfade-${sec}`}
+                      aria-pressed={active}
+                      onClick={() => setCrossfadeSeconds(sec)}
+                      className={`rounded-lg px-2 py-1.5 text-xs font-medium transition-colors ${
+                        active
+                          ? 'bg-amber-500 text-zinc-950'
+                          : 'border border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/10'
+                      }`}
+                    >
+                      {sec === 0 ? t('audioBar.gaplessShort') : `${sec}s`}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 音频播放错误提示条 */}
       {playbackError && (
         <div
@@ -578,7 +664,10 @@ export function AudioPlayerBar() {
             onClick={() => {
               setLyricsOpen((v) => {
                 const nextOpen = !v
-                if (nextOpen) setQueueOpen(false)
+                if (nextOpen) {
+                  setQueueOpen(false)
+                  setSettingsOpen(false)
+                }
                 return nextOpen
               })
             }}
@@ -599,7 +688,10 @@ export function AudioPlayerBar() {
             onClick={() => {
               setQueueOpen((v) => {
                 const nextOpen = !v
-                if (nextOpen) setLyricsOpen(false)
+                if (nextOpen) {
+                  setLyricsOpen(false)
+                  setSettingsOpen(false)
+                }
                 return nextOpen
               })
             }}
@@ -613,6 +705,30 @@ export function AudioPlayerBar() {
           >
             <ListMusic className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">{queue.length}</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="audio-settings-btn"
+            onClick={() => {
+              setSettingsOpen((v) => {
+                const nextOpen = !v
+                if (nextOpen) {
+                  setLyricsOpen(false)
+                  setQueueOpen(false)
+                }
+                return nextOpen
+              })
+            }}
+            aria-label={t('audioBar.audioSettingsTitle')}
+            title={t('audioBar.audioSettingsTitle')}
+            className={`inline-flex items-center gap-1 rounded-lg p-1.5 text-xs font-medium transition-colors ${
+              settingsOpen || normalizeVolume || crossfadeSeconds > 0
+                ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40'
+                : 'text-zinc-300 hover:bg-white/8 hover:text-white'
+            }`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
           </button>
 
           <div className="hidden items-center gap-1.5 sm:flex">

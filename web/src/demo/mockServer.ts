@@ -6,6 +6,8 @@ import type {
   BackupInfoResponse,
   BackupRestoreResult,
   BaseItemDto,
+  CloudMountBrowseEntry,
+  CloudMountConfig,
   EncodingFfmpegOptions,
   ItemImageInfo,
   LibraryScanProgress,
@@ -21,6 +23,7 @@ import type {
   NotificationResult,
   NotificationsSummary,
   ParentalRatingOption,
+  PhotoShare,
   PlaybackInfoResponse,
   PublicSystemInfo,
   QueryResult,
@@ -37,6 +40,8 @@ import type {
   ServerConfiguration,
   SessionInfo,
   SetupStatus,
+  SmartPlaylist,
+  SmartPlaylistRules,
   TaskTriggerInfo,
   ToneMapOptions,
   UserDto,
@@ -278,10 +283,139 @@ function createInitialFfmpegOptions(): EncodingFfmpegOptions {
     H264Preset: 'veryfast',
     EnableHardwareEncoding: true,
     AllowHevcEncoding: true,
+    EnableAV1Encoding: false,
     EnableSubtitleExtraction: true,
     TranscodingTempPath: store.systemInfo.TranscodingTempPath || '/tmp/ambra-transcode',
     EncoderAppPathDisplay: 'ffmpeg',
   }
+}
+
+interface DemoPhotoShareRecord extends PhotoShare {
+  Password?: string
+}
+
+function createInitialDemoCloudMounts(): CloudMountConfig[] {
+  return [
+    {
+      Id: 'mount-demo-alist',
+      Name: 'Alist 云盘示例',
+      Provider: 'alist',
+      BaseURL: 'https://alist.demo.local',
+      Username: 'admin',
+      HasPassword: true,
+      HasToken: true,
+      RemotePath: '/Movies/4K',
+      LocalStrmDir: '/media/strm/alist-4k',
+      Enabled: false,
+      AutoSyncIntervalMin: 60,
+      LastSyncAt: new Date(Date.now() - 3600_000).toISOString(),
+      LastSyncStatus: 'ok',
+      LastSyncCreated: 12,
+      LastSyncUpdated: 2,
+      LastSyncRemoved: 0,
+      LastSyncTotal: 14,
+    },
+  ]
+}
+
+function createInitialDemoSmartPlaylists(): SmartPlaylist[] {
+  return [
+    {
+      Id: 'sp-demo-scifi',
+      UserId: 'user-demo-admin',
+      Name: '高分科幻精选',
+      Description: '评分 ≥ 8.0 的科幻电影自动合集',
+      Rules: {
+        MediaTypes: ['Movie'],
+        Genres: ['科幻'],
+        MinRating: 8,
+        SortBy: 'CommunityRating',
+        Limit: 25,
+      },
+      ItemCount: 5,
+      CreatedAt: new Date(Date.now() - 86_400_000).toISOString(),
+    },
+    {
+      Id: 'sp-demo-music',
+      UserId: 'user-demo-admin',
+      Name: '原声无损音乐',
+      Description: '自动收录所有音乐曲目',
+      Rules: {
+        MediaTypes: ['Audio'],
+        SortBy: 'SortName',
+        Limit: 50,
+      },
+      ItemCount: 6,
+      CreatedAt: new Date(Date.now() - 43_200_000).toISOString(),
+    },
+  ]
+}
+
+function createInitialDemoPhotoShares(): DemoPhotoShareRecord[] {
+  return [
+    {
+      Token: 'demo-travel-2025',
+      Title: '2025 环球旅行相册',
+      ParentId: 'lib-photos',
+      UserId: 'user-demo-admin',
+      HasPassword: false,
+      ExpiresAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+      CreatedAt: new Date(Date.now() - 3600_000).toISOString(),
+      ItemCount: 4,
+    },
+  ]
+}
+
+let demoCloudMounts: CloudMountConfig[] = createInitialDemoCloudMounts()
+let demoSmartPlaylists: SmartPlaylist[] = createInitialDemoSmartPlaylists()
+let demoPhotoShares: DemoPhotoShareRecord[] = createInitialDemoPhotoShares()
+
+function evaluateDemoSmartPlaylistItems(rules: SmartPlaylistRules): BaseItemDto[] {
+  const mediaTypes = new Set((rules.MediaTypes || []).map((m) => m.toLowerCase()))
+  const genres = (rules.Genres || []).map((g) => g.toLowerCase())
+  const nowMs = Date.now()
+  let list = Array.from(store.items.values()).filter((it) => {
+    if (mediaTypes.size > 0) {
+      const t = (it.Type || '').toLowerCase()
+      const mt = (it.MediaType || '').toLowerCase()
+      if (!mediaTypes.has(t) && !mediaTypes.has(mt)) return false
+    }
+    if (genres.length > 0) {
+      const itemGenres = (it.Genres || []).map((g) => g.toLowerCase())
+      if (!genres.some((g) => itemGenres.some((ig) => ig.includes(g)))) return false
+    }
+    if (typeof rules.MinRating === 'number' && rules.MinRating > 0) {
+      if ((it.CommunityRating ?? 0) < rules.MinRating) return false
+    }
+    if (typeof rules.YearFrom === 'number' && rules.YearFrom > 0) {
+      if ((it.ProductionYear ?? 0) < rules.YearFrom) return false
+    }
+    if (typeof rules.YearTo === 'number' && rules.YearTo > 0) {
+      if ((it.ProductionYear ?? 9999) > rules.YearTo) return false
+    }
+    if (rules.UnplayedOnly && it.UserData?.Played) return false
+    if (rules.FavoritesOnly && !it.UserData?.IsFavorite) return false
+    if (typeof rules.AddedWithinDays === 'number' && rules.AddedWithinDays > 0 && it.DateCreated) {
+      const createdMs = Date.parse(it.DateCreated)
+      if (!Number.isNaN(createdMs) && nowMs - createdMs > rules.AddedWithinDays * 86_400_000) {
+        return false
+      }
+    }
+    return true
+  })
+
+  if (rules.SortBy === 'CommunityRating') {
+    list.sort((a, b) => (b.CommunityRating ?? 0) - (a.CommunityRating ?? 0))
+  } else if (rules.SortBy === 'PremiereDate') {
+    list.sort((a, b) => (b.ProductionYear ?? 0) - (a.ProductionYear ?? 0))
+  } else if (rules.SortBy === 'SortName') {
+    list.sort((a, b) => (a.SortName || a.Name).localeCompare(b.SortName || b.Name))
+  } else {
+    list.sort((a, b) => (b.DateCreated || '').localeCompare(a.DateCreated || ''))
+  }
+
+  const limit = rules.Limit && rules.Limit > 0 ? rules.Limit : 50
+  return list.slice(0, limit).map((it) => ({ ...it }))
 }
 
 function createInitialToneMapOptions(): ToneMapOptions {
@@ -1079,7 +1213,7 @@ function createInitialDemoNotifications(): DemoNotificationRecord[] {
     {
       Id: 'notif-demo-01',
       Date: new Date(now - 15 * 60_000).toISOString(),
-      Name: '欢迎体验 Ambra v0.17.1',
+      Name: '欢迎体验 Ambra v0.18.0',
       Description: '已上线应用内通知中心、家长控制分级过滤与 Quick Connect 设备授权码登录。',
       Level: 'Normal',
       readByUsers: new Set(),
@@ -1212,14 +1346,14 @@ interface DemoOidcConfigState {
 
 function createInitialDemoUpdateInfo(): DemoUpdateInfoState {
   return {
-    CurrentVersion: 'v0.17.1',
-    LatestVersion: 'v0.17.1',
+    CurrentVersion: 'v0.18.0',
+    LatestVersion: 'v0.18.0',
     UpdateAvailable: true,
     IgnoredVersion: '',
     ReleaseNotes:
-      '### Ambra v0.17.1\n- Admin Update Checker & Playback Reports\n- TOTP 2FA, Invite Links & OIDC SSO\n- Mobile Player Gestures, Photo Lightbox & 2D EPG Guide',
-    ReleaseUrl: 'https://github.com/Iky002/Ambra/releases/tag/v0.17.1',
-    AssetUrl: 'https://github.com/Iky002/Ambra/releases/download/v0.17.1/ambra-linux-amd64.tar.gz',
+      '### Ambra v0.18.0\n- Admin Update Checker & Playback Reports\n- TOTP 2FA, Invite Links & OIDC SSO\n- Mobile Player Gestures, Photo Lightbox & 2D EPG Guide',
+    ReleaseUrl: 'https://github.com/Iky002/Ambra/releases/tag/v0.18.0',
+    AssetUrl: 'https://github.com/Iky002/Ambra/releases/download/v0.18.0/ambra-linux-amd64.tar.gz',
     DeploymentType: 'docker',
     PublishedAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
     CheckedAt: new Date().toISOString(),
@@ -1299,6 +1433,9 @@ export function resetDemoStore(): void {
   demoBackups = createInitialDemoBackups()
   demoNotifications = createInitialDemoNotifications()
   demoQuickConnectSessions = new Map<string, DemoQuickConnectSession>()
+  demoCloudMounts = createInitialDemoCloudMounts()
+  demoSmartPlaylists = createInitialDemoSmartPlaylists()
+  demoPhotoShares = createInitialDemoPhotoShares()
 }
 
 export function getDemoImageUrl(
@@ -2324,6 +2461,9 @@ export async function demoFetch<T>(
       }
       if (typeof body.AllowHevcEncoding === 'boolean') {
         demoFfmpegOptions.AllowHevcEncoding = body.AllowHevcEncoding
+      }
+      if (typeof body.EnableAV1Encoding === 'boolean') {
+        demoFfmpegOptions.EnableAV1Encoding = body.EnableAV1Encoding
       }
       if (typeof body.H264Crf === 'number') {
         demoFfmpegOptions.H264Crf = Math.min(51, Math.max(0, Math.round(body.H264Crf)))
@@ -3841,7 +3981,7 @@ export async function demoFetch<T>(
           UserId: sessionUserId,
           UserName: caller.user?.Name || sessionUserId,
           Client: 'Ambra Web',
-          ApplicationVersion: '0.17.1',
+          ApplicationVersion: '0.18.0',
           DeviceName: 'Web Browser (Demo)',
           DeviceId: `dev-web-${sessionUserId}`,
           LastActivityDate: new Date().toISOString(),
@@ -7212,7 +7352,7 @@ export async function demoFetch<T>(
       DeviceId: 'dev-demo-web-01',
       DeviceName: 'Ambra Web Demo',
       AppName: 'Ambra Web',
-      AppVersion: '0.17.1',
+      AppVersion: '0.18.0',
       DateAdded: new Date().toISOString(),
     }
     demoQuickConnectSessions.set(secret, session)
@@ -7862,6 +8002,228 @@ export async function demoFetch<T>(
       }
       return undefined as T
     }
+  }
+
+  // ==================== Cloud Mounts, Smart Playlists & Photo Shares ====================
+
+  const publicShareMatch = pathname.match(/^\/api\/share\/([^/]+)$/)
+  if (publicShareMatch && method === 'GET') {
+    const token = decodeURIComponent(publicShareMatch[1])
+    const share = demoPhotoShares.find((s) => s.Token === token)
+    if (!share) {
+      throw new ApiError(404, '分享链接不存在或已失效')
+    }
+    const headersObj =
+      options.headers instanceof Headers
+        ? options.headers
+        : new Headers(options.headers || {})
+    const providedPass = qs.get('password') || headersObj.get('X-Share-Password') || ''
+    if (share.Password && providedPass !== share.Password) {
+      return {
+        Token: share.Token,
+        Title: share.Title,
+        ExpiresAt: share.ExpiresAt,
+        RequiresPassword: true,
+      } as T
+    }
+    const photoIds = share.ItemIds?.length
+      ? share.ItemIds
+      : store.libraryItems.get(share.ParentId || 'lib-photos') || []
+    const items = photoIds
+      .map((id) => store.items.get(id))
+      .filter((it): it is BaseItemDto => Boolean(it))
+      .map((it) => ({ ...it }))
+    return {
+      Token: share.Token,
+      Title: share.Title,
+      ExpiresAt: share.ExpiresAt,
+      RequiresPassword: false,
+      Items: items,
+      TotalRecordCount: items.length,
+    } as T
+  }
+
+  if (pathname === '/api/photo-shares' && method === 'GET') {
+    return demoPhotoShares.map(({ Password: _p, ...rest }) => ({ ...rest })) as T
+  }
+
+  if (pathname === '/api/photo-shares' && method === 'POST') {
+    const body = parseJsonBody(options)
+    const token = `share-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+    const hours = Number(body.ExpiresInHours)
+    const pass = typeof body.Password === 'string' && body.Password.trim() ? body.Password.trim() : undefined
+    const parentId = typeof body.ParentId === 'string' && body.ParentId ? body.ParentId : 'lib-photos'
+    const record: DemoPhotoShareRecord = {
+      Token: token,
+      Title: (typeof body.Title === 'string' && body.Title.trim()) || '共享相册',
+      ParentId: parentId,
+      ItemIds: Array.isArray(body.ItemIds) ? (body.ItemIds as string[]) : undefined,
+      UserId: caller.userId,
+      HasPassword: Boolean(pass),
+      Password: pass,
+      ExpiresAt:
+        Number.isFinite(hours) && hours > 0
+          ? new Date(Date.now() + hours * 3600_000).toISOString()
+          : undefined,
+      CreatedAt: new Date().toISOString(),
+      ItemCount: (store.libraryItems.get(parentId) || []).length,
+    }
+    demoPhotoShares = [record, ...demoPhotoShares]
+    const { Password: _p, ...publicDto } = record
+    return publicDto as T
+  }
+
+  const photoShareDeleteMatch = pathname.match(/^\/api\/photo-shares\/([^/]+)$/)
+  if (photoShareDeleteMatch && method === 'DELETE') {
+    const token = decodeURIComponent(photoShareDeleteMatch[1])
+    demoPhotoShares = demoPhotoShares.filter((s) => s.Token !== token)
+    return undefined as T
+  }
+
+  if (pathname === '/api/smart-playlists' && method === 'GET') {
+    return demoSmartPlaylists.map((sp) => ({
+      ...sp,
+      ItemCount: evaluateDemoSmartPlaylistItems(sp.Rules || {}).length,
+    })) as T
+  }
+
+  if (pathname === '/api/smart-playlists' && method === 'POST') {
+    const body = parseJsonBody(options)
+    const rules = (body.Rules && typeof body.Rules === 'object' ? body.Rules : {}) as SmartPlaylistRules
+    const id =
+      typeof body.Id === 'string' && body.Id.trim()
+        ? body.Id.trim()
+        : `sp-${Date.now().toString(36)}`
+    const saved: SmartPlaylist = {
+      Id: id,
+      UserId: caller.userId,
+      Name: (typeof body.Name === 'string' && body.Name.trim()) || 'Smart Playlist',
+      Description: typeof body.Description === 'string' ? body.Description.trim() : undefined,
+      Rules: rules,
+      ItemCount: evaluateDemoSmartPlaylistItems(rules).length,
+      CreatedAt: new Date().toISOString(),
+      UpdatedAt: new Date().toISOString(),
+    }
+    const existingIdx = demoSmartPlaylists.findIndex((sp) => sp.Id === id)
+    if (existingIdx >= 0) {
+      demoSmartPlaylists[existingIdx] = saved
+    } else {
+      demoSmartPlaylists = [saved, ...demoSmartPlaylists]
+    }
+    return saved as T
+  }
+
+  const smartPlaylistItemsMatch = pathname.match(/^\/api\/smart-playlists\/([^/]+)\/items$/)
+  if (smartPlaylistItemsMatch && method === 'GET') {
+    const spId = decodeURIComponent(smartPlaylistItemsMatch[1])
+    const sp = demoSmartPlaylists.find((s) => s.Id === spId)
+    if (!sp) throw new ApiError(404, '智能播放列表不存在')
+    const items = evaluateDemoSmartPlaylistItems(sp.Rules || {})
+    return { Items: items, TotalRecordCount: items.length } as T
+  }
+
+  const smartPlaylistDeleteMatch = pathname.match(/^\/api\/smart-playlists\/([^/]+)$/)
+  if (smartPlaylistDeleteMatch && method === 'DELETE') {
+    const spId = decodeURIComponent(smartPlaylistDeleteMatch[1])
+    demoSmartPlaylists = demoSmartPlaylists.filter((s) => s.Id !== spId)
+    return undefined as T
+  }
+
+  if (pathname === '/api/admin/cloud-mounts' && method === 'GET') {
+    if (!caller.isAdmin) throw new ApiError(403, '需要管理员权限')
+    return demoCloudMounts.map(({ Password: _p, Token: _t, ...rest }) => ({ ...rest })) as T
+  }
+
+  if (pathname === '/api/admin/cloud-mounts' && method === 'POST') {
+    if (!caller.isAdmin) throw new ApiError(403, '需要管理员权限')
+    const body = parseJsonBody(options)
+    const id =
+      typeof body.Id === 'string' && body.Id.trim()
+        ? body.Id.trim()
+        : `mount-${Date.now().toString(36)}`
+    const existing = demoCloudMounts.find((m) => m.Id === id)
+    const saved: CloudMountConfig = {
+      Id: id,
+      Name: (typeof body.Name === 'string' && body.Name.trim()) || 'Cloud Mount',
+      Provider: (typeof body.Provider === 'string' && body.Provider) || 'webdav',
+      BaseURL: (typeof body.BaseURL === 'string' && body.BaseURL.trim()) || '',
+      Username: typeof body.Username === 'string' ? body.Username.trim() : existing?.Username,
+      HasPassword: Boolean(
+        (typeof body.Password === 'string' && body.Password.trim()) || existing?.HasPassword,
+      ),
+      HasToken: Boolean(
+        (typeof body.Token === 'string' && body.Token.trim()) || existing?.HasToken,
+      ),
+      RemotePath: (typeof body.RemotePath === 'string' && body.RemotePath.trim()) || '/',
+      LocalStrmDir: (typeof body.LocalStrmDir === 'string' && body.LocalStrmDir.trim()) || '',
+      Enabled: Boolean(body.Enabled),
+      AutoSyncIntervalMin: Number(body.AutoSyncIntervalMin) || 0,
+      LastSyncAt: existing?.LastSyncAt,
+      LastSyncStatus: existing?.LastSyncStatus,
+      LastSyncCreated: existing?.LastSyncCreated,
+      LastSyncUpdated: existing?.LastSyncUpdated,
+      LastSyncRemoved: existing?.LastSyncRemoved,
+      LastSyncTotal: existing?.LastSyncTotal,
+    }
+    const idx = demoCloudMounts.findIndex((m) => m.Id === id)
+    if (idx >= 0) {
+      demoCloudMounts[idx] = saved
+    } else {
+      demoCloudMounts = [saved, ...demoCloudMounts]
+    }
+    return saved as T
+  }
+
+  if (pathname === '/api/admin/cloud-mounts/browse' && method === 'POST') {
+    if (!caller.isAdmin) throw new ApiError(403, '需要管理员权限')
+    const body = parseJsonBody(options)
+    const remotePath = (typeof body.RemotePath === 'string' && body.RemotePath.trim()) || '/'
+    const base = remotePath.endsWith('/') ? remotePath.slice(0, -1) : remotePath
+    const entries: CloudMountBrowseEntry[] =
+      base === '' || base === '/'
+        ? [
+            { Name: 'Movies', Path: '/Movies', IsDir: true },
+            { Name: 'TV Shows', Path: '/TV Shows', IsDir: true },
+            { Name: 'Music', Path: '/Music', IsDir: true },
+          ]
+        : [
+            { Name: '4K HDR', Path: `${base}/4K HDR`, IsDir: true },
+            { Name: 'Sample.Movie.2025.2160p.mkv', Path: `${base}/Sample.Movie.2025.2160p.mkv`, IsDir: false, Size: 8_500_000_000 },
+          ]
+    return entries as T
+  }
+
+  const cloudMountSyncMatch = pathname.match(/^\/api\/admin\/cloud-mounts\/([^/]+)\/sync$/)
+  if (cloudMountSyncMatch && method === 'POST') {
+    if (!caller.isAdmin) throw new ApiError(403, '需要管理员权限')
+    const id = decodeURIComponent(cloudMountSyncMatch[1])
+    const mount = demoCloudMounts.find((m) => m.Id === id)
+    if (!mount) throw new ApiError(404, '云挂载配置不存在')
+    const nowIso = new Date().toISOString()
+    mount.LastSyncAt = nowIso
+    mount.LastSyncStatus = 'ok'
+    mount.LastSyncError = undefined
+    mount.LastSyncCreated = 3
+    mount.LastSyncUpdated = 1
+    mount.LastSyncRemoved = 0
+    mount.LastSyncTotal = (mount.LastSyncTotal ?? 10) + 3
+    return {
+      MountId: mount.Id,
+      Created: 3,
+      Updated: 1,
+      Removed: 0,
+      Total: mount.LastSyncTotal,
+      Status: 'ok',
+      SyncedAt: nowIso,
+    } as T
+  }
+
+  const cloudMountDeleteMatch = pathname.match(/^\/api\/admin\/cloud-mounts\/([^/]+)$/)
+  if (cloudMountDeleteMatch && method === 'DELETE') {
+    if (!caller.isAdmin) throw new ApiError(403, '需要管理员权限')
+    const id = decodeURIComponent(cloudMountDeleteMatch[1])
+    demoCloudMounts = demoCloudMounts.filter((m) => m.Id !== id)
+    return undefined as T
   }
 
   throw new ApiError(404, `[Demo Mock] 未实现的端点: ${method} ${pathname}`)

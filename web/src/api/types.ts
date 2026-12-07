@@ -428,6 +428,9 @@ export interface BaseItemDto {
   LockData?: boolean
   IsPublic?: boolean
   OwnerUserId?: string
+  Orientation?: number
+  Latitude?: number
+  Longitude?: number
 }
 
 export interface MediaAttachmentInfo {
@@ -630,6 +633,7 @@ export interface EncodingFfmpegOptions {
   H264Preset?: string
   EnableHardwareEncoding?: boolean
   AllowHevcEncoding?: boolean
+  EnableAV1Encoding?: boolean
   EnableSubtitleExtraction?: boolean
   TranscodingTempPath?: string
   EncoderAppPathDisplay?: string
@@ -1133,4 +1137,134 @@ export interface ThemeMediaResult {
   TotalRecordCount: number
   OwnerId?: string
 }
+
+export type CloudMountProvider = 'webdav' | 'alist' | 'openlist'
+
+export interface CloudMountConfig {
+  Id: string
+  Name: string
+  Provider: CloudMountProvider | string
+  BaseURL: string
+  Username?: string
+  Password?: string
+  Token?: string
+  HasPassword?: boolean
+  HasToken?: boolean
+  RemotePath: string
+  LocalStrmDir: string
+  Enabled: boolean
+  AutoSyncIntervalMin?: number
+  LastSyncAt?: string
+  LastSyncStatus?: string
+  LastSyncError?: string
+  LastSyncCreated?: number
+  LastSyncUpdated?: number
+  LastSyncRemoved?: number
+  LastSyncTotal?: number
+}
+
+export interface CloudMountUpsertPayload {
+  Id?: string
+  Name: string
+  Provider: CloudMountProvider | string
+  BaseURL: string
+  Username?: string
+  Password?: string
+  Token?: string
+  RemotePath: string
+  LocalStrmDir: string
+  Enabled: boolean
+  AutoSyncIntervalMin?: number
+}
+
+export interface CloudMountSyncResult {
+  MountId?: string
+  Created: number
+  Updated: number
+  Removed: number
+  Total?: number
+  Status?: string
+  Error?: string
+  SyncedAt?: string
+}
+
+export interface CloudMountBrowseEntry {
+  Name: string
+  Path: string
+  IsDir: boolean
+  Size?: number
+  Modified?: string
+}
+
+export interface CloudMountBrowseRequest {
+  Id?: string
+  Provider: CloudMountProvider | string
+  BaseURL: string
+  Username?: string
+  Password?: string
+  Token?: string
+  RemotePath: string
+}
+
+export interface SmartPlaylistRules {
+  MediaTypes?: string[]
+  Genres?: string[]
+  MinRating?: number
+  YearFrom?: number
+  YearTo?: number
+  UnplayedOnly?: boolean
+  FavoritesOnly?: boolean
+  AddedWithinDays?: number
+  SortBy?: string
+  SortOrder?: string
+  Limit?: number
+}
+
+export interface SmartPlaylist {
+  Id: string
+  UserId?: string
+  Name: string
+  Description?: string
+  Rules: SmartPlaylistRules
+  ItemCount?: number
+  CreatedAt?: string
+  UpdatedAt?: string
+}
+
+export interface SmartPlaylistUpsertPayload {
+  Id?: string
+  Name: string
+  Description?: string
+  Rules: SmartPlaylistRules
+}
+
+export interface PhotoShare {
+  Token: string
+  Title: string
+  ParentId?: string
+  ItemIds?: string[]
+  UserId?: string
+  HasPassword?: boolean
+  ExpiresAt?: string
+  CreatedAt?: string
+  ItemCount?: number
+}
+
+export interface PhotoShareCreatePayload {
+  Title: string
+  ParentId?: string
+  ItemIds?: string[]
+  ExpiresInHours?: number
+  Password?: string
+}
+
+export interface PublicPhotoShareResponse {
+  Token: string
+  Title: string
+  ExpiresAt?: string
+  RequiresPassword?: boolean
+  Items?: BaseItemDto[]
+  TotalRecordCount?: number
+}
+
 

@@ -33,12 +33,14 @@ type creationResult struct {
 }
 
 type Handler struct {
-	repo        *sqlite.LibraryRepo
-	userRepo    *sqlite.UserRepo
-	store       *sqlite.Store
-	cfg         *config.Config
-	auth        AuthFuncs
-	watchlistMu sync.Mutex
+	repo            *sqlite.LibraryRepo
+	userRepo        *sqlite.UserRepo
+	store           *sqlite.Store
+	cfg             *config.Config
+	auth            AuthFuncs
+	watchlistMu     sync.Mutex
+	smartPlaylistMu sync.Mutex
+	photoShareMu    sync.Mutex
 }
 
 func New(repo *sqlite.LibraryRepo, cfg *config.Config) *Handler {
@@ -96,6 +98,19 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, auth AuthFuncs) {
 	handleAuth("GET /api/watchlist", h.handleGetWatchlist)
 	handleAuth("POST /api/watchlist/{ItemId}", h.handleAddWatchlistItem)
 	handleAuth("DELETE /api/watchlist/{ItemId}", h.handleRemoveWatchlistItem)
+
+	// Per-user Smart Playlists (4 endpoints)
+	handleAuth("GET /api/smart-playlists", h.handleListSmartPlaylists)
+	handleAuth("POST /api/smart-playlists", h.handleUpsertSmartPlaylist)
+	handleAuth("DELETE /api/smart-playlists/{Id}", h.handleDeleteSmartPlaylist)
+	handleAuth("GET /api/smart-playlists/{Id}/items", h.handleGetSmartPlaylistItems)
+
+	// Public Photo Share Links (3 authenticated management + 2 public routes)
+	handleAuth("GET /api/photo-shares", h.handleListPhotoShares)
+	handleAuth("POST /api/photo-shares", h.handleCreatePhotoShare)
+	handleAuth("DELETE /api/photo-shares/{Token}", h.handleDeletePhotoShare)
+	mux.HandleFunc("GET /api/share/{Token}", h.handleGetPublicPhotoShare)
+	mux.HandleFunc("GET /api/share/{Token}/image/{ItemId}", h.handleGetPublicPhotoShareImage)
 }
 
 func (h *Handler) serverID() string {
@@ -828,6 +843,7 @@ func (h *Handler) handleGetContainerItems(expectedType string, checkPlaylistAcce
 		}
 		for i := range items {
 			h.hydratePlaylistVisibility(r.Context(), &items[i].BaseItemDto)
+			h.hydratePhotoEXIF(r.Context(), &items[i].BaseItemDto)
 		}
 		if h.isNonAdminCaller(r) {
 			for i := range items {

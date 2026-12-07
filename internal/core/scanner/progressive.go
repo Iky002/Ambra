@@ -1917,9 +1917,24 @@ func (s *Scanner) indexPhoto(ctx context.Context, lib *sqlite.LibraryRecord, med
 			Overview: overview,
 		},
 	}
-	if exif != nil && exif.Width > 0 && exif.Height > 0 {
-		ar := float64(exif.Width) / float64(exif.Height)
-		rec.Extra.PrimaryImageAspectRatio = &ar
+	if exif != nil {
+		if exif.Width > 0 && exif.Height > 0 {
+			ar := float64(exif.Width) / float64(exif.Height)
+			rec.Extra.PrimaryImageAspectRatio = &ar
+		}
+		if exif.Orientation >= 1 && exif.Orientation <= 8 {
+			if rec.Extra.ProviderIDs == nil {
+				rec.Extra.ProviderIDs = make(map[string]string)
+			}
+			rec.Extra.ProviderIDs["exif_orientation"] = fmt.Sprintf("%d", exif.Orientation)
+		}
+		if exif.Latitude != nil && exif.Longitude != nil {
+			if rec.Extra.ProviderIDs == nil {
+				rec.Extra.ProviderIDs = make(map[string]string)
+			}
+			rec.Extra.ProviderIDs["exif_lat"] = fmt.Sprintf("%.6f", *exif.Latitude)
+			rec.Extra.ProviderIDs["exif_lon"] = fmt.Sprintf("%.6f", *exif.Longitude)
+		}
 	}
 	if existing != nil {
 		rec.DateCreated = existing.DateCreated

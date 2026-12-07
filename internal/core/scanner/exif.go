@@ -33,6 +33,9 @@ type PhotoEXIF struct {
 	ExposureTime string
 	FNumber      string
 	FocalLength  string
+	Orientation  int
+	Latitude     *float64
+	Longitude    *float64
 }
 
 // Summary formats a concise human-readable EXIF summary string, e.g.:
@@ -138,6 +141,10 @@ func parseImageEXIFBytes(data []byte) *PhotoEXIF {
 
 	if len(data) >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
 		parseJPEGEXIF(data, out)
+	} else if len(data) >= 12 && string(data[4:8]) == "ftyp" {
+		if idx := bytes.Index(data, []byte("Exif\x00\x00")); idx >= 0 && idx+6 < len(data) {
+			parseTIFFEXIF(data[idx+6:], out)
+		}
 	}
 	return out
 }
@@ -240,6 +247,7 @@ func parseTIFFEXIF(tiff []byte, out *PhotoEXIF) {
 
 	var fallbackDate *time.Time
 	var exifIFDOff int
+	var gpsIFDOff int
 
 	parseIFD(tiff, bo, ifd0Off, func(tag, typ uint16, count uint32, valField []byte) {
 		switch tag {
@@ -251,6 +259,10 @@ func parseTIFFEXIF(tiff []byte, out *PhotoEXIF) {
 			if s := readTIFFASCII(tiff, bo, typ, count, valField); s != "" {
 				out.CameraModel = s
 			}
+		case 0x0112: // Orientation
+			if v, ok := readTIFFUint32(tiff, bo, typ, count, valField); ok && v >= 1 && v <= 8 {
+				out.Orientation = int(v)
+			}
 		case 0x0132: // DateTime
 			if s := readTIFFASCII(tiff, bo, typ, count, valField); s != "" {
 				if t, ok := parseEXIFDateTime(s); ok {
@@ -260,6 +272,10 @@ func parseTIFFEXIF(tiff []byte, out *PhotoEXIF) {
 		case 0x8769: // ExifIFDPointer
 			if off, ok := readTIFFUint32(tiff, bo, typ, count, valField); ok {
 				exifIFDOff = int(off)
+			}
+		case 0x8825: // GPSInfoIFDPointer
+			if off, ok := readTIFFUint32(tiff, bo, typ, count, valField); ok {
+				gpsIFDOff = int(off)
 			}
 		}
 	})
@@ -293,9 +309,80 @@ func parseTIFFEXIF(tiff []byte, out *PhotoEXIF) {
 		})
 	}
 
+	if gpsIFDOff >= 8 && gpsIFDOff+2 <= len(tiff) {
+		parseGPSIFD(tiff, bo, gpsIFDOff, out)
+	}
+
 	if out.DateTaken == nil && fallbackDate != nil {
 		out.DateTaken = fallbackDate
 	}
+}
+
+func parseGPSIFD(tiff []byte, bo binary.ByteOrder, offset int, out *PhotoEXIF) {
+	var latRef, lonRef string
+	var latDMS, lonDMS []float64
+	var hasLat, hasLon bool
+
+	parseIFD(tiff, bo, offset, func(tag, typ uint16, count uint32, valField []byte) {
+		switch tag {
+		case 0x0001: // GPSLatitudeRef ("N" or "S")
+			latRef = strings.ToUpper(strings.TrimSpace(readTIFFASCII(tiff, bo, typ, count, valField)))
+		case 0x0002: // GPSLatitude (3 RATIONALs: deg, min, sec)
+			if vals, ok := readTIFFRationalSlice(tiff, bo, typ, count, valField, 3); ok {
+				latDMS = vals
+				hasLat = true
+			}
+		case 0x0003: // GPSLongitudeRef ("E" or "W")
+			lonRef = strings.ToUpper(strings.TrimSpace(readTIFFASCII(tiff, bo, typ, count, valField)))
+		case 0x0004: // GPSLongitude (3 RATIONALs: deg, min, sec)
+			if vals, ok := readTIFFRationalSlice(tiff, bo, typ, count, valField, 3); ok {
+				lonDMS = vals
+				hasLon = true
+			}
+		}
+	})
+
+	if hasLat && (latRef == "" || latRef == "N" || latRef == "S") {
+		lat := dmsToDecimal(latDMS[0], latDMS[1], latDMS[2], latRef == "S")
+		if !math.IsNaN(lat) && !math.IsInf(lat, 0) && lat >= -90 && lat <= 90 {
+			out.Latitude = &lat
+		}
+	}
+	if hasLon && (lonRef == "" || lonRef == "E" || lonRef == "W") {
+		lon := dmsToDecimal(lonDMS[0], lonDMS[1], lonDMS[2], lonRef == "W")
+		if !math.IsNaN(lon) && !math.IsInf(lon, 0) && lon >= -180 && lon <= 180 {
+			out.Longitude = &lon
+		}
+	}
+}
+
+func dmsToDecimal(deg, min, sec float64, negative bool) float64 {
+	v := deg + min/60.0 + sec/3600.0
+	if negative {
+		v = -v
+	}
+	return v
+}
+
+func readTIFFRationalSlice(tiff []byte, bo binary.ByteOrder, typ uint16, count uint32, valField []byte, expected int) ([]float64, bool) {
+	if typ != 5 || expected <= 0 || count < uint32(expected) {
+		return nil, false
+	}
+	off := bo.Uint32(valField)
+	if uint64(off)+uint64(expected)*8 > uint64(len(tiff)) {
+		return nil, false
+	}
+	vals := make([]float64, expected)
+	for i := 0; i < expected; i++ {
+		base := int(off) + i*8
+		num := bo.Uint32(tiff[base : base+4])
+		den := bo.Uint32(tiff[base+4 : base+8])
+		if den == 0 {
+			return nil, false
+		}
+		vals[i] = float64(num) / float64(den)
+	}
+	return vals, true
 }
 
 func parseIFD(tiff []byte, bo binary.ByteOrder, offset int, visit func(tag, typ uint16, count uint32, valField []byte)) {
