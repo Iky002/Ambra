@@ -190,7 +190,10 @@ func TestSyncAndNotificationsHardeningRBACAndOfflineActions(t *testing.T) {
 	libRepo := sqlite.NewLibraryRepo(store)
 	userRepo := sqlite.NewUserRepo(store)
 
-	userA := &sqlite.UserRecord{ID: guid.New(), Name: "alice", Policy: sqlite.DefaultUserPolicy(false), Config: sqlite.DefaultUserConfig()}
+	userAPol := sqlite.DefaultUserPolicy(false)
+	userAPol.EnableContentDownloading = true
+	userAPol.EnableSyncTranscoding = true
+	userA := &sqlite.UserRecord{ID: guid.New(), Name: "alice", Policy: userAPol, Config: sqlite.DefaultUserConfig()}
 	userB := &sqlite.UserRecord{ID: guid.New(), Name: "bob", Policy: sqlite.DefaultUserPolicy(false), Config: sqlite.DefaultUserConfig()}
 	adminU := &sqlite.UserRecord{ID: guid.New(), Name: "admin", IsAdmin: true, Policy: sqlite.DefaultUserPolicy(true), Config: sqlite.DefaultUserConfig()}
 	_ = userRepo.CreateUser(ctx, userA)
@@ -354,8 +357,11 @@ func TestCompatExtUnifiedStateRBACAndOfflineActionsCap(t *testing.T) {
 	cfg := &config.Config{ServerID: "srv-uni", DataDir: tmpDir}
 	userRepo := sqlite.NewUserRepo(store)
 
-	alice := &sqlite.UserRecord{ID: guid.New(), Name: "alice", Policy: sqlite.DefaultUserPolicy(false), Config: sqlite.DefaultUserConfig()}
-	bob := &sqlite.UserRecord{ID: guid.New(), Name: "bob", Policy: sqlite.DefaultUserPolicy(false), Config: sqlite.DefaultUserConfig()}
+	syncPol := sqlite.DefaultUserPolicy(false)
+	syncPol.EnableContentDownloading = true
+	syncPol.EnableSyncTranscoding = true
+	alice := &sqlite.UserRecord{ID: guid.New(), Name: "alice", Policy: syncPol, Config: sqlite.DefaultUserConfig()}
+	bob := &sqlite.UserRecord{ID: guid.New(), Name: "bob", Policy: syncPol, Config: sqlite.DefaultUserConfig()}
 	dvrMgrPol := sqlite.DefaultUserPolicy(false)
 	dvrMgrPol.EnableLiveTvManagement = true
 	dvrMgr := &sqlite.UserRecord{ID: guid.New(), Name: "dvrmgr", Policy: dvrMgrPol, Config: sqlite.DefaultUserConfig()}

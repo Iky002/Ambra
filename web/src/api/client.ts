@@ -34,6 +34,9 @@ import type {
   OidcConfig,
   OidcPublicStatus,
   ParentalRatingOption,
+  Party,
+  PartyInfoResponse,
+  PartyMessage,
   PlaybackInfoResponse,
   PlaybackReport,
   PluginInfo,
@@ -42,6 +45,7 @@ import type {
   QuickConnectResult,
   RankingsRefreshResult,
   RankingsSummary,
+  RecommendationCategory,
   RemoteImageResult,
   RemoteSearchItemType,
   RemoteSearchResult,
@@ -55,8 +59,12 @@ import type {
   SetupAdminRequest,
   SetupCompleteRequest,
   SetupStatus,
+  SyncJob,
+  SyncJobCreationResult,
+  SyncJobItem,
   SystemInfo,
   TaskTriggerInfo,
+  ThemeMediaResult,
   ThumbnailSetResponse,
   TotpSetupResponse,
   TotpStatus,
@@ -129,7 +137,7 @@ export function buildEmbyAuthHeader(token?: string): string {
     'Client="Ambra Web"',
     'Device="Web Browser"',
     `DeviceId="${deviceId}"`,
-    'Version="0.16.2"',
+    'Version="0.17.0"',
   ]
   if (token) {
     parts.push(`Token="${token}"`)
@@ -606,16 +614,32 @@ export const api = {
     )
   },
 
-  createPlaylist: (name: string, userId: string, ids: string[] = [], mediaType = 'Video') =>
-    embyFetch<{ Id: string; Name: string }>('/emby/Playlists', {
+  createPlaylist: (
+    name: string,
+    userId: string,
+    ids: string[] = [],
+    mediaType = 'Video',
+    isPublic?: boolean,
+  ) =>
+    embyFetch<{ Id: string; Name: string; IsPublic?: boolean }>('/emby/Playlists', {
       method: 'POST',
       body: JSON.stringify({
         Name: name,
         UserId: userId,
         Ids: ids,
         MediaType: mediaType,
+        ...(isPublic !== undefined ? { IsPublic: isPublic } : {}),
       }),
     }),
+
+  setPlaylistVisibility: (playlistId: string, isPublic: boolean) =>
+    embyFetch<{ Id: string; IsPublic: boolean }>(
+      `/emby/Playlists/${encodeURIComponent(playlistId)}/Visibility`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ IsPublic: isPublic }),
+      },
+    ),
 
   deletePlaylist: (playlistId: string) =>
     embyFetch<void>(`/emby/Playlists/${encodeURIComponent(playlistId)}`, {
@@ -1952,6 +1976,150 @@ export const api = {
       },
       false,
     ),
+
+  // ==================== Watch Together (Parties) APIs ====================
+
+  listParties: () => embyFetch<Party[]>('/emby/Parties'),
+
+  getCurrentPartyInfo: () => embyFetch<PartyInfoResponse>('/emby/Parties/Info'),
+
+  getParty: (partyId: string) =>
+    embyFetch<Party>(`/emby/Parties/${encodeURIComponent(partyId)}`),
+
+  createParty: (body: {
+    Name?: string
+    ItemId?: string
+    PositionTicks?: number
+    IsPaused?: boolean
+    IsPublic?: boolean
+    InviteCode?: string
+  }) =>
+    embyFetch<Party>('/emby/Parties', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  joinParty: (partyId: string, inviteCode?: string) =>
+    embyFetch<Party>(`/emby/Parties/${encodeURIComponent(partyId)}/Join`, {
+      method: 'POST',
+      body: JSON.stringify(inviteCode ? { InviteCode: inviteCode } : {}),
+    }),
+
+  leaveParty: (partyId?: string) =>
+    embyFetch<void>(
+      partyId ? `/emby/Parties/${encodeURIComponent(partyId)}/Leave` : '/emby/Parties/Leave',
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    ),
+
+  deleteParty: (partyId: string) =>
+    embyFetch<void>(`/emby/Parties/${encodeURIComponent(partyId)}`, {
+      method: 'DELETE',
+    }),
+
+  getPartyMessages: (partyId?: string, startIndex = 0, limit = 100) => {
+    const q = new URLSearchParams({
+      StartIndex: String(startIndex),
+      Limit: String(limit),
+    })
+    if (partyId) q.set('PartyId', partyId)
+    return embyFetch<QueryResult<PartyMessage>>(`/emby/Parties/Messages?${q.toString()}`)
+  },
+
+  postPartyMessage: (text: string, partyId?: string) =>
+    embyFetch<PartyMessage>('/emby/Parties/Messages', {
+      method: 'POST',
+      body: JSON.stringify({
+        Text: text,
+        ...(partyId ? { PartyId: partyId } : {}),
+      }),
+    }),
+
+  updatePartyState: (
+    partyId: string,
+    state: {
+      ItemId?: string
+      PositionTicks?: number
+      IsPaused?: boolean
+      PlaybackRate?: number
+    },
+  ) =>
+    embyFetch<Party>(`/emby/Parties/${encodeURIComponent(partyId)}/State`, {
+      method: 'POST',
+      body: JSON.stringify(state),
+    }),
+
+  // ==================== Offline Sync Jobs APIs ====================
+
+  getSyncJobs: () => embyFetch<QueryResult<SyncJob>>('/emby/Sync/Jobs'),
+
+  getSyncJobItems: (jobId?: string) => {
+    const qs = jobId ? `?JobId=${encodeURIComponent(jobId)}` : ''
+    return embyFetch<QueryResult<SyncJobItem>>(`/emby/Sync/JobItems${qs}`)
+  },
+
+  createSyncJob: (body: {
+    ItemIds: string[]
+    Quality?: string
+    Bitrate?: number
+    Name?: string
+    TargetId?: string
+    Profile?: string
+  }) =>
+    embyFetch<SyncJobCreationResult>('/emby/Sync/Jobs', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  deleteSyncJob: (jobId: string) =>
+    embyFetch<void>(`/emby/Sync/Jobs/${encodeURIComponent(jobId)}`, {
+      method: 'DELETE',
+    }),
+
+  getSyncJobItemFileUrl: (jobItemId: string) =>
+    resolveApiUrl(`/emby/Sync/JobItems/${encodeURIComponent(jobItemId)}/File`),
+
+  // ==================== Watchlist APIs ====================
+
+  getWatchlist: (startIndex = 0, limit = 100) =>
+    embyFetch<QueryResult<BaseItemDto>>(
+      `/api/watchlist?StartIndex=${startIndex}&Limit=${limit}`,
+    ),
+
+  addToWatchlist: (itemId: string) =>
+    embyFetch<{ InWatchlist?: boolean; ItemId?: string }>(
+      `/api/watchlist/${encodeURIComponent(itemId)}`,
+      { method: 'POST' },
+    ),
+
+  removeFromWatchlist: (itemId: string) =>
+    embyFetch<void>(`/api/watchlist/${encodeURIComponent(itemId)}`, {
+      method: 'DELETE',
+    }),
+
+  // ==================== Recommendations & ThemeVideos APIs ====================
+
+  getMovieRecommendations: (userId?: string, categoryLimit = 4, itemLimit = 8) => {
+    const q = new URLSearchParams({
+      CategoryLimit: String(categoryLimit),
+      ItemLimit: String(itemLimit),
+      Fields: 'PrimaryImageAspectRatio,Overview,Genres,CommunityRating,ProductionYear,UserData',
+    })
+    if (userId) q.set('UserId', userId)
+    return embyFetch<RecommendationCategory[]>(`/emby/Movies/Recommendations?${q.toString()}`)
+  },
+
+  getThemeVideos: (itemId: string, userId?: string) => {
+    const qs = userId ? `?UserId=${encodeURIComponent(userId)}` : ''
+    return embyFetch<ThemeMediaResult>(
+      `/emby/Items/${encodeURIComponent(itemId)}/ThemeVideos${qs}`,
+    )
+  },
+
+  getLiveTvChannelCatchupUrl: (channelId: string, start: string | Date, end: string | Date) =>
+    getLiveTvChannelCatchupUrl(channelId, start, end),
 }
 
 export function getBifUrl(
@@ -1969,6 +2137,19 @@ export function getBifUrl(
 
 export function getLiveTvChannelStreamUrl(channelId: string): string {
   return resolveApiUrl(`/emby/LiveTv/Channels/${encodeURIComponent(channelId)}/Stream`)
+}
+
+export function getLiveTvChannelCatchupUrl(
+  channelId: string,
+  start: string | Date,
+  end: string | Date,
+): string {
+  const startIso = start instanceof Date ? start.toISOString() : start
+  const endIso = end instanceof Date ? end.toISOString() : end
+  const q = new URLSearchParams({ start: startIso, end: endIso })
+  return resolveApiUrl(
+    `/emby/LiveTv/Channels/${encodeURIComponent(channelId)}/Catchup?${q.toString()}`,
+  )
 }
 
 export function getLiveTvRecordingStreamUrl(recordingId: string): string {

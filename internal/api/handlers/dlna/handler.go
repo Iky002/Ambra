@@ -1103,18 +1103,16 @@ func (h *Handler) streamDLNATranscode(w http.ResponseWriter, r *http.Request, it
 		ffmpegPath = h.cfg.Snapshot().FFmpegPath
 	}
 
-	var args []string
-	if strings.HasPrefix(strings.ToLower(ffInput), "http://") || strings.HasPrefix(strings.ToLower(ffInput), "https://") {
-		args = append(args, "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "http,https,tcp,tls,crypto", "-max_redirects", "0", "-rw_timeout", "15000000", "-i", ffInput)
-	} else {
-		args = append(args, "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe", "-i", ffInput)
+	var caps *transcode.HWCapabilities
+	if !isAudio {
+		h.mu.RLock()
+		mgr := h.transcodeMgr
+		h.mu.RUnlock()
+		if mgr != nil {
+			caps = mgr.Capabilities(r.Context())
+		}
 	}
-	if isAudio {
-		args = append(args, "-vn", "-c:a", "libmp3lame", "-b:a", "192000", "-f", "mp3", "pipe:1")
-	} else {
-		args = append(args, "-sn", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-b:v", "4000000", "-c:a", "aac", "-b:a", "192000", "-ac", "2", "-f", "mpegts", "pipe:1")
-	}
-
+	args := buildDLNAFFmpegArgs(ffInput, isAudio, caps)
 	args = netutil.FilterFFmpegArgs(ffmpegPath, args)
 	procCtx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -1133,6 +1131,71 @@ func (h *Handler) streamDLNATranscode(w http.ResponseWriter, r *http.Request, it
 	cancel()
 	_ = stdout.Close()
 	_ = cmd.Wait()
+}
+
+func buildDLNAFFmpegArgs(ffInput string, isAudio bool, caps *transcode.HWCapabilities) []string {
+	args := []string{"-hide_banner", "-loglevel", "error"}
+
+	encoder := "libx264"
+	hwAccel := ""
+	if !isAudio && caps != nil {
+		if sel := caps.SelectVideoEncoder("h264"); sel != "" {
+			encoder = sel
+		}
+		switch {
+		case strings.HasSuffix(encoder, "_vaapi"):
+			hwAccel = "vaapi"
+		case strings.HasSuffix(encoder, "_nvenc"):
+			hwAccel = "cuda"
+		case strings.HasSuffix(encoder, "_qsv"):
+			hwAccel = "qsv"
+		case strings.HasSuffix(encoder, "_videotoolbox"):
+			hwAccel = "videotoolbox"
+		case strings.HasSuffix(encoder, "_rkmpp"):
+			hwAccel = "rkmpp"
+		}
+		switch hwAccel {
+		case "vaapi":
+			vaapiDev := "/dev/dri/renderD128"
+			if strings.TrimSpace(caps.VAAPIDevice) != "" {
+				vaapiDev = caps.VAAPIDevice
+			}
+			args = append(args, "-vaapi_device", vaapiDev, "-hwaccel", "vaapi", "-hwaccel_device", vaapiDev, "-hwaccel_output_format", "vaapi")
+		case "cuda":
+			args = append(args, "-hwaccel", "cuda", "-hwaccel_output_format", "cuda")
+		case "qsv":
+			args = append(args, "-hwaccel", "qsv", "-hwaccel_output_format", "qsv")
+		case "videotoolbox":
+			args = append(args, "-hwaccel", "videotoolbox")
+		case "rkmpp":
+			args = append(args, "-hwaccel", "rkmpp", "-hwaccel_output_format", "drm_prime")
+		}
+	}
+
+	if strings.HasPrefix(strings.ToLower(ffInput), "http://") || strings.HasPrefix(strings.ToLower(ffInput), "https://") {
+		args = append(args, "-protocol_whitelist", "http,https,tcp,tls,crypto", "-max_redirects", "0", "-rw_timeout", "15000000", "-i", ffInput)
+	} else {
+		args = append(args, "-protocol_whitelist", "file,pipe", "-i", ffInput)
+	}
+
+	if isAudio {
+		return append(args, "-vn", "-c:a", "libmp3lame", "-b:a", "192000", "-f", "mp3", "pipe:1")
+	}
+
+	args = append(args, "-sn", "-c:v", encoder)
+	switch {
+	case strings.HasPrefix(encoder, "libx"):
+		args = append(args, "-preset", "veryfast", "-pix_fmt", "yuv420p")
+	case strings.HasSuffix(encoder, "_nvenc"):
+		args = append(args, "-preset", "p4")
+	case strings.HasSuffix(encoder, "_videotoolbox"):
+		args = append(args, "-pix_fmt", "yuv420p")
+	case strings.HasSuffix(encoder, "_vaapi"), strings.HasSuffix(encoder, "_qsv"), strings.HasSuffix(encoder, "_rkmpp"):
+		// Hardware surface pipeline carries its own pixel format.
+	default:
+		args = append(args, "-pix_fmt", "yuv420p")
+	}
+	return append(args, "-b:v", "4000000", "-c:a", "aac", "-b:a", "192000", "-ac", "2", "-f", "mpegts", "pipe:1")
 }
 
 func (h *Handler) resolveDLNAMediaPath(ctx context.Context, itemID string) (*sqlite.ItemRecord, string, error) {

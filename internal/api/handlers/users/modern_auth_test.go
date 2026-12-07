@@ -355,6 +355,10 @@ func TestModernAuth_UserInviteLinks(t *testing.T) {
 	if createdUser.Name != "invited_one" || createdUser.Policy.IsAdministrator || !createdUser.Policy.EnableAllFolders || !createdUser.Policy.EnableRemoteAccess {
 		t.Fatalf("unexpected registered user: %+v", createdUser)
 	}
+	if createdUser.Policy.EnableVideoPlaybackTranscoding || createdUser.Policy.EnableAudioPlaybackTranscoding ||
+		createdUser.Policy.EnableSyncTranscoding || createdUser.Policy.EnableContentDownloading {
+		t.Fatalf("expected all 4 transcode/download permissions false by default for invited user, got %+v", createdUser.Policy)
+	}
 
 	// Exhausted single-use invite now returns 404 on both GET and Register
 	rec = doReq(env.router, http.MethodGet, "/api/invites/"+singleInv.Code, "", "")
@@ -615,6 +619,10 @@ func TestModernAuth_OIDCFullFlow(t *testing.T) {
 	}
 	if authRes.AccessToken == "" || authRes.User.Id == env.viewer.ID || authRes.User.Policy.IsAdministrator {
 		t.Fatalf("expected newly created non-admin user distinct from local viewer, got %+v", authRes.User)
+	}
+	if authRes.User.Policy.EnableVideoPlaybackTranscoding || authRes.User.Policy.EnableAudioPlaybackTranscoding ||
+		authRes.User.Policy.EnableSyncTranscoding || authRes.User.Policy.EnableContentDownloading {
+		t.Fatalf("expected all 4 transcode/download permissions false by default for OIDC user, got %+v", authRes.User.Policy)
 	}
 	boundUserID := authRes.User.Id
 

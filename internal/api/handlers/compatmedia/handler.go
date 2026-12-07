@@ -219,6 +219,8 @@ func (h *Handler) BuildRouter(auth AuthFuncs) http.Handler {
 	r.Post("/Items/RemoteSearch/Trailer", adminFn(h.handleRemoteSearch("Trailer")))
 	r.Post("/Items/RemoteSearch/MusicVideo", adminFn(h.handleRemoteSearch("MusicVideo")))
 	r.Post("/Items/RemoteSearch/Series", adminFn(h.handleRemoteSearch("Series")))
+	r.Post("/Items/RemoteSearch/Season", adminFn(h.handleRemoteSearch("Season")))
+	r.Post("/Items/RemoteSearch/Episode", adminFn(h.handleRemoteSearch("Episode")))
 	r.Post("/Items/RemoteSearch/Game", adminFn(h.handleRemoteSearch("Game")))
 	r.Post("/Items/RemoteSearch/BoxSet", adminFn(h.handleRemoteSearch("BoxSet")))
 	r.Post("/Items/RemoteSearch/MusicArtist", adminFn(h.handleRemoteSearch("MusicArtist")))

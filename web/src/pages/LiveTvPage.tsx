@@ -30,6 +30,7 @@ import {
   api,
   buildEmbyAuthHeader,
   getDeviceId,
+  getLiveTvChannelCatchupUrl,
   getLiveTvChannelStreamUrl,
   getLiveTvRecordingHlsUrl,
   getLiveTvRecordingStreamUrl,
@@ -563,9 +564,27 @@ export function LiveTvPage() {
     return channels[0]
   }, [channels, requestedChannelId])
 
+  const [activeCatchup, setActiveCatchup] = useState<{
+    channelId: string
+    programName: string
+    startDate: string
+    endDate: string
+  } | null>(null)
+
   const activeChannelId = activeChannel?.Id ?? ''
+  const isCatchupActive = Boolean(
+    activeCatchup && activeChannelId && activeCatchup.channelId === activeChannelId,
+  )
   const forceHls = Boolean(activeChannelId && forceHlsChannelId === activeChannelId)
-  const activeStreamUrl = activeChannelId ? getLiveTvChannelStreamUrl(activeChannelId) : ''
+  const activeStreamUrl = activeChannelId
+    ? isCatchupActive && activeCatchup
+      ? getLiveTvChannelCatchupUrl(
+          activeChannelId,
+          activeCatchup.startDate,
+          activeCatchup.endDate,
+        )
+      : getLiveTvChannelStreamUrl(activeChannelId)
+    : ''
   const activeLooksLikeHls = useMemo(() => {
     if (!activeChannel) return false
     if (activeChannel.IsHls === true) return true
@@ -577,6 +596,7 @@ export function LiveTvPage() {
 
   const handleSelectChannel = (channelId: string) => {
     pauseGlobalAudio()
+    setActiveCatchup(null)
     setPlaybackError(null)
     setForceHlsChannelId(null)
     mediaRecoveryCountRef.current = 0
@@ -1165,13 +1185,42 @@ export function LiveTvPage() {
                 />
 
                 {activeChannel && (
-                  <div className="pointer-events-none absolute top-3 left-3 flex items-center gap-2 rounded-full bg-black/65 px-3 py-1 text-xs font-medium text-white backdrop-blur-md">
-                    <span className="h-2 w-2 animate-pulse rounded-full bg-red-500" />
-                    <span>LIVE</span>
-                    {activeChannel.Number && (
-                      <span className="font-mono text-amber-300">#{activeChannel.Number}</span>
+                  <div className="absolute top-3 left-3 flex flex-wrap items-center gap-2">
+                    <div className="pointer-events-none flex items-center gap-2 rounded-full bg-black/65 px-3 py-1 text-xs font-medium text-white backdrop-blur-md">
+                      {isCatchupActive ? (
+                        <>
+                          <span className="h-2 w-2 rounded-full bg-sky-400" />
+                          <span className="text-sky-300">{t('liveTvUi.catchupIndicator')}</span>
+                          {activeCatchup?.programName && (
+                            <span className="max-w-[200px] truncate text-zinc-200">
+                              · {activeCatchup.programName}
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          <span className="h-2 w-2 animate-pulse rounded-full bg-red-500" />
+                          <span>LIVE</span>
+                        </>
+                      )}
+                      {activeChannel.Number && (
+                        <span className="font-mono text-amber-300">#{activeChannel.Number}</span>
+                      )}
+                      <span className="truncate">{activeChannel.Name}</span>
+                    </div>
+                    {isCatchupActive && (
+                      <button
+                        type="button"
+                        data-testid="catchup-back-to-live-btn"
+                        onClick={() => {
+                          setActiveCatchup(null)
+                          setPlaybackError(null)
+                        }}
+                        className="rounded-full bg-amber-500 px-3 py-1 text-xs font-semibold text-zinc-950 shadow transition hover:bg-amber-400"
+                      >
+                        {t('liveTvUi.backToLive')}
+                      </button>
                     )}
-                    <span className="truncate">{activeChannel.Name}</span>
                   </div>
                 )}
               </div>
@@ -1522,6 +1571,17 @@ export function LiveTvPage() {
           nowMs={nowMs}
           onSelectChannel={(channelId) => {
             handleSelectChannel(channelId)
+            setActiveSubTab('channels')
+          }}
+          onPlayCatchup={(channel, program) => {
+            if (!program.StartDate || !program.EndDate) return
+            handleSelectChannel(channel.Id)
+            setActiveCatchup({
+              channelId: channel.Id,
+              programName: program.Name || channel.Name,
+              startDate: program.StartDate,
+              endDate: program.EndDate,
+            })
             setActiveSubTab('channels')
           }}
         />

@@ -71,10 +71,16 @@ func TestAuditWave1_H04_H05_M11_SyncPolicyPurgeTimeoutAndClamps(t *testing.T) {
 	alicePol.EnableLiveTvAccess = false
 	alicePol.BlockUnratedItems = []string{"Series"}
 	alicePol.EnableContentDownloading = true
+	alicePol.EnableSyncTranscoding = true
+	alicePol.EnableVideoPlaybackTranscoding = true
+	alicePol.EnableAudioPlaybackTranscoding = true
 	alice := &sqlite.UserRecord{ID: guid.New(), Name: "alice", Policy: alicePol, Config: sqlite.DefaultUserConfig()}
 
 	bobPol := sqlite.DefaultUserPolicy(false)
 	bobPol.EnableContentDownloading = true
+	bobPol.EnableSyncTranscoding = true
+	bobPol.EnableVideoPlaybackTranscoding = true
+	bobPol.EnableAudioPlaybackTranscoding = true
 	bob := &sqlite.UserRecord{ID: guid.New(), Name: "bob", Policy: bobPol, Config: sqlite.DefaultUserConfig()}
 
 	for _, u := range []*sqlite.UserRecord{alice, bob} {
@@ -244,6 +250,7 @@ func TestSyncUpdateJobPolicyEnableFailClosedAndWorkerUserRecheck(t *testing.T) {
 	// User allowed to download and transcode Audio, but NOT Video!
 	pol := sqlite.DefaultUserPolicy(false)
 	pol.EnableContentDownloading = true
+	pol.EnableSyncTranscoding = true
 	pol.EnableVideoPlaybackTranscoding = false
 	pol.EnableAudioPlaybackTranscoding = true
 	user := &sqlite.UserRecord{ID: guid.New(), Name: "carol", Policy: pol, Config: sqlite.DefaultUserConfig()}

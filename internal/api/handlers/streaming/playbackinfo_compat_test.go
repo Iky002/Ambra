@@ -204,7 +204,7 @@ func TestPlaybackInfoAppendsAPIKeyAndDirectStreamWorksWithoutAuthHeaders(t *test
 		t.Fatalf("unexpected stream body %q", streamRec.Body.String())
 	}
 
-	// B. Transcode request: TranscodingUrl must ALSO contain api_key=<token>
+	// B0. Default regular user has EnableVideoPlaybackTranscoding=false -> TranscodingUrl is omitted.
 	transcodeBody := `{
 		"EnableDirectPlay": false,
 		"EnableDirectStream": false,
@@ -214,6 +214,28 @@ func TestPlaybackInfoAppendsAPIKeyAndDirectStreamWorksWithoutAuthHeaders(t *test
 			"DirectPlayProfiles": [{"Type":"Video","Container":"mp4","VideoCodec":"h264","AudioCodec":"aac"}]
 		}
 	}`
+	reqTCBlocked := httptest.NewRequest(http.MethodPost, "/Items/"+localItem.ID+"/PlaybackInfo", bytes.NewBufferString(transcodeBody))
+	reqTCBlocked.Header.Set("Content-Type", "application/json")
+	reqTCBlocked.Header.Set("X-Emby-Token", token)
+	recTCBlocked := httptest.NewRecorder()
+	handler.ServeHTTP(recTCBlocked, reqTCBlocked)
+	if recTCBlocked.Code != http.StatusOK {
+		t.Fatalf("PlaybackInfo default-off transcode status=%d body=%s", recTCBlocked.Code, recTCBlocked.Body.String())
+	}
+	var piTCBlocked dto.PlaybackInfoResponse
+	if err := json.Unmarshal(recTCBlocked.Body.Bytes(), &piTCBlocked); err != nil {
+		t.Fatal(err)
+	}
+	if piTCBlocked.MediaSources[0].TranscodingUrl != "" {
+		t.Fatalf("expected empty TranscodingUrl for default regular user, got %q", piTCBlocked.MediaSources[0].TranscodingUrl)
+	}
+
+	// B. Grant EnableVideoPlaybackTranscoding=true: TranscodingUrl must contain api_key=<token>
+	tcPol := viewer.Policy
+	tcPol.EnableVideoPlaybackTranscoding = true
+	if err := userRepo.UpdateUserPolicy(ctx, viewer.ID, tcPol); err != nil {
+		t.Fatal(err)
+	}
 	reqTC := httptest.NewRequest(http.MethodPost, "/Items/"+localItem.ID+"/PlaybackInfo", bytes.NewBufferString(transcodeBody))
 	reqTC.Header.Set("Content-Type", "application/json")
 	reqTC.Header.Set("X-Emby-Token", token)

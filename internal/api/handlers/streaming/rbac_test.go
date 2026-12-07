@@ -60,6 +60,7 @@ func TestStreamingLibraryAccessControl(t *testing.T) {
 	restrictedPolicy := sqlite.DefaultUserPolicy(false)
 	restrictedPolicy.EnableAllFolders = false
 	restrictedPolicy.EnabledFolders = []string{libA.ID}
+	restrictedPolicy.EnableContentDownloading = true
 	restrictedUser := &sqlite.UserRecord{
 		ID: guid.New(), Name: "restricted",
 		Policy: restrictedPolicy, Config: sqlite.DefaultUserConfig(),
@@ -172,12 +173,18 @@ func TestStreamingParentalControlEnforcement(t *testing.T) {
 	maxRating := 7 // PG-13
 	kidPolicy := sqlite.DefaultUserPolicy(false)
 	kidPolicy.EnableAllFolders = true
+	kidPolicy.EnableContentDownloading = true
 	kidPolicy.MaxParentalRating = &maxRating
 	kidPolicy.BlockedTags = []string{"NSFW"}
 	kidUser := &sqlite.UserRecord{
 		ID: guid.New(), Name: "kid", Policy: kidPolicy, Config: sqlite.DefaultUserConfig(),
 	}
 	_ = userRepo.CreateUser(ctx, kidUser)
+
+	defaultUser := &sqlite.UserRecord{
+		ID: guid.New(), Name: "default_nodl", Policy: sqlite.DefaultUserPolicy(false), Config: sqlite.DefaultUserConfig(),
+	}
+	_ = userRepo.CreateUser(ctx, defaultUser)
 
 	adminPolicy := sqlite.DefaultUserPolicy(true)
 	adminPolicy.MaxParentalRating = &maxRating
@@ -237,5 +244,11 @@ func TestStreamingParentalControlEnforcement(t *testing.T) {
 				t.Fatalf("admin GET %s expected 200, got %d", path, rec.Code)
 			}
 		}
+	}
+
+	// Default regular user (EnableContentDownloading=false by default) gets 403 on /Download
+	currentCaller = defaultUser.ID
+	if rec := get("/Items/" + pgMovie.ID + "/Download"); rec.Code != http.StatusForbidden {
+		t.Fatalf("default regular user GET /Download expected 403, got %d (%s)", rec.Code, rec.Body.String())
 	}
 }

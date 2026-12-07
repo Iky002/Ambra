@@ -16,6 +16,7 @@ import {
   Flame,
   FolderPlus,
   GitMerge,
+  HardDriveDownload,
   Heart,
   Image as ImageIcon,
   Info,
@@ -34,6 +35,8 @@ import {
   Trash2,
   Upload,
   User,
+  Users,
+  Video,
   Volume2,
   VolumeX,
 } from 'lucide-react'
@@ -45,6 +48,7 @@ import {
   getChapterImageUrl,
   getFallbackImageUrl,
   getImageUrl,
+  resolveApiUrl,
 } from '../api/client'
 import type { BaseItemDto, MediaSourceInfo } from '../api/types'
 import { formatAudioTime } from '../components/AudioPlayerBar'
@@ -54,6 +58,7 @@ import { IdentifyModal } from '../components/media/IdentifyModal'
 import { ImageManagerModal } from '../components/media/ImageManagerModal'
 import { MergeVersionsModal } from '../components/media/MergeVersionsModal'
 import { MetadataEditorModal } from '../components/media/MetadataEditorModal'
+import { OfflineTranscodeModal } from '../components/media/OfflineTranscodeModal'
 import { RemoteSubtitleModal } from '../components/media/RemoteSubtitleModal'
 import { useAudioPlayer } from '../context/AudioPlayerContext'
 import { useAuth } from '../context/AuthContext'
@@ -151,6 +156,8 @@ export function ItemDetailPage() {
   const themeAudioRef = useRef<HTMLAudioElement | null>(null)
   const activeThemeAudioRef = useRef<HTMLAudioElement | null>(null)
   const [themeSongPlaying, setThemeSongPlaying] = useState(false)
+  const [themeVideoPlaying, setThemeVideoPlaying] = useState(false)
+  const [offlineTranscodeOpen, setOfflineTranscodeOpen] = useState(false)
   const [toast, setToast] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
 
   const showToast = (type: 'success' | 'error', message: string) => {
@@ -290,6 +297,40 @@ export function ItemDetailPage() {
     staleTime: 60_000,
   })
   const themeSongs = themeSongsData?.Items || []
+
+  const { data: themeVideosData } = useQuery({
+    queryKey: ['themeVideos', userId, id],
+    queryFn: () => api.getThemeVideos(id!, userId),
+    enabled: Boolean(id && userId),
+    staleTime: 60_000,
+  })
+  const themeVideos = themeVideosData?.Items || []
+
+  const { data: watchlistData } = useQuery({
+    queryKey: ['watchlist', userId],
+    queryFn: () => api.getWatchlist(0, 200),
+    enabled: Boolean(userId),
+    staleTime: 30_000,
+  })
+  const inWatchlist = Boolean(id && watchlistData?.Items?.some((w) => w.Id === id))
+
+  const watchlistMutation = useMutation({
+    mutationFn: async () => {
+      if (!item) return
+      if (inWatchlist) {
+        await api.removeFromWatchlist(item.Id)
+      } else {
+        await api.addToWatchlist(item.Id)
+      }
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['watchlist', userId] })
+    },
+  })
+
+  useEffect(() => {
+    setThemeVideoPlaying(false)
+  }, [id])
 
   const stopThemeSong = () => {
     const audio = activeThemeAudioRef.current || themeAudioRef.current
@@ -716,6 +757,13 @@ export function ItemDetailPage() {
     !isMusicAlbum &&
     !isMusicArtist &&
     (isAdmin || Boolean(user?.Policy?.EnableContentDownloading))
+  const canOfflineTranscode =
+    !isSeries &&
+    !isMusicAlbum &&
+    !isMusicArtist &&
+    (isAdmin ||
+      (Boolean(user?.Policy?.EnableSyncTranscoding) &&
+        Boolean(user?.Policy?.EnableContentDownloading)))
   const canDeleteItem = Boolean(user?.Policy?.IsAdministrator || user?.Policy?.EnableContentDeletion)
   const canIdentifyItem =
     item.Type !== 'Episode' && item.Type !== 'Season' && item.Type !== 'Audio'
@@ -878,7 +926,19 @@ export function ItemDetailPage() {
     <div className="relative">
       {/* 沉浸式大背景图与暗色渐变融合 */}
       <div className="relative min-h-[420px] w-full overflow-hidden">
-        {backdrop ? (
+        {themeVideoPlaying && themeVideos[0] ? (
+          <video
+            src={resolveApiUrl(
+              `/emby/Videos/${encodeURIComponent(themeVideos[0].Id)}/stream?Static=true`,
+            )}
+            autoPlay
+            muted
+            loop
+            playsInline
+            aria-label={t('detail.themeVideoPreview')}
+            className="absolute inset-0 h-full w-full object-cover opacity-55"
+          />
+        ) : backdrop ? (
           <img
             src={backdrop}
             alt={item.Name}
@@ -1176,6 +1236,39 @@ export function ItemDetailPage() {
                   </button>
                 )}
 
+                {themeVideos.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setThemeVideoPlaying((v) => !v)}
+                    className={`inline-flex items-center gap-2 rounded-xl border px-4 py-3 text-sm font-medium transition-all duration-200 hover:-translate-y-0.5 active:scale-[0.97] ${
+                      themeVideoPlaying
+                        ? 'border-amber-400/50 bg-amber-500/15 text-amber-300'
+                        : 'border-white/12 bg-white/[0.05] text-zinc-200 hover:border-amber-400/40 hover:bg-white/10 hover:text-amber-200'
+                    }`}
+                  >
+                    <Video className="h-4 w-4" />
+                    <span>
+                      {themeVideoPlaying
+                        ? t('detail.stopThemeVideo')
+                        : t('detail.playThemeVideo')}
+                    </span>
+                  </button>
+                )}
+
+                {!isMusicAlbum && !isMusicArtist && !isAudio && (!isSeries || primarySeriesTarget) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetId = isSeries && primarySeriesTarget ? primarySeriesTarget.Id : item.Id
+                      navigate(`/play/${encodeURIComponent(targetId)}?party=create`)
+                    }}
+                    className="inline-flex items-center gap-2 rounded-xl border border-white/12 bg-white/[0.05] px-4 py-3 text-sm font-medium text-zinc-200 transition-all duration-200 hover:-translate-y-0.5 hover:border-amber-400/40 hover:bg-white/10 hover:text-amber-200 active:scale-[0.97]"
+                  >
+                    <Users className="h-4 w-4" />
+                    <span>{t('watchTogether.title')}</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => favMutation.mutate()}
@@ -1189,6 +1282,20 @@ export function ItemDetailPage() {
                     className={`h-4 w-4 ${item.UserData?.IsFavorite ? 'fill-current' : ''}`}
                   />
                   <span>{item.UserData?.IsFavorite ? t('detail.favorited') : t('detail.favorite')}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => watchlistMutation.mutate()}
+                  disabled={watchlistMutation.isPending}
+                  className={`inline-flex items-center gap-2 rounded-xl border px-4 py-3 text-sm font-medium transition-all duration-200 hover:-translate-y-0.5 active:scale-[0.97] ${
+                    inWatchlist
+                      ? 'border-amber-400/50 bg-amber-500/15 text-amber-300'
+                      : 'border-white/12 bg-white/[0.05] text-zinc-200 hover:bg-white/10'
+                  }`}
+                >
+                  <Bookmark className={`h-4 w-4 ${inWatchlist ? 'fill-current' : ''}`} />
+                  <span>{inWatchlist ? t('watchlist.inWatchlist') : t('watchlist.add')}</span>
                 </button>
 
                 <button
@@ -1222,6 +1329,17 @@ export function ItemDetailPage() {
                     <Download className="h-4 w-4" />
                     <span>{t('detail.download')}</span>
                   </a>
+                )}
+
+                {canOfflineTranscode && (
+                  <button
+                    type="button"
+                    onClick={() => setOfflineTranscodeOpen(true)}
+                    className="inline-flex items-center gap-2 rounded-xl border border-white/12 bg-white/[0.05] px-4 py-3 text-sm font-medium text-zinc-200 transition-all duration-200 hover:-translate-y-0.5 hover:border-amber-400/40 hover:bg-white/10 hover:text-amber-200 active:scale-[0.97]"
+                  >
+                    <HardDriveDownload className="h-4 w-4" />
+                    <span>{t('offlineSync.button')}</span>
+                  </button>
                 )}
 
                 {!isAdmin && canDeleteItem && (
@@ -2546,6 +2664,14 @@ export function ItemDetailPage() {
             </form>
           </div>
         </AdminModal>
+      )}
+
+      {canOfflineTranscode && (
+        <OfflineTranscodeModal
+          open={offlineTranscodeOpen}
+          item={item}
+          onClose={() => setOfflineTranscodeOpen(false)}
+        />
       )}
 
       {/* 管理员弹窗组 */}

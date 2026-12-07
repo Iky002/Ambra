@@ -35,6 +35,10 @@ func TestV0109Audit_ActiveEncodingsPlaylistCacheControlAndPrivatePlaylist(t *tes
 
 	admin, _ := authSvc.CreateUser(ctx, "admin", "adminpass", true)
 	alice, _ := authSvc.CreateUser(ctx, "alice", "alicepass", false)
+	alicePol := alice.Policy
+	alicePol.EnableVideoPlaybackTranscoding = true
+	_ = userRepo.UpdateUserPolicy(ctx, alice.ID, alicePol)
+	alice.Policy = alicePol
 	bob, _ := authSvc.CreateUser(ctx, "bob", "bobpass", false)
 
 	h := New(libRepo, mgr, cfg)

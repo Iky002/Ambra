@@ -99,10 +99,15 @@ func TestV0110_SyncWorkerRecoveryFailuresStrmResolverAndCancellation(t *testing.
 	ctx := context.Background()
 	libRepo := sqlite.NewLibraryRepo(st)
 	userRepo := sqlite.NewUserRepo(st)
+	u1Pol := sqlite.DefaultUserPolicy(false)
+	u1Pol.EnableContentDownloading = true
+	u1Pol.EnableSyncTranscoding = true
+	u1Pol.EnableVideoPlaybackTranscoding = true
+	u1Pol.EnableAudioPlaybackTranscoding = true
 	_ = userRepo.CreateUser(ctx, &sqlite.UserRecord{
 		ID:     "user-1",
 		Name:   "user-1",
-		Policy: sqlite.DefaultUserPolicy(false),
+		Policy: u1Pol,
 		Config: sqlite.DefaultUserConfig(),
 	})
 	h.SetLibraryRepo(libRepo)
@@ -300,6 +305,9 @@ func TestV0110_SyncRBACContainersTargetsAndLibraryEvents(t *testing.T) {
 	maxPG := 5
 	pol := sqlite.DefaultUserPolicy(false)
 	pol.EnableContentDownloading = true
+	pol.EnableSyncTranscoding = true
+	pol.EnableVideoPlaybackTranscoding = true
+	pol.EnableAudioPlaybackTranscoding = true
 	pol.EnableAllFolders = false
 	pol.EnabledFolders = []string{libAllowed.ID}
 	pol.MaxParentalRating = &maxPG

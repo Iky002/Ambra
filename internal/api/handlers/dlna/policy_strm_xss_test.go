@@ -224,6 +224,7 @@ func TestDLNATranscodePolicyModeTokenAndDirectStreamLimit(t *testing.T) {
 
 	noVidTC := sqlite.DefaultUserPolicy(false)
 	noVidTC.EnableVideoPlaybackTranscoding = false
+	noVidTC.EnableAudioPlaybackTranscoding = true
 	noVidUser := &sqlite.UserRecord{ID: guid.New(), Name: "no_vid_tc", Policy: noVidTC, Config: sqlite.DefaultUserConfig()}
 
 	noAudTC := sqlite.DefaultUserPolicy(false)

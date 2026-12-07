@@ -421,6 +421,8 @@ function createInitialLiveTvChannels(): LiveTvChannelInfo[] {
       ChannelType: 'TV',
       Type: 'TvChannel',
       StreamUrl: 'https://demo.ambra.local/live/cctv1.m3u8',
+      Catchup: 'default',
+      CatchupDays: 7,
     },
     {
       Id: 'ch-demo-02',
@@ -429,6 +431,8 @@ function createInitialLiveTvChannels(): LiveTvChannelInfo[] {
       ChannelType: 'TV',
       Type: 'TvChannel',
       StreamUrl: 'https://demo.ambra.local/live/cctv6.m3u8',
+      Catchup: 'default',
+      CatchupDays: 3,
     },
     {
       Id: 'ch-demo-03',
@@ -453,9 +457,47 @@ interface DemoSyncJob {
   Bitrate: number
   UserId: string
   ItemCount: number
+  RequestedItemIds?: string[]
   DateCreated: string
   DateLastModified: string
 }
+
+interface DemoSyncJobItem {
+  Id: string
+  JobId: string
+  ItemId: string
+  ItemName: string
+  TargetId: string
+  Status: string
+  Progress: number
+}
+
+const demoSyncJobItems: DemoSyncJobItem[] = []
+const demoWatchlistByUser = new Map<string, string[]>()
+const demoParties: Array<{
+  Id: string
+  Name: string
+  HostUserId: string
+  Members: string[]
+  IsPublic: boolean
+  InviteCode: string
+  State: {
+    ItemId?: string
+    PositionTicks: number
+    IsPaused: boolean
+    PlaybackRate: number
+    UpdatedAt: string
+  }
+  Messages: Array<{
+    Id: string
+    PartyId: string
+    UserId: string
+    UserName?: string
+    Text: string
+    SentAt: string
+  }>
+  DateCreated: string
+}> = []
 
 function createInitialDemoSyncJobs(): DemoSyncJob[] {
   const now = Date.now()
@@ -1037,7 +1079,7 @@ function createInitialDemoNotifications(): DemoNotificationRecord[] {
     {
       Id: 'notif-demo-01',
       Date: new Date(now - 15 * 60_000).toISOString(),
-      Name: '欢迎体验 Ambra v0.16.2',
+      Name: '欢迎体验 Ambra v0.17.0',
       Description: '已上线应用内通知中心、家长控制分级过滤与 Quick Connect 设备授权码登录。',
       Level: 'Normal',
       readByUsers: new Set(),
@@ -1170,14 +1212,14 @@ interface DemoOidcConfigState {
 
 function createInitialDemoUpdateInfo(): DemoUpdateInfoState {
   return {
-    CurrentVersion: 'v0.16.2',
-    LatestVersion: 'v0.16.2',
+    CurrentVersion: 'v0.17.0',
+    LatestVersion: 'v0.17.0',
     UpdateAvailable: true,
     IgnoredVersion: '',
     ReleaseNotes:
-      '### Ambra v0.16.2\n- Admin Update Checker & Playback Reports\n- TOTP 2FA, Invite Links & OIDC SSO\n- Mobile Player Gestures, Photo Lightbox & 2D EPG Guide',
-    ReleaseUrl: 'https://github.com/Iky002/Ambra/releases/tag/v0.16.2',
-    AssetUrl: 'https://github.com/Iky002/Ambra/releases/download/v0.16.2/ambra-linux-amd64.tar.gz',
+      '### Ambra v0.17.0\n- Admin Update Checker & Playback Reports\n- TOTP 2FA, Invite Links & OIDC SSO\n- Mobile Player Gestures, Photo Lightbox & 2D EPG Guide',
+    ReleaseUrl: 'https://github.com/Iky002/Ambra/releases/tag/v0.17.0',
+    AssetUrl: 'https://github.com/Iky002/Ambra/releases/download/v0.17.0/ambra-linux-amd64.tar.gz',
     DeploymentType: 'docker',
     PublishedAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
     CheckedAt: new Date().toISOString(),
@@ -3799,7 +3841,7 @@ export async function demoFetch<T>(
           UserId: sessionUserId,
           UserName: caller.user?.Name || sessionUserId,
           Client: 'Ambra Web',
-          ApplicationVersion: '0.16.2',
+          ApplicationVersion: '0.17.0',
           DeviceName: 'Web Browser (Demo)',
           DeviceId: `dev-web-${sessionUserId}`,
           LastActivityDate: new Date().toISOString(),
@@ -5605,6 +5647,64 @@ export async function demoFetch<T>(
     return { Items: items, TotalRecordCount: items.length } as T
   }
 
+  if (pathname === '/emby/Sync/Jobs' && method === 'POST') {
+    const callerUser = store.users.find((u) => u.user.Id === caller.userId)?.user
+    if (
+      !caller.isAdmin &&
+      (!callerUser?.Policy?.EnableSyncTranscoding || !callerUser?.Policy?.EnableContentDownloading)
+    ) {
+      throw new ApiError(403, '需要离线转码与下载权限 (403 Forbidden)')
+    }
+    const body = parseJsonBody(options)
+    const itemIds = Array.isArray(body.ItemIds) ? body.ItemIds.map(String) : []
+    const jobId = `sync-job-${Date.now().toString(36)}`
+    const job: DemoSyncJob = {
+      Id: jobId,
+      Name: String(body.Name || 'Offline Transcode'),
+      Status: 'ReadyToTransfer',
+      Progress: 100,
+      TargetId: String(body.TargetId || 'web-offline'),
+      TargetName: 'Web Offline',
+      Quality: String(body.Quality || 'High'),
+      Profile: String(body.Profile || 'MP4'),
+      Bitrate: Number(body.Bitrate || 8_000_000),
+      UserId: caller.userId,
+      ItemCount: itemIds.length,
+      RequestedItemIds: itemIds,
+      DateCreated: new Date().toISOString(),
+      DateLastModified: new Date().toISOString(),
+    }
+    demoSyncJobs.unshift(job)
+    const createdItems: DemoSyncJobItem[] = itemIds.map((itemId, idx) => {
+      const targetItem = store.items.get(itemId)
+      const ji: DemoSyncJobItem = {
+        Id: `${jobId}-item-${idx + 1}`,
+        JobId: jobId,
+        ItemId: itemId,
+        ItemName: targetItem?.Name || itemId,
+        TargetId: job.TargetId,
+        Status: 'ReadyToTransfer',
+        Progress: 100,
+      }
+      demoSyncJobItems.unshift(ji)
+      return ji
+    })
+    return { Job: job, JobItems: createdItems } as T
+  }
+
+  if (pathname === '/emby/Sync/JobItems' && method === 'GET') {
+    const jobIdFilter = qs.get('JobId') || ''
+    const allowedJobIds = new Set(
+      (caller.isAdmin ? demoSyncJobs : demoSyncJobs.filter((j) => j.UserId === caller.userId)).map(
+        (j) => j.Id,
+      ),
+    )
+    const filtered = demoSyncJobItems.filter(
+      (ji) => allowedJobIds.has(ji.JobId) && (!jobIdFilter || ji.JobId === jobIdFilter),
+    )
+    return { Items: filtered, TotalRecordCount: filtered.length } as T
+  }
+
   const syncJobDeleteMatch = pathname.match(/^\/emby\/Sync\/Jobs\/([^/]+)$/)
   if (syncJobDeleteMatch && method === 'DELETE') {
     const id = decodeURIComponent(syncJobDeleteMatch[1])
@@ -7112,7 +7212,7 @@ export async function demoFetch<T>(
       DeviceId: 'dev-demo-web-01',
       DeviceName: 'Ambra Web Demo',
       AppName: 'Ambra Web',
-      AppVersion: '0.16.2',
+      AppVersion: '0.17.0',
       DateAdded: new Date().toISOString(),
     }
     demoQuickConnectSessions.set(secret, session)
@@ -7531,6 +7631,196 @@ export async function demoFetch<T>(
         DeviceId: 'dev-demo-web-01',
       },
     } as T
+  }
+
+  // ==================== Watchlist, Parties, Playlist Visibility, Recommendations, ThemeVideos ====================
+
+  if (pathname === '/api/watchlist' && method === 'GET') {
+    const ids = demoWatchlistByUser.get(caller.userId) ?? []
+    const items = ids
+      .map((id) => store.items.get(id))
+      .filter((it): it is BaseItemDto => Boolean(it))
+      .map((it) => ({ ...it }))
+    return { Items: items, TotalRecordCount: items.length } as T
+  }
+
+  const watchlistItemMatch = pathname.match(/^\/api\/watchlist\/([^/]+)$/)
+  if (watchlistItemMatch) {
+    const itemId = decodeURIComponent(watchlistItemMatch[1])
+    const current = demoWatchlistByUser.get(caller.userId) ?? []
+    if (method === 'POST') {
+      if (!current.includes(itemId)) {
+        demoWatchlistByUser.set(caller.userId, [itemId, ...current])
+      }
+      return { InWatchlist: true, ItemId: itemId } as T
+    }
+    if (method === 'DELETE') {
+      demoWatchlistByUser.set(
+        caller.userId,
+        current.filter((id) => id !== itemId),
+      )
+      return undefined as T
+    }
+  }
+
+  const playlistVisibilityMatch = pathname.match(/^\/emby\/Playlists\/([^/]+)\/Visibility$/)
+  if (playlistVisibilityMatch && method === 'POST') {
+    const playlistId = decodeURIComponent(playlistVisibilityMatch[1])
+    const pl = store.items.get(playlistId)
+    if (!pl) throw new ApiError(404, '播放列表不存在')
+    const owner = demoPlaylistOwners.get(playlistId)
+    if (!caller.isAdmin && owner && owner !== caller.userId) {
+      throw new ApiError(403, '无权修改播放列表可见性')
+    }
+    const body = parseJsonBody(options)
+    pl.IsPublic = Boolean(body.IsPublic)
+    return { Id: pl.Id, IsPublic: Boolean(pl.IsPublic) } as T
+  }
+
+  if (pathname === '/emby/Movies/Recommendations' && method === 'GET') {
+    const movies = Array.from(store.items.values())
+      .filter((it) => it.Type === 'Movie')
+      .slice(0, 8)
+      .map((it) => ({ ...it }))
+    if (movies.length === 0) return [] as T
+    return [
+      {
+        CategoryId: 'demo-rec-1',
+        RecommendationType: 'SimilarToRecentlyPlayed',
+        BaselineItemName: movies[0]?.Name,
+        Items: movies.slice(1).length > 0 ? movies.slice(1) : movies,
+      },
+    ] as T
+  }
+
+  const itemThemeVideosMatch = pathname.match(/^\/emby\/Items\/([^/]+)\/ThemeVideos$/)
+  if (itemThemeVideosMatch && method === 'GET') {
+    const ownerId = decodeURIComponent(itemThemeVideosMatch[1])
+    return { Items: [], TotalRecordCount: 0, OwnerId: ownerId } as T
+  }
+
+  if (pathname === '/emby/Parties' && method === 'GET') {
+    const visible = demoParties.filter(
+      (p) => p.IsPublic || caller.isAdmin || p.Members.includes(caller.userId),
+    )
+    return visible as T
+  }
+
+  if (pathname === '/emby/Parties' && method === 'POST') {
+    const body = parseJsonBody(options)
+    const party = {
+      Id: `party-${Date.now().toString(36)}`,
+      Name: String(body.Name || 'Watch Party'),
+      HostUserId: caller.userId,
+      Members: [caller.userId],
+      IsPublic: body.IsPublic !== undefined ? Boolean(body.IsPublic) : true,
+      InviteCode: String(body.InviteCode || Math.random().toString(36).slice(2, 8).toUpperCase()),
+      State: {
+        ItemId: body.ItemId ? String(body.ItemId) : undefined,
+        PositionTicks: Number(body.PositionTicks || 0),
+        IsPaused: Boolean(body.IsPaused),
+        PlaybackRate: 1,
+        UpdatedAt: new Date().toISOString(),
+      },
+      Messages: [],
+      DateCreated: new Date().toISOString(),
+    }
+    demoParties.unshift(party)
+    return party as T
+  }
+
+  if (pathname === '/emby/Parties/Info' && method === 'GET') {
+    const found = demoParties.find((p) => p.Members.includes(caller.userId))
+    return (found ? { InParty: true, Party: found } : { InParty: false }) as T
+  }
+
+  if (pathname === '/emby/Parties/Messages' && method === 'GET') {
+    const partyId = qs.get('PartyId') || ''
+    const found = partyId
+      ? demoParties.find((p) => p.Id === partyId)
+      : demoParties.find((p) => p.Members.includes(caller.userId))
+    const msgs = found?.Messages ?? []
+    return { Items: msgs, TotalRecordCount: msgs.length } as T
+  }
+
+  if (pathname === '/emby/Parties/Messages' && method === 'POST') {
+    const body = parseJsonBody(options)
+    const partyId = String(body.PartyId || '')
+    const found = partyId
+      ? demoParties.find((p) => p.Id === partyId)
+      : demoParties.find((p) => p.Members.includes(caller.userId))
+    if (!found) throw new ApiError(404, '未加入任何一起看房间')
+    const callerUser = store.users.find((u) => u.user.Id === caller.userId)?.user
+    const msg = {
+      Id: `pmsg-${Date.now().toString(36)}`,
+      PartyId: found.Id,
+      UserId: caller.userId,
+      UserName: callerUser?.Name || caller.userId,
+      Text: String(body.Text || body.Message || ''),
+      SentAt: new Date().toISOString(),
+    }
+    found.Messages.push(msg)
+    return msg as T
+  }
+
+  if (pathname === '/emby/Parties/Leave' && method === 'POST') {
+    for (const p of demoParties) {
+      p.Members = p.Members.filter((m) => m !== caller.userId)
+    }
+    return undefined as T
+  }
+
+  const partyJoinMatch = pathname.match(/^\/emby\/Parties\/([^/]+)\/Join$/)
+  if (partyJoinMatch && method === 'POST') {
+    const id = decodeURIComponent(partyJoinMatch[1])
+    const found = demoParties.find((p) => p.Id === id)
+    if (!found) throw new ApiError(404, '房间不存在')
+    const body = parseJsonBody(options)
+    if (!found.IsPublic && found.InviteCode && String(body.InviteCode || '') !== found.InviteCode) {
+      throw new ApiError(403, '邀请码无效')
+    }
+    if (!found.Members.includes(caller.userId)) {
+      found.Members.push(caller.userId)
+    }
+    return found as T
+  }
+
+  const partyLeaveMatch = pathname.match(/^\/emby\/Parties\/([^/]+)\/Leave$/)
+  if (partyLeaveMatch && method === 'POST') {
+    const id = decodeURIComponent(partyLeaveMatch[1])
+    const found = demoParties.find((p) => p.Id === id)
+    if (found) {
+      found.Members = found.Members.filter((m) => m !== caller.userId)
+    }
+    return undefined as T
+  }
+
+  const partyStateMatch = pathname.match(/^\/emby\/Parties\/([^/]+)\/State$/)
+  if (partyStateMatch && method === 'POST') {
+    const id = decodeURIComponent(partyStateMatch[1])
+    const found = demoParties.find((p) => p.Id === id)
+    if (!found) throw new ApiError(404, '房间不存在')
+    const body = parseJsonBody(options)
+    if (body.ItemId !== undefined) found.State.ItemId = String(body.ItemId)
+    if (body.PositionTicks !== undefined) found.State.PositionTicks = Number(body.PositionTicks)
+    if (body.IsPaused !== undefined) found.State.IsPaused = Boolean(body.IsPaused)
+    if (body.PlaybackRate !== undefined) found.State.PlaybackRate = Number(body.PlaybackRate)
+    found.State.UpdatedAt = new Date().toISOString()
+    return found as T
+  }
+
+  const partySingleMatch = pathname.match(/^\/emby\/Parties\/([^/]+)$/)
+  if (partySingleMatch) {
+    const id = decodeURIComponent(partySingleMatch[1])
+    const idx = demoParties.findIndex((p) => p.Id === id)
+    if (method === 'GET') {
+      if (idx < 0) throw new ApiError(404, '房间不存在')
+      return demoParties[idx] as T
+    }
+    if (method === 'DELETE') {
+      if (idx >= 0) demoParties.splice(idx, 1)
+      return undefined as T
+    }
   }
 
   // ==================== 15. 单用户查询/删除（放在更具体路由之后） ====================

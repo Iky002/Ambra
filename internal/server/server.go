@@ -595,6 +595,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	syncH.SetUserRepo(userRepo)
 	syncH.SetBudget(bgBudget)
 	syncH.SetFFmpegPath(snap.FFmpegPath)
+	syncH.SetTranscodeManager(transcodeMgr)
 	syncH.SetStreamResolverWithHeaders(pb.ResolveStream)
 	syncH.SubscribeEvents(bus)
 	syncH.RegisterRoutes(mediaMux, syncapi.AuthFuncs{

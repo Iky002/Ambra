@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/ambra-media/ambra/internal/api/dto"
 	"github.com/ambra-media/ambra/internal/api/httpx"
@@ -31,11 +33,12 @@ type creationResult struct {
 }
 
 type Handler struct {
-	repo     *sqlite.LibraryRepo
-	userRepo *sqlite.UserRepo
-	store    *sqlite.Store
-	cfg      *config.Config
-	auth     AuthFuncs
+	repo        *sqlite.LibraryRepo
+	userRepo    *sqlite.UserRepo
+	store       *sqlite.Store
+	cfg         *config.Config
+	auth        AuthFuncs
+	watchlistMu sync.Mutex
 }
 
 func New(repo *sqlite.LibraryRepo, cfg *config.Config) *Handler {
@@ -78,15 +81,21 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, auth AuthFuncs) {
 	handleAdmin("DELETE /Collections/{Id}/Items", h.handleRemoveCollectionItems)
 	handleAdmin("DELETE /Collections/{Id}", h.handleDeleteCollection)
 
-	// Playlists (8 endpoints) — write/delete routes enforce Admin or owner
+	// Playlists (9 endpoints) — write/delete routes enforce Admin or owner
 	handleAuth("GET /Playlists", h.handleListPlaylists)
 	handleAuth("POST /Playlists", h.handleCreatePlaylist)
+	handleAuth("POST /Playlists/{Id}/Visibility", h.handleSetPlaylistVisibility)
 	handleAuth("GET /Playlists/{Id}/Items", h.handleGetContainerItems("Playlist", true))
 	handleAuth("POST /Playlists/{Id}/Items", h.handleAddPlaylistItems)
 	handleAuth("DELETE /Playlists/{Id}/Items", h.handleRemovePlaylistItems)
 	handleAuth("POST /Playlists/{Id}/Items/{ItemId}/Move/{NewIndex}", h.handleMovePlaylistItem)
 	handleAuth("GET /Playlists/{Id}/InstantMix", h.handlePlaylistInstantMix)
 	handleAuth("DELETE /Playlists/{Id}", h.handleDeletePlaylist)
+
+	// Per-user Watchlist (3 endpoints)
+	handleAuth("GET /api/watchlist", h.handleGetWatchlist)
+	handleAuth("POST /api/watchlist/{ItemId}", h.handleAddWatchlistItem)
+	handleAuth("DELETE /api/watchlist/{ItemId}", h.handleRemoveWatchlistItem)
 }
 
 func (h *Handler) serverID() string {
@@ -492,6 +501,27 @@ func (h *Handler) handleListPlaylists(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *Handler) setPlaylistVisibility(ctx context.Context, playlistID string, isPublic bool) error {
+	if h.store == nil {
+		return errors.New("store not configured")
+	}
+	payload, err := json.Marshal(struct {
+		IsPublic bool `json:"IsPublic"`
+	}{IsPublic: isPublic})
+	if err != nil {
+		return err
+	}
+	_, err = h.store.Writer.ExecContext(ctx,
+		`INSERT INTO server_config (key, value_json, updated_at)
+		 VALUES (?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+		"item_visibility_"+guid.Normalize(playlistID),
+		string(payload),
+		time.Now().Unix(),
+	)
+	return err
+}
+
 func (h *Handler) handleCreatePlaylist(w http.ResponseWriter, r *http.Request) {
 	q := httpx.ParseQuery(r)
 	var body struct {
@@ -499,6 +529,7 @@ func (h *Handler) handleCreatePlaylist(w http.ResponseWriter, r *http.Request) {
 		MediaType string   `json:"MediaType"`
 		UserId    string   `json:"UserId"`
 		Ids       []string `json:"Ids"`
+		IsPublic  *bool    `json:"IsPublic"`
 	}
 	if r.Body != nil {
 		_ = httpx.DecodeJSONLimit(r, &body, 0)
@@ -559,7 +590,42 @@ func (h *Handler) handleCreatePlaylist(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
+	isPublic := body.IsPublic
+	if isPublic == nil {
+		isPublic = q.Bool("IsPublic")
+	}
+	if isPublic != nil && h.store != nil {
+		if vErr := h.setPlaylistVisibility(r.Context(), rec.ID, *isPublic); vErr != nil {
+			slog.Error("failed to persist playlist visibility", "playlist_id", rec.ID, "error", vErr)
+			httpx.Error(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+	}
 	httpx.JSON(w, http.StatusOK, creationResult{Id: rec.ID, Name: rec.Name})
+}
+
+func (h *Handler) handleSetPlaylistVisibility(w http.ResponseWriter, r *http.Request) {
+	playlistID := r.PathValue("Id")
+	rec, ok := h.requireContainer(w, r, playlistID, "Playlist", true)
+	if !ok {
+		return
+	}
+	var body struct {
+		IsPublic *bool `json:"IsPublic"`
+	}
+	if r.Body == nil || httpx.DecodeJSONLimit(r, &body, 0) != nil || body.IsPublic == nil {
+		httpx.Error(w, http.StatusBadRequest, "IsPublic boolean is required")
+		return
+	}
+	if err := h.setPlaylistVisibility(r.Context(), rec.ID, *body.IsPublic); err != nil {
+		slog.Error("failed to update playlist visibility", "playlist_id", rec.ID, "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{
+		"Id":       rec.ID,
+		"IsPublic": *body.IsPublic,
+	})
 }
 
 func (h *Handler) handleAddPlaylistItems(w http.ResponseWriter, r *http.Request) {

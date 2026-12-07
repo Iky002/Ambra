@@ -249,6 +249,10 @@ type Handler struct {
 	leaseTTL     time.Duration
 	closed       bool
 
+	tunerLeaseMu         sync.Mutex
+	tunerLeases          map[string]map[string]*tunerLeaseEntry
+	recordingTunerLeases map[string]string
+
 	mu    sync.RWMutex
 	state liveTVState
 }
@@ -258,17 +262,19 @@ func New(store *sqlite.Store, cfg *config.Config) *Handler {
 	_, _ = rand.Read(secret)
 	lanHTTP := netutil.NewSafeHTTPClientNoLoopback(15*time.Second, true)
 	h := &Handler{
-		store:              store,
-		cfg:                cfg,
-		httpClient:         lanHTTP,
-		initHTTPClient:     lanHTTP,
-		publicHTTPClient:   netutil.NewSafeHTTPClientNoLoopback(15*time.Second, false),
-		streamClient:       netutil.NewSafeHTTPClientNoLoopback(0, true),
-		publicStreamClient: netutil.NewSafeHTTPClientNoLoopback(0, false),
-		proxySecret:        secret,
-		streamHub:          newLiveStreamHub(),
-		streamLeases:       make(map[string]*liveStreamLease),
-		leaseTTL:           defaultLiveStreamLeaseTTL,
+		store:                store,
+		cfg:                  cfg,
+		httpClient:           lanHTTP,
+		initHTTPClient:       lanHTTP,
+		publicHTTPClient:     netutil.NewSafeHTTPClientNoLoopback(15*time.Second, false),
+		streamClient:         netutil.NewSafeHTTPClientNoLoopback(0, true),
+		publicStreamClient:   netutil.NewSafeHTTPClientNoLoopback(0, false),
+		proxySecret:          secret,
+		streamHub:            newLiveStreamHub(),
+		streamLeases:         make(map[string]*liveStreamLease),
+		leaseTTL:             defaultLiveStreamLeaseTTL,
+		tunerLeases:          make(map[string]map[string]*tunerLeaseEntry),
+		recordingTunerLeases: make(map[string]string),
 	}
 	h.loadState(context.Background())
 	return h
@@ -352,6 +358,7 @@ func (h *Handler) Close() {
 	for _, rel := range releases {
 		rel()
 	}
+	h.clearAllTunerLeases()
 	if h.streamHub != nil {
 		h.streamHub.Close()
 	}
@@ -814,8 +821,18 @@ func (h *Handler) DueRecordingJobs(ctx context.Context) ([]dvr.RecordingJob, err
 
 	valid := make(map[string]candidate, len(candidates))
 	for _, c := range candidates {
+		resolvedCh, acquired := h.acquireRecordingTunerLease(c.timerID, &c.ch)
+		if !acquired {
+			slog.Warn("livetv: skipping DVR timer because all tuner slots are in use", "timer_id", c.timerID, "channel_id", c.ch.Id)
+			continue
+		}
+		if resolvedCh != nil && resolvedCh.Id != c.ch.Id {
+			c.ch = *resolvedCh
+			c.streamURL = strings.TrimSpace(resolvedCh.StreamUrl)
+		}
 		allowPrivateLAN := h.channelAllowsPrivateLANForChannel(&c.ch)
 		if err := netutil.ValidateRemoteURLNoLoopback(c.streamURL, allowPrivateLAN); err != nil {
+			h.releaseRecordingTunerLease(c.timerID)
 			continue
 		}
 		c.allowPrivateLAN = allowPrivateLAN
@@ -827,6 +844,7 @@ func (h *Handler) DueRecordingJobs(ctx context.Context) ([]dvr.RecordingJob, err
 
 	h.mu.Lock()
 	jobs := make([]dvr.RecordingJob, 0, len(valid))
+	started := make(map[string]struct{}, len(valid))
 	changed := false
 	for i := range h.state.Timers {
 		t := &h.state.Timers[i]
@@ -839,6 +857,7 @@ func (h *Handler) DueRecordingJobs(ctx context.Context) ([]dvr.RecordingJob, err
 		}
 		t.Status = "InProgress"
 		changed = true
+		started[t.Id] = struct{}{}
 		ua := ""
 		if c.ch.TunerHostId != "" {
 			for _, th := range h.state.TunerHosts {
@@ -862,6 +881,12 @@ func (h *Handler) DueRecordingJobs(ctx context.Context) ([]dvr.RecordingJob, err
 		h.saveStateLocked(ctx)
 	}
 	h.mu.Unlock()
+
+	for timerID := range valid {
+		if _, ok := started[timerID]; !ok {
+			h.releaseRecordingTunerLease(timerID)
+		}
+	}
 
 	return jobs, nil
 }
@@ -909,6 +934,7 @@ func (h *Handler) AddRecording(ctx context.Context, rec RecordingInfo) Recording
 // appends a RecordingInfo entry and persists Live TV state. If the timer was deleted while
 // recording, completed output is discarded rather than registered.
 func (h *Handler) OnRecordingFinished(ctx context.Context, state dvr.RecordingState) {
+	h.releaseRecordingTunerLease(state.Job.TimerID)
 	timerStatus := string(state.Status)
 	switch state.Status {
 	case dvr.StatusCompleted:
@@ -1108,6 +1134,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, auth AuthFuncs) {
 	handleLiveTvAccess("GET /LiveTv/Channels/{Id}", h.handleGetChannel)
 	mux.Handle("GET /LiveTv/Channels/{Id}/Stream", h.requireLiveTvStreamAccess(wrapAuth)(http.HandlerFunc(h.handleStreamChannel)))
 	mux.Handle("GET /LiveTv/Channels/{Id}/stream", h.requireLiveTvStreamAccess(wrapAuth)(http.HandlerFunc(h.handleStreamChannel)))
+	mux.Handle("GET /LiveTv/Channels/{Id}/Catchup", h.requireLiveTvStreamAccess(wrapAuth)(http.HandlerFunc(h.handleChannelCatchup)))
+	mux.Handle("GET /LiveTv/Channels/{Id}/catchup", h.requireLiveTvStreamAccess(wrapAuth)(http.HandlerFunc(h.handleChannelCatchup)))
 	mux.Handle("GET /LiveTv/Channels/{Id}/hls/master.m3u8", h.requireLiveTvStreamAccess(wrapAuth)(http.HandlerFunc(h.handleChannelHLSMaster)))
 	mux.Handle("GET /LiveTv/Channels/{Id}/hls/main.m3u8", h.requireLiveTvStreamAccess(wrapAuth)(http.HandlerFunc(h.handleChannelHLSMedia)))
 	mux.Handle("GET /LiveTv/Channels/{Id}/hls/hls1/main/{Segment}", h.requireLiveTvStreamAccess(wrapAuth)(http.HandlerFunc(h.handleChannelHLSSegment)))
@@ -1984,6 +2012,56 @@ func (h *Handler) handleStreamChannel(w http.ResponseWriter, r *http.Request) {
 		}
 		streamTH = h.callerStreamTokenHash(r)
 	}
+
+	releaseTuner := func() {}
+	if r.Method != http.MethodHead {
+		isSignedSubTarget := strings.TrimSpace(r.URL.Query().Get("target")) != ""
+		isHLS := isSignedSubTarget || isHLSStreamURLForHub(strings.TrimSpace(streamURL))
+		if isHLS {
+			leaseTTL := h.leaseTTL
+			if leaseTTL <= 0 {
+				leaseTTL = defaultLiveStreamLeaseTTL
+			}
+			resolvedCh, _, acquired := h.acquireChannelTunerLease(ch, func(c *ChannelInfo) string {
+				return "hls:" + c.Id + ":" + streamUID + ":" + strconv.FormatInt(sessionIAT, 10)
+			}, leaseTTL, false)
+			if !acquired {
+				httpx.Error(w, http.StatusTooManyRequests, "all tuner slots are currently in use")
+				return
+			}
+			if !isSignedSubTarget && resolvedCh != nil && resolvedCh.Id != ch.Id {
+				ch = resolvedCh
+				id = resolvedCh.Id
+				streamURL = resolvedCh.StreamUrl
+				allowPrivateLAN = h.channelAllowsPrivateLANForChannel(resolvedCh)
+			}
+		} else {
+			shared := h.streamHub != nil
+			uniqueSuffix := ""
+			if !shared {
+				uniqueSuffix = ":" + guid.New()
+			}
+			resolvedCh, rel, acquired := h.acquireChannelTunerLease(ch, func(c *ChannelInfo) string {
+				if shared {
+					return "hub:" + c.Id
+				}
+				return "stream:" + c.Id + uniqueSuffix
+			}, 0, shared)
+			if !acquired {
+				httpx.Error(w, http.StatusTooManyRequests, "all tuner slots are currently in use")
+				return
+			}
+			releaseTuner = rel
+			if resolvedCh != nil && resolvedCh.Id != ch.Id {
+				ch = resolvedCh
+				id = resolvedCh.Id
+				streamURL = resolvedCh.StreamUrl
+				allowPrivateLAN = h.channelAllowsPrivateLANForChannel(resolvedCh)
+			}
+		}
+	}
+	defer releaseTuner()
+
 	h.proxyChannelStreamWithSessionUserAndTH(w, r, id, streamURL, allowPrivateLAN, sessionIAT, maxExp, streamUID, streamTH)
 }
 
@@ -2039,13 +2117,31 @@ func (h *Handler) prepareChannelTranscodeRequest(w http.ResponseWriter, r *http.
 		httpx.Error(w, http.StatusForbidden, "Video transcoding is disabled for this user")
 		return nil, transcode.SessionParams{}, nil, nil, false
 	}
+	params, childQ := h.buildChannelTranscodeParams(r, ch)
+	sessKey := transcode.SessionKey(params)
+
+	leaseTTL := h.leaseTTL
+	if leaseTTL <= 0 {
+		leaseTTL = defaultLiveStreamLeaseTTL
+	}
+	resolvedCh, _, acquired := h.acquireChannelTunerLease(ch, func(_ *ChannelInfo) string {
+		return "transcode:" + sessKey
+	}, leaseTTL, false)
+	if !acquired {
+		httpx.Error(w, http.StatusTooManyRequests, "all tuner slots are currently in use")
+		return nil, transcode.SessionParams{}, nil, nil, false
+	}
+	if resolvedCh != nil && resolvedCh.Id != ch.Id {
+		ch = resolvedCh
+		params, childQ = h.buildChannelTranscodeParams(r, ch)
+		sessKey = transcode.SessionKey(params)
+	}
+
 	allowLAN := h.channelAllowsPrivateLANForChannel(ch)
 	if err := h.validateStreamURL(strings.TrimSpace(ch.StreamUrl), allowLAN); err != nil {
 		httpx.Error(w, http.StatusBadRequest, "unsafe channel stream url")
 		return nil, transcode.SessionParams{}, nil, nil, false
 	}
-	params, childQ := h.buildChannelTranscodeParams(r, ch)
-	sessKey := transcode.SessionKey(params)
 	releaseSlot := func() {}
 	if h.cfg != nil {
 		if limit := h.cfg.Snapshot().SimultaneousStreamLimit; limit > 0 {
@@ -3644,6 +3740,7 @@ func (h *Handler) DeleteTimer(ctx context.Context, id string) bool {
 			h.state.Timers = append(h.state.Timers[:i], h.state.Timers[i+1:]...)
 			h.saveStateLocked(ctx)
 			h.mu.Unlock()
+			h.releaseRecordingTunerLease(id)
 			if recorder != nil {
 				_ = recorder.CancelRecording(id)
 			}

@@ -22,15 +22,24 @@ const (
 	// DefaultBIFIntervalSec is the default frame interval in seconds (10s = 10000ms).
 	DefaultBIFIntervalSec = 10
 
-	bifHeaderSize     = 64
-	bifIndexEntrySize = 8
-	bifEndIndexMarker = 0xffffffff
-	defaultBIFTimeout = 10 * time.Minute
-	maxBIFFrames      = 10_000
-	maxBIFTotalBytes  = int64(256 << 20) // 256 MiB
+	bifHeaderSize       = 64
+	bifIndexEntrySize   = 8
+	bifEndIndexMarker   = 0xffffffff
+	defaultBIFTimeout   = 10 * time.Minute
+	maxBIFFrames        = 10_000
+	maxBIFTotalBytes    = int64(256 << 20) // 256 MiB
+	bifHDRTonemapFilter = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
 )
 
 var bifMagic = [8]byte{0x89, 'B', 'I', 'F', '\r', '\n', 0x1a, '\n'}
+
+// BIFOptions configures optional metadata and filter capabilities for BIF thumbnail generation.
+type BIFOptions struct {
+	IsHDR          bool
+	VideoRange     string          // e.g. "HDR", "DolbyVision", "SDR"
+	VideoRangeType string          // e.g. "HDR10", "HDR10Plus", "HLG", "DOVI", "DOVIWithHDR10", "SDR"
+	Capabilities   *HWCapabilities // optional pre-probed FFmpeg filter capabilities
+}
 
 // BIFMetadata describes the header and frame count of a valid BIF file.
 type BIFMetadata struct {
@@ -94,16 +103,108 @@ func (e *Extractor) FindExistingBIF(mediaPath, itemID string, width int) string 
 // and packs them into a standard Roku/Emby BIF v0 archive under <BifCacheDir>/<itemID>/index_<width>.bif.
 // Remote HTTP/STRM inputs are intentionally skipped.
 func (e *Extractor) GenerateBIF(ctx context.Context, mediaPath, itemID string, width, intervalSec int) (string, error) {
-	return e.generateBIF(ctx, mediaPath, itemID, width, intervalSec, false)
+	return e.generateBIF(ctx, mediaPath, itemID, width, intervalSec, BIFOptions{}, false)
 }
 
 // GenerateBIFWithContext is identical to GenerateBIF except that cancellation of ctx
 // immediately terminates the underlying FFmpeg process (suitable for scheduled batch jobs and shutdown).
 func (e *Extractor) GenerateBIFWithContext(ctx context.Context, mediaPath, itemID string, width, intervalSec int) (string, error) {
-	return e.generateBIF(ctx, mediaPath, itemID, width, intervalSec, true)
+	return e.generateBIF(ctx, mediaPath, itemID, width, intervalSec, BIFOptions{}, true)
 }
 
-func (e *Extractor) generateBIF(ctx context.Context, mediaPath, itemID string, width, intervalSec int, respectCancel bool) (string, error) {
+// GenerateBIFWithOptions extracts periodic JPEG frames with optional HDR-to-SDR tonemapping
+// and packs them into a standard Roku/Emby BIF v0 archive under <BifCacheDir>/<itemID>/index_<width>.bif.
+func (e *Extractor) GenerateBIFWithOptions(ctx context.Context, mediaPath, itemID string, width, intervalSec int, opts BIFOptions) (string, error) {
+	return e.generateBIF(ctx, mediaPath, itemID, width, intervalSec, opts, false)
+}
+
+// GenerateBIFWithContextAndOptions is identical to GenerateBIFWithOptions except that cancellation
+// of ctx immediately terminates the underlying FFmpeg process.
+func (e *Extractor) GenerateBIFWithContextAndOptions(ctx context.Context, mediaPath, itemID string, width, intervalSec int, opts BIFOptions) (string, error) {
+	return e.generateBIF(ctx, mediaPath, itemID, width, intervalSec, opts, true)
+}
+
+func isHDRBIFMetadata(opts BIFOptions) (isHDR bool, known bool) {
+	if opts.IsHDR {
+		return true, true
+	}
+	vr := strings.ToUpper(strings.TrimSpace(opts.VideoRange))
+	vrt := strings.ToUpper(strings.TrimSpace(opts.VideoRangeType))
+	if vr == "" && vrt == "" {
+		return false, false
+	}
+	if vr == "HDR" || vr == "DOLBYVISION" || vr == "HDR10" || vr == "HDR10PLUS" || vr == "HLG" || strings.HasPrefix(vr, "DOVI") {
+		return true, true
+	}
+	if vrt == "HDR" || vrt == "HDR10" || vrt == "HDR10PLUS" || vrt == "HLG" || strings.HasPrefix(vrt, "DOVI") {
+		return true, true
+	}
+	return false, true
+}
+
+func probeMediaIsHDR(ctx context.Context, ffprobePath, mediaPath string) bool {
+	if strings.TrimSpace(ffprobePath) == "" {
+		ffprobePath = "ffprobe"
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(
+		probeCtx,
+		ffprobePath,
+		"-v", "error",
+		"-protocol_whitelist", localProtocolWhitelist,
+		"-select_streams", "v:0",
+		"-show_entries", "stream=color_transfer,color_primaries",
+		"-of", "default=noprint_wrappers=1",
+		mediaPath,
+	)
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		kv := strings.SplitN(strings.TrimSpace(line), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		val := strings.ToLower(strings.TrimSpace(kv[1]))
+		switch strings.ToLower(strings.TrimSpace(kv[0])) {
+		case "color_transfer":
+			if val == "smpte2084" || val == "arib-std-b67" {
+				return true
+			}
+		case "color_primaries":
+			if val == "bt2020" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasBIFTonemapFilters(ctx context.Context, ffmpegPath string, caps *HWCapabilities) bool {
+	if caps != nil {
+		return caps.HasFilter("zscale") && caps.HasFilter("tonemap")
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := runFFmpegOutput(probeCtx, ffmpegPath, "-hide_banner", "-filters")
+	if err != nil {
+		return false
+	}
+	filters := ParseFilters(out)
+	return filters["zscale"] && filters["tonemap"]
+}
+
+func buildBIFVideoFilter(intervalSec, width int, tonemap bool) string {
+	vf := fmt.Sprintf("fps=1/%d,scale='min(%d,iw)':-2", intervalSec, width)
+	if tonemap {
+		vf += "," + bifHDRTonemapFilter
+	}
+	return vf
+}
+
+func (e *Extractor) generateBIF(ctx context.Context, mediaPath, itemID string, width, intervalSec int, opts BIFOptions, respectCancel bool) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -158,8 +259,14 @@ func (e *Extractor) generateBIF(ctx context.Context, mediaPath, itemID string, w
 		runCtx, cancel := context.WithTimeout(parentCtx, defaultBIFTimeout)
 		defer cancel()
 
+		isHDR, known := isHDRBIFMetadata(opts)
+		if !known {
+			isHDR = probeMediaIsHDR(runCtx, e.ffprobePath, resolvedMedia)
+		}
+		useTonemap := isHDR && hasBIFTonemapFilters(runCtx, e.ffmpegPath, opts.Capabilities)
+
 		framePattern := filepath.Join(stageDir, "frame_%06d.jpg")
-		vf := fmt.Sprintf("fps=1/%d,scale='min(%d,iw)':-2", intervalSec, width)
+		vf := buildBIFVideoFilter(intervalSec, width, useTonemap)
 		args := []string{
 			"-hide_banner",
 			"-loglevel", "error",

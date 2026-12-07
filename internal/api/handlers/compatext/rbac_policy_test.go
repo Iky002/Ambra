@@ -55,6 +55,9 @@ func TestAuditWave1_CompatExtHardeningAndRBAC(t *testing.T) {
 
 	dvrPol := dvrMgr.Policy
 	dvrPol.EnableLiveTvManagement = true
+	dvrPol.EnableContentDownloading = true
+	dvrPol.EnableVideoPlaybackTranscoding = true
+	dvrPol.EnableAudioPlaybackTranscoding = true
 	_ = userRepo.UpdateUserPolicy(ctx, dvrMgr.ID, dvrPol)
 
 	npPol := noPlay.Policy
@@ -69,6 +72,9 @@ func TestAuditWave1_CompatExtHardeningAndRBAC(t *testing.T) {
 	vPol := viewer.Policy
 	vPol.EnableAllFolders = true
 	vPol.EnableLiveTvAccess = false
+	vPol.EnableContentDownloading = true
+	vPol.EnableVideoPlaybackTranscoding = true
+	vPol.EnableAudioPlaybackTranscoding = true
 	vPol.BlockUnratedItems = []string{"Series"}
 	_ = userRepo.UpdateUserPolicy(ctx, viewer.ID, vPol)
 
