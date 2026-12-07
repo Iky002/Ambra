@@ -16,10 +16,89 @@ import { useWebSocket } from './WebSocketContext'
 
 export type RepeatMode = 'off' | 'all' | 'one'
 export type CrossfadeDuration = 0 | 2 | 4 | 6
+export const AUDIO_PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 1.75, 2] as const
+export type AudioPlaybackRate = (typeof AUDIO_PLAYBACK_RATES)[number]
+export type SleepTimerMode = 'off' | 15 | 30 | 45 | 60 | 'chapter'
+
+export interface AudioBookmark {
+  id: string
+  itemId: string
+  positionSec: number
+  label: string
+  createdAt: number
+}
 
 const AUDIO_QUEUE_STORAGE_PREFIX = 'ambra_audio_queue_v1_'
 const AUDIO_NORMALIZE_STORAGE_KEY = 'ambra_audio_normalize_v1'
 const AUDIO_CROSSFADE_STORAGE_KEY = 'ambra_audio_crossfade_v1'
+const AUDIO_PLAYBACK_RATE_STORAGE_KEY = 'ambra_audio_playback_rate'
+const AUDIOBOOK_RATE_STORAGE_PREFIX = 'ambra_audiobook_rate_'
+const AUDIO_BOOKMARKS_STORAGE_PREFIX = 'ambra_audio_bookmarks_v1_'
+
+function sanitizePlaybackRate(raw: unknown): number {
+  const num = Number(raw)
+  if (
+    Number.isFinite(num) &&
+    (AUDIO_PLAYBACK_RATES as readonly number[]).includes(num)
+  ) {
+    return num
+  }
+  return 1
+}
+
+function loadStoredPlaybackRate(track?: BaseItemDto | null): number {
+  if (typeof window === 'undefined') return 1
+  try {
+    if (track?.Type === 'AudioBook' && track.Id) {
+      const perBook = window.localStorage.getItem(`${AUDIOBOOK_RATE_STORAGE_PREFIX}${track.Id}`)
+      if (perBook !== null) {
+        return sanitizePlaybackRate(perBook)
+      }
+    }
+    const globalRaw = window.localStorage.getItem(AUDIO_PLAYBACK_RATE_STORAGE_KEY)
+    if (globalRaw !== null) {
+      return sanitizePlaybackRate(globalRaw)
+    }
+    return 1
+  } catch {
+    return 1
+  }
+}
+
+function loadStoredBookmarks(itemId: string | null): AudioBookmark[] {
+  if (!itemId || typeof window === 'undefined') return []
+  try {
+    const raw = window.localStorage.getItem(`${AUDIO_BOOKMARKS_STORAGE_PREFIX}${itemId}`)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter(
+      (b): b is AudioBookmark =>
+        Boolean(
+          b &&
+            typeof b === 'object' &&
+            typeof (b as AudioBookmark).id === 'string' &&
+            typeof (b as AudioBookmark).positionSec === 'number',
+        ),
+    )
+  } catch {
+    return []
+  }
+}
+
+function saveStoredBookmarks(itemId: string, list: AudioBookmark[]): void {
+  if (typeof window === 'undefined') return
+  try {
+    const key = `${AUDIO_BOOKMARKS_STORAGE_PREFIX}${itemId}`
+    if (list.length === 0) {
+      window.localStorage.removeItem(key)
+    } else {
+      window.localStorage.setItem(key, JSON.stringify(list))
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function loadStoredNormalizeVolume(): boolean {
   if (typeof window === 'undefined') return false
@@ -87,6 +166,10 @@ export interface AudioPlayerContextValue {
   shuffle: boolean
   normalizeVolume: boolean
   crossfadeSeconds: CrossfadeDuration
+  playbackRate: number
+  sleepTimerMode: SleepTimerMode
+  sleepTimerRemainingSec: number | null
+  bookmarks: AudioBookmark[]
   playbackError: string | null
   playTrack: (track: BaseItemDto, queue?: BaseItemDto[]) => void
   playQueue: (tracks: BaseItemDto[], startIndex?: number) => void
@@ -104,6 +187,10 @@ export interface AudioPlayerContextValue {
   setNormalizeVolume: (enabled: boolean) => void
   toggleNormalizeVolume: () => void
   setCrossfadeSeconds: (sec: CrossfadeDuration) => void
+  setPlaybackRate: (rate: number) => void
+  setSleepTimer: (mode: SleepTimerMode) => void
+  addBookmark: (label?: string) => AudioBookmark | null
+  removeBookmark: (bookmarkId: string) => void
   selectTrackAt: (index: number) => void
   removeFromQueue: (index: number) => void
   retry: () => void
@@ -126,6 +213,10 @@ const DEFAULT_AUDIO_CONTEXT: AudioPlayerContextValue = {
   shuffle: false,
   normalizeVolume: false,
   crossfadeSeconds: 0,
+  playbackRate: 1,
+  sleepTimerMode: 'off',
+  sleepTimerRemainingSec: null,
+  bookmarks: [],
   playbackError: null,
   playTrack: NOOP,
   playQueue: NOOP,
@@ -143,6 +234,10 @@ const DEFAULT_AUDIO_CONTEXT: AudioPlayerContextValue = {
   setNormalizeVolume: NOOP,
   toggleNormalizeVolume: NOOP,
   setCrossfadeSeconds: NOOP,
+  setPlaybackRate: NOOP,
+  setSleepTimer: NOOP,
+  addBookmark: () => null,
+  removeBookmark: NOOP,
   selectTrackAt: NOOP,
   removeFromQueue: NOOP,
   retry: NOOP,
@@ -205,6 +300,21 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
   normalizeVolumeRef.current = normalizeVolume
   const [crossfadeSeconds, setCrossfadeSecondsState] = useState<CrossfadeDuration>(() =>
     loadStoredCrossfadeSeconds(),
+  )
+  const initialTrack =
+    initialPersisted.currentIndex >= 0 && initialPersisted.currentIndex < initialPersisted.queue.length
+      ? initialPersisted.queue[initialPersisted.currentIndex]
+      : null
+  const [playbackRate, setPlaybackRateState] = useState<number>(() =>
+    loadStoredPlaybackRate(initialTrack),
+  )
+  const playbackRateRef = useRef<number>(playbackRate)
+  playbackRateRef.current = playbackRate
+  const [sleepTimerMode, setSleepTimerMode] = useState<SleepTimerMode>('off')
+  const [sleepTimerRemainingSec, setSleepTimerRemainingSec] = useState<number | null>(null)
+  const chapterEndSecRef = useRef<number | null>(null)
+  const [bookmarks, setBookmarks] = useState<AudioBookmark[]>(() =>
+    loadStoredBookmarks(initialTrack?.Id ?? null),
   )
   const [playbackError, setPlaybackError] = useState<string | null>(null)
 
@@ -874,6 +984,9 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
       setCurrentTime(0)
       setDuration(0)
       setPlaybackError(null)
+      setSleepTimerMode('off')
+      setSleepTimerRemainingSec(null)
+      chapterEndSecRef.current = null
       if (clearStorage && authUserIdRef.current && typeof window !== 'undefined') {
         try {
           window.localStorage.removeItem(getQueueStorageKey(authUserIdRef.current))
@@ -1140,6 +1253,180 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     }
   }, [upcomingTrackId, currentTrackId])
 
+  // Sync playbackRate and bookmarks whenever current track changes
+  useEffect(() => {
+    const resolvedRate = loadStoredPlaybackRate(currentTrack)
+    playbackRateRef.current = resolvedRate
+    setPlaybackRateState(resolvedRate)
+    if (audioRef.current) {
+      audioRef.current.playbackRate = resolvedRate
+    }
+    if (preloadAudioRef.current) {
+      preloadAudioRef.current.playbackRate = resolvedRate
+    }
+    setBookmarks(loadStoredBookmarks(currentTrack?.Id ?? null))
+    if (sleepTimerMode === 'chapter') {
+      setSleepTimerMode('off')
+      setSleepTimerRemainingSec(null)
+      chapterEndSecRef.current = null
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentTrack?.Id, currentTrack?.Type])
+
+  // Keep <audio>.playbackRate in sync with playbackRate state
+  useEffect(() => {
+    if (audioRef.current) {
+      audioRef.current.playbackRate = playbackRate
+    }
+    if (preloadAudioRef.current) {
+      preloadAudioRef.current.playbackRate = playbackRate
+    }
+  }, [playbackRate])
+
+  const setPlaybackRate = useCallback((rate: number) => {
+    const valid = sanitizePlaybackRate(rate)
+    playbackRateRef.current = valid
+    setPlaybackRateState(valid)
+    if (audioRef.current) {
+      audioRef.current.playbackRate = valid
+    }
+    if (preloadAudioRef.current) {
+      preloadAudioRef.current.playbackRate = valid
+    }
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(AUDIO_PLAYBACK_RATE_STORAGE_KEY, String(valid))
+        const { queue: q, currentIndex: idx } = stateRef.current
+        const cur = idx >= 0 && idx < q.length ? q[idx] : null
+        if (cur?.Type === 'AudioBook' && cur.Id) {
+          window.localStorage.setItem(`${AUDIOBOOK_RATE_STORAGE_PREFIX}${cur.Id}`, String(valid))
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }, [])
+
+  const setSleepTimer = useCallback((mode: SleepTimerMode) => {
+    if (mode === 'off') {
+      setSleepTimerMode('off')
+      setSleepTimerRemainingSec(null)
+      chapterEndSecRef.current = null
+      return
+    }
+    if (mode === 'chapter') {
+      const { queue: q, currentIndex: idx } = stateRef.current
+      const cur = idx >= 0 && idx < q.length ? q[idx] : null
+      const audio = audioRef.current
+      const curSec = audio && Number.isFinite(audio.currentTime) ? audio.currentTime : 0
+      const chapters = cur?.Chapters ?? []
+      const nextChapter = chapters.find((ch) => ch.StartPositionTicks / 10_000_000 > curSec + 0.5)
+      const fallbackEnd =
+        audio && Number.isFinite(audio.duration) && audio.duration > 0
+          ? audio.duration
+          : cur?.RunTimeTicks
+            ? cur.RunTimeTicks / 10_000_000
+            : curSec
+      const endSec = nextChapter ? nextChapter.StartPositionTicks / 10_000_000 : fallbackEnd
+      chapterEndSecRef.current = endSec
+      setSleepTimerMode('chapter')
+      setSleepTimerRemainingSec(Math.max(0, Math.ceil(endSec - curSec)))
+      return
+    }
+    chapterEndSecRef.current = null
+    setSleepTimerMode(mode)
+    setSleepTimerRemainingSec(mode * 60)
+  }, [])
+
+  // Countdown effect for numeric sleep timer modes (15 / 30 / 45 / 60 min)
+  useEffect(() => {
+    if (sleepTimerMode === 'off' || sleepTimerMode === 'chapter') return
+    const timer = window.setInterval(() => {
+      setSleepTimerRemainingSec((prev) => {
+        if (prev === null) return null
+        if (prev <= 1) {
+          pause()
+          setSleepTimerMode('off')
+          return null
+        }
+        return prev - 1
+      })
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [sleepTimerMode, pause])
+
+  // Periodic sync for end-of-chapter sleep timer
+  useEffect(() => {
+    if (sleepTimerMode !== 'chapter') return
+    const timer = window.setInterval(() => {
+      const endSec = chapterEndSecRef.current
+      if (endSec === null) return
+      const audio = audioRef.current
+      const curSec = audio && Number.isFinite(audio.currentTime) ? audio.currentTime : 0
+      const rem = Math.max(0, Math.ceil(endSec - curSec))
+      if (rem <= 0) {
+        pause()
+        setSleepTimerMode('off')
+        setSleepTimerRemainingSec(null)
+        chapterEndSecRef.current = null
+      } else {
+        setSleepTimerRemainingSec(rem)
+      }
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [sleepTimerMode, pause])
+
+  const addBookmark = useCallback((label?: string): AudioBookmark | null => {
+    const { queue: q, currentIndex: idx } = stateRef.current
+    const cur = idx >= 0 && idx < q.length ? q[idx] : null
+    if (!cur?.Id) return null
+    const audio = audioRef.current
+    const posSec =
+      audio && Number.isFinite(audio.currentTime) && audio.currentTime >= 0
+        ? audio.currentTime
+        : 0
+    const trimmedLabel = (label || '').trim()
+    let resolvedLabel = trimmedLabel
+    if (!resolvedLabel && cur.Chapters && cur.Chapters.length > 0) {
+      for (let i = cur.Chapters.length - 1; i >= 0; i--) {
+        if (cur.Chapters[i].StartPositionTicks / 10_000_000 <= posSec + 0.5) {
+          resolvedLabel = cur.Chapters[i].Name || ''
+          break
+        }
+      }
+    }
+    if (!resolvedLabel) {
+      const total = Math.floor(posSec)
+      const mins = Math.floor(total / 60)
+      const secs = total % 60
+      resolvedLabel = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+    }
+    const created: AudioBookmark = {
+      id: `bm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      itemId: cur.Id,
+      positionSec: posSec,
+      label: resolvedLabel,
+      createdAt: Date.now(),
+    }
+    setBookmarks((prev) => {
+      const nextList = [...prev, created].sort((a, b) => a.positionSec - b.positionSec)
+      saveStoredBookmarks(cur.Id, nextList)
+      return nextList
+    })
+    return created
+  }, [])
+
+  const removeBookmark = useCallback((bookmarkId: string) => {
+    const { queue: q, currentIndex: idx } = stateRef.current
+    const cur = idx >= 0 && idx < q.length ? q[idx] : null
+    if (!cur?.Id) return
+    setBookmarks((prev) => {
+      const nextList = prev.filter((b) => b.id !== bookmarkId)
+      saveStoredBookmarks(cur.Id, nextList)
+      return nextList
+    })
+  }, [])
+
   const value = useMemo<AudioPlayerContextValue>(
     () => ({
       queue,
@@ -1154,6 +1441,10 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
       shuffle,
       normalizeVolume,
       crossfadeSeconds,
+      playbackRate,
+      sleepTimerMode,
+      sleepTimerRemainingSec,
+      bookmarks,
       playbackError,
       playTrack,
       playQueue,
@@ -1171,6 +1462,10 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
       setNormalizeVolume,
       toggleNormalizeVolume,
       setCrossfadeSeconds,
+      setPlaybackRate,
+      setSleepTimer,
+      addBookmark,
+      removeBookmark,
       selectTrackAt,
       removeFromQueue,
       retry,
@@ -1190,6 +1485,10 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
       shuffle,
       normalizeVolume,
       crossfadeSeconds,
+      playbackRate,
+      sleepTimerMode,
+      sleepTimerRemainingSec,
+      bookmarks,
       playbackError,
       playTrack,
       playQueue,
@@ -1207,6 +1506,10 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
       setNormalizeVolume,
       toggleNormalizeVolume,
       setCrossfadeSeconds,
+      setPlaybackRate,
+      setSleepTimer,
+      addBookmark,
+      removeBookmark,
       selectTrackAt,
       removeFromQueue,
       retry,
@@ -1229,6 +1532,16 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
           setCurrentTime(cur)
           if (activeSessionRef.current && Number.isFinite(cur) && cur >= 0) {
             activeSessionRef.current.lastPositionTicks = Math.floor(cur * 10_000_000)
+          }
+          if (
+            sleepTimerMode === 'chapter' &&
+            chapterEndSecRef.current !== null &&
+            cur >= chapterEndSecRef.current
+          ) {
+            chapterEndSecRef.current = null
+            setSleepTimerMode('off')
+            setSleepTimerRemainingSec(null)
+            pause()
           }
           // Smooth crossfade ramp when approaching end of track
           const trackDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : duration
@@ -1265,6 +1578,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
           }
         }}
         onLoadedMetadata={(e) => {
+          e.currentTarget.playbackRate = playbackRateRef.current
           const d = e.currentTarget.duration
           if (Number.isFinite(d) && d > 0) {
             setDuration(d)
@@ -1288,7 +1602,8 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
             setDuration(d)
           }
         }}
-        onPlay={() => {
+        onPlay={(e) => {
+          e.currentTarget.playbackRate = playbackRateRef.current
           setIsPlaying(true)
           setPlaybackError(null)
         }}
@@ -1304,6 +1619,15 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
         }}
         onEnded={() => {
           const deck = preloadAudioRef.current
+          if (sleepTimerMode === 'chapter') {
+            chapterEndSecRef.current = null
+            setSleepTimerMode('off')
+            setSleepTimerRemainingSec(null)
+            if (deck) deck.pause()
+            crossfadeActiveForRef.current = null
+            pause()
+            return
+          }
           const handoffTime =
             crossfadeActiveForRef.current === currentTrackId &&
             deck &&

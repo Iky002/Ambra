@@ -11,6 +11,11 @@ import type {
   BackupInfoResponse,
   BackupRestoreResult,
   BaseItemDto,
+  BookEpubPageResponse,
+  BookManifest,
+  BookProgress,
+  CastDevice,
+  CastPlaybackStatus,
   ChannelMappingOptionsResponse,
   CloudMountBrowseEntry,
   CloudMountBrowseRequest,
@@ -18,6 +23,7 @@ import type {
   CloudMountSyncResult,
   CloudMountUpsertPayload,
   DeviceInfo,
+  DiscoverResponse,
   FileSystemEntry,
   InvitePreview,
   ItemFilters2Response,
@@ -31,7 +37,13 @@ import type {
   LiveTvSeriesTimerInfo,
   LiveTvTimerInfo,
   LiveTvTunerHostInfo,
+  MarketplaceCatalogPlugin,
+  MarketplaceCatalogResponse,
+  MarketplaceRepository,
   MediaAttachmentInfo,
+  MediaRequest,
+  MediaRequestCreatePayload,
+  MediaRequestListResponse,
   NameIdPair,
   NotificationItem,
   NotificationResult,
@@ -147,7 +159,7 @@ export function buildEmbyAuthHeader(token?: string): string {
     'Client="Ambra Web"',
     'Device="Web Browser"',
     `DeviceId="${deviceId}"`,
-    'Version="0.18.1"',
+    'Version="0.19.0"',
   ]
   if (token) {
     parts.push(`Token="${token}"`)
@@ -2223,6 +2235,197 @@ export const api = {
       false,
     )
   },
+
+  // ==================== Media Requests, Discovery & Missing ====================
+
+  getMediaRequests: (params?: {
+    status?: string
+    mine?: boolean
+    limit?: number
+    offset?: number
+  }) => {
+    const q = new URLSearchParams()
+    if (params?.status) q.set('status', params.status)
+    if (params?.mine) q.set('mine', 'true')
+    if (params?.limit) q.set('limit', String(params.limit))
+    if (params?.offset) q.set('offset', String(params.offset))
+    const qs = q.toString()
+    return embyFetch<MediaRequestListResponse>(`/Requests${qs ? `?${qs}` : ''}`)
+  },
+
+  createMediaRequest: (payload: MediaRequestCreatePayload) =>
+    embyFetch<{ request: MediaRequest }>('/Requests', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteMediaRequest: (id: string) =>
+    embyFetch<void>(`/Requests/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  approveMediaRequest: (id: string) =>
+    embyFetch<{ request: MediaRequest }>(`/Requests/${encodeURIComponent(id)}/Approve`, {
+      method: 'POST',
+    }),
+
+  declineMediaRequest: (id: string, reason?: string) =>
+    embyFetch<{ request: MediaRequest }>(`/Requests/${encodeURIComponent(id)}/Decline`, {
+      method: 'POST',
+      body: JSON.stringify({ reason: reason ?? '' }),
+    }),
+
+  markMediaRequestAvailable: (id: string, itemId?: string) =>
+    embyFetch<{ request: MediaRequest }>(`/Requests/${encodeURIComponent(id)}/Available`, {
+      method: 'POST',
+      body: JSON.stringify({ item_id: itemId ?? '' }),
+    }),
+
+  syncAvailableMediaRequests: () =>
+    embyFetch<{ updated: number }>('/Requests/SyncAvailable', {
+      method: 'POST',
+    }),
+
+  testArrConnection: (target: 'sonarr' | 'radarr' | 'qbittorrent') =>
+    embyFetch<{ ok: boolean; version?: string; error?: string }>('/Requests/Arr/Test', {
+      method: 'POST',
+      body: JSON.stringify({ target }),
+    }),
+
+  discoverMedia: (params?: { source?: string; q?: string; media_type?: string }) => {
+    const q = new URLSearchParams()
+    if (params?.source) q.set('source', params.source)
+    if (params?.q) q.set('q', params.q)
+    if (params?.media_type) q.set('media_type', params.media_type)
+    const qs = q.toString()
+    return embyFetch<DiscoverResponse>(`/Discover${qs ? `?${qs}` : ''}`)
+  },
+
+  getMissingEpisodes: (params?: {
+    userId?: string
+    seriesId?: string
+    parentId?: string
+    startIndex?: number
+    limit?: number
+  }) => {
+    const q = new URLSearchParams()
+    if (params?.userId) q.set('UserId', params.userId)
+    if (params?.seriesId) q.set('SeriesId', params.seriesId)
+    if (params?.parentId) q.set('ParentId', params.parentId)
+    if (params?.startIndex !== undefined) q.set('StartIndex', String(params.startIndex))
+    if (params?.limit !== undefined) q.set('Limit', String(params.limit))
+    const qs = q.toString()
+    return embyFetch<QueryResult<BaseItemDto>>(`/emby/Shows/Missing${qs ? `?${qs}` : ''}`)
+  },
+
+  getCollectionMissing: (collectionId: string, userId?: string) => {
+    const qs = userId ? `?UserId=${encodeURIComponent(userId)}` : ''
+    return embyFetch<QueryResult<BaseItemDto>>(
+      `/emby/Collections/${encodeURIComponent(collectionId)}/Missing${qs}`,
+    )
+  },
+
+  // ==================== Remote Plugin Marketplace ====================
+
+  getMarketplaceRepositories: async (): Promise<MarketplaceRepository[]> => {
+    const res = await embyFetch<{ repositories?: MarketplaceRepository[] }>(
+      '/emby/Plugins/Marketplace/Repositories',
+    )
+    return res?.repositories ?? []
+  },
+
+  addMarketplaceRepository: (name: string, url: string) =>
+    embyFetch<{ repository: MarketplaceRepository }>('/emby/Plugins/Marketplace/Repositories', {
+      method: 'POST',
+      body: JSON.stringify({ name, url }),
+    }),
+
+  deleteMarketplaceRepository: (id: string) =>
+    embyFetch<void>(`/emby/Plugins/Marketplace/Repositories/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  getMarketplaceCatalog: () =>
+    embyFetch<MarketplaceCatalogResponse>('/emby/Plugins/Marketplace/Catalog'),
+
+  installMarketplacePlugin: (payload: {
+    plugin_id: string
+    repository_id?: string
+    accept_permissions: boolean
+  }) =>
+    embyFetch<{ status: string; plugin: MarketplaceCatalogPlugin }>(
+      '/emby/Plugins/Marketplace/Install',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  // ==================== DLNA PlayTo Casting ====================
+
+  getCastDevices: async (): Promise<CastDevice[]> => {
+    const res = await embyFetch<{ devices?: CastDevice[] }>('/Cast/Devices')
+    return res?.devices ?? []
+  },
+
+  discoverCastDevices: async (): Promise<CastDevice[]> => {
+    const res = await embyFetch<{ devices?: CastDevice[] }>('/Cast/Discover', {
+      method: 'POST',
+    })
+    return res?.devices ?? []
+  },
+
+  addManualCastDevice: (descriptionUrl: string) =>
+    embyFetch<{ device: CastDevice }>('/Cast/Devices/Manual', {
+      method: 'POST',
+      body: JSON.stringify({ description_url: descriptionUrl }),
+    }),
+
+  deleteCastDevice: (id: string) =>
+    embyFetch<void>(`/Cast/Devices/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  castPlayItem: (deviceId: string, itemId: string, startPositionTicks = 0) =>
+    embyFetch<{ status: string; device_id: string; item_id: string }>('/Cast/Play', {
+      method: 'POST',
+      body: JSON.stringify({
+        device_id: deviceId,
+        item_id: itemId,
+        start_position_ticks: Math.max(0, Math.floor(startPositionTicks)),
+      }),
+    }),
+
+  castControl: (payload: {
+    device_id: string
+    command: 'play' | 'pause' | 'stop' | 'seek' | 'volume'
+    position_seconds?: number
+    volume?: number
+  }) =>
+    embyFetch<{ status: string }>('/Cast/Control', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getCastDeviceStatus: (deviceId: string) =>
+    embyFetch<CastPlaybackStatus>(`/Cast/Devices/${encodeURIComponent(deviceId)}/Status`),
+
+  // ==================== Books / Comics / PDF Reader ====================
+
+  getBookManifest: (bookId: string) =>
+    embyFetch<BookManifest>(`/Books/${encodeURIComponent(bookId)}/Manifest`),
+
+  getBookEpubPage: (bookId: string, index: number) =>
+    embyFetch<BookEpubPageResponse>(`/Books/${encodeURIComponent(bookId)}/Page/${index}`),
+
+  saveBookProgress: (
+    bookId: string,
+    payload: { location: string; page_index: number; percent: number },
+  ) =>
+    embyFetch<{ progress: BookProgress }>(`/Books/${encodeURIComponent(bookId)}/Progress`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 }
 
 export function getHlsMasterUrl(
@@ -2369,3 +2572,14 @@ export function getChapterImageUrl(
   if (tag) q.set('tag', tag)
   return `/emby/Items/${encodeURIComponent(itemId)}/Images/Chapter/${chapterIndex}?${q.toString()}`
 }
+
+export function getBookPageImageUrl(bookId: string, pageIndex: number): string {
+  if (!bookId) return ''
+  return resolveApiUrl(`/Books/${encodeURIComponent(bookId)}/Page/${pageIndex}`)
+}
+
+export function getBookFileUrl(bookId: string): string {
+  if (!bookId) return ''
+  return resolveApiUrl(`/Books/${encodeURIComponent(bookId)}/File`)
+}
+

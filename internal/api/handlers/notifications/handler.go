@@ -623,6 +623,24 @@ func (h *Handler) NotifyAdmin(ctx context.Context, name, description, urlStr, ev
 	}, strings.TrimSpace(eventName))
 }
 
+// NotifyUser records a user-scoped notification and dispatches matching configured notification services.
+func (h *Handler) NotifyUser(ctx context.Context, userID, name, description, urlStr, eventName string) error {
+	normUID := guid.Normalize(userID)
+	if normUID == "" {
+		return h.NotifyAdmin(ctx, name, description, urlStr, eventName)
+	}
+	return h.appendNotificationWithEvent(ctx, Notification{
+		Id:          guid.New(),
+		UserId:      normUID,
+		Date:        time.Now().UTC(),
+		Name:        strings.TrimSpace(name),
+		Description: strings.TrimSpace(description),
+		Url:         strings.TrimSpace(urlStr),
+		Level:       "Normal",
+		AdminOnly:   false,
+	}, strings.TrimSpace(eventName))
+}
+
 // SendTestNotification records a test notification for userID (or AdminOnly when userID is empty)
 // and dispatches any matching configured HTTP notification channels.
 func (h *Handler) SendTestNotification(ctx context.Context, userID, title, description string) error {

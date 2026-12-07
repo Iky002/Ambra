@@ -295,6 +295,31 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 	}
+
+	var v9 int
+	if err := s.Writer.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 9`).Scan(&v9); err != nil {
+		return err
+	}
+	if v9 == 0 {
+		tx, err := s.Writer.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		reqSQL, err := migrationsFS.ReadFile("migrations/009_media_requests.sql")
+		if err != nil {
+			return fmt.Errorf("read migration 009: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, string(reqSQL)); err != nil {
+			return fmt.Errorf("migration 009 media_requests: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (9, ?)`, time.Now().Unix()); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

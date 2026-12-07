@@ -1,0 +1,193 @@
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { api } from '../../api/client'
+import type { CastDevice, CastPlaybackStatus } from '../../api/types'
+import { I18nProvider } from '../../i18n/I18nContext'
+import { CastButton } from '../CastButton'
+
+const MOCK_DEVICE: CastDevice = {
+  id: 'dlna-tv-1',
+  name: 'Living Room TV',
+  manufacturer: 'Sony',
+  model: 'Bravia',
+  host: '192.168.1.50',
+  description_url: 'http://192.168.1.50:49152/description.xml',
+  av_transport_url: 'http://192.168.1.50:49152/AVTransport',
+  last_seen: 1700000000,
+}
+
+const MOCK_STATUS: CastPlaybackStatus = {
+  device_id: 'dlna-tv-1',
+  state: 'PLAYING',
+  position_seconds: 120,
+  duration_seconds: 3600,
+}
+
+describe('CastButton', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks()
+    localStorage.clear()
+    localStorage.setItem('ambra_web_locale', 'en-US')
+  })
+
+  afterEach(() => {
+    cleanup()
+    delete (window as unknown as { chrome?: unknown }).chrome
+  })
+
+  it('lists DLNA devices, scans LAN, adds manual URL, casts item, and sends remote controls', async () => {
+    const getDevicesSpy = vi.spyOn(api, 'getCastDevices').mockResolvedValue([MOCK_DEVICE])
+    const discoverSpy = vi.spyOn(api, 'discoverCastDevices').mockResolvedValue([
+      MOCK_DEVICE,
+      {
+        ...MOCK_DEVICE,
+        id: 'dlna-speaker-2',
+        name: 'Bedroom Speaker',
+        host: '192.168.1.60',
+      },
+    ])
+    const addManualSpy = vi.spyOn(api, 'addManualCastDevice').mockResolvedValue({
+      device: {
+        ...MOCK_DEVICE,
+        id: 'dlna-manual-3',
+        name: 'Manual TV',
+        manual: true,
+      },
+    })
+    const playSpy = vi.spyOn(api, 'castPlayItem').mockResolvedValue({
+      status: 'ok',
+      device_id: 'dlna-tv-1',
+      item_id: 'movie-42',
+    })
+    const statusSpy = vi.spyOn(api, 'getCastDeviceStatus').mockResolvedValue(MOCK_STATUS)
+    const controlSpy = vi.spyOn(api, 'castControl').mockResolvedValue({ status: 'ok' })
+
+    render(
+      <I18nProvider initialLocale="en-US">
+        <CastButton itemId="movie-42" itemName="Interstellar" currentPositionTicks={600_000_000} />
+      </I18nProvider>,
+    )
+
+    fireEvent.click(screen.getByTestId('cast-button'))
+    await waitFor(() => {
+      expect(getDevicesSpy).toHaveBeenCalledTimes(1)
+      expect(screen.getByTestId('cast-device-dlna-tv-1')).toBeTruthy()
+    })
+
+    // Scan LAN
+    fireEvent.click(screen.getByTestId('cast-scan-btn'))
+    await waitFor(() => {
+      expect(discoverSpy).toHaveBeenCalledTimes(1)
+      expect(screen.getByTestId('cast-device-dlna-speaker-2')).toBeTruthy()
+    })
+
+    // Add manual URL
+    fireEvent.click(screen.getByTestId('cast-manual-toggle'))
+    fireEvent.change(screen.getByTestId('cast-manual-url-input'), {
+      target: { value: 'http://192.168.1.99:49152/desc.xml' },
+    })
+    fireEvent.click(screen.getByTestId('cast-manual-submit'))
+    await waitFor(() => {
+      expect(addManualSpy).toHaveBeenCalledWith('http://192.168.1.99:49152/desc.xml')
+      expect(screen.getByTestId('cast-device-dlna-manual-3')).toBeTruthy()
+    })
+
+    // Cast item to device
+    fireEvent.click(screen.getByTestId('cast-device-dlna-tv-1'))
+    await waitFor(() => {
+      expect(playSpy).toHaveBeenCalledWith('dlna-tv-1', 'movie-42', 600_000_000)
+      expect(screen.getByTestId('cast-remote-strip')).toBeTruthy()
+      expect(statusSpy).toHaveBeenCalledWith('dlna-tv-1')
+    })
+
+    // Remote controls: pause, seek +15s, volume, stop
+    fireEvent.click(screen.getByTestId('cast-ctrl-pause'))
+    await waitFor(() => {
+      expect(controlSpy).toHaveBeenCalledWith({
+        device_id: 'dlna-tv-1',
+        command: 'pause',
+      })
+    })
+
+    fireEvent.click(screen.getByTestId('cast-seek-forward'))
+    await waitFor(() => {
+      expect(controlSpy).toHaveBeenCalledWith({
+        device_id: 'dlna-tv-1',
+        command: 'seek',
+        position_seconds: 135,
+      })
+    })
+
+    fireEvent.change(screen.getByTestId('cast-volume-slider'), { target: { value: '50' } })
+    await waitFor(() => {
+      expect(controlSpy).toHaveBeenCalledWith({
+        device_id: 'dlna-tv-1',
+        command: 'volume',
+        volume: 50,
+      })
+    })
+
+    fireEvent.click(screen.getByTestId('cast-ctrl-stop'))
+    await waitFor(() => {
+      expect(controlSpy).toHaveBeenCalledWith({
+        device_id: 'dlna-tv-1',
+        command: 'stop',
+      })
+      expect(screen.queryByTestId('cast-remote-strip')).toBeNull()
+    })
+  })
+
+  it('detects Safari AirPlay webkitShowPlaybackTargetPicker and invokes it', async () => {
+    vi.spyOn(api, 'getCastDevices').mockResolvedValue([])
+    const videoEl = document.createElement('video')
+    const pickerSpy = vi.fn()
+    ;(videoEl as unknown as { webkitShowPlaybackTargetPicker: () => void }).webkitShowPlaybackTargetPicker =
+      pickerSpy
+
+    render(
+      <I18nProvider initialLocale="en-US">
+        <CastButton itemId="movie-1" videoElement={videoEl} />
+      </I18nProvider>,
+    )
+
+    fireEvent.click(screen.getByTestId('cast-button'))
+    await waitFor(() => {
+      expect(screen.getByTestId('cast-airplay-btn')).toBeTruthy()
+    })
+
+    fireEvent.click(screen.getByTestId('cast-airplay-btn'))
+    expect(pickerSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows Chromecast unavailable hint when Cast SDK is absent and invokes requestSession when available', async () => {
+    vi.spyOn(api, 'getCastDevices').mockResolvedValue([])
+
+    const { rerender } = render(
+      <I18nProvider initialLocale="en-US">
+        <CastButton itemId="movie-1" />
+      </I18nProvider>,
+    )
+
+    fireEvent.click(screen.getByTestId('cast-button'))
+    await waitFor(() => {
+      expect(screen.getByTestId('cast-chromecast-btn')).toBeTruthy()
+    })
+
+    fireEvent.click(screen.getByTestId('cast-chromecast-btn'))
+    expect(screen.getByTestId('cast-chromecast-hint')).toBeTruthy()
+
+    const requestSession = vi.fn()
+    ;(window as unknown as { chrome: { cast: { isAvailable: boolean; requestSession: typeof requestSession } } }).chrome = {
+      cast: { isAvailable: true, requestSession },
+    }
+
+    rerender(
+      <I18nProvider initialLocale="en-US">
+        <CastButton itemId="movie-1" itemName="Test" />
+      </I18nProvider>,
+    )
+
+    fireEvent.click(screen.getByTestId('cast-chromecast-btn'))
+    expect(requestSession).toHaveBeenCalledTimes(1)
+  })
+})

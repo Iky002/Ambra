@@ -1267,3 +1267,184 @@ export interface PublicPhotoShareResponse {
   TotalRecordCount: number
   RequiresPassword?: boolean
 }
+
+// ==================== Media Requests & Discovery ====================
+
+export type MediaRequestStatus =
+  | 'pending'
+  | 'approved'
+  | 'processing'
+  | 'available'
+  | 'declined'
+  | 'failed'
+
+export interface MediaRequest {
+  id: string
+  user_id: string
+  username: string
+  media_type: 'movie' | 'tv'
+  title: string
+  original_title?: string
+  year?: number
+  tmdb_id?: string
+  tvdb_id?: string
+  imdb_id?: string
+  douban_id?: string
+  poster_url?: string
+  overview?: string
+  note?: string
+  status: MediaRequestStatus
+  dispatch_target?: string
+  dispatch_error?: string
+  reviewed_by?: string
+  reviewed_at?: number
+  available_item_id?: string
+  created_at: number
+  updated_at: number
+}
+
+export interface MediaRequestSummary {
+  pending: number
+  approved: number
+  processing: number
+  available: number
+  declined: number
+  failed: number
+  total: number
+}
+
+export interface MediaRequestListResponse {
+  requests: MediaRequest[]
+  total: number
+  summary: MediaRequestSummary
+}
+
+export interface MediaRequestCreatePayload {
+  media_type: 'movie' | 'tv'
+  title: string
+  original_title?: string
+  year?: number
+  tmdb_id?: string
+  tvdb_id?: string
+  imdb_id?: string
+  douban_id?: string
+  poster_url?: string
+  overview?: string
+  note?: string
+}
+
+export interface DiscoverEntry {
+  rank?: number
+  title: string
+  original_title?: string
+  year?: number
+  rating?: number
+  media_type: 'movie' | 'tv' | string
+  overview?: string
+  poster_url?: string
+  tmdb_id?: string
+  imdb_id?: string
+  douban_id?: string
+  source?: string
+  in_library: boolean
+  library_item_id?: string
+  request_status?: MediaRequestStatus | ''
+  request_id?: string
+}
+
+export interface DiscoverResponse {
+  entries: DiscoverEntry[]
+  source: string
+  total: number
+}
+
+// ==================== Remote Plugin Marketplace ====================
+
+export interface MarketplaceRepository {
+  id: string
+  name: string
+  url: string
+  enabled: boolean
+}
+
+export interface MarketplaceCatalogPlugin {
+  id: string
+  name: string
+  version: string
+  description: string
+  author?: string
+  runtime: 'wasm' | 'http' | string
+  kinds: string[]
+  permissions: string[]
+  download_url: string
+  sha256: string
+  homepage?: string
+  min_ambra_version?: string
+  repository_id?: string
+  repository_name?: string
+  installed: boolean
+  installed_version?: string
+  update_available: boolean
+}
+
+export interface MarketplaceCatalogResponse {
+  plugins: MarketplaceCatalogPlugin[]
+  repositories: MarketplaceRepository[]
+  errors?: string[]
+}
+
+// ==================== DLNA PlayTo Casting ====================
+
+export interface CastDevice {
+  id: string
+  name: string
+  manufacturer?: string
+  model?: string
+  host: string
+  description_url: string
+  av_transport_url: string
+  rendering_control_url?: string
+  manual?: boolean
+  last_seen: number
+}
+
+export interface CastPlaybackStatus {
+  device_id: string
+  state: 'PLAYING' | 'PAUSED_PLAYBACK' | 'STOPPED' | 'TRANSITIONING' | 'UNKNOWN' | string
+  position_seconds: number
+  duration_seconds: number
+  current_uri?: string
+}
+
+// ==================== Books / Comics / PDF Reader ====================
+
+export interface BookChapterInfo {
+  index: number
+  title: string
+  href?: string
+}
+
+export interface BookProgress {
+  location: string
+  page_index: number
+  percent: number
+  updated_at?: number
+}
+
+export interface BookManifest {
+  id: string
+  title: string
+  author?: string
+  overview?: string
+  format: 'epub' | 'cbz' | 'pdf'
+  page_count: number
+  chapters: BookChapterInfo[]
+  progress?: BookProgress
+}
+
+export interface BookEpubPageResponse {
+  index: number
+  title: string
+  html: string
+}
+

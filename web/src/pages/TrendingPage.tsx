@@ -4,30 +4,50 @@ import {
   ArrowDownWideNarrow,
   ArrowRight,
   ArrowUpNarrowWide,
+  CheckCircle2,
+  Clock,
+  Compass,
+  ExternalLink,
   Film,
   Flame,
   LayoutGrid,
   Loader2,
+  PlusCircle,
   RefreshCw,
+  Search,
   Sparkles,
+  Star,
   Tv,
 } from 'lucide-react'
+import { Link } from 'react-router-dom'
 import { api } from '../api/client'
-import type { BaseItemDto, RankingChartStatus } from '../api/types'
+import type {
+  BaseItemDto,
+  DiscoverEntry,
+  MediaRequestCreatePayload,
+  RankingChartStatus,
+} from '../api/types'
 import { MediaCard } from '../components/MediaCard'
 import { QueryErrorState } from '../components/QueryErrorState'
 import { useAuth } from '../context/AuthContext'
 import { useI18n } from '../i18n/I18nContext'
-import { FeedbackBanner, formatDateTime, formatRelativeTime } from './admin/adminUtils'
+import {
+  AdminModal,
+  adminLabel,
+  FeedbackBanner,
+  formatDateTime,
+  formatRelativeTime,
+} from './admin/adminUtils'
 
-type TrendingViewMode = 'overview' | 'tmdb' | 'douban_movie' | 'douban_tv'
+type TrendingViewMode = 'overview' | 'tmdb' | 'douban_movie' | 'douban_tv' | 'discover'
 type TmdbSubTypeFilter = 'Movie,Series' | 'Movie' | 'Series'
 
-const VIEW_TABS: Array<{ value: TrendingViewMode; labelKey: string }> = [
+const VIEW_TABS: Array<{ value: TrendingViewMode; labelKey: string; zhFallback?: string; enFallback?: string }> = [
   { value: 'overview', labelKey: 'trending.viewOverview' },
   { value: 'tmdb', labelKey: 'trending.chartTmdb' },
   { value: 'douban_movie', labelKey: 'trending.chartDoubanMovie' },
   { value: 'douban_tv', labelKey: 'trending.chartDoubanTv' },
+  { value: 'discover', labelKey: 'discover.tabTitle', zhFallback: '全网发现', enFallback: 'Discover' },
 ]
 
 const TMDB_TYPE_PILLS: Array<{ value: TmdbSubTypeFilter; labelKey: string }> = [
@@ -233,9 +253,64 @@ export function TrendingPage() {
     null,
   )
 
+  const [discoverSource, setDiscoverSource] = useState<'all' | 'tmdb' | 'douban'>('all')
+  const [discoverMediaType, setDiscoverMediaType] = useState<'all' | 'movie' | 'tv'>('all')
+  const [discoverQueryText, setDiscoverQueryText] = useState('')
+  const [requestTarget, setRequestTarget] = useState<DiscoverEntry | null>(null)
+  const [requestNote, setRequestNote] = useState('')
+  const [requestError, setRequestError] = useState<string | null>(null)
+
+  const L = (
+    key: string,
+    zh: string,
+    en: string,
+    vars?: Record<string, string | number>,
+  ) => adminLabel(t, locale, key, zh, en, vars)
+
   const { data: rankings } = useQuery({
     queryKey: ['rankings'],
     queryFn: () => api.getRankingsSummary(),
+  })
+
+  const discoverQuery = useQuery({
+    queryKey: ['discoverMedia', discoverSource, discoverMediaType, discoverQueryText.trim()],
+    queryFn: () =>
+      api.discoverMedia({
+        source: discoverSource === 'all' ? undefined : discoverSource,
+        media_type: discoverMediaType === 'all' ? undefined : discoverMediaType,
+        q: discoverQueryText.trim() || undefined,
+      }),
+    enabled: viewMode === 'discover',
+  })
+
+  const createRequestMutation = useMutation({
+    mutationFn: (payload: MediaRequestCreatePayload) => api.createMediaRequest(payload),
+    onSuccess: async (res) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['discoverMedia'] }),
+        queryClient.invalidateQueries({ queryKey: ['mediaRequests'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin', 'mediaRequests'] }),
+      ])
+      setFeedback({
+        type: 'success',
+        message: L(
+          'requests.createSuccess',
+          '已提交求片请求「{{title}}」',
+          'Submitted request for "{{title}}"',
+          { title: res.request.title },
+        ),
+      })
+      setRequestTarget(null)
+      setRequestNote('')
+      setRequestError(null)
+    },
+    onError: (err) => {
+      setRequestError(
+        err instanceof Error
+          ? err.message
+          : L('requests.createFailed', '提交求片失败', 'Failed to submit request'),
+      )
+    },
   })
 
   const isOverview = viewMode === 'overview'
@@ -521,7 +596,9 @@ export function TrendingPage() {
                 ? 'bg-emerald-500 text-zinc-950 shadow-sm'
                 : tab.value === 'douban_tv'
                   ? 'bg-sky-500 text-zinc-950 shadow-sm'
-                  : 'bg-amber-500 text-zinc-950 shadow-sm'
+                  : tab.value === 'discover'
+                    ? 'bg-violet-500 text-white shadow-sm'
+                    : 'bg-amber-500 text-zinc-950 shadow-sm'
             return (
               <button
                 key={tab.value}
@@ -537,54 +614,252 @@ export function TrendingPage() {
                 {tab.value === 'tmdb' && <Flame className="h-3.5 w-3.5" />}
                 {tab.value === 'douban_movie' && <Film className="h-3.5 w-3.5" />}
                 {tab.value === 'douban_tv' && <Tv className="h-3.5 w-3.5" />}
-                <span>{t(tab.labelKey)}</span>
+                {tab.value === 'discover' && <Compass className="h-3.5 w-3.5" />}
+                <span>
+                  {tab.zhFallback && tab.enFallback
+                    ? L(tab.labelKey, tab.zhFallback, tab.enFallback)
+                    : t(tab.labelKey)}
+                </span>
               </button>
             )
           })}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          {isAnyFetching && <span className="text-xs text-zinc-500">{t('trending.updating')}</span>}
-          <div className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs">
-            <select
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value)}
-              aria-label={t('trending.sortByAria')}
-              className="bg-transparent text-zinc-200 outline-none"
-            >
-              {SORT_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value} className="bg-zinc-900 text-zinc-100">
-                  {t('trending.sortByPrefix', { label: t(opt.labelKey) })}
-                </option>
-              ))}
-            </select>
-          </div>
+        {viewMode !== 'discover' && (
+          <div className="flex flex-wrap items-center gap-2.5">
+            {isAnyFetching && <span className="text-xs text-zinc-500">{t('trending.updating')}</span>}
+            <div className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs">
+              <select
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value)}
+                aria-label={t('trending.sortByAria')}
+                className="bg-transparent text-zinc-200 outline-none"
+              >
+                {SORT_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value} className="bg-zinc-900 text-zinc-100">
+                    {t('trending.sortByPrefix', { label: t(opt.labelKey) })}
+                  </option>
+                ))}
+              </select>
+            </div>
 
-          <button
-            type="button"
-            onClick={() =>
-              setSortOrder((prev) => (prev === 'Descending' ? 'Ascending' : 'Descending'))
-            }
-            className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs text-zinc-200 transition-colors hover:bg-white/10"
-            title={t('trending.toggleSortOrderTitle')}
-          >
-            {sortOrder === 'Descending' ? (
-              <>
-                <ArrowDownWideNarrow className="h-3.5 w-3.5 text-amber-400" />
-                <span>{t('trending.sortDesc')}</span>
-              </>
-            ) : (
-              <>
-                <ArrowUpNarrowWide className="h-3.5 w-3.5 text-amber-400" />
-                <span>{t('trending.sortAsc')}</span>
-              </>
-            )}
-          </button>
-        </div>
+            <button
+              type="button"
+              onClick={() =>
+                setSortOrder((prev) => (prev === 'Descending' ? 'Ascending' : 'Descending'))
+              }
+              className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs text-zinc-200 transition-colors hover:bg-white/10"
+              title={t('trending.toggleSortOrderTitle')}
+            >
+              {sortOrder === 'Descending' ? (
+                <>
+                  <ArrowDownWideNarrow className="h-3.5 w-3.5 text-amber-400" />
+                  <span>{t('trending.sortDesc')}</span>
+                </>
+              ) : (
+                <>
+                  <ArrowUpNarrowWide className="h-3.5 w-3.5 text-amber-400" />
+                  <span>{t('trending.sortAsc')}</span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* 三分栏总览 / 单栏聚焦视图 */}
-      {isOverview ? (
+      {/* 三分栏总览 / 单栏聚焦视图 / 全网发现 */}
+      {viewMode === 'discover' ? (
+        <section
+          aria-label={L('discover.tabTitle', '全网发现', 'Discover')}
+          className="space-y-5 rounded-3xl border border-violet-500/25 bg-gradient-to-br from-violet-950/30 via-indigo-950/15 to-zinc-950/90 p-5 shadow-xl shadow-black/25 sm:p-6"
+        >
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            <div>
+              <h2 className="flex items-center gap-2 text-lg font-bold text-white sm:text-xl">
+                <Compass className="h-5 w-5 text-violet-400" />
+                <span>{L('discover.tabTitle', '全网发现', 'Discover')}</span>
+              </h2>
+              <p className="mt-1 text-xs text-zinc-400">
+                {L(
+                  'discover.subtitle',
+                  '浏览 TMDB 与豆瓣热门作品，实时查看是否已入库，缺失影片可一键发起求片。',
+                  'Browse TMDB and Douban titles, see what is in your library, and request missing media.',
+                )}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
+                <input
+                  type="text"
+                  value={discoverQueryText}
+                  onChange={(e) => setDiscoverQueryText(e.target.value)}
+                  placeholder={L('discover.searchPlaceholder', '筛选全网片名...', 'Filter titles...')}
+                  className="w-44 rounded-xl border border-white/10 bg-black/40 py-1.5 pl-8 pr-3 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-violet-400/60 sm:w-56"
+                />
+              </div>
+
+              <div className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1 text-xs">
+                {(['all', 'tmdb', 'douban'] as const).map((src) => (
+                  <button
+                    key={src}
+                    type="button"
+                    onClick={() => setDiscoverSource(src)}
+                    className={`rounded-lg px-2.5 py-1 font-medium transition-colors ${
+                      discoverSource === src
+                        ? 'bg-violet-500 text-white'
+                        : 'text-zinc-400 hover:text-zinc-100'
+                    }`}
+                  >
+                    {src === 'all'
+                      ? L('discover.sourceAll', '全部来源', 'All')
+                      : src === 'tmdb'
+                        ? 'TMDB'
+                        : L('discover.sourceDouban', '豆瓣', 'Douban')}
+                  </button>
+                ))}
+              </div>
+
+              <div className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1 text-xs">
+                {(['all', 'movie', 'tv'] as const).map((mt) => (
+                  <button
+                    key={mt}
+                    type="button"
+                    onClick={() => setDiscoverMediaType(mt)}
+                    className={`rounded-lg px-2.5 py-1 font-medium transition-colors ${
+                      discoverMediaType === mt
+                        ? 'bg-amber-500 text-zinc-950'
+                        : 'text-zinc-400 hover:text-zinc-100'
+                    }`}
+                  >
+                    {mt === 'all'
+                      ? t('common.all')
+                      : mt === 'movie'
+                        ? L('requests.typeMovie', '电影', 'Movie')
+                        : L('requests.typeTv', '剧集', 'TV Series')}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {discoverQuery.isLoading ? (
+            <div className="flex h-44 items-center justify-center">
+              <Loader2 className="h-6 w-6 animate-spin text-violet-400" />
+            </div>
+          ) : discoverQuery.isError ? (
+            <QueryErrorState
+              compact
+              title={L('discover.loadError', '无法加载全网发现列表', 'Failed to load discover feed')}
+              error={discoverQuery.error}
+              onRetry={() => void discoverQuery.refetch()}
+            />
+          ) : (discoverQuery.data?.entries?.length ?? 0) === 0 ? (
+            <div className="rounded-2xl border border-dashed border-white/12 bg-black/20 px-6 py-12 text-center text-xs text-zinc-400">
+              {L('discover.empty', '未找到匹配的全网影视条目', 'No matching titles found')}
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+              {(discoverQuery.data?.entries ?? []).map((entry, idx) => (
+                <div
+                  key={`${entry.source || 'src'}-${entry.tmdb_id || entry.douban_id || entry.title}-${idx}`}
+                  className="flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/75 transition-all hover:border-violet-400/40"
+                >
+                  <div className="relative aspect-[2/3] w-full overflow-hidden bg-zinc-950">
+                    {entry.poster_url ? (
+                      <img
+                        src={entry.poster_url}
+                        alt={entry.title}
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center text-zinc-600">
+                        {entry.media_type === 'tv' ? (
+                          <Tv className="h-10 w-10" />
+                        ) : (
+                          <Film className="h-10 w-10" />
+                        )}
+                      </div>
+                    )}
+                    {typeof entry.rating === 'number' && entry.rating > 0 && (
+                      <span className="absolute right-2 top-2 inline-flex items-center gap-0.5 rounded-md bg-black/75 px-1.5 py-0.5 text-[11px] font-semibold text-amber-300 backdrop-blur-md">
+                        <Star className="h-3 w-3 fill-amber-400 text-amber-400" />
+                        {entry.rating.toFixed(1)}
+                      </span>
+                    )}
+                    {entry.source && (
+                      <span className="absolute left-2 top-2 rounded-md bg-black/75 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-zinc-200 backdrop-blur-md">
+                        {entry.source}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-1 flex-col justify-between gap-2 p-3">
+                    <div>
+                      <p className="truncate text-sm font-semibold text-zinc-100" title={entry.title}>
+                        {entry.title}
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-zinc-400">
+                        {[
+                          entry.year,
+                          entry.media_type === 'tv'
+                            ? L('requests.typeTv', '剧集', 'TV Series')
+                            : L('requests.typeMovie', '电影', 'Movie'),
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </p>
+                    </div>
+
+                    <div className="pt-1">
+                      {entry.in_library ? (
+                        entry.library_item_id ? (
+                          <Link
+                            to={`/item/${encodeURIComponent(entry.library_item_id)}`}
+                            className="inline-flex w-full items-center justify-center gap-1 rounded-xl border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/25"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            <span>{L('discover.inLibrary', '已入库', 'In Library')}</span>
+                            <ExternalLink className="h-3 w-3" />
+                          </Link>
+                        ) : (
+                          <span className="inline-flex w-full items-center justify-center gap-1 rounded-xl border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-semibold text-emerald-300">
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            <span>{L('discover.inLibrary', '已入库', 'In Library')}</span>
+                          </span>
+                        )
+                      ) : entry.request_status ? (
+                        <span className="inline-flex w-full items-center justify-center gap-1 rounded-xl border border-sky-500/35 bg-sky-500/15 px-2.5 py-1.5 text-xs font-semibold text-sky-300">
+                          <Clock className="h-3.5 w-3.5" />
+                          <span>
+                            {L('discover.requestedStatus', '已求片 ({{status}})', 'Requested ({{status}})', {
+                              status: entry.request_status,
+                            })}
+                          </span>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRequestTarget(entry)
+                            setRequestNote('')
+                            setRequestError(null)
+                          }}
+                          className="inline-flex w-full items-center justify-center gap-1 rounded-xl bg-amber-500 px-2.5 py-1.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-400"
+                        >
+                          <PlusCircle className="h-3.5 w-3.5" />
+                          <span>{L('discover.requestBtn', '求片', 'Request')}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      ) : isOverview ? (
         <div className="space-y-6">
           <TrendingSection
             title={t('trending.chartTmdb')}
@@ -689,6 +964,90 @@ export function TrendingPage() {
           isAdmin={isAdmin}
         />
       )}
+
+      {/* 全网发现求片备注弹窗 */}
+      <AdminModal
+        open={Boolean(requestTarget)}
+        title={L('discover.requestModalTitle', '发起求片请求', 'Request Media')}
+        subtitle={
+          requestTarget
+            ? [requestTarget.title, requestTarget.year].filter(Boolean).join(' · ')
+            : undefined
+        }
+        maxWidthClass="max-w-md"
+        onClose={() => {
+          if (!createRequestMutation.isPending) {
+            setRequestTarget(null)
+            setRequestNote('')
+            setRequestError(null)
+          }
+        }}
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            if (!requestTarget) return
+            setRequestError(null)
+            createRequestMutation.mutate({
+              media_type: requestTarget.media_type === 'tv' ? 'tv' : 'movie',
+              title: requestTarget.title,
+              original_title: requestTarget.original_title,
+              year: requestTarget.year,
+              tmdb_id: requestTarget.tmdb_id,
+              imdb_id: requestTarget.imdb_id,
+              douban_id: requestTarget.douban_id,
+              poster_url: requestTarget.poster_url,
+              overview: requestTarget.overview,
+              note: requestNote.trim() || undefined,
+            })
+          }}
+          className="space-y-4"
+        >
+          <FeedbackBanner
+            message={requestError ?? undefined}
+            type="error"
+            onClose={() => setRequestError(null)}
+          />
+          <div>
+            <label
+              htmlFor="discover-request-note"
+              className="mb-1.5 block text-xs font-medium text-zinc-400"
+            >
+              {L('requests.fieldNote', '备注（画质/字幕等需求）', 'Note (quality, subtitles, etc.)')}
+            </label>
+            <textarea
+              id="discover-request-note"
+              rows={3}
+              value={requestNote}
+              onChange={(e) => setRequestNote(e.target.value)}
+              placeholder={L(
+                'requests.fieldNotePlaceholder',
+                '例如：希望有 4K HDR 或双语字幕版本',
+                'e.g. Prefer 4K HDR or bilingual subtitles',
+              )}
+              className="w-full rounded-xl border border-white/10 bg-black/40 p-3 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              disabled={createRequestMutation.isPending}
+              onClick={() => setRequestTarget(null)}
+              className="rounded-xl border border-white/10 px-4 py-2 text-xs font-medium text-zinc-300 hover:bg-white/5"
+            >
+              {t('common.cancel')}
+            </button>
+            <button
+              type="submit"
+              disabled={createRequestMutation.isPending}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-60"
+            >
+              {createRequestMutation.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              <span>{L('requests.submitBtn', '提交求片', 'Submit Request')}</span>
+            </button>
+          </div>
+        </form>
+      </AdminModal>
     </div>
   )
 }

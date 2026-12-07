@@ -1772,13 +1772,6 @@ func (h *Handler) handleChannelLatestItems(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-func (h *Handler) handleCollectionMissing(w http.ResponseWriter, _ *http.Request) {
-	httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{
-		Items:            []dto.BaseItemDto{},
-		TotalRecordCount: 0,
-	})
-}
-
 func (h *Handler) handleCollectionProviderItems(w http.ResponseWriter, r *http.Request) {
 	q := httpx.ParseQuery(r)
 	if targetUID := q.Get("UserId"); targetUID != "" && !h.canAccessUserData(r, targetUID) {

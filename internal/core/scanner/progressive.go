@@ -739,8 +739,9 @@ func (s *Scanner) ScanPath(ctx context.Context, libraryID, targetPath string) (S
 	if !info.IsDir() {
 		if !strings.HasPrefix(filepath.Base(cleanTarget), ".") {
 			isPhoto := isPhotoLibrary(lib) && IsImageFile(cleanTarget) && !isSidecarArtworkForSiblingVideo(cleanTarget)
-			if IsVideoFile(cleanTarget) || IsStrmFile(cleanTarget) || IsAudioFile(cleanTarget) || isPhoto {
-				if !strings.EqualFold(lib.CollectionType, "music") && !isPhoto {
+			isBook := isBookLibrary(lib) && IsBookFile(cleanTarget)
+			if IsVideoFile(cleanTarget) || IsStrmFile(cleanTarget) || IsAudioFile(cleanTarget) || isPhoto || isBook {
+				if !strings.EqualFold(lib.CollectionType, "music") && !isPhoto && !isBook {
 					if _, isExtra := ClassifyExtraFile(root, cleanTarget); isExtra {
 						if err := s.waitIfPaused(ctx); err != nil {
 							return stats, err
@@ -1049,13 +1050,14 @@ func (s *Scanner) runPhaseAWithRootAndDepth(ctx context.Context, lib *sqlite.Lib
 			return nil
 		}
 		isPhoto := isPhotoLibrary(lib) && IsImageFile(path)
-		if !IsVideoFile(path) && !IsStrmFile(path) && !IsAudioFile(path) && !isPhoto {
+		isBook := isBookLibrary(lib) && IsBookFile(path)
+		if !IsVideoFile(path) && !IsStrmFile(path) && !IsAudioFile(path) && !isPhoto && !isBook {
 			return nil
 		}
 		if isPhoto && isSidecarArtworkForSiblingVideo(path) {
 			return nil
 		}
-		if !strings.EqualFold(lib.CollectionType, "music") && !isPhoto {
+		if !strings.EqualFold(lib.CollectionType, "music") && !isPhoto && !isBook {
 			if _, isExtra := ClassifyExtraFile(logicalRoot, path); isExtra {
 				if discovered != nil {
 					discovered[filepath.Clean(path)] = struct{}{}
@@ -1126,6 +1128,8 @@ func (s *Scanner) processDiscoveredFileWithProgress(
 	)
 	if isPhotoLibrary(lib) && IsImageFile(path) {
 		changed, err = s.indexPhoto(ctx, lib, path)
+	} else if isBookLibrary(lib) && IsBookFile(path) {
+		changed, err = s.indexBook(ctx, lib, path)
 	} else if IsAudioFile(path) {
 		var task *enrichTask
 		changed, task, err = s.indexAudio(ctx, lib, root, path, artistCache, albumCache)

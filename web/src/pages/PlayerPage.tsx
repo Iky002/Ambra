@@ -48,6 +48,7 @@ import {
 } from '../api/client'
 import type { MediaSourceInfo, MediaStream, Party } from '../api/types'
 import { AmbraLogo } from '../components/AmbraLogo'
+import { CastButton } from '../components/CastButton'
 import { WatchTogetherDrawer } from '../components/WatchTogetherDrawer'
 import { RemoteSubtitleModal } from '../components/media/RemoteSubtitleModal'
 import { useAudioPlayer } from '../context/AudioPlayerContext'
@@ -4447,6 +4448,14 @@ export function PlayerPage() {
                 </span>
               )}
             </button>
+
+            {/* 投屏 (DLNA / AirPlay / Chromecast) */}
+            <CastButton
+              itemId={item?.Id}
+              itemName={item?.Name}
+              currentPositionTicks={Math.floor((videoRef.current?.currentTime || currentTime) * 10_000_000)}
+              videoElement={videoRef.current}
+            />
 
             {/* 画中画 (PiP) */}
             {pipSupported && (
