@@ -605,3 +605,341 @@ func TestCatchupAndTunerLeases_EdgeCases(t *testing.T) {
 	relHold2()
 }
 
+func TestCatchupTranscodeEndToEnd_SingleLeaseAndFailover(t *testing.T) {
+	h, mux, _, cfg := setupLiveTVTest(t)
+	defer h.Close()
+
+	mgr := transcode.NewManager(cfg, transcode.WithCapabilities(transcode.SoftwareOnlyCapabilities()))
+	defer mgr.Close()
+	h.SetTranscodeManager(mgr)
+
+	fixedNow := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	h.nowFn = func() time.Time { return fixedNow }
+
+	h.mu.Lock()
+	h.state.TunerHosts = []TunerHostInfo{
+		{Id: "th-c1", Type: "m3u", TunerCount: 1},
+		{Id: "th-c2", Type: "m3u", TunerCount: 1},
+	}
+	h.state.Channels = []ChannelInfo{
+		{
+			Id:            "ch-cu1",
+			Name:          "News HD",
+			TvgId:         "news-hd",
+			Type:          "TvChannel",
+			TunerHostId:   "th-c1",
+			StreamUrl:     "https://93.184.216.34/live/news1.ts",
+			Catchup:       "append",
+			CatchupSource: "?start=${start}&end=${end}",
+			CatchupDays:   7,
+		},
+		{
+			Id:            "ch-cu2",
+			Name:          "News HD",
+			TvgId:         "news-hd",
+			Type:          "TvChannel",
+			TunerHostId:   "th-c2",
+			StreamUrl:     "https://93.184.216.34/live/news2.ts",
+			Catchup:       "append",
+			CatchupSource: "?start=${start}&end=${end}",
+			CatchupDays:   7,
+		},
+	}
+	h.mu.Unlock()
+
+	start := fixedNow.Add(-2 * time.Hour)
+	end := fixedNow.Add(-1 * time.Hour)
+	sUnix := strconv.FormatInt(start.Unix(), 10)
+	eUnix := strconv.FormatInt(end.Unix(), 10)
+
+	// 1. Request Catchup?transcode=true -> master playlist points to hls/main.m3u8 with catchup=1, start, end.
+	recMaster := doJSON(t, mux, http.MethodGet, "/LiveTv/Channels/ch-cu1/Catchup?start="+sUnix+"&end="+eUnix+"&transcode=true&PlaySessionId=ps-cu1&DeviceId=dev-cu1", nil)
+	if recMaster.Code != http.StatusOK {
+		t.Fatalf("expected 200 for catchup transcode master, got %d: %s", recMaster.Code, recMaster.Body.String())
+	}
+	body := recMaster.Body.String()
+	var mainRelURL string
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "hls/main.m3u8?") {
+			mainRelURL = line
+			break
+		}
+	}
+	if mainRelURL == "" {
+		t.Fatalf("expected hls/main.m3u8?... in master playlist, got:\n%s", body)
+	}
+	if !strings.Contains(mainRelURL, "catchup=1") || !strings.Contains(mainRelURL, "start="+sUnix) || !strings.Contains(mainRelURL, "end="+eUnix) {
+		t.Fatalf("expected catchup=1, start, end in master playlist child URL, got: %s", mainRelURL)
+	}
+	if got := h.ActiveTunerLeaseCount("th-c1"); got != 1 {
+		t.Fatalf("expected 1 active tuner lease on th-c1 after master, got %d", got)
+	}
+
+	// 2. Follow the exact hls/main.m3u8 URL from master -> serves catchup media playlist and reuses the SAME lease (count stays 1!).
+	recMedia := doJSON(t, mux, http.MethodGet, "/LiveTv/Channels/ch-cu1/"+mainRelURL, nil)
+	if recMedia.Code != http.StatusOK {
+		t.Fatalf("expected 200 for catchup hls/main.m3u8, got %d: %s", recMedia.Code, recMedia.Body.String())
+	}
+	if !strings.Contains(recMedia.Body.String(), "catchup=1") {
+		t.Fatalf("expected catchup=1 propagated into segment URLs in media playlist, got:\n%s", recMedia.Body.String())
+	}
+	if got := h.ActiveTunerLeaseCount("th-c1"); got != 1 {
+		t.Fatalf("expected tuner lease count on th-c1 to remain 1 (no double-count), got %d", got)
+	}
+	// Verify registered session is catchup (ItemID="livetv-catchup-ch-cu1"), NOT live TV ("livetv-ch-cu1").
+	snaps := mgr.ActiveSessions()
+	foundCatchup := false
+	for _, s := range snaps {
+		if s.ItemID == "livetv-catchup-ch-cu1" {
+			foundCatchup = true
+		}
+		if s.ItemID == "livetv-ch-cu1" {
+			t.Fatalf("unexpected live TV session registered for catchup transcode: %+v", s)
+		}
+	}
+	if !foundCatchup {
+		t.Fatalf("expected livetv-catchup-ch-cu1 session, got %+v", snaps)
+	}
+
+	// 3. Invalid catchup=1 request on hls/main.m3u8 -> 400.
+	if recBad := doJSON(t, mux, http.MethodGet, "/LiveTv/Channels/ch-cu1/hls/main.m3u8?transcode=true&catchup=1", nil); recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for catchup=1 without start, got %d", recBad.Code)
+	}
+
+	// 4. Primary th-c1 is full (held by ps-cu1) -> new catchup transcode request fails over to ch-cu2 on th-c2!
+	recFO := doJSON(t, mux, http.MethodGet, "/LiveTv/Channels/ch-cu1/Catchup?start="+sUnix+"&end="+eUnix+"&transcode=true&PlaySessionId=ps-cu2&DeviceId=dev-cu2", nil)
+	if recFO.Code != http.StatusOK {
+		t.Fatalf("expected 200 on catchup transcode failover to th-c2, got %d: %s", recFO.Code, recFO.Body.String())
+	}
+	if got := h.ActiveTunerLeaseCount("th-c2"); got != 1 {
+		t.Fatalf("expected 1 active lease on failover tuner th-c2, got %d", got)
+	}
+	foundAlt := false
+	for _, s := range mgr.ActiveSessions() {
+		if s.ItemID == "livetv-catchup-ch-cu2" {
+			foundAlt = true
+		}
+	}
+	if !foundAlt {
+		t.Fatalf("expected failover session for ch-cu2, got %+v", mgr.ActiveSessions())
+	}
+}
+
+func TestSignedStreamTargetBypass_RestrictedToStreamPathOnly(t *testing.T) {
+	h, _, _, cfg := setupLiveTVTest(t)
+	defer h.Close()
+
+	mgr := transcode.NewManager(cfg, transcode.WithCapabilities(transcode.SoftwareOnlyCapabilities()))
+	defer mgr.Close()
+	h.SetTranscodeManager(mgr)
+
+	fixedNow := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	h.nowFn = func() time.Time { return fixedNow }
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp2t")
+		_, _ = w.Write([]byte("SIGNED_OK"))
+	}))
+	defer upstream.Close()
+	h.SetStreamClient(upstream.Client())
+
+	h.mu.Lock()
+	h.state.Channels = []ChannelInfo{
+		{
+			Id:            "ch-auth",
+			Name:          "Auth Channel",
+			Type:          "TvChannel",
+			StreamUrl:     upstream.URL + "/live.ts",
+			Catchup:       "append",
+			CatchupSource: "?start=${start}&end=${end}",
+			CatchupDays:   7,
+		},
+	}
+	h.mu.Unlock()
+
+	// Mount routes with strict RequireAuth that rejects unauthenticated requests with 401.
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, AuthFuncs{
+		RequireAuth: func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-Test-Auth") != "ok" {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+				next.ServeHTTP(w, r)
+			})
+		},
+	})
+
+	// Build a valid signed target query string for ch-auth.
+	targetURL := upstream.URL + "/seg0.ts"
+	exp := fixedNow.Add(5 * time.Minute).Unix()
+	iat := fixedNow.Unix()
+	sig := h.signProxyTargetWithIATUserAndTH("ch-auth", targetURL, true, iat, exp, "", "")
+	signedQS := "target=" + strings.ReplaceAll(targetURL, ":", "%3A") + "&lan=1&iat=" + strconv.FormatInt(iat, 10) + "&exp=" + strconv.FormatInt(exp, 10) + "&sig=" + sig
+
+	// 1. /Stream with valid signed target bypasses auth middleware -> 200 OK.
+	reqStream := httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/ch-auth/Stream?"+signedQS, nil)
+	recStream := httptest.NewRecorder()
+	mux.ServeHTTP(recStream, reqStream)
+	if recStream.Code != http.StatusOK {
+		t.Fatalf("expected 200 for signed /Stream request, got %d: %s", recStream.Code, recStream.Body.String())
+	}
+
+	// 2. /Catchup with the same signed target MUST NOT bypass auth -> 401 Unauthorized!
+	startUnix := strconv.FormatInt(fixedNow.Add(-1*time.Hour).Unix(), 10)
+	reqCatchup := httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/ch-auth/Catchup?start="+startUnix+"&"+signedQS, nil)
+	recCatchup := httptest.NewRecorder()
+	mux.ServeHTTP(recCatchup, reqCatchup)
+	if recCatchup.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for /Catchup with signed target without auth, got %d", recCatchup.Code)
+	}
+
+	// 3. /hls/master.m3u8 and /hls/main.m3u8 with the same signed target MUST NOT bypass auth -> 401!
+	for _, path := range []string{
+		"/LiveTv/Channels/ch-auth/hls/master.m3u8?transcode=true&" + signedQS,
+		"/LiveTv/Channels/ch-auth/hls/main.m3u8?transcode=true&" + signedQS,
+	} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("path=%s: expected 401 without auth, got %d", path, rec.Code)
+		}
+	}
+}
+
+func TestTunerLeaseFailoverLeaksAndCatchupBounds(t *testing.T) {
+	h, mux, _, cfg := setupLiveTVTest(t)
+	defer h.Close()
+
+	mgr := transcode.NewManager(cfg, transcode.WithCapabilities(transcode.SoftwareOnlyCapabilities()))
+	defer mgr.Close()
+	h.SetTranscodeManager(mgr)
+
+	fixedNow := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	h.nowFn = func() time.Time { return fixedNow }
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp2t")
+		_, _ = w.Write([]byte("OK"))
+	}))
+	defer upstream.Close()
+	h.SetStreamClient(upstream.Client())
+
+	h.mu.Lock()
+	h.state.TunerHosts = []TunerHostInfo{
+		{Id: "th-p1", Type: "m3u", TunerCount: 1, AllowPrivateNetwork: false},
+		{Id: "th-p2", Type: "m3u", TunerCount: 1, AllowPrivateNetwork: false},
+	}
+	h.state.Channels = []ChannelInfo{
+		{
+			Id:            "ch-main",
+			Name:          "Main TV",
+			TvgId:         "main-tv",
+			Type:          "TvChannel",
+			TunerHostId:   "th-p1",
+			StreamUrl:     "https://93.184.216.34/live/main.ts",
+			Catchup:       "append",
+			CatchupSource: "?start=${start}&end=${end}",
+			CatchupDays:   7,
+		},
+		{
+			// Alternate on th-p2 with NO catchup config!
+			Id:          "ch-alt-nocatchup",
+			Name:        "Main TV",
+			TvgId:       "main-tv",
+			Type:        "TvChannel",
+			TunerHostId: "th-p2",
+			StreamUrl:   "https://93.184.216.34/live/alt.ts",
+		},
+		{
+			Id:          "ch-unsafe-url",
+			Name:        "Unsafe",
+			Type:        "TvChannel",
+			TunerHostId: "th-p2",
+			StreamUrl:   "http://10.0.0.9/live.ts",
+		},
+	}
+	h.mu.Unlock()
+
+	// 1. [Medium #15] Reject end > now+5m and end-start > 24h (returning 400).
+	startOK := fixedNow.Add(-2 * time.Hour)
+	endFuture := fixedNow.Add(10 * time.Minute)
+	if rec := doJSON(t, mux, http.MethodGet, "/LiveTv/Channels/ch-main/Catchup?start="+strconv.FormatInt(startOK.Unix(), 10)+"&end="+strconv.FormatInt(endFuture.Unix(), 10), nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for end > now+5m, got %d", rec.Code)
+	}
+	start25h := fixedNow.Add(-25 * time.Hour)
+	if rec := doJSON(t, mux, http.MethodGet, "/LiveTv/Channels/ch-main/Catchup?start="+strconv.FormatInt(start25h.Unix(), 10)+"&end="+strconv.FormatInt(fixedNow.Unix(), 10), nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for catchup duration > 24h, got %d", rec.Code)
+	}
+
+	// 2. [Medium #14] Catchup direct & transcode MUST NOT fail over to alternate without catchup config (and must NOT leak th-p2 lease).
+	relP1, _ := h.tryAcquireTunerLease("th-p1", "busy-p1", 0, false)
+	sUnix := strconv.FormatInt(startOK.Unix(), 10)
+	eUnix := strconv.FormatInt(fixedNow.Add(-1*time.Hour).Unix(), 10)
+	if rec := doJSON(t, mux, http.MethodGet, "/LiveTv/Channels/ch-main/Catchup?start="+sUnix+"&end="+eUnix, nil); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 when alternate lacks catchup config, got %d", rec.Code)
+	}
+	if got := h.ActiveTunerLeaseCount("th-p2"); got != 0 {
+		t.Fatalf("expected 0 leases on th-p2 (no leak), got %d", got)
+	}
+	if rec := doJSON(t, mux, http.MethodGet, "/LiveTv/Channels/ch-main/Catchup?start="+sUnix+"&end="+eUnix+"&transcode=true", nil); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for catchup transcode when alternate lacks catchup config, got %d", rec.Code)
+	}
+	if got := h.ActiveTunerLeaseCount("th-p2"); got != 0 {
+		t.Fatalf("expected 0 leases on th-p2 after catchup transcode 429, got %d", got)
+	}
+
+	// 3. [Medium #14] Signed sub-target on /Stream MUST NOT fail over across tuners when th-p1 is full.
+	targetURL := "https://93.184.216.34/live/seg0.ts"
+	exp := fixedNow.Add(5 * time.Minute).Unix()
+	iat := fixedNow.Unix()
+	sig := h.signProxyTargetWithIATUserAndTH("ch-main", targetURL, false, iat, exp, "", "")
+	signedQS := "target=" + strings.ReplaceAll(targetURL, ":", "%3A") + "&lan=0&iat=" + strconv.FormatInt(iat, 10) + "&exp=" + strconv.FormatInt(exp, 10) + "&sig=" + sig
+	if rec := doJSON(t, mux, http.MethodGet, "/LiveTv/Channels/ch-main/Stream?"+signedQS, nil); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for signed sub-target when primary tuner is full (no failover), got %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := h.ActiveTunerLeaseCount("th-p2"); got != 0 {
+		t.Fatalf("expected 0 leases on th-p2 for signed sub-target, got %d", got)
+	}
+
+	// 4. [Medium #14] prepareChannelTranscodeRequest validates URL BEFORE acquiring TTL tuner lease (no leak on 400).
+	h.customStreamClient = false
+	if rec := doJSON(t, mux, http.MethodGet, "/LiveTv/Channels/ch-unsafe-url/hls/master.m3u8?transcode=true&PlaySessionId=ps-unsafe", nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unsafe channel stream URL, got %d", rec.Code)
+	}
+	if got := h.ActiveTunerLeaseCount("th-p2"); got != 0 {
+		t.Fatalf("expected 0 leases on th-p2 after 400 unsafe URL, got %d", got)
+	}
+
+	// 5. [Medium #14] prepareChannelTranscodeRequest acquires stream slot BEFORE TTL tuner lease (no leak on 429 stream limit).
+	cfg.SimultaneousStreamLimit = 1
+	relSlot, okSlot := mgr.TryAcquireStreamSlot(1, "other-session")
+	if !okSlot {
+		t.Fatal("failed to hold test stream slot")
+	}
+	if rec := doJSON(t, mux, http.MethodGet, "/LiveTv/Channels/ch-alt-nocatchup/hls/master.m3u8?transcode=true&PlaySessionId=ps-limit", nil); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 when SimultaneousStreamLimit reached, got %d", rec.Code)
+	}
+	if got := h.ActiveTunerLeaseCount("th-p2"); got != 0 {
+		t.Fatalf("expected 0 leases on th-p2 after 429 stream limit, got %d", got)
+	}
+	relSlot()
+	cfg.SimultaneousStreamLimit = 0
+
+	// 6. [Medium #14] Live transcode failover keys lease consistently with resolved channel (refresh keeps count=1).
+	if rec := doJSON(t, mux, http.MethodGet, "/LiveTv/Channels/ch-main/hls/master.m3u8?transcode=true&PlaySessionId=ps-fo1&DeviceId=d1", nil); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on live transcode failover to th-p2, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doJSON(t, mux, http.MethodGet, "/LiveTv/Channels/ch-main/hls/main.m3u8?transcode=true&PlaySessionId=ps-fo1&DeviceId=d1", nil); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on follow-up main.m3u8 failover, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := h.ActiveTunerLeaseCount("th-p2"); got != 1 {
+		t.Fatalf("expected consistent single lease on th-p2 after failover master+media, got %d", got)
+	}
+	relP1()
+}
+
+

@@ -88,9 +88,12 @@ export function IdentifyModal({
           ? parsedYear
           : undefined
       return api.remoteSearch(itemType, {
+        ItemId: item.Id,
         Name: name.trim() || undefined,
         Year: validYear,
         ProviderIds: Object.keys(providerIds).length > 0 ? providerIds : undefined,
+        IndexNumber: item.IndexNumber,
+        ParentIndexNumber: item.ParentIndexNumber,
       })
     },
     onSuccess: (data) => {

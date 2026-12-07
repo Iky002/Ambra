@@ -112,6 +112,17 @@ func TestTMDBSearchCandidatesMovieAndSeries(t *testing.T) {
 		t.Fatalf("unexpected series provider/rating: %+v", series[0])
 	}
 
+	// Season and Episode item types also route to /search/tv (not /search/movie)
+	for _, tvType := range []string{"Season", "Episode"} {
+		res, err := p.SearchCandidates(context.Background(), tvType, "Breaking Bad", 2008, "zh-CN")
+		if err != nil {
+			t.Fatalf("SearchCandidates %s: %v", tvType, err)
+		}
+		if len(res) != 10 || res[0].ProviderIDs["tmdb"] != "2001" {
+			t.Fatalf("expected TV candidates for %s, got len=%d first=%+v", tvType, len(res), res)
+		}
+	}
+
 	// Error cases
 	if _, err := p.SearchCandidates(context.Background(), "Movie", "fail", 2021, ""); err == nil {
 		t.Fatal("expected error for movie 500 response")

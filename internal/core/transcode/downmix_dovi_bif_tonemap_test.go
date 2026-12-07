@@ -67,23 +67,61 @@ func TestBuildFFmpegArgs71AudioDownmix(t *testing.T) {
 }
 
 func TestBuildFFmpegArgsDolbyVisionRPUStripping(t *testing.T) {
-	caps := SoftwareOnlyCapabilities()
+	capsDoviRPU := SoftwareOnlyCapabilities()
+	capsDoviRPU.DoviStripBSF = "dovi_rpu=strip=1"
 
-	// 1. DirectStream (VideoCodec=="copy") + DOVIWithHDR10 + StripDolbyVision -> injects -bsf:v hevc_metadata=remove_dovi=1
-	for _, vrt := range []string{"DOVIWithHDR10", "doviwithhdr10", "DOVIWithHDR10Plus", "DOVIWithHLG", "DOVIWithSDR", ""} {
-		args := BuildFFmpegArgs(SessionParams{
+	capsHevcMeta := SoftwareOnlyCapabilities()
+	capsHevcMeta.DoviStripBSF = "hevc_metadata=remove_dovi=1"
+
+	capsNoBSF := SoftwareOnlyCapabilities()
+	capsNoBSF.DoviStripBSF = ""
+
+	// 1. DirectStream (VideoCodec=="copy") + HEVC source + explicit dual-layer DV + StripDolbyVision -> injects caps.DoviStripBSF
+	for _, vrt := range []string{"DOVIWithHDR10", "doviwithhdr10", "DOVIWithHDR10Plus", "DOVIWithHLG", "DOVIWithSDR"} {
+		for _, srcCodec := range []string{"hevc", "HEVC", "h265"} {
+			args := BuildFFmpegArgs(SessionParams{
+				InputPath:        "/media/dv_p8.mkv",
+				VideoCodec:       "copy",
+				AudioCodec:       "aac",
+				SourceVideoCodec: srcCodec,
+				VideoRangeType:   vrt,
+				StripDolbyVision: true,
+			}, 0, "/tmp/out", capsDoviRPU)
+			bsfIdx := indexOf(args, "-bsf:v")
+			if bsfIdx < 0 || bsfIdx+1 >= len(args) || args[bsfIdx+1] != "dovi_rpu=strip=1" {
+				t.Fatalf("src=%q vrt=%q: expected -bsf:v dovi_rpu=strip=1, got: %v", srcCodec, vrt, args)
+			}
+			if cvIdx := indexOf(args, "-c:v"); cvIdx < 0 || args[cvIdx+1] != "copy" {
+				t.Fatalf("src=%q vrt=%q: expected -c:v copy, got: %v", srcCodec, vrt, args)
+			}
+		}
+	}
+
+	// 1b. When caps.DoviStripBSF is hevc_metadata=remove_dovi=1, emits that BSF.
+	argsHevcMeta := BuildFFmpegArgs(SessionParams{
+		InputPath:        "/media/dv_p8.mkv",
+		VideoCodec:       "copy",
+		AudioCodec:       "aac",
+		SourceVideoCodec: "hevc",
+		VideoRangeType:   "DOVIWithHDR10",
+		StripDolbyVision: true,
+	}, 0, "/tmp/out", capsHevcMeta)
+	if bsfIdx := indexOf(argsHevcMeta, "-bsf:v"); bsfIdx < 0 || argsHevcMeta[bsfIdx+1] != "hevc_metadata=remove_dovi=1" {
+		t.Fatalf("expected -bsf:v hevc_metadata=remove_dovi=1, got: %v", argsHevcMeta)
+	}
+
+	// 1c. When caps.DoviStripBSF is empty or caps is nil, NEVER emit -bsf:v (prevents FFmpeg 6.x crash).
+	for _, c := range []*HWCapabilities{capsNoBSF, nil} {
+		argsNoBSF := BuildFFmpegArgs(SessionParams{
 			InputPath:        "/media/dv_p8.mkv",
 			VideoCodec:       "copy",
 			AudioCodec:       "aac",
-			VideoRangeType:   vrt,
+			SourceVideoCodec: "hevc",
+			VideoRangeType:   "DOVIWithHDR10",
 			StripDolbyVision: true,
-		}, 0, "/tmp/out", caps)
-		bsfIdx := indexOf(args, "-bsf:v")
-		if bsfIdx < 0 || bsfIdx+1 >= len(args) || args[bsfIdx+1] != "hevc_metadata=remove_dovi=1" {
-			t.Fatalf("VideoRangeType=%q: expected -bsf:v hevc_metadata=remove_dovi=1, got: %v", vrt, args)
-		}
-		if cvIdx := indexOf(args, "-c:v"); cvIdx < 0 || args[cvIdx+1] != "copy" {
-			t.Fatalf("VideoRangeType=%q: expected -c:v copy, got: %v", vrt, args)
+		}, 0, "/tmp/out", c)
+		if indexOf(argsNoBSF, "-bsf:v") >= 0 {
+			t.Fatalf("did not expect -bsf:v when DoviStripBSF is empty/nil, got: %v", argsNoBSF)
 		}
 	}
 
@@ -92,24 +130,41 @@ func TestBuildFFmpegArgsDolbyVisionRPUStripping(t *testing.T) {
 		InputPath:        "/media/dv_p8.mkv",
 		VideoCodec:       "copy",
 		AudioCodec:       "aac",
+		SourceVideoCodec: "hevc",
 		VideoRangeType:   "DOVIWithHDR10",
 		StripDolbyVision: false,
-	}, 0, "/tmp/out", caps)
+	}, 0, "/tmp/out", capsDoviRPU)
 	if indexOf(argsNoStrip, "-bsf:v") >= 0 {
 		t.Fatalf("did not expect -bsf:v when StripDolbyVision=false, got: %v", argsNoStrip)
 	}
 
-	// 3. Profile 5 DOVI (no HDR10 base layer) and non-DV ranges do NOT inject -bsf:v even if StripDolbyVision=true
-	for _, vrt := range []string{"DOVI", "HDR10", "HLG", "SDR"} {
+	// 3. Empty VideoRangeType, Profile 5 DOVI, and non-DV ranges do NOT inject -bsf:v even if StripDolbyVision=true
+	for _, vrt := range []string{"", "DOVI", "HDR10", "HLG", "SDR"} {
 		args := BuildFFmpegArgs(SessionParams{
 			InputPath:        "/media/dv_p5.mkv",
 			VideoCodec:       "copy",
 			AudioCodec:       "aac",
+			SourceVideoCodec: "hevc",
 			VideoRangeType:   vrt,
 			StripDolbyVision: true,
-		}, 0, "/tmp/out", caps)
+		}, 0, "/tmp/out", capsDoviRPU)
 		if indexOf(args, "-bsf:v") >= 0 {
 			t.Fatalf("VideoRangeType=%q: did not expect -bsf:v, got: %v", vrt, args)
+		}
+	}
+
+	// 3b. Non-HEVC source codecs do NOT inject -bsf:v even if VideoRangeType is dual-layer DV
+	for _, srcCodec := range []string{"", "h264", "av1", "vp9"} {
+		args := BuildFFmpegArgs(SessionParams{
+			InputPath:        "/media/dv_other.mkv",
+			VideoCodec:       "copy",
+			AudioCodec:       "aac",
+			SourceVideoCodec: srcCodec,
+			VideoRangeType:   "DOVIWithHDR10",
+			StripDolbyVision: true,
+		}, 0, "/tmp/out", capsDoviRPU)
+		if indexOf(args, "-bsf:v") >= 0 {
+			t.Fatalf("SourceVideoCodec=%q: did not expect -bsf:v, got: %v", srcCodec, args)
 		}
 	}
 
@@ -118,17 +173,19 @@ func TestBuildFFmpegArgsDolbyVisionRPUStripping(t *testing.T) {
 		InputPath:        "/media/dv_p8.mkv",
 		VideoCodec:       "h264",
 		AudioCodec:       "aac",
+		SourceVideoCodec: "hevc",
 		VideoRangeType:   "DOVIWithHDR10",
 		StripDolbyVision: true,
-	}, 0, "/tmp/out", caps)
+	}, 0, "/tmp/out", capsDoviRPU)
 	if indexOf(argsTranscode, "-bsf:v") >= 0 {
 		t.Fatalf("did not expect -bsf:v when transcoding video, got: %v", argsTranscode)
 	}
 
-	// 5. sessionParamsDiffer detects StripDolbyVision change
+	// 5. sessionParamsDiffer detects StripDolbyVision and SourceVideoCodec changes
 	p1 := SessionParams{
 		InputPath:        "/media/dv_p8.mkv",
 		VideoCodec:       "copy",
+		SourceVideoCodec: "hevc",
 		VideoRangeType:   "DOVIWithHDR10",
 		StripDolbyVision: false,
 	}
@@ -139,6 +196,92 @@ func TestBuildFFmpegArgsDolbyVisionRPUStripping(t *testing.T) {
 	}
 	if sessionParamsDiffer(p2, p2) {
 		t.Fatal("expected identical SessionParams with StripDolbyVision=true not to differ")
+	}
+	p3 := p2
+	p3.SourceVideoCodec = "h264"
+	if !sessionParamsDiffer(p2, p3) {
+		t.Fatal("expected sessionParamsDiffer to detect SourceVideoCodec change")
+	}
+}
+
+func TestProbeDoviStripBSF(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script mocks require unix")
+	}
+
+	tmp := t.TempDir()
+	modeFile := filepath.Join(tmp, "bsf_mode.txt")
+	fakeFFmpeg := filepath.Join(tmp, "fake-ffmpeg-bsf.sh")
+	script := fmt.Sprintf(`#!/bin/sh
+mode=$(cat %q 2>/dev/null || echo "none")
+if [ "$2" = "-hwaccels" ]; then
+  printf "Hardware acceleration methods:\n"
+  exit 0
+fi
+if [ "$2" = "-encoders" ]; then
+  printf " V..... libx264 H.264\n"
+  exit 0
+fi
+if [ "$2" = "-filters" ]; then
+  printf "Filters:\n"
+  exit 0
+fi
+if [ "$2" = "-bsfs" ]; then
+  case "$mode" in
+    dovi_rpu)
+      printf "Bitstream filters:\naac_adtstoasc\ndovi_rpu\nhevc_metadata\n"
+      exit 0
+      ;;
+    hevc_remove_dovi|hevc_no_remove_dovi)
+      printf "Bitstream filters:\naac_adtstoasc\nhevc_metadata\n"
+      exit 0
+      ;;
+    none)
+      printf "Bitstream filters:\naac_adtstoasc\n"
+      exit 0
+      ;;
+    err)
+      exit 1
+      ;;
+  esac
+fi
+if [ "$2" = "-h" ] && [ "$3" = "bsf=hevc_metadata" ]; then
+  if [ "$mode" = "hevc_remove_dovi" ]; then
+    printf "hevc_metadata AVOptions:\n  -remove_dovi <boolean> Remove Dolby Vision RPU NALUs\n"
+    exit 0
+  fi
+  printf "hevc_metadata AVOptions:\n  -aud <int> Access unit delimiter\n"
+  exit 0
+fi
+exit 0
+`, modeFile)
+	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		mode string
+		want string
+	}{
+		{"dovi_rpu", "dovi_rpu=strip=1"},
+		{"hevc_remove_dovi", "hevc_metadata=remove_dovi=1"},
+		{"hevc_no_remove_dovi", ""},
+		{"none", ""},
+		{"err", ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.mode, func(t *testing.T) {
+			if err := os.WriteFile(modeFile, []byte(tc.mode), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			caps := ProbeHardware(context.Background(), fakeFFmpeg)
+			if !caps.FFmpegAvailable {
+				t.Fatalf("expected FFmpegAvailable=true")
+			}
+			if caps.DoviStripBSF != tc.want {
+				t.Fatalf("mode=%s: got DoviStripBSF=%q, want %q", tc.mode, caps.DoviStripBSF, tc.want)
+			}
+		})
 	}
 }
 

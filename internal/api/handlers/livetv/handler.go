@@ -1450,6 +1450,14 @@ func (h *Handler) canCallerPlayMedia(r *http.Request) bool {
 	return true
 }
 
+func isLiveTVStreamPath(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	p := r.URL.Path
+	return strings.HasSuffix(p, "/Stream") || strings.HasSuffix(p, "/stream")
+}
+
 func (h *Handler) requireLiveTvStreamAccess(wrapAuth func(http.Handler) http.Handler) func(http.Handler) http.Handler {
 	authGuarded := h.requireLiveTvAccess(wrapAuth)
 	return func(next http.Handler) http.Handler {
@@ -1461,14 +1469,16 @@ func (h *Handler) requireLiveTvStreamAccess(wrapAuth func(http.Handler) http.Han
 			next.ServeHTTP(w, r)
 		}))
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			valid, revoked := h.validateSignedStreamTarget(r)
-			if revoked {
-				httpx.Error(w, http.StatusForbidden, "Live TV stream access revoked for this user")
-				return
-			}
-			if valid {
-				next.ServeHTTP(w, r)
-				return
+			if isLiveTVStreamPath(r) {
+				valid, revoked := h.validateSignedStreamTarget(r)
+				if revoked {
+					httpx.Error(w, http.StatusForbidden, "Live TV stream access revoked for this user")
+					return
+				}
+				if valid {
+					next.ServeHTTP(w, r)
+					return
+				}
 			}
 			guarded.ServeHTTP(w, r)
 		})
@@ -2022,18 +2032,26 @@ func (h *Handler) handleStreamChannel(w http.ResponseWriter, r *http.Request) {
 			if leaseTTL <= 0 {
 				leaseTTL = defaultLiveStreamLeaseTTL
 			}
-			resolvedCh, _, acquired := h.acquireChannelTunerLease(ch, func(c *ChannelInfo) string {
-				return "hls:" + c.Id + ":" + streamUID + ":" + strconv.FormatInt(sessionIAT, 10)
-			}, leaseTTL, false)
-			if !acquired {
-				httpx.Error(w, http.StatusTooManyRequests, "all tuner slots are currently in use")
-				return
-			}
-			if !isSignedSubTarget && resolvedCh != nil && resolvedCh.Id != ch.Id {
-				ch = resolvedCh
-				id = resolvedCh.Id
-				streamURL = resolvedCh.StreamUrl
-				allowPrivateLAN = h.channelAllowsPrivateLANForChannel(resolvedCh)
+			if isSignedSubTarget {
+				leaseKey := "hls:" + ch.Id + ":" + streamUID + ":" + strconv.FormatInt(sessionIAT, 10)
+				if _, acquired := h.tryAcquireTunerLease(ch.TunerHostId, leaseKey, leaseTTL, false); !acquired {
+					httpx.Error(w, http.StatusTooManyRequests, "all tuner slots are currently in use")
+					return
+				}
+			} else {
+				resolvedCh, _, acquired := h.acquireChannelTunerLease(ch, func(c *ChannelInfo) string {
+					return "hls:" + c.Id + ":" + streamUID + ":" + strconv.FormatInt(sessionIAT, 10)
+				}, leaseTTL, false)
+				if !acquired {
+					httpx.Error(w, http.StatusTooManyRequests, "all tuner slots are currently in use")
+					return
+				}
+				if resolvedCh != nil && resolvedCh.Id != ch.Id {
+					ch = resolvedCh
+					id = resolvedCh.Id
+					streamURL = resolvedCh.StreamUrl
+					allowPrivateLAN = h.channelAllowsPrivateLANForChannel(resolvedCh)
+				}
 			}
 		} else {
 			shared := h.streamHub != nil
@@ -2117,24 +2135,14 @@ func (h *Handler) prepareChannelTranscodeRequest(w http.ResponseWriter, r *http.
 		httpx.Error(w, http.StatusForbidden, "Video transcoding is disabled for this user")
 		return nil, transcode.SessionParams{}, nil, nil, false
 	}
-	params, childQ := h.buildChannelTranscodeParams(r, ch)
-	sessKey := transcode.SessionKey(params)
 
-	leaseTTL := h.leaseTTL
-	if leaseTTL <= 0 {
-		leaseTTL = defaultLiveStreamLeaseTTL
-	}
-	resolvedCh, _, acquired := h.acquireChannelTunerLease(ch, func(_ *ChannelInfo) string {
-		return "transcode:" + sessKey
-	}, leaseTTL, false)
-	if !acquired {
-		httpx.Error(w, http.StatusTooManyRequests, "all tuner slots are currently in use")
-		return nil, transcode.SessionParams{}, nil, nil, false
-	}
-	if resolvedCh != nil && resolvedCh.Id != ch.Id {
-		ch = resolvedCh
-		params, childQ = h.buildChannelTranscodeParams(r, ch)
-		sessKey = transcode.SessionKey(params)
+	if isCatchupTranscodeRequested(r) {
+		catchupURL, start, end, now, allowPrivateLAN, errMsg := h.parseAndValidateCatchupRequest(r, ch)
+		if errMsg != "" {
+			httpx.Error(w, http.StatusBadRequest, errMsg)
+			return nil, transcode.SessionParams{}, nil, nil, false
+		}
+		return h.prepareCatchupTranscodeSession(w, r, ch, catchupURL, start, end, now, allowPrivateLAN)
 	}
 
 	allowLAN := h.channelAllowsPrivateLANForChannel(ch)
@@ -2142,19 +2150,44 @@ func (h *Handler) prepareChannelTranscodeRequest(w http.ResponseWriter, r *http.
 		httpx.Error(w, http.StatusBadRequest, "unsafe channel stream url")
 		return nil, transcode.SessionParams{}, nil, nil, false
 	}
-	releaseSlot := func() {}
-	if h.cfg != nil {
-		if limit := h.cfg.Snapshot().SimultaneousStreamLimit; limit > 0 {
-			rel, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, sessKey)
-			if !allowed {
-				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
-				return nil, transcode.SessionParams{}, nil, nil, false
-			}
-			releaseSlot = rel
+
+	cands := []*ChannelInfo{ch}
+	for _, alt := range h.findAlternateTunerChannels(ch) {
+		altCopy := alt
+		altAllowLAN := h.channelAllowsPrivateLANForChannel(&altCopy)
+		if h.validateStreamURL(strings.TrimSpace(altCopy.StreamUrl), altAllowLAN) != nil {
+			continue
 		}
+		cands = append(cands, &altCopy)
 	}
-	h.transcodeMgr.TouchSession(sessKey)
-	return ch, params, childQ, releaseSlot, true
+
+	leaseTTL := h.leaseTTL
+	if leaseTTL <= 0 {
+		leaseTTL = defaultLiveStreamLeaseTTL
+	}
+	for _, cand := range cands {
+		params, childQ := h.buildChannelTranscodeParams(r, cand)
+		sessKey := transcode.SessionKey(params)
+		releaseSlot := func() {}
+		if h.cfg != nil {
+			if limit := h.cfg.Snapshot().SimultaneousStreamLimit; limit > 0 {
+				rel, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, sessKey)
+				if !allowed {
+					httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
+					return nil, transcode.SessionParams{}, nil, nil, false
+				}
+				releaseSlot = rel
+			}
+		}
+		if _, acquired := h.tryAcquireTunerLease(cand.TunerHostId, "transcode:"+sessKey, leaseTTL, false); acquired {
+			h.transcodeMgr.TouchSession(sessKey)
+			return cand, params, childQ, releaseSlot, true
+		}
+		releaseSlot()
+	}
+
+	httpx.Error(w, http.StatusTooManyRequests, "all tuner slots are currently in use")
+	return nil, transcode.SessionParams{}, nil, nil, false
 }
 
 func (h *Handler) buildChannelTranscodeParams(r *http.Request, ch *ChannelInfo) (transcode.SessionParams, url.Values) {

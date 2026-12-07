@@ -819,7 +819,10 @@ func (p *Provider) SearchCandidates(ctx context.Context, itemType, query string,
 		lang = snap.language
 	}
 
-	isSeries := strings.EqualFold(itemType, "series") || strings.EqualFold(itemType, "tv")
+	isSeries := strings.EqualFold(itemType, "series") ||
+		strings.EqualFold(itemType, "tv") ||
+		strings.EqualFold(itemType, "season") ||
+		strings.EqualFold(itemType, "episode")
 	params := url.Values{}
 	params.Set("language", lang)
 	params.Set("query", strings.TrimSpace(query))

@@ -22,7 +22,13 @@ import (
 )
 
 type recordingMetaProvider struct {
-	queries []plugins.MediaQuery
+	queries              []plugins.MediaQuery
+	candidateSearchCalls int
+}
+
+func (p *recordingMetaProvider) SearchCandidates(_ context.Context, _, _ string, _ int, _ string) ([]plugins.MetadataResult, error) {
+	p.candidateSearchCalls++
+	return []plugins.MetadataResult{{Name: "Wrong Movie Candidate"}}, nil
 }
 
 func (p *recordingMetaProvider) Manifest() plugins.Manifest {
@@ -195,7 +201,7 @@ func TestRemoteSearch_SeasonAndEpisode_ManualIdentify(t *testing.T) {
 		t.Fatalf("unexpected explicit season query: %+v", qS)
 	}
 
-	// Season with own ProviderIDs and empty Name inherits Series Name and uses own ProviderIDs.
+	// Season with own ProviderIDs and empty Name inherits Series Name, preserves own ProviderIDs, and merges missing parent Series ProviderIDs.
 	unnamedSeason := &sqlite.ItemRecord{
 		ID: guid.New(), LibraryID: tvLib.ID, ParentID: seriesRec.ID,
 		Type: "Season", Name: "", IndexNumber: &s2Idx,
@@ -205,8 +211,35 @@ func TestRemoteSearch_SeasonAndEpisode_ManualIdentify(t *testing.T) {
 	if rec := call(adminLogin.AccessToken, http.MethodPost, "/Items/RemoteSearch/Season", `{"ItemId":"`+unnamedSeason.ID+`","SearchInfo":{}}`); rec.Code != http.StatusOK {
 		t.Fatalf("unnamed season search failed: %d", rec.Code)
 	}
-	if qU := prov.queries[4]; qU.ProviderIDs["Bangumi"] != "4242" {
-		t.Fatalf("expected own ProviderIDs preserved, got %+v", qU)
+	if qU := prov.queries[4]; qU.ProviderIDs["Bangumi"] != "4242" || qU.ProviderIDs["Tmdb"] != "209867" || qU.Title != "Frieren" {
+		t.Fatalf("expected own ProviderIDs preserved and parent Series ProviderIDs/Name merged, got %+v", qU)
+	}
+
+	// Explicit Season 0 (Specials) IndexNumber=0 is NOT overwritten by DB rec.IndexNumber (2), and explicit ProviderIds key is NOT overwritten by parent Series.
+	if rec := call(adminLogin.AccessToken, http.MethodPost, "/Items/RemoteSearch/Season",
+		`{"ItemId":"`+unnamedSeason.ID+`","SearchInfo":{"IndexNumber":0,"ProviderIds":{"Tmdb":"custom-tmdb"}}}`); rec.Code != http.StatusOK {
+		t.Fatalf("season 0 search failed: %d", rec.Code)
+	}
+	if qS0 := prov.queries[5]; qS0.SeasonNumber != 0 || qS0.ProviderIDs["Tmdb"] != "custom-tmdb" || qS0.ProviderIDs["Bangumi"] != "4242" {
+		t.Fatalf("expected Season 0 preserved and explicit Tmdb not overwritten while merging Bangumi, got %+v", qS0)
+	}
+
+	// Explicit Episode in Season 0 (ParentIndexNumber=0, IndexNumber=1) is NOT overwritten by DB rec.ParentIndexNumber (2).
+	if rec := call(adminLogin.AccessToken, http.MethodPost, "/Items/RemoteSearch/Episode",
+		`{"ItemId":"`+epRec.ID+`","SearchInfo":{"ParentIndexNumber":0,"IndexNumber":1}}`); rec.Code != http.StatusOK {
+		t.Fatalf("episode season 0 search failed: %d", rec.Code)
+	}
+	if qEp0 := prov.queries[6]; qEp0.SeasonNumber != 0 || qEp0.EpisodeNumber != 1 || qEp0.ProviderIDs["Tmdb"] != "209867" {
+		t.Fatalf("expected Episode Season 0 preserved and parent Series Tmdb merged, got %+v", qEp0)
+	}
+
+	// Season/Episode without ProviderIDs must NOT call movie-oriented SearchCandidates.
+	if rec := call(adminLogin.AccessToken, http.MethodPost, "/Items/RemoteSearch/Season",
+		`{"SearchInfo":{"Name":"Specials","IndexNumber":0}}`); rec.Code != http.StatusOK {
+		t.Fatalf("season name-only search failed: %d", rec.Code)
+	}
+	if prov.candidateSearchCalls != 0 {
+		t.Fatalf("expected SearchCandidates not called for Season/Episode, got %d calls", prov.candidateSearchCalls)
 	}
 
 	// 4. Apply Season and Episode results via /Items/RemoteSearch/Apply/{Id}.

@@ -532,7 +532,7 @@ describe('Worker D 全量安全、播放器内核、音乐会话与影院前台�
     })
     metaView.unmount()
 
-    // 3. ItemDetailPage: Episode 隐藏独立「识别」按钮，放开「合并多版本」，且普通用户开启 EnableContentDeletion 可见删除按钮
+    // 3. ItemDetailPage: Episode 对管理员开放「识别」与「合并多版本」，且普通用户开启 EnableContentDeletion 可见删除按钮
     vi.spyOn(api, 'getItem').mockResolvedValue({
       Id: 'ep-merge-1',
       Name: '试播集',
@@ -549,7 +549,7 @@ describe('Worker D 全量安全、播放器内核、音乐会话与影院前台�
       ['/item/ep-merge-1'],
     )
     await screen.findByText('试播集')
-    expect(screen.queryByRole('button', { name: /识别/ })).toBeNull()
+    expect(screen.getByRole('button', { name: /识别/ })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /合并版本|合并多版本/ })).toBeInTheDocument()
     epAdminView.unmount()
 

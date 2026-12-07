@@ -10,7 +10,7 @@ import {
   Users,
   X,
 } from 'lucide-react'
-import { api } from '../api/client'
+import { api, ApiError } from '../api/client'
 import type { Party, PartyMessage } from '../api/types'
 import { useI18n } from '../i18n/I18nContext'
 
@@ -35,6 +35,7 @@ export function WatchTogetherDrawer({
   itemId,
   itemName,
   currentUserId,
+  currentUserName,
   isAdmin = false,
   currentPositionTicks = 0,
   isPaused = false,
@@ -66,11 +67,23 @@ export function WatchTogetherDrawer({
     const loadState = async () => {
       try {
         if (activeParty) {
+          let partyNotFound = false
           const [freshParty, msgRes] = await Promise.all([
-            api.getParty(activeParty.Id).catch(() => activeParty),
+            api.getParty(activeParty.Id).catch((err: unknown) => {
+              if (err instanceof ApiError && err.status === 404) {
+                partyNotFound = true
+                return null
+              }
+              return activeParty
+            }),
             api.getPartyMessages(activeParty.Id, 0, 100).catch(() => null),
           ])
           if (cancelled) return
+          if (partyNotFound) {
+            onPartyChange(null)
+            setMessages([])
+            return
+          }
           if (freshParty) onPartyChange(freshParty)
           if (msgRes?.Items) {
             setMessages(msgRes.Items)
@@ -206,6 +219,7 @@ export function WatchTogetherDrawer({
             Id: `local-${Date.now()}`,
             PartyId: activeParty.Id,
             UserId: currentUserId,
+            UserName: currentUserName,
             Text: trimmed,
             SentAt: new Date().toISOString(),
           },

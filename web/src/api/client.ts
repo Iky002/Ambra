@@ -137,7 +137,7 @@ export function buildEmbyAuthHeader(token?: string): string {
     'Client="Ambra Web"',
     'Device="Web Browser"',
     `DeviceId="${deviceId}"`,
-    'Version="0.17.0"',
+    'Version="0.17.1"',
   ]
   if (token) {
     parts.push(`Token="${token}"`)
@@ -1209,17 +1209,27 @@ export const api = {
 
   remoteSearch: (
     itemType: RemoteSearchItemType,
-    query: { Name?: string; Year?: number; ProviderIds?: Record<string, string> },
+    query: {
+      Name?: string
+      Year?: number
+      ProviderIds?: Record<string, string>
+      ItemId?: string
+      IndexNumber?: number
+      ParentIndexNumber?: number
+    },
   ) =>
     embyFetch<RemoteSearchResult[]>(
       `/emby/Items/RemoteSearch/${encodeURIComponent(itemType)}`,
       {
         method: 'POST',
         body: JSON.stringify({
+          ItemId: query.ItemId || undefined,
           SearchInfo: {
             Name: query.Name || undefined,
             Year: query.Year || undefined,
             ProviderIds: query.ProviderIds || undefined,
+            IndexNumber: query.IndexNumber,
+            ParentIndexNumber: query.ParentIndexNumber,
           },
         }),
       },
@@ -2028,8 +2038,8 @@ export const api = {
     return embyFetch<QueryResult<PartyMessage>>(`/emby/Parties/Messages?${q.toString()}`)
   },
 
-  postPartyMessage: (text: string, partyId?: string) =>
-    embyFetch<PartyMessage>('/emby/Parties/Messages', {
+  postPartyMessage: (text: string, partyId?: string): Promise<PartyMessage | void> =>
+    embyFetch<PartyMessage | void>('/emby/Parties/Messages', {
       method: 'POST',
       body: JSON.stringify({
         Text: text,

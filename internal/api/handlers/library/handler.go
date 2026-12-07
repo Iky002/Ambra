@@ -310,6 +310,20 @@ func (h *Handler) isPlaylistPublic(ctx context.Context, playlistID string) bool 
 	return vis.IsPublic
 }
 
+func (h *Handler) hydratePlaylistVisibility(ctx context.Context, item *dto.BaseItemDto) {
+	if item == nil || !strings.EqualFold(item.Type, "Playlist") {
+		return
+	}
+	pub := h.isPlaylistPublic(ctx, item.Id)
+	item.IsPublic = &pub
+}
+
+func (h *Handler) hydratePlaylistVisibilitySlice(ctx context.Context, items []dto.BaseItemDto) {
+	for i := range items {
+		h.hydratePlaylistVisibility(ctx, &items[i])
+	}
+}
+
 func (h *Handler) canViewPlaylist(r *http.Request, playlistID, parentID string) bool {
 	ownerID := guid.Normalize(parentID)
 	if ac, ok := middleware.AuthFromContext(r.Context()); ok && ac != nil && (ac.User != nil || ac.IsAPIKey) {
@@ -667,6 +681,7 @@ func (h *Handler) handleQueryItems(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
+	h.hydratePlaylistVisibilitySlice(r.Context(), items)
 	h.sanitizeItemsPathsForCaller(r, items)
 	httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{
 		Items:            items,
@@ -701,6 +716,7 @@ func (h *Handler) handleLatestItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Emby /Items/Latest returns a bare JSON array
+	h.hydratePlaylistVisibilitySlice(r.Context(), items)
 	h.sanitizeItemsPathsForCaller(r, items)
 	httpx.JSON(w, http.StatusOK, items)
 }
@@ -751,6 +767,7 @@ func (h *Handler) handleResumeItems(w http.ResponseWriter, r *http.Request) {
 			items = filtered[reqStart:end]
 		}
 	}
+	h.hydratePlaylistVisibilitySlice(r.Context(), items)
 	h.sanitizeItemsPathsForCaller(r, items)
 	httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{
 		Items:            items,
@@ -842,6 +859,7 @@ func (h *Handler) handleGetItem(w http.ResponseWriter, r *http.Request) {
 			playback.ApplyTrackSelection(&item.MediaSources[i], userCfg, userData, serverDefaultLang)
 		}
 	}
+	h.hydratePlaylistVisibility(r.Context(), item)
 	h.sanitizeItemPathsForCaller(r, item)
 	httpx.JSON(w, http.StatusOK, item)
 }

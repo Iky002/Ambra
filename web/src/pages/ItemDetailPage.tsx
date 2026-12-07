@@ -765,8 +765,7 @@ export function ItemDetailPage() {
       (Boolean(user?.Policy?.EnableSyncTranscoding) &&
         Boolean(user?.Policy?.EnableContentDownloading)))
   const canDeleteItem = Boolean(user?.Policy?.IsAdministrator || user?.Policy?.EnableContentDeletion)
-  const canIdentifyItem =
-    item.Type !== 'Episode' && item.Type !== 'Season' && item.Type !== 'Audio'
+  const canIdentifyItem = item.Type !== 'Audio'
   const canMergeVersions =
     item.Type === 'Movie' || item.Type === 'Video' || item.Type === 'Episode'
 
