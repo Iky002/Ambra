@@ -71,12 +71,18 @@ func TestPerUserHLSRateAndStreamLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	pol := sqlite.DefaultUserPolicy(false)
+	pol.EnableVideoPlaybackTranscoding = true
 	pol.SimultaneousStreamLimit = 1
 	pol.RemoteClientBitrateLimit = 1_200_000
 	if err := userRepo.UpdateUserPolicy(ctx, u.ID, pol); err != nil {
 		t.Fatal(err)
 	}
 	u.Policy = pol
+
+	defaultUser, err := authSvc.CreateUser(ctx, "hls_default_no_tc", "pass1234", false)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	h := New(libRepo, mgr, cfg)
 	h.SetUserRepo(userRepo)
@@ -116,5 +122,14 @@ func TestPerUserHLSRateAndStreamLimits(t *testing.T) {
 	mux.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 when per-user SimultaneousStreamLimit=1 is occupied, got %d body=%s", rec2.Code, rec2.Body.String())
+	}
+
+	// 3. Default regular user (EnableVideoPlaybackTranscoding=false) gets 403 on HLS transcode
+	reqDefault := httptest.NewRequest(http.MethodGet, "/Videos/"+item.ID+"/master.m3u8?VideoCodec=h264", nil)
+	reqDefault = reqDefault.WithContext(middleware.WithAuthContext(reqDefault.Context(), &middleware.AuthContext{User: defaultUser}))
+	recDefault := httptest.NewRecorder()
+	mux.ServeHTTP(recDefault, reqDefault)
+	if recDefault.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for default regular user on HLS transcode, got %d body=%s", recDefault.Code, recDefault.Body.String())
 	}
 }

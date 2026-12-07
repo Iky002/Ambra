@@ -40,6 +40,11 @@ func TestCompatExtV0109AuditM19M25L12L18(t *testing.T) {
 	authSvc := auth.NewService(userRepo, cfg)
 
 	alice, _ := authSvc.CreateUser(ctx, "alice_109", "pass1234", false)
+	alicePol := alice.Policy
+	alicePol.EnableContentDownloading = true
+	alicePol.EnableSyncTranscoding = true
+	_ = userRepo.UpdateUserPolicy(ctx, alice.ID, alicePol)
+	alice.Policy = alicePol
 	bob, _ := authSvc.CreateUser(ctx, "bob_109", "pass1234", false)
 	_, _ = authSvc.CreateUser(ctx, "admin_109", "pass1234", true)
 	aliceAuth, _ := authSvc.AuthenticateByName(ctx, "alice_109", "pass1234", "", auth.ClientInfo{DeviceID: "d-a"})
@@ -250,6 +255,12 @@ printf 'TS-SEGMENT-ZERO' > "$dir/seg_0.ts"
 	libRepo := sqlite.NewLibraryRepo(store)
 	authSvc := auth.NewService(userRepo, cfg)
 	alice, _ := authSvc.CreateUser(ctx, "alice_real", "pass1234", false)
+	alicePol := alice.Policy
+	alicePol.EnableContentDownloading = true
+	alicePol.EnableSyncTranscoding = true
+	alicePol.EnableVideoPlaybackTranscoding = true
+	_ = userRepo.UpdateUserPolicy(ctx, alice.ID, alicePol)
+	alice.Policy = alicePol
 	aliceAuth, _ := authSvc.AuthenticateByName(ctx, "alice_real", "pass1234", "", auth.ClientInfo{DeviceID: "d-ar"})
 
 	lib, _ := libRepo.CreateLibrary(ctx, "Movies", "movies", []string{libDir})
@@ -363,7 +374,10 @@ func TestLiveRecordingHLSApiKeyPropagationAndDirectStreamLimit(t *testing.T) {
 	userRepo := sqlite.NewUserRepo(store)
 	libRepo := sqlite.NewLibraryRepo(store)
 	authSvc := auth.NewService(userRepo, cfg)
-	_, _ = authSvc.CreateUser(ctx, "alice_rec", "pass1234", false)
+	aliceRec, _ := authSvc.CreateUser(ctx, "alice_rec", "pass1234", false)
+	aliceRecPol := aliceRec.Policy
+	aliceRecPol.EnableVideoPlaybackTranscoding = true
+	_ = userRepo.UpdateUserPolicy(ctx, aliceRec.ID, aliceRecPol)
 	aliceAuth, _ := authSvc.AuthenticateByName(ctx, "alice_rec", "pass1234", "", auth.ClientInfo{DeviceID: "d-rec"})
 
 	recFile := filepath.Join(recDir, "rec_tok.ts")

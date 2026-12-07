@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { ChevronLeft, ChevronRight, Clock, Play, Tv } from 'lucide-react'
+import { ChevronLeft, ChevronRight, Clock, History, Play, Tv } from 'lucide-react'
 import type { LiveTvChannelInfo } from '../api/types'
 import { useI18n } from '../i18n/I18nContext'
 
@@ -12,11 +12,24 @@ export interface EpgGridProgram {
   EndDate?: string
 }
 
+export function isProgramCatchupEligible(
+  channel: LiveTvChannelInfo,
+  startMs: number,
+  endMs: number,
+  nowMs: number,
+): boolean {
+  if (!channel.Catchup || !channel.Catchup.trim()) return false
+  if (endMs > nowMs) return false
+  const days = channel.CatchupDays && channel.CatchupDays > 0 ? channel.CatchupDays : 7
+  return nowMs - startMs <= days * 86_400_000
+}
+
 interface EpgGuideGridProps {
   channels: LiveTvChannelInfo[]
   programs: EpgGridProgram[]
   nowMs: number
   onSelectChannel: (channelId: string) => void
+  onPlayCatchup?: (channel: LiveTvChannelInfo, program: EpgGridProgram) => void
 }
 
 const SLOT_MINUTES = 30
@@ -35,6 +48,7 @@ export function EpgGuideGrid({
   programs,
   nowMs,
   onSelectChannel,
+  onPlayCatchup,
 }: EpgGuideGridProps) {
   const { t } = useI18n()
   const [hourOffset, setHourOffset] = useState(0)
@@ -242,22 +256,41 @@ export function EpgGuideGrid({
                           ((clampedEnd - clampedStart) / TOTAL_WINDOW_MS) * TOTAL_GRID_WIDTH_PX - 3,
                         )
                         const isLive = nowMs >= startMs && nowMs < endMs
+                        const isCatchup = isProgramCatchupEligible(ch, startMs, endMs, nowMs)
                         return (
                           <button
                             key={prog.Id || `${ch.Id}-${idx}`}
                             type="button"
                             data-testid={`epg-prog-block-${prog.Id || idx}`}
-                            onClick={() => setSelectedProgram({ program: prog, channel: ch })}
+                            onClick={() => {
+                              setSelectedProgram({ program: prog, channel: ch })
+                              if (isCatchup && onPlayCatchup) {
+                                onPlayCatchup(ch, prog)
+                              }
+                            }}
                             style={{ left: `${leftPx + 1}px`, width: `${widthPx}px` }}
                             className={`absolute top-1.5 bottom-1.5 overflow-hidden rounded-lg border px-2 py-1 text-left transition-colors ${
                               isLive
                                 ? 'border-amber-400/45 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30'
-                                : 'border-white/10 bg-white/[0.05] text-zinc-200 hover:border-white/25 hover:bg-white/[0.1]'
+                                : isCatchup
+                                  ? 'border-sky-400/35 bg-sky-500/15 text-sky-100 hover:border-sky-400/60 hover:bg-sky-500/25'
+                                  : 'border-white/10 bg-white/[0.05] text-zinc-200 hover:border-white/25 hover:bg-white/[0.1]'
                             }`}
                           >
-                            <p className="truncate text-[11px] font-semibold">
-                              {prog.Name || t('liveTvUi.epgNoProgramInfo')}
-                            </p>
+                            <div className="flex items-center gap-1">
+                              <p className="truncate text-[11px] font-semibold">
+                                {prog.Name || t('liveTvUi.epgNoProgramInfo')}
+                              </p>
+                              {isCatchup && (
+                                <span
+                                  data-testid={`epg-catchup-badge-${prog.Id || idx}`}
+                                  className="inline-flex shrink-0 items-center gap-0.5 rounded bg-sky-500/25 px-1 py-0.5 text-[9px] font-semibold text-sky-200"
+                                >
+                                  <History className="h-2.5 w-2.5" />
+                                  {t('liveTvUi.catchupBadge')}
+                                </span>
+                              )}
+                            </div>
                             <p className="truncate font-mono text-[10px] text-zinc-400">
                               {formatSlotTime(startMs)}–{formatSlotTime(endMs)}
                             </p>

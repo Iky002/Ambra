@@ -57,6 +57,8 @@ func TestAuditWave1_CompatMediaHardeningAndParity(t *testing.T) {
 	viewerPol := viewer.Policy
 	viewerPol.EnableAllFolders = true
 	viewerPol.EnableLiveTvAccess = false
+	viewerPol.EnableVideoPlaybackTranscoding = true
+	viewerPol.EnableAudioPlaybackTranscoding = true
 	viewerPol.BlockUnratedItems = []string{"Movie"}
 	viewerPol.AllowedTags = []string{"family"}
 	_ = userRepo.UpdateUserPolicy(ctx, viewer.ID, viewerPol)

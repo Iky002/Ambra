@@ -27,7 +27,13 @@ import { useAuth } from '../context/AuthContext'
 import { useI18n } from '../i18n/I18nContext'
 import { formatTicks } from '../player/subtitleUtils'
 
-export type HomeSectionId = 'hero' | 'myMedia' | 'continueWatching' | 'nextUp' | 'latest'
+export type HomeSectionId =
+  | 'hero'
+  | 'myMedia'
+  | 'continueWatching'
+  | 'nextUp'
+  | 'recommendations'
+  | 'latest'
 
 export interface HomeSectionPref {
   id: HomeSectionId
@@ -39,6 +45,7 @@ const DEFAULT_HOME_SECTIONS: HomeSectionPref[] = [
   { id: 'myMedia', visible: true },
   { id: 'continueWatching', visible: true },
   { id: 'nextUp', visible: true },
+  { id: 'recommendations', visible: true },
   { id: 'latest', visible: true },
 ]
 
@@ -265,6 +272,16 @@ export function HomePage() {
     void refetchNextUp()
   }
 
+  const recommendationsVisible = homeSections.some(
+    (s) => s.id === 'recommendations' && s.visible,
+  )
+  const { data: recommendationCategories = [] } = useQuery({
+    queryKey: ['movieRecommendations', userId],
+    queryFn: () => api.getMovieRecommendations(userId, 3, 12),
+    enabled: Boolean(userId && recommendationsVisible),
+    staleTime: 60_000,
+  })
+
   const latestQueries = useQueries({
     queries: views.map((view) => ({
       queryKey: ['latestItems', userId, view.Id],
@@ -308,6 +325,7 @@ export function HomePage() {
     myMedia: t('home.myMedia'),
     continueWatching: t('home.continueWatching'),
     nextUp: t('home.nextUp'),
+    recommendations: t('home.recommendedForYou'),
     latest: t('home.latestAdded'),
   }
 
@@ -553,6 +571,38 @@ export function HomePage() {
             </HorizontalRow>
           </div>
         )
+
+      case 'recommendations': {
+        const nonEmpty = recommendationCategories.filter((c) => c.Items && c.Items.length > 0)
+        if (nonEmpty.length === 0) return null
+        return (
+          <div
+            key="recommendations"
+            data-testid="home-section-recommendations"
+            className="space-y-10"
+          >
+            {nonEmpty.map((cat) => (
+              <HorizontalRow
+                key={cat.CategoryId}
+                title={
+                  cat.BaselineItemName
+                    ? t('home.recommendedBecause', { name: cat.BaselineItemName })
+                    : t('home.recommendedForYou')
+                }
+              >
+                {cat.Items.map((item) => (
+                  <MediaCard
+                    key={item.Id}
+                    item={item}
+                    variant="poster"
+                    className="w-36 shrink-0 sm:w-40 md:w-44"
+                  />
+                ))}
+              </HorizontalRow>
+            ))}
+          </div>
+        )
+      }
 
       case 'latest':
         return (

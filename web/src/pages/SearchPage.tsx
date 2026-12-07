@@ -9,7 +9,15 @@ import { QueryErrorState } from '../components/QueryErrorState'
 import { useAuth } from '../context/AuthContext'
 import { useI18n } from '../i18n/I18nContext'
 
-type SearchTypeFilter = 'all' | 'Movie' | 'Series' | 'Music' | 'Person' | 'BoxSet'
+type SearchTypeFilter =
+  | 'all'
+  | 'Movie'
+  | 'Series'
+  | 'Music'
+  | 'Person'
+  | 'BoxSet'
+  | 'Photo'
+  | 'LiveTvChannel'
 
 const TYPE_PILLS: Array<{
   id: SearchTypeFilter
@@ -19,13 +27,16 @@ const TYPE_PILLS: Array<{
   {
     id: 'all',
     labelKey: 'common.all',
-    includeItemTypes: 'Movie,Series,Episode,BoxSet,Person,MusicArtist,MusicAlbum,Audio,Playlist',
+    includeItemTypes:
+      'Movie,Series,Episode,BoxSet,Person,MusicArtist,MusicAlbum,Audio,Playlist,Photo,LiveTvChannel',
   },
   { id: 'Movie', labelKey: 'search.typeMovie', includeItemTypes: 'Movie' },
   { id: 'Series', labelKey: 'search.typeSeries', includeItemTypes: 'Series,Episode' },
   { id: 'Music', labelKey: 'search.typeMusic', includeItemTypes: 'MusicAlbum,MusicArtist,Audio' },
   { id: 'Person', labelKey: 'detail.castAndCrew', includeItemTypes: 'Person' },
   { id: 'BoxSet', labelKey: 'collections.boxSets', includeItemTypes: 'BoxSet' },
+  { id: 'Photo', labelKey: 'search.typePhoto', includeItemTypes: 'Photo' },
+  { id: 'LiveTvChannel', labelKey: 'search.typeLiveTvChannel', includeItemTypes: 'LiveTvChannel' },
 ]
 
 function resolveSearchItemLink(item: BaseItemDto): string | undefined {
@@ -34,6 +45,9 @@ function resolveSearchItemLink(item: BaseItemDto): string | undefined {
   }
   if (item.Type === 'BoxSet' || item.Type === 'Playlist') {
     return `/collections/${encodeURIComponent(item.Id)}`
+  }
+  if (item.Type === 'LiveTvChannel') {
+    return `/livetv?channel=${encodeURIComponent(item.Id)}`
   }
   return undefined
 }

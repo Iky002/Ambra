@@ -155,6 +155,7 @@ type SessionParams struct {
 	SubtitlePath          string // external subtitle path when IsExternal
 	IsHDR                 bool   // true when source video is HDR (enables tonemap filter when transcoding)
 	VideoRangeType        string // optional Emby/Jellyfin range type: DOVI, DOVIWithHDR10, HDR10Plus, HDR10, HLG, SDR
+	StripDolbyVision      bool   // when true with VideoCodec=="copy", injects -bsf:v hevc_metadata=remove_dovi=1 for DirectStream HDR10 fallback
 	SegmentDuration       int    // seconds, default 6
 	SegmentContainer      string // "ts" (default), "mp4", "m4s"
 	DurationSec           float64
@@ -259,6 +260,19 @@ func isHDRSource(params SessionParams) bool {
 	}
 	vrt := strings.ToUpper(strings.TrimSpace(params.VideoRangeType))
 	return strings.HasPrefix(vrt, "DOVI") || vrt == "HDR10" || vrt == "HDR10PLUS" || vrt == "HLG"
+}
+
+func shouldStripDolbyVision(params SessionParams) bool {
+	if !params.StripDolbyVision {
+		return false
+	}
+	vrt := strings.ToUpper(strings.TrimSpace(params.VideoRangeType))
+	switch vrt {
+	case "", "DOVIWITHHDR10", "DOVIWITHHDR10PLUS", "DOVIWITHHLG", "DOVIWITHSDR":
+		return true
+	default:
+		return false
+	}
 }
 
 func normalizeVAAPITonemapAlgorithm(raw string) string {
@@ -594,6 +608,9 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 		// Video encoding: DirectStream (-c:v copy) vs Transcode
 		if isVideoCopy {
 			args = append(args, "-c:v", "copy")
+			if shouldStripDolbyVision(params) {
+				args = append(args, "-bsf:v", "hevc_metadata=remove_dovi=1")
+			}
 		} else {
 			args = append(args, "-c:v", encoder)
 
@@ -658,7 +675,7 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 			"-ac", strconv.Itoa(params.AudioChannels),
 		)
 		if params.AudioChannels == 2 && params.SourceAudioChannels > 2 {
-			args = append(args, "-af", "pan=stereo|FL<1.0*FL+0.707*FC+0.707*BL|FR<1.0*FR+0.707*FC+0.707*BR")
+			args = append(args, "-af", "pan=stereo|FL<1.0*FL+0.707*FC+0.707*BL+0.707*SL|FR<1.0*FR+0.707*FC+0.707*BR+0.707*SR")
 		}
 	}
 
@@ -1106,6 +1123,7 @@ func sessionParamsDiffer(a, b SessionParams) bool {
 		a.StartTimeTicks != b.StartTimeTicks ||
 		a.IsHDR != b.IsHDR ||
 		!strings.EqualFold(strings.TrimSpace(a.VideoRangeType), strings.TrimSpace(b.VideoRangeType)) ||
+		a.StripDolbyVision != b.StripDolbyVision ||
 		a.SubtitleRelativeIndex != b.SubtitleRelativeIndex ||
 		a.SegmentDuration != b.SegmentDuration ||
 		a.SoftwareCRF != b.SoftwareCRF ||

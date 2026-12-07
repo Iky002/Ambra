@@ -4,10 +4,12 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  Globe,
   Layers,
   Library,
   ListVideo,
   Loader2,
+  Lock,
   Play,
   Plus,
   Trash2,
@@ -160,6 +162,30 @@ export function CollectionsPage() {
       setFeedback({
         type: 'error',
         message: err instanceof Error ? err.message : t('collectionsUi.createFailed'),
+      })
+    },
+  })
+
+  const visibilityMutation = useMutation({
+    mutationFn: async (target: BaseItemDto) => {
+      return api.setPlaylistVisibility(target.Id, !target.IsPublic)
+    },
+    onSuccess: async (res, target) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['collections', userId] }),
+        queryClient.invalidateQueries({ queryKey: ['collection-detail', userId, target.Id] }),
+      ])
+      setFeedback({
+        type: 'success',
+        message: res.IsPublic
+          ? t('collectionsUi.playlistNowPublic')
+          : t('collectionsUi.playlistNowPrivate'),
+      })
+    },
+    onError: (err) => {
+      setFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : t('collectionsUi.visibilityUpdateFailed'),
       })
     },
   })
@@ -329,6 +355,30 @@ export function CollectionsPage() {
                 >
                   <Play className="h-3.5 w-3.5 fill-current" />
                   <span>{t('collections.playAll')}</span>
+                </button>
+              )}
+              {isSelectedPlaylist && canEditSelectedContainer && (
+                <button
+                  type="button"
+                  data-testid="playlist-visibility-toggle"
+                  disabled={visibilityMutation.isPending}
+                  onClick={() => visibilityMutation.mutate(selectedContainer)}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors ${
+                    selectedContainer.IsPublic
+                      ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                      : 'border-white/15 bg-white/[0.05] text-zinc-200 hover:bg-white/10'
+                  }`}
+                >
+                  {selectedContainer.IsPublic ? (
+                    <Globe className="h-3.5 w-3.5" />
+                  ) : (
+                    <Lock className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {selectedContainer.IsPublic
+                      ? t('collectionsUi.playlistPublic')
+                      : t('collectionsUi.playlistPrivate')}
+                  </span>
                 </button>
               )}
               {canEditSelectedContainer && (

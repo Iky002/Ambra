@@ -54,6 +54,7 @@ type UserPolicy struct {
 	EnableAudioPlaybackTranscoding bool     `json:"EnableAudioPlaybackTranscoding"`
 	EnableVideoPlaybackTranscoding bool     `json:"EnableVideoPlaybackTranscoding"`
 	EnablePlaybackRemuxing         bool     `json:"EnablePlaybackRemuxing"`
+	EnableSyncTranscoding          bool     `json:"EnableSyncTranscoding"`
 	EnableContentDeletion          bool     `json:"EnableContentDeletion"`
 	EnableContentDownloading       bool     `json:"EnableContentDownloading"`
 	EnableRemoteAccess             bool     `json:"EnableRemoteAccess"`

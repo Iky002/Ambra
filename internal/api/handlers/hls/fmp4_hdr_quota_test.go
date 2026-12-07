@@ -58,8 +58,10 @@ func TestHLSV0104SecurityFMP4InitHDRQuotaAndScopedStop(t *testing.T) {
 		},
 	}})
 
-	userA := &sqlite.UserRecord{ID: guid.New(), Name: "alice", Policy: sqlite.DefaultUserPolicy(false), Config: sqlite.DefaultUserConfig()}
-	userB := &sqlite.UserRecord{ID: guid.New(), Name: "bob", Policy: sqlite.DefaultUserPolicy(false), Config: sqlite.DefaultUserConfig()}
+	tcPol := sqlite.DefaultUserPolicy(false)
+	tcPol.EnableVideoPlaybackTranscoding = true
+	userA := &sqlite.UserRecord{ID: guid.New(), Name: "alice", Policy: tcPol, Config: sqlite.DefaultUserConfig()}
+	userB := &sqlite.UserRecord{ID: guid.New(), Name: "bob", Policy: tcPol, Config: sqlite.DefaultUserConfig()}
 	admin := &sqlite.UserRecord{ID: guid.New(), Name: "admin", IsAdmin: true, Policy: sqlite.DefaultUserPolicy(true), Config: sqlite.DefaultUserConfig()}
 	for _, u := range []*sqlite.UserRecord{userA, userB, admin} {
 		_ = userRepo.CreateUser(ctx, u)
@@ -269,7 +271,9 @@ func TestHLSInitSegmentNormalizesFMP4SegmentContainer(t *testing.T) {
 		},
 	}})
 
-	user := &sqlite.UserRecord{ID: guid.New(), Name: "alice", Policy: sqlite.DefaultUserPolicy(false), Config: sqlite.DefaultUserConfig()}
+	userPol := sqlite.DefaultUserPolicy(false)
+	userPol.EnableVideoPlaybackTranscoding = true
+	user := &sqlite.UserRecord{ID: guid.New(), Name: "alice", Policy: userPol, Config: sqlite.DefaultUserConfig()}
 	_ = userRepo.CreateUser(ctx, user)
 
 	h := New(repo, mgr, cfg)

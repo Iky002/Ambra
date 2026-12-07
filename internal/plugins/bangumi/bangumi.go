@@ -478,8 +478,16 @@ type bgmEpisode struct {
 	Desc    string  `json:"desc"`
 }
 
+const (
+	episodePageLimit = 100
+	maxEpisodePages  = 20 // safety cap: up to 2000 episodes
+)
+
 type bgmEpisodesResponse struct {
-	Data []bgmEpisode `json:"data"`
+	Data   []bgmEpisode `json:"data"`
+	Total  int          `json:"total"`
+	Limit  int          `json:"limit"`
+	Offset int          `json:"offset"`
 }
 
 func (p *Provider) fetchEpisode(ctx context.Context, snap providerSnapshot, subjectID string, seasonNum, episodeNum int) (*plugins.MetadataResult, error) {
@@ -487,44 +495,56 @@ func (p *Provider) fetchEpisode(ctx context.Context, snap providerSnapshot, subj
 	if seasonNum == 0 {
 		epType = 1
 	}
-	params := url.Values{}
-	params.Set("subject_id", subjectID)
-	params.Set("type", strconv.Itoa(epType))
-	params.Set("limit", "100")
-
-	endpoint := snap.baseURL + "/episodes?" + params.Encode()
-	body, status, err := p.doRequest(ctx, snap, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, err
-	}
-	if status == http.StatusNotFound {
-		return nil, nil
-	}
-	if status < 200 || status >= 300 {
-		return nil, fmt.Errorf("bangumi episodes HTTP %d", status)
-	}
-
-	var parsed bgmEpisodesResponse
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("bangumi episodes decode: %w", err)
-	}
-
 	want := float64(episodeNum)
-	for _, ep := range parsed.Data {
-		if ep.Sort == want || ep.Ep == want {
-			name := strings.TrimSpace(ep.NameCN)
-			if name == "" {
-				name = strings.TrimSpace(ep.Name)
+
+	for page := 0; page < maxEpisodePages; page++ {
+		offset := page * episodePageLimit
+		params := url.Values{}
+		params.Set("subject_id", subjectID)
+		params.Set("type", strconv.Itoa(epType))
+		params.Set("limit", strconv.Itoa(episodePageLimit))
+		params.Set("offset", strconv.Itoa(offset))
+
+		endpoint := snap.baseURL + "/episodes?" + params.Encode()
+		body, status, err := p.doRequest(ctx, snap, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, err
+		}
+		if status == http.StatusNotFound {
+			return nil, nil
+		}
+		if status < 200 || status >= 300 {
+			return nil, fmt.Errorf("bangumi episodes HTTP %d", status)
+		}
+
+		var parsed bgmEpisodesResponse
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return nil, fmt.Errorf("bangumi episodes decode: %w", err)
+		}
+
+		for _, ep := range parsed.Data {
+			if ep.Sort == want || ep.Ep == want {
+				name := strings.TrimSpace(ep.NameCN)
+				if name == "" {
+					name = strings.TrimSpace(ep.Name)
+				}
+				airdate := strings.TrimSpace(ep.Airdate)
+				return &plugins.MetadataResult{
+					Name:          name,
+					OriginalTitle: strings.TrimSpace(ep.Name),
+					Overview:      strings.TrimSpace(ep.Desc),
+					Year:          parseDateYear(airdate),
+					PremiereDate:  airdate,
+					ProviderIDs:   map[string]string{"Bangumi": subjectID},
+				}, nil
 			}
-			airdate := strings.TrimSpace(ep.Airdate)
-			return &plugins.MetadataResult{
-				Name:          name,
-				OriginalTitle: strings.TrimSpace(ep.Name),
-				Overview:      strings.TrimSpace(ep.Desc),
-				Year:          parseDateYear(airdate),
-				PremiereDate:  airdate,
-				ProviderIDs:   map[string]string{"Bangumi": subjectID},
-			}, nil
+		}
+
+		if len(parsed.Data) == 0 || len(parsed.Data) < episodePageLimit {
+			break
+		}
+		if parsed.Total > 0 && offset+len(parsed.Data) >= parsed.Total {
+			break
 		}
 	}
 	return nil, nil

@@ -55,6 +55,7 @@ func TestSyncV0104ItemIDCapReadyACLParentalAndMediaStreamSanitize(t *testing.T) 
 	pol := sqlite.DefaultUserPolicy(false)
 	pol.EnableAllFolders = true
 	pol.EnableContentDownloading = true
+	pol.EnableSyncTranscoding = true
 	alice := &sqlite.UserRecord{Name: "alice_v104", Policy: pol, Config: sqlite.DefaultUserConfig()}
 	_ = userRepo.CreateUser(ctx, alice)
 

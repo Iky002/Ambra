@@ -66,6 +66,7 @@ func TestHLSRBACAndLiveStreamOwnership(t *testing.T) {
 	polA := sqlite.DefaultUserPolicy(false)
 	polA.EnableAllFolders = false
 	polA.EnabledFolders = []string{libAllowed.ID}
+	polA.EnableVideoPlaybackTranscoding = true
 	userA := &sqlite.UserRecord{ID: guid.New(), Name: "userA", Policy: polA, Config: sqlite.DefaultUserConfig()}
 	_ = userRepo.CreateUser(ctx, userA)
 
@@ -323,6 +324,7 @@ func TestHLSParentalControlEnforcement(t *testing.T) {
 	maxRating := 7 // PG-13
 	kidPolicy := sqlite.DefaultUserPolicy(false)
 	kidPolicy.EnableAllFolders = true
+	kidPolicy.EnableVideoPlaybackTranscoding = true
 	kidPolicy.MaxParentalRating = &maxRating
 	kidPolicy.BlockedTags = []string{"NSFW"}
 	kid := &sqlite.UserRecord{ID: guid.New(), Name: "kid", Policy: kidPolicy, Config: sqlite.DefaultUserConfig()}

@@ -81,6 +81,7 @@ func TestRKMPPDetectionAndFilterParsing(t *testing.T) {
   ... tonemap_cuda      V->V       GPU accelerated HDR tonemapping
   ... tonemap_opencl    V->V       Perform HDR to SDR conversion
   .SC zscale            V->V       Apply resizing and colorspace conversion
+  ... tonemap           V->V       Conversion to/from different dynamic ranges
   ... scale_vaapi       V->V       Scale to/from VAAPI surfaces
   ... scale_qsv         V->V       Quick Sync Video scaling
   ... scale_cuda        V->V       GPU accelerated video resizer
@@ -90,7 +91,7 @@ func TestRKMPPDetectionAndFilterParsing(t *testing.T) {
 	parsed := ParseFilters(sampleFilters)
 	for _, want := range []string{
 		"libplacebo", "tonemap_vaapi", "vpp_qsv", "tonemap_cuda", "tonemap_opencl",
-		"zscale", "scale_vaapi", "scale_qsv", "scale_cuda", "scale_rkrga",
+		"zscale", "tonemap", "scale_vaapi", "scale_qsv", "scale_cuda", "scale_rkrga",
 	} {
 		if !parsed[want] {
 			t.Fatalf("expected tracked filter %q to be parsed, got %v", want, parsed)
@@ -424,7 +425,7 @@ func TestBuildFFmpegArgsBitmapSubtitlePostTonemapAndAudioDownmix(t *testing.T) {
 		t.Fatalf("expected -c:a libopus, got: %v", args)
 	}
 	afIdx := indexOf(args, "-af")
-	wantPan := "pan=stereo|FL<1.0*FL+0.707*FC+0.707*BL|FR<1.0*FR+0.707*FC+0.707*BR"
+	wantPan := "pan=stereo|FL<1.0*FL+0.707*FC+0.707*BL+0.707*SL|FR<1.0*FR+0.707*FC+0.707*BR+0.707*SR"
 	if afIdx < 0 || args[afIdx+1] != wantPan {
 		t.Fatalf("expected surround downmix -af %q, got: %v", wantPan, args)
 	}

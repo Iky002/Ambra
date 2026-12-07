@@ -9,6 +9,8 @@ import { AdminModal, FeedbackBanner } from '../../pages/admin/adminUtils'
 const SUPPORTED_REMOTE_SEARCH_TYPES = new Set<RemoteSearchItemType>([
   'Movie',
   'Series',
+  'Season',
+  'Episode',
   'BoxSet',
   'MusicAlbum',
   'MusicArtist',

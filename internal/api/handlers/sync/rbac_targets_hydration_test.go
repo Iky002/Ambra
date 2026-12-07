@@ -32,12 +32,15 @@ func doSyncAuthReq(t *testing.T, mux *http.ServeMux, ac *middleware.AuthContext,
 }
 
 func makeSyncAuth(id, name string, isAdmin bool) *middleware.AuthContext {
+	pol := sqlite.DefaultUserPolicy(isAdmin)
+	pol.EnableContentDownloading = true
+	pol.EnableSyncTranscoding = true
 	return &middleware.AuthContext{
 		User: &sqlite.UserRecord{
 			ID:      guid.Normalize(id),
 			Name:    name,
 			IsAdmin: isAdmin,
-			Policy:  sqlite.DefaultUserPolicy(isAdmin),
+			Policy:  pol,
 		},
 	}
 }
@@ -268,8 +271,11 @@ func TestSyncTargetsIsolationItemValidationReadyFilterAndCallerHelpers(t *testin
 	libRepo := sqlite.NewLibraryRepo(st)
 	userRepo := sqlite.NewUserRepo(st)
 
-	aliceU := &sqlite.UserRecord{Name: "alice", Policy: sqlite.DefaultUserPolicy(false), Config: sqlite.DefaultUserConfig()}
-	bobU := &sqlite.UserRecord{Name: "bob", Policy: sqlite.DefaultUserPolicy(false), Config: sqlite.DefaultUserConfig()}
+	syncPol := sqlite.DefaultUserPolicy(false)
+	syncPol.EnableContentDownloading = true
+	syncPol.EnableSyncTranscoding = true
+	aliceU := &sqlite.UserRecord{Name: "alice", Policy: syncPol, Config: sqlite.DefaultUserConfig()}
+	bobU := &sqlite.UserRecord{Name: "bob", Policy: syncPol, Config: sqlite.DefaultUserConfig()}
 	adminU := &sqlite.UserRecord{Name: "admin", IsAdmin: true, Policy: sqlite.DefaultUserPolicy(true), Config: sqlite.DefaultUserConfig()}
 	for _, u := range []*sqlite.UserRecord{aliceU, bobU, adminU} {
 		if err := userRepo.CreateUser(ctx, u); err != nil {

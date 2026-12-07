@@ -1099,23 +1099,26 @@ func (h *Handler) handleSharedLeave(w http.ResponseWriter, r *http.Request) {
 
 type remoteSearchQuery struct {
 	SearchInfo struct {
-		Name        string            `json:"Name"`
-		Year        int               `json:"Year"`
-		ProviderIds map[string]string `json:"ProviderIds"`
+		Name              string            `json:"Name"`
+		Year              int               `json:"Year"`
+		ProviderIds       map[string]string `json:"ProviderIds"`
+		IndexNumber       *int              `json:"IndexNumber"`
+		ParentIndexNumber *int              `json:"ParentIndexNumber"`
+		SeriesProviderIds map[string]string `json:"SeriesProviderIds"`
 	} `json:"SearchInfo"`
-	ItemId                  string `json:"ItemId"`
-	SearchProviderName      string `json:"SearchProviderName"`
-	IncludeDisabledProviders bool  `json:"IncludeDisabledProviders"`
+	ItemId                   string `json:"ItemId"`
+	SearchProviderName       string `json:"SearchProviderName"`
+	IncludeDisabledProviders bool   `json:"IncludeDisabledProviders"`
 }
 
 type remoteSearchResult struct {
-	Name                string            `json:"Name"`
-	ProductionYear      *int              `json:"ProductionYear,omitempty"`
-	PremiereDate        string            `json:"PremiereDate,omitempty"`
-	ImageUrl            string            `json:"ImageUrl,omitempty"`
-	SearchProviderName  string            `json:"SearchProviderName"`
-	Overview            string            `json:"Overview,omitempty"`
-	ProviderIds         map[string]string `json:"ProviderIds,omitempty"`
+	Name               string            `json:"Name"`
+	ProductionYear     *int              `json:"ProductionYear,omitempty"`
+	PremiereDate       string            `json:"PremiereDate,omitempty"`
+	ImageUrl           string            `json:"ImageUrl,omitempty"`
+	SearchProviderName string            `json:"SearchProviderName"`
+	Overview           string            `json:"Overview,omitempty"`
+	ProviderIds        map[string]string `json:"ProviderIds,omitempty"`
 }
 
 type candidateSearcher interface {
@@ -1128,8 +1131,84 @@ func (h *Handler) handleRemoteSearch(itemType string) http.HandlerFunc {
 		if r.Body != nil {
 			_ = httpx.DecodeJSONLimit(r, &req, 0)
 		}
+
+		title := strings.TrimSpace(req.SearchInfo.Name)
+		year := req.SearchInfo.Year
+		var seasonNum, episodeNum int
+		if strings.EqualFold(itemType, "Season") && req.SearchInfo.IndexNumber != nil {
+			seasonNum = *req.SearchInfo.IndexNumber
+		} else if strings.EqualFold(itemType, "Episode") {
+			if req.SearchInfo.ParentIndexNumber != nil {
+				seasonNum = *req.SearchInfo.ParentIndexNumber
+			}
+			if req.SearchInfo.IndexNumber != nil {
+				episodeNum = *req.SearchInfo.IndexNumber
+			}
+		}
+
+		providerIDs := make(map[string]string)
+		for k, v := range req.SearchInfo.SeriesProviderIds {
+			if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+				providerIDs[k] = v
+			}
+		}
+		for k, v := range req.SearchInfo.ProviderIds {
+			if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+				providerIDs[k] = v
+			}
+		}
+
+		if (strings.EqualFold(itemType, "Season") || strings.EqualFold(itemType, "Episode")) &&
+			strings.TrimSpace(req.ItemId) != "" && h.repo != nil {
+			if rec, err := h.repo.GetItemRecordByID(r.Context(), guid.Normalize(req.ItemId)); err == nil && rec != nil {
+				if title == "" {
+					title = strings.TrimSpace(rec.Name)
+				}
+				if strings.EqualFold(itemType, "Season") && seasonNum == 0 && rec.IndexNumber != nil {
+					seasonNum = *rec.IndexNumber
+				}
+				if strings.EqualFold(itemType, "Episode") {
+					if seasonNum == 0 && rec.ParentIndexNumber != nil {
+						seasonNum = *rec.ParentIndexNumber
+					}
+					if episodeNum == 0 && rec.IndexNumber != nil {
+						episodeNum = *rec.IndexNumber
+					}
+				}
+				if len(providerIDs) == 0 {
+					for k, v := range rec.Extra.ProviderIDs {
+						if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+							providerIDs[k] = v
+						}
+					}
+				}
+				// Walk up to parent Series to inherit Series ProviderIDs if not explicitly supplied.
+				if len(providerIDs) == 0 && rec.ParentID != "" {
+					parentID := rec.ParentID
+					for depth := 0; depth < 2 && parentID != ""; depth++ {
+						parentRec, pErr := h.repo.GetItemRecordByID(r.Context(), parentID)
+						if pErr != nil || parentRec == nil {
+							break
+						}
+						if strings.EqualFold(parentRec.Type, "Series") {
+							for k, v := range parentRec.Extra.ProviderIDs {
+								if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+									providerIDs[k] = v
+								}
+							}
+							if title == "" {
+								title = strings.TrimSpace(parentRec.Name)
+							}
+							break
+						}
+						parentID = parentRec.ParentID
+					}
+				}
+			}
+		}
+
 		results := make([]remoteSearchResult, 0)
-		if h.registry != nil && (req.SearchInfo.Name != "" || len(req.SearchInfo.ProviderIds) > 0) {
+		if h.registry != nil && (title != "" || len(providerIDs) > 0) {
 			lang := "zh-CN"
 			if h.cfg != nil {
 				if cfgLang := h.cfg.Snapshot().TMDBLanguage; cfgLang != "" {
@@ -1137,11 +1216,13 @@ func (h *Handler) handleRemoteSearch(itemType string) http.HandlerFunc {
 				}
 			}
 			mq := plugins.MediaQuery{
-				ItemType:    itemType,
-				Title:       req.SearchInfo.Name,
-				Year:        req.SearchInfo.Year,
-				ProviderIDs: req.SearchInfo.ProviderIds,
-				Language:    lang,
+				ItemType:      itemType,
+				Title:         title,
+				Year:          year,
+				SeasonNumber:  seasonNum,
+				EpisodeNumber: episodeNum,
+				ProviderIDs:   providerIDs,
+				Language:      lang,
 			}
 			for _, p := range h.registry.MetadataProviders() {
 				manifest := p.Manifest()
@@ -1150,8 +1231,8 @@ func (h *Handler) handleRemoteSearch(itemType string) http.HandlerFunc {
 					!(strings.EqualFold(req.SearchProviderName, "TheMovieDb") && strings.Contains(strings.ToLower(manifest.ID), "tmdb")) {
 					continue
 				}
-				if cs, ok := p.(candidateSearcher); ok && req.SearchInfo.Name != "" && len(req.SearchInfo.ProviderIds) == 0 {
-					candidates, err := cs.SearchCandidates(r.Context(), itemType, req.SearchInfo.Name, req.SearchInfo.Year, lang)
+				if cs, ok := p.(candidateSearcher); ok && title != "" && len(providerIDs) == 0 {
+					candidates, err := cs.SearchCandidates(r.Context(), itemType, title, year, lang)
 					if err == nil && len(candidates) > 0 {
 						for _, c := range candidates {
 							if len(results) >= 10 {
@@ -1163,7 +1244,7 @@ func (h *Handler) handleRemoteSearch(itemType string) http.HandlerFunc {
 								yr = &y
 							}
 							results = append(results, remoteSearchResult{
-								Name:               nonEmpty(c.Name, req.SearchInfo.Name),
+								Name:               nonEmpty(c.Name, title),
 								ProductionYear:     yr,
 								PremiereDate:       c.PremiereDate,
 								ImageUrl:           c.PosterURL,
@@ -1185,7 +1266,7 @@ func (h *Handler) handleRemoteSearch(itemType string) http.HandlerFunc {
 					yr = &y
 				}
 				results = append(results, remoteSearchResult{
-					Name:               nonEmpty(meta.Name, req.SearchInfo.Name),
+					Name:               nonEmpty(meta.Name, title),
 					ProductionYear:     yr,
 					PremiereDate:       meta.PremiereDate,
 					ImageUrl:           meta.PosterURL,

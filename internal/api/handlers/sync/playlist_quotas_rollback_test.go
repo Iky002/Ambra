@@ -48,12 +48,18 @@ func TestSyncV0107AuditPlaylistQuotasValidationAndRollback(t *testing.T) {
 	alicePol.EnableAllFolders = false
 	alicePol.EnabledFolders = []string{lib.ID}
 	alicePol.EnableContentDownloading = true
+	alicePol.EnableSyncTranscoding = true
+	alicePol.EnableVideoPlaybackTranscoding = true
+	alicePol.EnableAudioPlaybackTranscoding = true
 	alice := &sqlite.UserRecord{Name: "alice_v107", Policy: alicePol, Config: sqlite.DefaultUserConfig()}
 	_ = userRepo.CreateUser(ctx, alice)
 
 	bobPol := sqlite.DefaultUserPolicy(false)
 	bobPol.EnableAllFolders = true
 	bobPol.EnableContentDownloading = true
+	bobPol.EnableSyncTranscoding = true
+	bobPol.EnableVideoPlaybackTranscoding = true
+	bobPol.EnableAudioPlaybackTranscoding = true
 	bob := &sqlite.UserRecord{Name: "bob_v107", Policy: bobPol, Config: sqlite.DefaultUserConfig()}
 	_ = userRepo.CreateUser(ctx, bob)
 
@@ -241,6 +247,9 @@ func TestEnableJobItemRBACStateTransitionsAndLibraryItemQuotas(t *testing.T) {
 	pol.EnableAllFolders = false
 	pol.EnabledFolders = []string{libAllowed.ID}
 	pol.EnableContentDownloading = true
+	pol.EnableSyncTranscoding = true
+	pol.EnableVideoPlaybackTranscoding = true
+	pol.EnableAudioPlaybackTranscoding = true
 	alice := &sqlite.UserRecord{ID: guid.New(), Name: "alice_enable", Policy: pol, Config: sqlite.DefaultUserConfig()}
 	_ = userRepo.CreateUser(ctx, alice)
 

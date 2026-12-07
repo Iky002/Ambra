@@ -123,6 +123,7 @@ func TestDualUserHorizontalIDORAndUserPurgeMatrix(t *testing.T) {
 		EnableAllFolders:         false,
 		EnabledFolders:           []string{moviesLib.ID, adultLib.ID},
 		EnableMediaPlayback:      true,
+		EnableSyncTranscoding:    true,
 		EnableContentDownloading: true,
 		EnableRemoteAccess:       true,
 	})
@@ -130,6 +131,7 @@ func TestDualUserHorizontalIDORAndUserPurgeMatrix(t *testing.T) {
 		EnableAllFolders:         false,
 		EnabledFolders:           []string{moviesLib.ID},
 		EnableMediaPlayback:      true,
+		EnableSyncTranscoding:    true,
 		EnableContentDownloading: true,
 		EnableRemoteAccess:       true,
 	})
@@ -409,7 +411,8 @@ func TestParentalLiveTVAndPlaybackPolicyMatrix(t *testing.T) {
 		EnableMediaPlayback:      true,
 		EnableAudioPlaybackTranscoding: true,
 		EnableVideoPlaybackTranscoding: true,
-		EnableContentDownloading: true,
+		EnableSyncTranscoding:          true,
+		EnableContentDownloading:       true,
 		EnableRemoteAccess:       true,
 		BlockUnratedItems:        []string{"Movie"},
 		AllowedTags:              []string{"kid-approved"},
