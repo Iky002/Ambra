@@ -1,0 +1,762 @@
+import { useState } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  AlertCircle,
+  CheckCircle2,
+  Cloud,
+  CornerLeftUp,
+  File as FileIcon,
+  Folder,
+  FolderSearch,
+  Loader2,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Trash2,
+} from 'lucide-react'
+import { api } from '../../api/client'
+import type {
+  CloudMountBrowseEntry,
+  CloudMountConfig,
+  CloudMountProvider,
+  CloudMountUpsertPayload,
+} from '../../api/types'
+import { useI18n } from '../../i18n/I18nContext'
+import { AdminModal, FeedbackBanner, ToggleSwitch } from '../../pages/admin/adminUtils'
+
+const PROVIDER_OPTIONS: Array<{ value: CloudMountProvider; label: string }> = [
+  { value: 'webdav', label: 'WebDAV' },
+  { value: 'alist', label: 'Alist' },
+  { value: 'openlist', label: 'OpenList' },
+]
+
+interface MountFormState {
+  Id?: string
+  Name: string
+  Provider: CloudMountProvider
+  BaseURL: string
+  Username: string
+  Password: string
+  Token: string
+  HasPassword: boolean
+  HasToken: boolean
+  RemotePath: string
+  LocalStrmDir: string
+  Enabled: boolean
+  AutoSyncIntervalMin: number
+}
+
+const EMPTY_FORM: MountFormState = {
+  Name: '',
+  Provider: 'webdav',
+  BaseURL: '',
+  Username: '',
+  Password: '',
+  Token: '',
+  HasPassword: false,
+  HasToken: false,
+  RemotePath: '/',
+  LocalStrmDir: '',
+  Enabled: false,
+  AutoSyncIntervalMin: 60,
+}
+
+function normalizeProvider(raw?: string): CloudMountProvider {
+  const lower = (raw || '').toLowerCase()
+  if (lower === 'alist') return 'alist'
+  if (lower === 'openlist') return 'openlist'
+  return 'webdav'
+}
+
+function parentRemotePath(path: string): string {
+  const cleaned = path.replace(/\/+$/, '')
+  if (!cleaned || cleaned === '/') return '/'
+  const idx = cleaned.lastIndexOf('/')
+  if (idx <= 0) return '/'
+  return cleaned.slice(0, idx)
+}
+
+export function CloudMountsPanel() {
+  const { t, formatDateTime } = useI18n()
+  const queryClient = useQueryClient()
+
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
+    null,
+  )
+  const [modalOpen, setModalOpen] = useState(false)
+  const [form, setForm] = useState<MountFormState>(EMPTY_FORM)
+  const [modalError, setModalError] = useState<string | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<CloudMountConfig | null>(null)
+  const [syncingId, setSyncingId] = useState<string | null>(null)
+
+  // Remote folder browser state
+  const [browseOpen, setBrowseOpen] = useState(false)
+  const [browsePath, setBrowsePath] = useState('/')
+  const [browseEntries, setBrowseEntries] = useState<CloudMountBrowseEntry[]>([])
+  const [browseLoading, setBrowseLoading] = useState(false)
+  const [browseError, setBrowseError] = useState<string | null>(null)
+
+  const { data: rawMounts, isLoading } = useQuery({
+    queryKey: ['admin', 'cloudMounts'],
+    queryFn: () => api.getCloudMounts(),
+    retry: false,
+  })
+
+  const mounts: CloudMountConfig[] = Array.isArray(rawMounts) ? rawMounts : []
+
+  const saveMutation = useMutation({
+    mutationFn: async (state: MountFormState) => {
+      const payload: CloudMountUpsertPayload = {
+        Id: state.Id,
+        Name: state.Name.trim(),
+        Provider: state.Provider,
+        BaseURL: state.BaseURL.trim(),
+        Username: state.Username.trim() || undefined,
+        RemotePath: state.RemotePath.trim() || '/',
+        LocalStrmDir: state.LocalStrmDir.trim(),
+        Enabled: state.Enabled,
+        AutoSyncIntervalMin: Math.max(0, Number(state.AutoSyncIntervalMin) || 0),
+      }
+      if (state.Password.trim()) {
+        payload.Password = state.Password.trim()
+      }
+      if (state.Token.trim()) {
+        payload.Token = state.Token.trim()
+      }
+      return api.saveCloudMount(payload)
+    },
+    onSuccess: async (saved) => {
+      setModalOpen(false)
+      setModalError(null)
+      setBrowseOpen(false)
+      await queryClient.invalidateQueries({ queryKey: ['admin', 'cloudMounts'] })
+      setFeedback({
+        type: 'success',
+        message: t('cloudMounts.savedSuccess', { name: saved?.Name || form.Name }),
+      })
+    },
+    onError: (err) => {
+      setModalError(err instanceof Error ? err.message : t('cloudMounts.saveFailed'))
+    },
+  })
+
+  const deleteMutation = useMutation({
+    mutationFn: (id: string) => api.deleteCloudMount(id),
+    onSuccess: async () => {
+      const name = deleteTarget?.Name || ''
+      setDeleteTarget(null)
+      await queryClient.invalidateQueries({ queryKey: ['admin', 'cloudMounts'] })
+      setFeedback({
+        type: 'success',
+        message: t('cloudMounts.deletedSuccess', { name }),
+      })
+    },
+    onError: (err) => {
+      setDeleteTarget(null)
+      setFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : t('cloudMounts.deleteFailed'),
+      })
+    },
+  })
+
+  const handleSync = async (mount: CloudMountConfig) => {
+    setSyncingId(mount.Id)
+    setFeedback(null)
+    try {
+      const res = await api.syncCloudMount(mount.Id)
+      await queryClient.invalidateQueries({ queryKey: ['admin', 'cloudMounts'] })
+      setFeedback({
+        type: 'success',
+        message: t('cloudMounts.syncSuccess', {
+          name: mount.Name,
+          created: res?.Created ?? 0,
+          updated: res?.Updated ?? 0,
+          removed: res?.Removed ?? 0,
+        }),
+      })
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : t('cloudMounts.syncFailed'),
+      })
+    } finally {
+      setSyncingId(null)
+    }
+  }
+
+  const openCreateModal = () => {
+    setForm(EMPTY_FORM)
+    setModalError(null)
+    setBrowseOpen(false)
+    setBrowseEntries([])
+    setBrowseError(null)
+    setModalOpen(true)
+  }
+
+  const openEditModal = (mount: CloudMountConfig) => {
+    setForm({
+      Id: mount.Id,
+      Name: mount.Name || '',
+      Provider: normalizeProvider(mount.Provider),
+      BaseURL: mount.BaseURL || '',
+      Username: mount.Username || '',
+      Password: '',
+      Token: '',
+      HasPassword: Boolean(mount.HasPassword || mount.Password),
+      HasToken: Boolean(mount.HasToken || mount.Token),
+      RemotePath: mount.RemotePath || '/',
+      LocalStrmDir: mount.LocalStrmDir || '',
+      Enabled: Boolean(mount.Enabled),
+      AutoSyncIntervalMin: mount.AutoSyncIntervalMin ?? 60,
+    })
+    setModalError(null)
+    setBrowseOpen(false)
+    setBrowseEntries([])
+    setBrowseError(null)
+    setModalOpen(true)
+  }
+
+  const handleBrowse = async (targetPath?: string) => {
+    const nextPath = targetPath ?? (form.RemotePath.trim() || '/')
+    if (!form.BaseURL.trim()) {
+      setBrowseError(t('cloudMounts.errBaseUrlRequired'))
+      setBrowseOpen(true)
+      return
+    }
+    setBrowseOpen(true)
+    setBrowsePath(nextPath)
+    setBrowseLoading(true)
+    setBrowseError(null)
+    try {
+      const entries = await api.browseCloudMount({
+        Id: form.Id,
+        Provider: form.Provider,
+        BaseURL: form.BaseURL.trim(),
+        Username: form.Username.trim() || undefined,
+        Password: form.Password.trim() || undefined,
+        Token: form.Token.trim() || undefined,
+        RemotePath: nextPath,
+      })
+      setBrowseEntries(Array.isArray(entries) ? entries : [])
+    } catch (err) {
+      setBrowseEntries([])
+      setBrowseError(err instanceof Error ? err.message : t('cloudMounts.browseFailed'))
+    } finally {
+      setBrowseLoading(false)
+    }
+  }
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!form.Name.trim() || !form.BaseURL.trim() || !form.LocalStrmDir.trim()) {
+      setModalError(t('cloudMounts.errRequiredFields'))
+      return
+    }
+    setModalError(null)
+    saveMutation.mutate(form)
+  }
+
+  return (
+    <section
+      data-testid="cloud-mounts-panel"
+      className="mt-8 space-y-4 rounded-2xl border border-white/8 bg-[#101018]/90 p-5"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-start gap-3">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-sky-500/15 text-sky-300 ring-1 ring-sky-500/25">
+            <Cloud className="h-5 w-5" />
+          </div>
+          <div>
+            <h3 className="text-base font-semibold text-zinc-100">{t('cloudMounts.title')}</h3>
+            <p className="mt-0.5 text-xs text-zinc-400">{t('cloudMounts.subtitle')}</p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          data-testid="cloud-mounts-add-btn"
+          onClick={openCreateModal}
+          className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-400"
+        >
+          <Plus className="h-3.5 w-3.5" />
+          <span>{t('cloudMounts.addMount')}</span>
+        </button>
+      </div>
+
+      <FeedbackBanner
+        message={feedback?.message}
+        type={feedback?.type}
+        onClose={() => setFeedback(null)}
+      />
+
+      {isLoading ? (
+        <div className="flex items-center justify-center py-8 text-xs text-zinc-400">
+          <Loader2 className="mr-2 h-4 w-4 animate-spin text-amber-400" />
+          <span>{t('common.loading')}</span>
+        </div>
+      ) : mounts.length === 0 ? (
+        <div
+          data-testid="cloud-mounts-empty"
+          className="rounded-xl border border-dashed border-white/10 bg-white/[0.02] px-4 py-8 text-center text-xs text-zinc-400"
+        >
+          {t('cloudMounts.empty')}
+        </div>
+      ) : (
+        <div className="grid gap-3 md:grid-cols-2">
+          {mounts.map((mount) => {
+            const isSyncing = syncingId === mount.Id
+            const hasCreds = Boolean(
+              mount.HasPassword || mount.Password || mount.HasToken || mount.Token,
+            )
+            return (
+              <div
+                key={mount.Id}
+                data-testid={`cloud-mount-card-${mount.Id}`}
+                className="flex flex-col justify-between gap-3 rounded-xl border border-white/8 bg-white/[0.02] p-4"
+              >
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="truncate text-sm font-semibold text-zinc-100">
+                        {mount.Name}
+                      </span>
+                      <span className="rounded-md bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-sky-300">
+                        {mount.Provider}
+                      </span>
+                    </div>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                        mount.Enabled
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : 'bg-zinc-700/60 text-zinc-400'
+                      }`}
+                    >
+                      {mount.Enabled ? t('cloudMounts.statusEnabled') : t('cloudMounts.statusDisabled')}
+                    </span>
+                  </div>
+
+                  <div className="space-y-1 text-xs text-zinc-400">
+                    <p className="truncate font-mono text-[11px] text-zinc-300">{mount.BaseURL}</p>
+                    <p className="truncate font-mono text-[11px]">
+                      {mount.RemotePath || '/'} → {mount.LocalStrmDir}
+                    </p>
+                    {hasCreds && (
+                      <p className="text-[11px] text-zinc-500">
+                        {t('cloudMounts.credentialsMasked')}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Last sync stats */}
+                  <div className="rounded-lg border border-white/6 bg-black/25 px-3 py-2 text-[11px] text-zinc-400">
+                    {mount.LastSyncAt ? (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1 text-zinc-300">
+                            {mount.LastSyncError ? (
+                              <AlertCircle className="h-3.5 w-3.5 text-red-400" />
+                            ) : (
+                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                            )}
+                            <span>{formatDateTime(mount.LastSyncAt)}</span>
+                          </span>
+                          <span className="font-mono text-zinc-300">
+                            +{mount.LastSyncCreated ?? 0} / ~{mount.LastSyncUpdated ?? 0} / -
+                            {mount.LastSyncRemoved ?? 0}
+                          </span>
+                        </div>
+                        {mount.LastSyncError && (
+                          <p className="truncate text-red-300">{mount.LastSyncError}</p>
+                        )}
+                      </div>
+                    ) : (
+                      <span>{t('cloudMounts.neverSynced')}</span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/6 pt-2.5">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid={`cloud-mount-sync-${mount.Id}`}
+                      disabled={isSyncing}
+                      onClick={() => void handleSync(mount)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-500/25 disabled:opacity-50"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                      <span>{t('cloudMounts.syncNow')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`cloud-mount-edit-${mount.Id}`}
+                      onClick={() => openEditModal(mount)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                      <span>{t('common.edit')}</span>
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid={`cloud-mount-delete-${mount.Id}`}
+                    onClick={() => setDeleteTarget(mount)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-red-500/20 bg-red-500/10 px-2.5 py-1.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/20"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>{t('common.delete')}</span>
+                  </button>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+
+      {/* Create / Edit Cloud Mount Modal */}
+      <AdminModal
+        open={modalOpen}
+        title={form.Id ? t('cloudMounts.editModalTitle') : t('cloudMounts.addModalTitle')}
+        subtitle={t('cloudMounts.modalSubtitle')}
+        maxWidthClass="max-w-2xl"
+        onClose={() => {
+          setModalOpen(false)
+          setModalError(null)
+          setBrowseOpen(false)
+        }}
+      >
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <FeedbackBanner
+            message={modalError ?? undefined}
+            type="error"
+            onClose={() => setModalError(null)}
+          />
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor="cloud-mount-name"
+                className="mb-1 block text-xs font-medium text-zinc-300"
+              >
+                {t('cloudMounts.nameLabel')}
+              </label>
+              <input
+                id="cloud-mount-name"
+                type="text"
+                value={form.Name}
+                onChange={(e) => setForm((f) => ({ ...f, Name: e.target.value }))}
+                placeholder={t('cloudMounts.namePlaceholder')}
+                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="cloud-mount-provider"
+                className="mb-1 block text-xs font-medium text-zinc-300"
+              >
+                {t('cloudMounts.providerLabel')}
+              </label>
+              <select
+                id="cloud-mount-provider"
+                value={form.Provider}
+                onChange={(e) =>
+                  setForm((f) => ({ ...f, Provider: normalizeProvider(e.target.value) }))
+                }
+                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+              >
+                {PROVIDER_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label
+              htmlFor="cloud-mount-url"
+              className="mb-1 block text-xs font-medium text-zinc-300"
+            >
+              {t('cloudMounts.baseUrlLabel')}
+            </label>
+            <input
+              id="cloud-mount-url"
+              type="url"
+              value={form.BaseURL}
+              onChange={(e) => setForm((f) => ({ ...f, BaseURL: e.target.value }))}
+              placeholder="https://alist.example.com"
+              className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+            />
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor="cloud-mount-user"
+                className="mb-1 block text-xs font-medium text-zinc-300"
+              >
+                {t('cloudMounts.usernameLabel')}
+              </label>
+              <input
+                id="cloud-mount-user"
+                type="text"
+                value={form.Username}
+                onChange={(e) => setForm((f) => ({ ...f, Username: e.target.value }))}
+                autoComplete="off"
+                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="cloud-mount-pass"
+                className="mb-1 block text-xs font-medium text-zinc-300"
+              >
+                {t('cloudMounts.passwordLabel')}
+              </label>
+              <input
+                id="cloud-mount-pass"
+                type="password"
+                value={form.Password}
+                onChange={(e) => setForm((f) => ({ ...f, Password: e.target.value }))}
+                placeholder={
+                  form.HasPassword ? t('cloudMounts.secretConfiguredPlaceholder') : '••••••••'
+                }
+                autoComplete="new-password"
+                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+              />
+            </div>
+          </div>
+
+          {form.Provider !== 'webdav' && (
+            <div>
+              <label
+                htmlFor="cloud-mount-token"
+                className="mb-1 block text-xs font-medium text-zinc-300"
+              >
+                {t('cloudMounts.tokenLabel')}
+              </label>
+              <input
+                id="cloud-mount-token"
+                type="password"
+                value={form.Token}
+                onChange={(e) => setForm((f) => ({ ...f, Token: e.target.value }))}
+                placeholder={
+                  form.HasToken ? t('cloudMounts.secretConfiguredPlaceholder') : '••••••••'
+                }
+                autoComplete="new-password"
+                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+              />
+            </div>
+          )}
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor="cloud-mount-remote-path"
+                className="mb-1 block text-xs font-medium text-zinc-300"
+              >
+                {t('cloudMounts.remotePathLabel')}
+              </label>
+              <div className="flex gap-2">
+                <input
+                  id="cloud-mount-remote-path"
+                  type="text"
+                  value={form.RemotePath}
+                  onChange={(e) => setForm((f) => ({ ...f, RemotePath: e.target.value }))}
+                  placeholder="/Movies"
+                  className="min-w-0 flex-1 rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                />
+                <button
+                  type="button"
+                  data-testid="cloud-mount-browse-btn"
+                  onClick={() => void handleBrowse(form.RemotePath || '/')}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-white/12 bg-white/[0.06] px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-white/12"
+                >
+                  <FolderSearch className="h-3.5 w-3.5 text-amber-400" />
+                  <span>{t('cloudMounts.browseBtn')}</span>
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label
+                htmlFor="cloud-mount-local-dir"
+                className="mb-1 block text-xs font-medium text-zinc-300"
+              >
+                {t('cloudMounts.localStrmDirLabel')}
+              </label>
+              <input
+                id="cloud-mount-local-dir"
+                type="text"
+                value={form.LocalStrmDir}
+                onChange={(e) => setForm((f) => ({ ...f, LocalStrmDir: e.target.value }))}
+                placeholder="/media/strm/movies"
+                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+              />
+            </div>
+          </div>
+
+          {/* Inline Remote Folder Browser */}
+          {browseOpen && (
+            <div
+              data-testid="cloud-mount-browser"
+              className="space-y-2 rounded-xl border border-white/10 bg-black/35 p-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex min-w-0 items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={browseLoading || browsePath === '/'}
+                    onClick={() => void handleBrowse(parentRemotePath(browsePath))}
+                    className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 text-zinc-300 hover:bg-white/10 disabled:opacity-40"
+                  >
+                    <CornerLeftUp className="h-3 w-3" />
+                    <span>..</span>
+                  </button>
+                  <span className="truncate font-mono text-zinc-300">{browsePath}</span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="cloud-mount-use-path-btn"
+                  onClick={() => {
+                    setForm((f) => ({ ...f, RemotePath: browsePath }))
+                    setBrowseOpen(false)
+                  }}
+                  className="rounded-lg bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-300 hover:bg-amber-500/30"
+                >
+                  {t('cloudMounts.useCurrentPath')}
+                </button>
+              </div>
+
+              {browseLoading ? (
+                <div className="flex items-center justify-center py-4 text-xs text-zinc-400">
+                  <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin text-amber-400" />
+                  <span>{t('common.loading')}</span>
+                </div>
+              ) : browseError ? (
+                <p className="text-xs text-red-300">{browseError}</p>
+              ) : browseEntries.length === 0 ? (
+                <p className="py-3 text-center text-xs text-zinc-500">
+                  {t('cloudMounts.emptyRemoteDir')}
+                </p>
+              ) : (
+                <div className="max-h-44 divide-y divide-white/5 overflow-y-auto rounded-lg border border-white/8 bg-[#12121a]">
+                  {browseEntries.map((entry) => (
+                    <button
+                      key={entry.Path}
+                      type="button"
+                      disabled={!entry.IsDir}
+                      onClick={() => {
+                        if (entry.IsDir) {
+                          void handleBrowse(entry.Path)
+                        }
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-zinc-200 transition-colors hover:bg-white/[0.06] disabled:cursor-default disabled:text-zinc-500"
+                    >
+                      {entry.IsDir ? (
+                        <Folder className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                      ) : (
+                        <FileIcon className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                      )}
+                      <span className="truncate">{entry.Name}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor="cloud-mount-interval"
+                className="mb-1 block text-xs font-medium text-zinc-300"
+              >
+                {t('cloudMounts.intervalLabel')}
+              </label>
+              <input
+                id="cloud-mount-interval"
+                type="number"
+                min={0}
+                value={form.AutoSyncIntervalMin}
+                onChange={(e) =>
+                  setForm((f) => ({ ...f, AutoSyncIntervalMin: Number(e.target.value) || 0 }))
+                }
+                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+              />
+            </div>
+
+            <div className="flex items-end">
+              <ToggleSwitch
+                checked={form.Enabled}
+                onChange={(v) => setForm((f) => ({ ...f, Enabled: v }))}
+                label={t('cloudMounts.enableMountLabel')}
+                description={t('cloudMounts.enableMountDesc')}
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end gap-2 border-t border-white/8 pt-3">
+            <button
+              type="button"
+              onClick={() => {
+                setModalOpen(false)
+                setModalError(null)
+              }}
+              className="rounded-xl border border-white/10 px-4 py-2 text-xs font-medium text-zinc-300 hover:bg-white/5"
+            >
+              {t('common.cancel')}
+            </button>
+            <button
+              type="submit"
+              data-testid="cloud-mount-save-btn"
+              disabled={saveMutation.isPending}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-60"
+            >
+              {saveMutation.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              <span>{t('common.save')}</span>
+            </button>
+          </div>
+        </form>
+      </AdminModal>
+
+      {/* Delete Confirm Modal */}
+      <AdminModal
+        open={Boolean(deleteTarget)}
+        title={t('cloudMounts.deleteModalTitle')}
+        maxWidthClass="max-w-md"
+        onClose={() => setDeleteTarget(null)}
+      >
+        <div className="space-y-4">
+          <p className="text-sm text-zinc-300">
+            {t('cloudMounts.deleteConfirmPrompt', { name: deleteTarget?.Name || '' })}
+          </p>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setDeleteTarget(null)}
+              className="rounded-xl border border-white/10 px-4 py-2 text-xs font-medium text-zinc-300 hover:bg-white/5"
+            >
+              {t('common.cancel')}
+            </button>
+            <button
+              type="button"
+              data-testid="cloud-mount-confirm-delete-btn"
+              disabled={deleteMutation.isPending}
+              onClick={() => deleteTarget && deleteMutation.mutate(deleteTarget.Id)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-red-500 px-4 py-2 text-xs font-semibold text-white hover:bg-red-400 disabled:opacity-60"
+            >
+              {deleteMutation.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              <span>{t('common.delete')}</span>
+            </button>
+          </div>
+        </div>
+      </AdminModal>
+    </section>
+  )
+}

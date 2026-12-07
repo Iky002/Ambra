@@ -136,8 +136,8 @@ func TestHWAccelAndDetectorExtra(t *testing.T) {
 	if linuxAMF.PreferredH264Encoder != "libx264" || linuxAMF.PreferredHEVCEncoder != "libx265" {
 		t.Fatalf("expected AMF ignored on linux, got %+v", linuxAMF)
 	}
-	if emptyCaps := BuildHWCapabilities(nil, nil, "linux"); len(emptyCaps.Codecs) != 2 {
-		t.Fatalf("expected 2 software fallback codecs, got %d", len(emptyCaps.Codecs))
+	if emptyCaps := BuildHWCapabilities(nil, nil, "linux"); len(emptyCaps.Codecs) != 3 {
+		t.Fatalf("expected 3 software fallback codecs (libx264, libx265, libsvtav1), got %d", len(emptyCaps.Codecs))
 	}
 }
 

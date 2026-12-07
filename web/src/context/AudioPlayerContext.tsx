@@ -15,8 +15,31 @@ import { useAuth } from './AuthContext'
 import { useWebSocket } from './WebSocketContext'
 
 export type RepeatMode = 'off' | 'all' | 'one'
+export type CrossfadeDuration = 0 | 2 | 4 | 6
 
 const AUDIO_QUEUE_STORAGE_PREFIX = 'ambra_audio_queue_v1_'
+const AUDIO_NORMALIZE_STORAGE_KEY = 'ambra_audio_normalize_v1'
+const AUDIO_CROSSFADE_STORAGE_KEY = 'ambra_audio_crossfade_v1'
+
+function loadStoredNormalizeVolume(): boolean {
+  if (typeof window === 'undefined') return false
+  try {
+    return window.localStorage.getItem(AUDIO_NORMALIZE_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function loadStoredCrossfadeSeconds(): CrossfadeDuration {
+  if (typeof window === 'undefined') return 0
+  try {
+    const raw = Number(window.localStorage.getItem(AUDIO_CROSSFADE_STORAGE_KEY))
+    if (raw === 2 || raw === 4 || raw === 6) return raw
+    return 0
+  } catch {
+    return 0
+  }
+}
 
 function getQueueStorageKey(userId: string): string {
   return `${AUDIO_QUEUE_STORAGE_PREFIX}${userId}`
@@ -62,6 +85,8 @@ export interface AudioPlayerContextValue {
   muted: boolean
   repeatMode: RepeatMode
   shuffle: boolean
+  normalizeVolume: boolean
+  crossfadeSeconds: CrossfadeDuration
   playbackError: string | null
   playTrack: (track: BaseItemDto, queue?: BaseItemDto[]) => void
   playQueue: (tracks: BaseItemDto[], startIndex?: number) => void
@@ -76,6 +101,9 @@ export interface AudioPlayerContextValue {
   toggleMute: () => void
   cycleRepeatMode: () => void
   toggleShuffle: () => void
+  setNormalizeVolume: (enabled: boolean) => void
+  toggleNormalizeVolume: () => void
+  setCrossfadeSeconds: (sec: CrossfadeDuration) => void
   selectTrackAt: (index: number) => void
   removeFromQueue: (index: number) => void
   retry: () => void
@@ -96,6 +124,8 @@ const DEFAULT_AUDIO_CONTEXT: AudioPlayerContextValue = {
   muted: false,
   repeatMode: 'off',
   shuffle: false,
+  normalizeVolume: false,
+  crossfadeSeconds: 0,
   playbackError: null,
   playTrack: NOOP,
   playQueue: NOOP,
@@ -110,6 +140,9 @@ const DEFAULT_AUDIO_CONTEXT: AudioPlayerContextValue = {
   toggleMute: NOOP,
   cycleRepeatMode: NOOP,
   toggleShuffle: NOOP,
+  setNormalizeVolume: NOOP,
+  toggleNormalizeVolume: NOOP,
+  setCrossfadeSeconds: NOOP,
   selectTrackAt: NOOP,
   removeFromQueue: NOOP,
   retry: NOOP,
@@ -138,6 +171,13 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
   const authAccessTokenRef = useRef<string | null>(authAccessToken)
   authAccessTokenRef.current = authAccessToken
   const audioRef = useRef<HTMLAudioElement | null>(null)
+  const preloadAudioRef = useRef<HTMLAudioElement | null>(null)
+  const crossfadeActiveForRef = useRef<string | null>(null)
+  const webAudioGraphRef = useRef<{
+    ctx: AudioContext
+    compressor: DynamicsCompressorNode
+    gain: GainNode
+  } | null>(null)
   const playSeqRef = useRef<number>(0)
   const activeSessionRef = useRef<{
     itemId: string
@@ -157,7 +197,44 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
   const [muted, setMuted] = useState<boolean>(false)
   const [repeatMode, setRepeatMode] = useState<RepeatMode>('off')
   const [shuffle, setShuffle] = useState<boolean>(false)
+  const [normalizeVolume, setNormalizeVolumeState] = useState<boolean>(() =>
+    loadStoredNormalizeVolume(),
+  )
+  const [crossfadeSeconds, setCrossfadeSecondsState] = useState<CrossfadeDuration>(() =>
+    loadStoredCrossfadeSeconds(),
+  )
   const [playbackError, setPlaybackError] = useState<string | null>(null)
+
+  const setNormalizeVolume = useCallback((enabled: boolean) => {
+    setNormalizeVolumeState(enabled)
+    try {
+      window.localStorage.setItem(AUDIO_NORMALIZE_STORAGE_KEY, enabled ? '1' : '0')
+    } catch {
+      // ignore storage errors
+    }
+  }, [])
+
+  const toggleNormalizeVolume = useCallback(() => {
+    setNormalizeVolumeState((prev) => {
+      const nextVal = !prev
+      try {
+        window.localStorage.setItem(AUDIO_NORMALIZE_STORAGE_KEY, nextVal ? '1' : '0')
+      } catch {
+        // ignore storage errors
+      }
+      return nextVal
+    })
+  }, [])
+
+  const setCrossfadeSeconds = useCallback((sec: CrossfadeDuration) => {
+    const valid: CrossfadeDuration = sec === 2 || sec === 4 || sec === 6 ? sec : 0
+    setCrossfadeSecondsState(valid)
+    try {
+      window.localStorage.setItem(AUDIO_CROSSFADE_STORAGE_KEY, String(valid))
+    } catch {
+      // ignore storage errors
+    }
+  }, [])
 
   const clearError = useCallback(() => {
     setPlaybackError(null)
@@ -882,6 +959,90 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     seek,
   ])
 
+  // Loudness normalization via Web Audio DynamicsCompressorNode + GainNode (safe fallback)
+  useEffect(() => {
+    const audio = audioRef.current
+    if (!audio || typeof window === 'undefined') return
+    const AudioCtxCtor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if (!AudioCtxCtor) return
+
+    if (!normalizeVolume && !webAudioGraphRef.current) {
+      return
+    }
+
+    try {
+      let graph = webAudioGraphRef.current
+      if (!graph) {
+        const ctx = new AudioCtxCtor()
+        if (
+          typeof ctx.createMediaElementSource !== 'function' ||
+          typeof ctx.createDynamicsCompressor !== 'function' ||
+          typeof ctx.createGain !== 'function'
+        ) {
+          return
+        }
+        const source = ctx.createMediaElementSource(audio)
+        const compressor = ctx.createDynamicsCompressor()
+        const gain = ctx.createGain()
+        source.connect(compressor)
+        compressor.connect(gain)
+        gain.connect(ctx.destination)
+        graph = { ctx, compressor, gain }
+        webAudioGraphRef.current = graph
+      }
+
+      const now = graph.ctx.currentTime ?? 0
+      if (normalizeVolume) {
+        graph.compressor.threshold.setValueAtTime(-18, now)
+        graph.compressor.knee.setValueAtTime(12, now)
+        graph.compressor.ratio.setValueAtTime(4, now)
+        graph.compressor.attack.setValueAtTime(0.003, now)
+        graph.compressor.release.setValueAtTime(0.25, now)
+        graph.gain.gain.setValueAtTime(1.15, now)
+      } else {
+        graph.compressor.threshold.setValueAtTime(0, now)
+        graph.compressor.knee.setValueAtTime(0, now)
+        graph.compressor.ratio.setValueAtTime(1, now)
+        graph.gain.gain.setValueAtTime(1, now)
+      }
+      if (graph.ctx.state === 'suspended' && isPlaying) {
+        void graph.ctx.resume().catch(() => undefined)
+      }
+    } catch {
+      // Graceful fallback when Web Audio API is unavailable or restricted
+    }
+  }, [normalizeVolume, isPlaying])
+
+  // Compute upcoming track for gapless preloading & crossfade deck
+  const upcomingTrackId = useMemo(() => {
+    if (shuffle || repeatMode === 'one' || queue.length === 0 || currentIndex < 0) return null
+    if (currentIndex + 1 < queue.length) return queue[currentIndex + 1]?.Id ?? null
+    if (repeatMode === 'all' && queue.length > 1) return queue[0]?.Id ?? null
+    return null
+  }, [queue, currentIndex, repeatMode, shuffle])
+
+  // Preload next track into secondary deck for gapless / crossfade playback
+  useEffect(() => {
+    const deck = preloadAudioRef.current
+    crossfadeActiveForRef.current = null
+    if (!deck) return
+    deck.pause()
+    if (!upcomingTrackId || !currentTrackId) {
+      deck.removeAttribute('src')
+      return
+    }
+    const nextUrl = getAudioStreamUrl(upcomingTrackId)
+    if (deck.getAttribute('src') !== nextUrl) {
+      deck.src = nextUrl
+      deck.currentTime = 0
+      if (typeof deck.load === 'function') {
+        deck.load()
+      }
+    }
+  }, [upcomingTrackId, currentTrackId])
+
   const value = useMemo<AudioPlayerContextValue>(
     () => ({
       queue,
@@ -894,6 +1055,8 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
       muted,
       repeatMode,
       shuffle,
+      normalizeVolume,
+      crossfadeSeconds,
       playbackError,
       playTrack,
       playQueue,
@@ -908,6 +1071,9 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
       toggleMute,
       cycleRepeatMode,
       toggleShuffle,
+      setNormalizeVolume,
+      toggleNormalizeVolume,
+      setCrossfadeSeconds,
       selectTrackAt,
       removeFromQueue,
       retry,
@@ -925,6 +1091,8 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
       muted,
       repeatMode,
       shuffle,
+      normalizeVolume,
+      crossfadeSeconds,
       playbackError,
       playTrack,
       playQueue,
@@ -939,6 +1107,9 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
       toggleMute,
       cycleRepeatMode,
       toggleShuffle,
+      setNormalizeVolume,
+      toggleNormalizeVolume,
+      setCrossfadeSeconds,
       selectTrackAt,
       removeFromQueue,
       retry,
@@ -955,10 +1126,40 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
         preload="metadata"
         className="hidden"
         onTimeUpdate={(e) => {
-          const cur = e.currentTarget.currentTime || 0
+          const el = e.currentTarget
+          const cur = el.currentTime || 0
           setCurrentTime(cur)
           if (activeSessionRef.current && Number.isFinite(cur) && cur >= 0) {
             activeSessionRef.current.lastPositionTicks = Math.floor(cur * 10_000_000)
+          }
+          // Smooth crossfade ramp when approaching end of track
+          const trackDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : duration
+          const deck = preloadAudioRef.current
+          if (
+            crossfadeSeconds > 0 &&
+            deck &&
+            upcomingTrackId &&
+            currentTrackId &&
+            repeatMode !== 'one' &&
+            trackDur > crossfadeSeconds + 1
+          ) {
+            const remaining = trackDur - cur
+            if (remaining <= crossfadeSeconds && remaining > 0) {
+              const progress = Math.max(0, Math.min(1, 1 - remaining / crossfadeSeconds))
+              if (crossfadeActiveForRef.current !== currentTrackId) {
+                crossfadeActiveForRef.current = currentTrackId
+                deck.muted = muted
+                deck.volume = 0
+                deck.currentTime = 0
+                const p = deck.play()
+                if (p && typeof p.catch === 'function') {
+                  p.catch(() => undefined)
+                }
+              }
+              const baseVol = Math.max(0, Math.min(1, volume))
+              el.volume = Math.max(0, Math.min(1, baseVol * (1 - progress)))
+              deck.volume = Math.max(0, Math.min(1, baseVol * progress))
+            }
           }
         }}
         onLoadedMetadata={(e) => {
@@ -977,12 +1178,32 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
           setIsPlaying(true)
           setPlaybackError(null)
         }}
-        onPause={() => setIsPlaying(false)}
+        onPause={() => {
+          setIsPlaying(false)
+          if (preloadAudioRef.current && !preloadAudioRef.current.paused) {
+            preloadAudioRef.current.pause()
+          }
+        }}
         onError={() => {
           setIsPlaying(false)
           setPlaybackError(tRef.current('audio.streamLoadFailed'))
         }}
-        onEnded={handleEnded}
+        onEnded={() => {
+          if (audioRef.current) {
+            audioRef.current.volume = Math.max(0, Math.min(1, volume))
+          }
+          if (preloadAudioRef.current) {
+            preloadAudioRef.current.pause()
+          }
+          crossfadeActiveForRef.current = null
+          handleEnded()
+        }}
+      />
+      <audio
+        ref={preloadAudioRef}
+        preload="auto"
+        data-testid="audio-preload-deck"
+        className="hidden"
       />
     </AudioPlayerContext.Provider>
   )

@@ -19,6 +19,7 @@ interface PhotoLightboxModalProps {
   activeIndex: number
   onChangeIndex: (index: number) => void
   onClose: () => void
+  resolveImageUrl?: (photo: BaseItemDto, zoomed: boolean) => string
 }
 
 export function PhotoLightboxModal({
@@ -26,6 +27,7 @@ export function PhotoLightboxModal({
   activeIndex,
   onChangeIndex,
   onClose,
+  resolveImageUrl,
 }: PhotoLightboxModalProps) {
   const { t, formatDateTime } = useI18n()
   const [zoomed, setZoomed] = useState(false)
@@ -67,10 +69,12 @@ export function PhotoLightboxModal({
 
   if (!photo) return null
 
-  const imgSrc = getImageUrl(photo.Id, 'Primary', {
-    maxWidth: zoomed ? 3840 : 1920,
-    tag: photo.ImageTags?.Primary,
-  })
+  const imgSrc = resolveImageUrl
+    ? resolveImageUrl(photo, zoomed)
+    : getImageUrl(photo.Id, 'Primary', {
+        maxWidth: zoomed ? 3840 : 1920,
+        tag: photo.ImageTags?.Primary,
+      })
 
   return (
     <div

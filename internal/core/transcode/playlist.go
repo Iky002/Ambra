@@ -148,6 +148,193 @@ func BuildMasterPlaylist(p PlaylistParams) string {
 	return b.String()
 }
 
+// ABRVariant describes a single quality rung in a multi-variant HLS master playlist.
+type ABRVariant struct {
+	Bandwidth int
+	Width     int
+	Height    int
+	Codecs    string
+	URI       string
+}
+
+type abrRung struct {
+	width           int
+	height          int
+	bitrate         int
+	requireExplicit bool // only include when sourceHeight is known and >= height
+}
+
+var standardABRRungs = []abrRung{
+	{width: 3840, height: 2160, bitrate: 20_000_000, requireExplicit: true},
+	{width: 1920, height: 1080, bitrate: 8_000_000},
+	{width: 1280, height: 720, bitrate: 4_000_000},
+	{width: 854, height: 480, bitrate: 1_500_000},
+}
+
+// BuildABRVariants generates a descending multi-variant ABR ladder (e.g. 1080p 8Mbps, 720p 4Mbps, 480p 1.5Mbps),
+// strictly clamped to <= sourceHeight and <= maxBitrate (never upscaling; always returning at least 1 rung).
+func BuildABRVariants(sourceWidth, sourceHeight, maxBitrate int, videoCodec, audioCodec string, baseQuery url.Values) []ABRVariant {
+	codecs := hlsCodecsAttr(videoCodec, audioCodec)
+	makeVariant := func(w, h, bitrate int) ABRVariant {
+		q := cloneQueryWithout(baseQuery,
+			"maxwidth", "maxheight", "videobitrate", "abr", "enableadaptivebitrate",
+		)
+		if w > 0 {
+			q.Set("MaxWidth", strconv.Itoa(w))
+		}
+		if h > 0 {
+			q.Set("MaxHeight", strconv.Itoa(h))
+		}
+		if bitrate > 0 {
+			q.Set("VideoBitRate", strconv.Itoa(bitrate))
+		}
+		uri := "main.m3u8"
+		if enc := encodeQuery(q); enc != "" {
+			uri += "?" + enc
+		}
+		return ABRVariant{
+			Bandwidth: bitrate,
+			Width:     w,
+			Height:    h,
+			Codecs:    codecs,
+			URI:       uri,
+		}
+	}
+
+	variants := make([]ABRVariant, 0, len(standardABRRungs))
+	for _, r := range standardABRRungs {
+		if r.requireExplicit && sourceHeight < r.height {
+			continue
+		}
+		if sourceHeight > 0 && r.height > sourceHeight {
+			continue
+		}
+		if maxBitrate > 0 && r.bitrate > maxBitrate {
+			continue
+		}
+		w := computeRungWidth(sourceWidth, sourceHeight, r.width, r.height)
+		variants = append(variants, makeVariant(w, r.height, r.bitrate))
+	}
+
+	if len(variants) == 0 {
+		h := 480
+		if sourceHeight > 0 && sourceHeight < h {
+			h = sourceHeight
+		}
+		w := computeRungWidth(sourceWidth, sourceHeight, 854, h)
+		bitrate := 1_500_000
+		if maxBitrate > 0 && maxBitrate < bitrate {
+			bitrate = maxBitrate
+		}
+		variants = append(variants, makeVariant(w, h, bitrate))
+	}
+
+	return variants
+}
+
+func computeRungWidth(sourceWidth, sourceHeight, defaultWidth, targetHeight int) int {
+	if sourceWidth > 0 && sourceHeight > 0 && targetHeight > 0 {
+		w := int(math.Round(float64(sourceWidth)*float64(targetHeight)/float64(sourceHeight)/2.0)) * 2
+		if w > sourceWidth {
+			w = sourceWidth &^ 1
+		}
+		if w < 2 {
+			w = 2
+		}
+		return w
+	}
+	return defaultWidth
+}
+
+func cloneQueryWithout(raw url.Values, stripLower ...string) url.Values {
+	out := make(url.Values, len(raw)+3)
+	strip := make(map[string]bool, len(stripLower))
+	for _, k := range stripLower {
+		strip[k] = true
+	}
+	for k, vals := range raw {
+		if strip[strings.ToLower(k)] {
+			continue
+		}
+		out[k] = append([]string(nil), vals...)
+	}
+	return out
+}
+
+// BuildABRMasterPlaylist generates a multi-variant HLS master playlist from the given ABR variants.
+func BuildABRMasterPlaylist(variants []ABRVariant) string {
+	return BuildABRMasterPlaylistWithOptions(variants, "", nil)
+}
+
+// BuildABRMasterPlaylistWithOptions generates a multi-variant HLS master playlist with optional
+// fMP4 version header and WebVTT subtitle media tracks.
+func BuildABRMasterPlaylistWithOptions(variants []ABRVariant, segmentContainer string, subtitles []SubtitleTrackInfo) string {
+	var b strings.Builder
+	b.WriteString("#EXTM3U\n")
+	if ext := normalizeSegmentExt(segmentContainer); ext == "mp4" || ext == "m4s" {
+		b.WriteString("#EXT-X-VERSION:7\n")
+	} else {
+		b.WriteString("#EXT-X-VERSION:3\n")
+	}
+	writeSubtitleMediaTracks(&b, subtitles)
+	for _, v := range variants {
+		uri := strings.TrimSpace(v.URI)
+		if uri == "" {
+			continue
+		}
+		bw := v.Bandwidth
+		if bw <= 0 {
+			bw = 1_500_000
+		}
+		b.WriteString(fmt.Sprintf("#EXT-X-STREAM-INF:BANDWIDTH=%d", bw))
+		if v.Width > 0 && v.Height > 0 {
+			b.WriteString(fmt.Sprintf(",RESOLUTION=%dx%d", v.Width, v.Height))
+		}
+		if c := strings.TrimSpace(v.Codecs); c != "" {
+			b.WriteString(fmt.Sprintf(",CODECS=\"%s\"", sanitizeHLSAttr(c)))
+		}
+		if len(subtitles) > 0 {
+			b.WriteString(",SUBTITLES=\"subs\"")
+		}
+		b.WriteByte('\n')
+		b.WriteString(uri)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func writeSubtitleMediaTracks(b *strings.Builder, subtitles []SubtitleTrackInfo) {
+	for _, sub := range subtitles {
+		name := strings.TrimSpace(sub.Title)
+		if name == "" {
+			name = strings.TrimSpace(sub.Language)
+		}
+		if name == "" {
+			name = fmt.Sprintf("Track %d", sub.Index)
+		}
+		lang := strings.TrimSpace(sub.Language)
+		if lang == "" {
+			lang = "und"
+		}
+		defVal := "NO"
+		if sub.IsDefault {
+			defVal = "YES"
+		}
+		forcedVal := "NO"
+		if sub.IsForced {
+			forcedVal = "YES"
+		}
+		b.WriteString(fmt.Sprintf(
+			"#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"%s\",LANGUAGE=\"%s\",DEFAULT=%s,AUTOSELECT=YES,FORCED=%s,URI=\"%s\"\n",
+			sanitizeHLSAttr(name),
+			sanitizeHLSAttr(lang),
+			defVal,
+			forcedVal,
+			sanitizeHLSAttr(sub.URI),
+		))
+	}
+}
+
 // BuildSubtitlePlaylist generates a valid VOD WebVTT HLS subtitle playlist.
 func BuildSubtitlePlaylist(durationSec float64, vttURI string) string {
 	if durationSec <= 0 {
@@ -259,7 +446,7 @@ func hlsCodecsAttr(videoCodec, audioCodec string) string {
 	switch vc {
 	case "hevc", "h265":
 		v = "hvc1.1.6.L120.90"
-	case "av1":
+	case "av1", "av01":
 		v = "av01.0.08M.08"
 	}
 	return v + "," + a

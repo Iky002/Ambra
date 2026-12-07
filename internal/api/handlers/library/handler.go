@@ -324,6 +324,53 @@ func (h *Handler) hydratePlaylistVisibilitySlice(ctx context.Context, items []dt
 	}
 }
 
+func applyPhotoEXIFFromProviderIDs(item *dto.BaseItemDto, providerIDs map[string]string) {
+	if item == nil || len(providerIDs) == 0 {
+		return
+	}
+	if raw, ok := providerIDs["exif_orientation"]; ok && raw != "" {
+		if v, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && v >= 1 && v <= 8 {
+			item.Orientation = v
+		}
+	}
+	if rawLat, okLat := providerIDs["exif_lat"]; okLat && rawLat != "" {
+		if lat, err := strconv.ParseFloat(strings.TrimSpace(rawLat), 64); err == nil && lat >= -90 && lat <= 90 {
+			item.Latitude = &lat
+		}
+	}
+	if rawLon, okLon := providerIDs["exif_lon"]; okLon && rawLon != "" {
+		if lon, err := strconv.ParseFloat(strings.TrimSpace(rawLon), 64); err == nil && lon >= -180 && lon <= 180 {
+			item.Longitude = &lon
+		}
+	}
+}
+
+func (h *Handler) hydratePhotoEXIF(ctx context.Context, item *dto.BaseItemDto) {
+	if item == nil || !strings.EqualFold(item.Type, "Photo") {
+		return
+	}
+	if len(item.ProviderIds) > 0 {
+		applyPhotoEXIFFromProviderIDs(item, item.ProviderIds)
+		if item.Orientation > 0 || item.Latitude != nil || item.Longitude != nil {
+			return
+		}
+	}
+	if h.repo == nil || item.Id == "" {
+		return
+	}
+	rec, err := h.repo.GetItemRecordByID(ctx, item.Id)
+	if err != nil || rec == nil || len(rec.Extra.ProviderIDs) == 0 {
+		return
+	}
+	applyPhotoEXIFFromProviderIDs(item, rec.Extra.ProviderIDs)
+}
+
+func (h *Handler) hydratePhotoEXIFSlice(ctx context.Context, items []dto.BaseItemDto) {
+	for i := range items {
+		h.hydratePhotoEXIF(ctx, &items[i])
+	}
+}
+
 func (h *Handler) canViewPlaylist(r *http.Request, playlistID, parentID string) bool {
 	ownerID := guid.Normalize(parentID)
 	if ac, ok := middleware.AuthFromContext(r.Context()); ok && ac != nil && (ac.User != nil || ac.IsAPIKey) {
@@ -682,6 +729,7 @@ func (h *Handler) handleQueryItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.hydratePlaylistVisibilitySlice(r.Context(), items)
+	h.hydratePhotoEXIFSlice(r.Context(), items)
 	h.sanitizeItemsPathsForCaller(r, items)
 	httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{
 		Items:            items,
@@ -717,6 +765,7 @@ func (h *Handler) handleLatestItems(w http.ResponseWriter, r *http.Request) {
 	}
 	// Emby /Items/Latest returns a bare JSON array
 	h.hydratePlaylistVisibilitySlice(r.Context(), items)
+	h.hydratePhotoEXIFSlice(r.Context(), items)
 	h.sanitizeItemsPathsForCaller(r, items)
 	httpx.JSON(w, http.StatusOK, items)
 }
@@ -860,6 +909,7 @@ func (h *Handler) handleGetItem(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	h.hydratePlaylistVisibility(r.Context(), item)
+	h.hydratePhotoEXIF(r.Context(), item)
 	h.sanitizeItemPathsForCaller(r, item)
 	httpx.JSON(w, http.StatusOK, item)
 }

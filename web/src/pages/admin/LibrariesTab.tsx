@@ -20,6 +20,7 @@ import {
 } from 'lucide-react'
 import { api, embyFetch } from '../../api/client'
 import type { PluginInfo, VirtualFolderInfo } from '../../api/types'
+import { CloudMountsPanel } from '../../components/admin/CloudMountsPanel'
 import { QueryErrorState } from '../../components/QueryErrorState'
 import { ScanProgressBar } from '../../components/ScanProgressBar'
 import { isDemoMode } from '../../demo/demoMode'
@@ -918,6 +919,9 @@ export function LibrariesTab() {
           ))}
         </div>
       )}
+
+      {/* Cloud Mounts / Auto .strm Panel */}
+      <CloudMountsPanel />
 
       {/* Create Library Modal */}
       <AdminModal

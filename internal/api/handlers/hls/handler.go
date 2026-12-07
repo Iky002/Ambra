@@ -525,19 +525,31 @@ func (h *Handler) handleMasterPlaylist(w http.ResponseWriter, r *http.Request) {
 	}
 
 	token := resolveRequestToken(r, q)
-	m3u8 := transcode.BuildMasterPlaylist(transcode.PlaylistParams{
-		ItemID:           item.ID,
-		DurationTicks:    resolveRuntimeTicks(item, src),
-		SegmentDuration:  params.SegmentDuration,
-		SegmentContainer: params.SegmentContainer,
-		Bandwidth:        bw,
-		Width:            width,
-		Height:           height,
-		VideoCodec:       params.VideoCodec,
-		AudioCodec:       params.AudioCodec,
-		Query:            preserveQueryWithToken(r.URL.Query(), token),
-		Subtitles:        extractTextSubtitles(item, src, token),
-	})
+	preservedQuery := preserveQueryWithToken(r.URL.Query(), token)
+	subtitles := extractTextSubtitles(item, src, token)
+
+	var m3u8 string
+	if isABREnabled(q) &&
+		!strings.EqualFold(strings.TrimSpace(params.VideoCodec), "copy") &&
+		!params.AudioOnly &&
+		!strings.EqualFold(strings.TrimSpace(params.VideoCodec), "none") {
+		variants := transcode.BuildABRVariants(width, height, params.VideoBitrate, params.VideoCodec, params.AudioCodec, preservedQuery)
+		m3u8 = transcode.BuildABRMasterPlaylistWithOptions(variants, params.SegmentContainer, subtitles)
+	} else {
+		m3u8 = transcode.BuildMasterPlaylist(transcode.PlaylistParams{
+			ItemID:           item.ID,
+			DurationTicks:    resolveRuntimeTicks(item, src),
+			SegmentDuration:  params.SegmentDuration,
+			SegmentContainer: params.SegmentContainer,
+			Bandwidth:        bw,
+			Width:            width,
+			Height:           height,
+			VideoCodec:       params.VideoCodec,
+			AudioCodec:       params.AudioCodec,
+			Query:            preservedQuery,
+			Subtitles:        subtitles,
+		})
+	}
 
 	w.Header().Set("Content-Type", "application/x-mpegURL; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, no-store")
@@ -545,6 +557,16 @@ func (h *Handler) handleMasterPlaylist(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodHead {
 		_, _ = w.Write([]byte(m3u8))
 	}
+}
+
+func isABREnabled(q httpx.Query) bool {
+	if b := q.Bool("abr"); b != nil && *b {
+		return true
+	}
+	if b := q.Bool("EnableAdaptiveBitrate"); b != nil && *b {
+		return true
+	}
+	return false
 }
 
 func (h *Handler) handleMediaPlaylist(w http.ResponseWriter, r *http.Request) {

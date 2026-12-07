@@ -20,6 +20,7 @@ import { LibraryPage } from './pages/LibraryPage'
 import { LiveTvPage } from './pages/LiveTvPage'
 import { LoginPage } from './pages/LoginPage'
 import { PersonDetailPage } from './pages/PersonDetailPage'
+import { PhotoSharePage } from './pages/PhotoSharePage'
 import { PlayerPage } from './pages/PlayerPage'
 import { ProfilePage } from './pages/ProfilePage'
 import { SearchPage } from './pages/SearchPage'
@@ -127,6 +128,7 @@ function AppRoutes() {
     <Routes>
       <Route path="/setup" element={<SetupWizardPage />} />
       <Route path="/invite/:code" element={<InviteRegisterPage />} />
+      <Route path="/share/:token" element={<PhotoSharePage />} />
       <Route
         path="/login"
         element={
