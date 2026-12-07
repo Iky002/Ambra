@@ -33,14 +33,18 @@ type creationResult struct {
 }
 
 type Handler struct {
-	repo            *sqlite.LibraryRepo
-	userRepo        *sqlite.UserRepo
-	store           *sqlite.Store
-	cfg             *config.Config
-	auth            AuthFuncs
-	watchlistMu     sync.Mutex
-	smartPlaylistMu sync.Mutex
-	photoShareMu    sync.Mutex
+	repo                  *sqlite.LibraryRepo
+	userRepo              *sqlite.UserRepo
+	store                 *sqlite.Store
+	cfg                   *config.Config
+	auth                  AuthFuncs
+	watchlistMu           sync.Mutex
+	smartPlaylistMu       sync.Mutex
+	photoShareMu          sync.Mutex
+	photoShareRateMu      sync.Mutex
+	photoSharePwRates     map[string][]time.Time
+	photoShareCookieKeyMu sync.Mutex
+	photoShareCookieKey   []byte
 }
 
 func New(repo *sqlite.LibraryRepo, cfg *config.Config) *Handler {

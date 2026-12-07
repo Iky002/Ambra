@@ -390,7 +390,7 @@ func TestPhotoShares_EdgeCasesAndSafety(t *testing.T) {
 		t.Errorf("unknown bytes=%q, want application/octet-stream", got)
 	}
 
-	// 2. readSafeSharedImageFile symlink & non-regular checks
+	// 2. resolveSafeSharedImagePath symlink & non-regular checks
 	dir := t.TempDir()
 	outsideDir := t.TempDir()
 	jpgBytes := makeSharedTestJPEG(t, 8, 8)
@@ -400,26 +400,34 @@ func TestPhotoShares_EdgeCasesAndSafety(t *testing.T) {
 	_ = os.WriteFile(outsideFile, jpgBytes, 0o600)
 
 	// Directory -> error
-	if _, err := readSafeSharedImageFile(dir); err == nil {
-		t.Error("expected error reading directory as image")
+	if _, err := resolveSafeSharedImagePath(dir, []string{dir}); err == nil {
+		t.Error("expected error resolving directory as image")
 	}
 	// Missing file -> error
-	if _, err := readSafeSharedImageFile(filepath.Join(dir, "missing.jpg")); err == nil {
-		t.Error("expected error reading missing file")
+	if _, err := resolveSafeSharedImagePath(filepath.Join(dir, "missing.jpg"), []string{dir}); err == nil {
+		t.Error("expected error resolving missing file")
+	}
+	// File outside library root -> error
+	if _, err := resolveSafeSharedImagePath(outsideFile, []string{dir}); err == nil {
+		t.Error("expected error resolving file outside library root")
 	}
 	if runtime.GOOS != "windows" {
-		// Safe in-dir symlink -> ok
+		// Safe in-dir symlink -> ok, returns canonical resolved path
 		safeLink := filepath.Join(dir, "link.jpg")
 		if err := os.Symlink(insideFile, safeLink); err == nil {
-			if data, err := readSafeSharedImageFile(safeLink); err != nil || !bytes.Equal(data, jpgBytes) {
-				t.Errorf("expected safe symlink read to succeed, err=%v", err)
+			expectedResolved, _ := filepath.EvalSymlinks(insideFile)
+			if gotPath, err := resolveSafeSharedImagePath(safeLink, []string{dir}); err != nil || gotPath != expectedResolved {
+				t.Errorf("expected safe symlink resolve to %q, got %q err=%v", expectedResolved, gotPath, err)
 			}
 		}
-		// Escaping symlink -> error
+		// Escaping symlink -> error (both with libraryRoots and without)
 		escapeLink := filepath.Join(dir, "escape.jpg")
 		if err := os.Symlink(outsideFile, escapeLink); err == nil {
-			if _, err := readSafeSharedImageFile(escapeLink); err == nil {
-				t.Error("expected escaping symlink to be rejected")
+			if _, err := resolveSafeSharedImagePath(escapeLink, []string{dir}); err == nil {
+				t.Error("expected escaping symlink to be rejected with libraryRoots")
+			}
+			if _, err := resolveSafeSharedImagePath(escapeLink, nil); err == nil {
+				t.Error("expected escaping symlink to be rejected without libraryRoots")
 			}
 		}
 		// Symlink to directory -> error
@@ -427,7 +435,7 @@ func TestPhotoShares_EdgeCasesAndSafety(t *testing.T) {
 		subDir := filepath.Join(dir, "sub")
 		_ = os.MkdirAll(subDir, 0o700)
 		if err := os.Symlink(subDir, dirLink); err == nil {
-			if _, err := readSafeSharedImageFile(dirLink); err == nil {
+			if _, err := resolveSafeSharedImagePath(dirLink, []string{dir}); err == nil {
 				t.Error("expected symlink to directory to be rejected")
 			}
 		}
@@ -599,9 +607,512 @@ func TestPhotoShares_EdgeCasesAndSafety(t *testing.T) {
 		t.Errorf("expected 403 sharing folder item in restricted library, got %d", rec.Code)
 	}
 	// Resolve shared photo items with duplicate item in both ItemIds and ParentId + deleted item
+	adminUsers, _ := h.userRepo.ListUsers(ctx)
+	var adminID string
+	for _, u := range adminUsers {
+		if u.IsAdmin {
+			adminID = u.ID
+			break
+		}
+	}
 	_, _ = h.resolveSharedPhotoItems(ctx, &photoShareRecord{
-		ItemIDs:  []string{"deleted-id", childPhoto.ID},
-		ParentID: folder.ID,
+		OwnerUserID: adminID,
+		ItemIDs:     []string{"deleted-id", childPhoto.ID},
+		ParentID:    folder.ID,
 	})
+}
+
+func TestPhotoShares_OwnerPolicyParentalAndTagEnforcement(t *testing.T) {
+	h, mux, _, repo, userRepo, authSvc := setupWatchlistAndVisibilityTest(t)
+	ctx := context.Background()
+
+	kid, _ := authSvc.CreateUser(ctx, "kidshare", "kid12345", false)
+	photoDir := t.TempDir()
+	revokedDir := t.TempDir()
+	photoLib, err := repo.CreateLibrary(ctx, "Kid Photos", "photos", []string{photoDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revokedLib, err := repo.CreateLibrary(ctx, "Revoked Photos", "photos", []string{revokedDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Initially allow both libraries, max rating PG (5), block unrated Photo, block tag "private", allow tag "family"
+	maxPR := 5
+	kid.Policy.EnableAllFolders = false
+	kid.Policy.EnabledFolders = []string{photoLib.ID, revokedLib.ID}
+	kid.Policy.MaxParentalRating = &maxPR
+	kid.Policy.BlockUnratedItems = []string{"Photo"}
+	kid.Policy.BlockedTags = []string{"private"}
+	kid.Policy.AllowedTags = []string{"family"}
+	if err := userRepo.UpdateUserPolicy(ctx, kid.ID, kid.Policy); err != nil {
+		t.Fatal(err)
+	}
+	kidTok, _ := authSvc.AuthenticateByName(ctx, "kidshare", "kid12345", "", auth.ClientInfo{DeviceID: "d1"})
+
+	jpgBytes := makeSharedTestJPEG(t, 32, 32)
+	makePhoto := func(libID, name, rating string, tags []string) *sqlite.ItemRecord {
+		dir := photoDir
+		if libID == revokedLib.ID {
+			dir = revokedDir
+		}
+		p := filepath.Join(dir, name+".jpg")
+		if err := os.WriteFile(p, jpgBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rec := &sqlite.ItemRecord{
+			ID: guid.New(), LibraryID: libID, ParentID: libID,
+			Type: "Photo", MediaType: "Photo", Name: name, OfficialRating: rating, Path: p,
+		}
+		if err := repo.UpsertItem(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+		if len(tags) > 0 {
+			if err := repo.ReplaceItemTaxonomies(ctx, rec.ID, "tag", tags); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return rec
+	}
+
+	allowedPhoto := makePhoto(photoLib.ID, "allowed", "PG", []string{"family"})
+	rRatedPhoto := makePhoto(photoLib.ID, "rrated", "R", []string{"family"})
+	unratedPhoto := makePhoto(photoLib.ID, "unrated", "", []string{"family"})
+	blockedTagPhoto := makePhoto(photoLib.ID, "blockedtag", "PG", []string{"family", "private"})
+	missingAllowTagPhoto := makePhoto(photoLib.ID, "noallowtag", "PG", []string{"vacation"})
+	revokedLibPhoto := makePhoto(revokedLib.ID, "revoked", "PG", []string{"family"})
+
+	// Kid creates a ParentId share on photoLib
+	cRec := doAuthJSON(t, mux, kidTok.AccessToken, http.MethodPost, "/api/photo-shares", map[string]any{
+		"Name":     "Kid Album",
+		"ParentId": photoLib.ID,
+	})
+	if cRec.Code != http.StatusOK {
+		t.Fatalf("create parent share: %d %s", cRec.Code, cRec.Body.String())
+	}
+	var parentShare PhotoShareView
+	_ = json.Unmarshal(cRec.Body.Bytes(), &parentShare)
+
+	// Kid also creates an ItemIds share containing revokedLibPhoto (before revocation)
+	cRec2 := doAuthJSON(t, mux, kidTok.AccessToken, http.MethodPost, "/api/photo-shares", map[string]any{
+		"Name":    "Item Share",
+		"ItemIds": []string{allowedPhoto.ID, revokedLibPhoto.ID},
+	})
+	if cRec2.Code != http.StatusOK {
+		t.Fatalf("create item share: %d %s", cRec2.Code, cRec2.Body.String())
+	}
+	var itemShare PhotoShareView
+	_ = json.Unmarshal(cRec2.Body.Bytes(), &itemShare)
+
+	// Revoke revokedLib from kid's policy after share creation
+	kid.Policy.EnabledFolders = []string{photoLib.ID}
+	if err := userRepo.UpdateUserPolicy(ctx, kid.ID, kid.Policy); err != nil {
+		t.Fatal(err)
+	}
+
+	// GET /api/share/{parentShare} must ONLY return allowedPhoto
+	pubRec := doAuthJSON(t, mux, "", http.MethodGet, "/api/share/"+parentShare.Token, nil)
+	if pubRec.Code != http.StatusOK {
+		t.Fatalf("GET parent share: %d %s", pubRec.Code, pubRec.Body.String())
+	}
+	var pubResp publicPhotoShareResponse
+	_ = json.Unmarshal(pubRec.Body.Bytes(), &pubResp)
+	if pubResp.TotalRecordCount != 1 || len(pubResp.Items) != 1 || pubResp.Items[0].Id != allowedPhoto.ID {
+		t.Fatalf("expected only allowedPhoto in parent share, got total=%d items=%+v", pubResp.TotalRecordCount, pubResp.Items)
+	}
+
+	// Direct image requests via parentShare: allowed -> 200, all blocked photos -> 404
+	if rec := doAuthJSON(t, mux, "", http.MethodGet, "/api/share/"+parentShare.Token+"/image/"+allowedPhoto.ID, nil); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for allowedPhoto, got %d", rec.Code)
+	}
+	for _, blocked := range []*sqlite.ItemRecord{rRatedPhoto, unratedPhoto, blockedTagPhoto, missingAllowTagPhoto, revokedLibPhoto} {
+		if rec := doAuthJSON(t, mux, "", http.MethodGet, "/api/share/"+parentShare.Token+"/image/"+blocked.ID, nil); rec.Code != http.StatusNotFound {
+			t.Errorf("expected 404 for policy-blocked photo %q via parent share, got %d", blocked.Name, rec.Code)
+		}
+	}
+
+	// ItemIds share: revokedLibPhoto must be excluded from listing and 404 on image fetch
+	pubItemRec := doAuthJSON(t, mux, "", http.MethodGet, "/api/share/"+itemShare.Token, nil)
+	if pubItemRec.Code != http.StatusOK {
+		t.Fatalf("GET item share: %d %s", pubItemRec.Code, pubItemRec.Body.String())
+	}
+	var pubItemResp publicPhotoShareResponse
+	_ = json.Unmarshal(pubItemRec.Body.Bytes(), &pubItemResp)
+	if pubItemResp.TotalRecordCount != 1 || pubItemResp.Items[0].Id != allowedPhoto.ID {
+		t.Fatalf("expected only allowedPhoto after library revocation, got %+v", pubItemResp)
+	}
+	if rec := doAuthJSON(t, mux, "", http.MethodGet, "/api/share/"+itemShare.Token+"/image/"+revokedLibPhoto.ID, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for revoked-library photo in ItemIds share, got %d", rec.Code)
+	}
+
+	// Fail closed in resolveSharedPhotoItems & isItemInShare when owner is missing or disabled
+	if items, err := h.resolveSharedPhotoItems(ctx, &photoShareRecord{OwnerUserID: "missing-owner", ParentID: photoLib.ID}); err != nil || len(items) != 0 {
+		t.Errorf("expected fail-closed empty items for missing owner, got len=%d err=%v", len(items), err)
+	}
+	if _, ok := h.isItemInShare(ctx, &photoShareRecord{OwnerUserID: "missing-owner", ItemIDs: []string{allowedPhoto.ID}}, allowedPhoto.ID); ok {
+		t.Error("expected isItemInShare false for missing owner")
+	}
+}
+
+func TestPhotoShares_PurgeUserAndDisabledOwner(t *testing.T) {
+	h, mux, _, repo, userRepo, authSvc := setupWatchlistAndVisibilityTest(t)
+	ctx := context.Background()
+
+	alice, _ := authSvc.CreateUser(ctx, "alice_purge", "alice123", false)
+	_, _ = authSvc.CreateUser(ctx, "bob_purge", "bob12345", false)
+	photoDir := t.TempDir()
+	lib, _ := repo.CreateLibrary(ctx, "Shared", "photos", []string{photoDir})
+	jpgPath := filepath.Join(photoDir, "p.jpg")
+	_ = os.WriteFile(jpgPath, makeSharedTestJPEG(t, 16, 16), 0o600)
+	photo := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID,
+		Type: "Photo", MediaType: "Photo", Name: "P", Path: jpgPath,
+	}
+	_ = repo.UpsertItem(ctx, photo)
+
+	aliceTok, _ := authSvc.AuthenticateByName(ctx, "alice_purge", "alice123", "", auth.ClientInfo{DeviceID: "d1"})
+	bobTok, _ := authSvc.AuthenticateByName(ctx, "bob_purge", "bob12345", "", auth.ClientInfo{DeviceID: "d2"})
+
+	aRec := doAuthJSON(t, mux, aliceTok.AccessToken, http.MethodPost, "/api/photo-shares", map[string]any{"ItemIds": []string{photo.ID}})
+	var aliceShare PhotoShareView
+	_ = json.Unmarshal(aRec.Body.Bytes(), &aliceShare)
+	bRec := doAuthJSON(t, mux, bobTok.AccessToken, http.MethodPost, "/api/photo-shares", map[string]any{"ItemIds": []string{photo.ID}})
+	var bobShare PhotoShareView
+	_ = json.Unmarshal(bRec.Body.Bytes(), &bobShare)
+
+	// Disabling Alice immediately revokes public access to her share (404)
+	alice.Policy.IsDisabled = true
+	if err := userRepo.UpdateUserPolicy(ctx, alice.ID, alice.Policy); err != nil {
+		t.Fatal(err)
+	}
+	if rec := doAuthJSON(t, mux, "", http.MethodGet, "/api/share/"+aliceShare.Token, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for disabled owner share, got %d", rec.Code)
+	}
+	if rec := doAuthJSON(t, mux, "", http.MethodGet, "/api/share/"+aliceShare.Token+"/image/"+photo.ID, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for disabled owner share image, got %d", rec.Code)
+	}
+	// Bob's share remains accessible
+	if rec := doAuthJSON(t, mux, "", http.MethodGet, "/api/share/"+bobShare.Token, nil); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for Bob's share, got %d", rec.Code)
+	}
+
+	// Deleting Alice also revokes public access (404)
+	if err := userRepo.DeleteUser(ctx, alice.ID); err != nil {
+		t.Fatal(err)
+	}
+	if rec := doAuthJSON(t, mux, "", http.MethodGet, "/api/share/"+aliceShare.Token, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for deleted owner share, got %d", rec.Code)
+	}
+
+	// PurgeUser removes Alice's shares while keeping Bob's intact
+	h.PurgeUser(ctx, "")
+	h.PurgeUser(ctx, "no-such-user")
+	h.PurgeUser(ctx, alice.ID)
+	remaining, err := h.loadPhotoShares(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remaining) != 1 || remaining[0].Token != bobShare.Token {
+		t.Fatalf("expected only Bob's share remaining after PurgeUser, got %+v", remaining)
+	}
+}
+
+func TestPhotoShares_RateLimitQuotaItemCapCookieAndStreaming(t *testing.T) {
+	h, mux, _, repo, _, authSvc := setupWatchlistAndVisibilityTest(t)
+	ctx := context.Background()
+
+	alice, _ := authSvc.CreateUser(ctx, "alice_rl", "alice123", false)
+	aliceTok, _ := authSvc.AuthenticateByName(ctx, "alice_rl", "alice123", "", auth.ClientInfo{DeviceID: "d1"})
+
+	photoDir := t.TempDir()
+	lib, _ := repo.CreateLibrary(ctx, "Photos", "photos", []string{photoDir})
+	jpgBytes := makeSharedTestJPEG(t, 64, 48)
+	jpgPath := filepath.Join(photoDir, "stream.jpg")
+	_ = os.WriteFile(jpgPath, jpgBytes, 0o600)
+	photo := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID,
+		Type: "Photo", MediaType: "Photo", Name: "Stream", Path: jpgPath,
+	}
+	_ = repo.UpsertItem(ctx, photo)
+
+	// 1. ItemIds cap (> 500 -> 400)
+	tooManyIDs := make([]string, maxPhotoShareItems+1)
+	for i := range tooManyIDs {
+		tooManyIDs[i] = photo.ID
+	}
+	if rec := doAuthJSON(t, mux, aliceTok.AccessToken, http.MethodPost, "/api/photo-shares", map[string]any{
+		"ItemIds": tooManyIDs,
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for > %d ItemIds, got %d", maxPhotoShareItems, rec.Code)
+	}
+
+	// 2. Create password-protected share
+	cRec := doAuthJSON(t, mux, aliceTok.AccessToken, http.MethodPost, "/api/photo-shares", map[string]any{
+		"Name":     "Secret Album",
+		"ItemIds":  []string{photo.ID},
+		"Password": "my-password",
+	})
+	if cRec.Code != http.StatusOK {
+		t.Fatalf("create password share: %d %s", cRec.Code, cRec.Body.String())
+	}
+	var sh PhotoShareView
+	_ = json.Unmarshal(cRec.Body.Bytes(), &sh)
+
+	// 3. Validate GET /api/share/{Token} with X-Share-Password sets signed HttpOnly SameSite=Lax Path=/ cookie
+	authReq := httptest.NewRequest(http.MethodGet, "/api/share/"+sh.Token, nil)
+	authReq.Header.Set("X-Share-Password", "my-password")
+	authReq.RemoteAddr = "198.51.100.10:12345"
+	authRec := httptest.NewRecorder()
+	mux.ServeHTTP(authRec, authReq)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with X-Share-Password, got %d", authRec.Code)
+	}
+	var shareCookie *http.Cookie
+	for _, c := range authRec.Result().Cookies() {
+		if c.Name == photoShareCookieName {
+			shareCookie = c
+			break
+		}
+	}
+	if shareCookie == nil || !shareCookie.HttpOnly || shareCookie.SameSite != http.SameSiteLaxMode || shareCookie.Path != "/" {
+		t.Fatalf("expected signed HttpOnly SameSite=Lax Path=/ %s cookie, got %+v", photoShareCookieName, shareCookie)
+	}
+
+	// 4. Image request using ONLY the signed cookie (no password header/query) works + supports Range via http.ServeContent
+	for i := 0; i < photoSharePwRateLimit+5; i++ {
+		imgReq := httptest.NewRequest(http.MethodGet, "/api/share/"+sh.Token+"/image/"+photo.ID, nil)
+		imgReq.AddCookie(shareCookie)
+		imgReq.RemoteAddr = "198.51.100.10:12345"
+		imgRec := httptest.NewRecorder()
+		mux.ServeHTTP(imgRec, imgReq)
+		if imgRec.Code != http.StatusOK || !bytes.Equal(imgRec.Body.Bytes(), jpgBytes) {
+			t.Fatalf("cookie-authenticated image request %d failed: code=%d", i, imgRec.Code)
+		}
+	}
+
+	// Range request proves http.ServeContent streaming from disk
+	rangeReq := httptest.NewRequest(http.MethodGet, "/api/share/"+sh.Token+"/image/"+photo.ID, nil)
+	rangeReq.AddCookie(shareCookie)
+	rangeReq.Header.Set("Range", "bytes=0-9")
+	rangeRec := httptest.NewRecorder()
+	mux.ServeHTTP(rangeRec, rangeReq)
+	if rangeRec.Code != http.StatusPartialContent || len(rangeRec.Body.Bytes()) != 10 || !bytes.Equal(rangeRec.Body.Bytes(), jpgBytes[:10]) {
+		t.Fatalf("expected 206 Partial Content with 10 bytes, got code=%d len=%d", rangeRec.Code, len(rangeRec.Body.Bytes()))
+	}
+
+	// Tampered cookie -> 401
+	badCookieReq := httptest.NewRequest(http.MethodGet, "/api/share/"+sh.Token+"/image/"+photo.ID, nil)
+	badCookieReq.AddCookie(&http.Cookie{Name: photoShareCookieName, Value: "9999999999.invalid-sig"})
+	badCookieReq.RemoteAddr = "198.51.100.20:12345"
+	badCookieRec := httptest.NewRecorder()
+	mux.ServeHTTP(badCookieRec, badCookieReq)
+	if badCookieRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for tampered cookie, got %d", badCookieRec.Code)
+	}
+
+	// 5. Rate limiting on password verification (20/min per IP+token -> 21st returns 429)
+	for i := 0; i < photoSharePwRateLimit; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/share/"+sh.Token, nil)
+		req.Header.Set("X-Share-Password", "wrong")
+		req.RemoteAddr = "198.51.100.99:5555"
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i+1, rec.Code)
+		}
+	}
+	rlReq := httptest.NewRequest(http.MethodGet, "/api/share/"+sh.Token, nil)
+	rlReq.Header.Set("X-Share-Password", "my-password")
+	rlReq.RemoteAddr = "198.51.100.99:5555"
+	rlRec := httptest.NewRecorder()
+	mux.ServeHTTP(rlRec, rlReq)
+	if rlRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on 21st attempt from same IP, got %d", rlRec.Code)
+	}
+
+	// 6. Per-user quota (maxPhotoSharesPerUser = 50) & pruning expired shares before quota check
+	seeded := make([]photoShareRecord, maxPhotoSharesPerUser)
+	for i := range seeded {
+		seeded[i] = photoShareRecord{Token: guid.New()[:24], Name: "S", OwnerUserID: alice.ID}
+	}
+	if err := h.savePhotoShares(ctx, seeded); err != nil {
+		t.Fatal(err)
+	}
+	if rec := doAuthJSON(t, mux, aliceTok.AccessToken, http.MethodPost, "/api/photo-shares", map[string]any{
+		"ItemIds": []string{photo.ID},
+	}); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 when exceeding per-user quota (%d), got %d", maxPhotoSharesPerUser, rec.Code)
+	}
+
+	// Expire one of Alice's shares -> pruning allows creating a new share
+	seeded[0].ExpiresAt = time.Now().Unix() - 10
+	if err := h.savePhotoShares(ctx, seeded); err != nil {
+		t.Fatal(err)
+	}
+	if rec := doAuthJSON(t, mux, aliceTok.AccessToken, http.MethodPost, "/api/photo-shares", map[string]any{
+		"ItemIds": []string{photo.ID},
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 after expired share pruned, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPhotoShares_NonPhotoRejectedAndCanonicalPath(t *testing.T) {
+	h, mux, _, repo, _, authSvc := setupWatchlistAndVisibilityTest(t)
+	ctx := context.Background()
+
+	admin, _ := authSvc.CreateUser(ctx, "admin_np", "admin123", true)
+	adminTok, _ := authSvc.AuthenticateByName(ctx, "admin_np", "admin123", "", auth.ClientInfo{DeviceID: "d1"})
+
+	photoDir := t.TempDir()
+	outsideDir := t.TempDir()
+	lib, _ := repo.CreateLibrary(ctx, "Media", "photos", []string{photoDir})
+
+	jpgBytes := makeSharedTestJPEG(t, 24, 24)
+	realPhotoPath := filepath.Join(photoDir, "real.jpg")
+	outsideSecret := filepath.Join(outsideDir, "secret.jpg")
+	_ = os.WriteFile(realPhotoPath, jpgBytes, 0o600)
+	_ = os.WriteFile(outsideSecret, jpgBytes, 0o600)
+
+	movie := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID,
+		Type: "Movie", MediaType: "Video", Name: "Not A Photo", Path: realPhotoPath,
+	}
+	_ = repo.UpsertItem(ctx, movie)
+
+	// 1. POST /api/photo-shares with non-Photo item -> 400
+	if rec := doAuthJSON(t, mux, adminTok.AccessToken, http.MethodPost, "/api/photo-shares", map[string]any{
+		"ItemIds": []string{movie.ID},
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 sharing non-Photo item, got %d", rec.Code)
+	}
+
+	// 2. Even if persisted directly, resolveSharedPhotoItems & isItemInShare exclude non-Photo items
+	injectedToken := "injected-non-photo-tok12"
+	_ = h.savePhotoShares(ctx, []photoShareRecord{{
+		Token:       injectedToken,
+		Name:        "Injected",
+		OwnerUserID: admin.ID,
+		ItemIDs:     []string{movie.ID},
+	}})
+	pubRec := doAuthJSON(t, mux, "", http.MethodGet, "/api/share/"+injectedToken, nil)
+	if pubRec.Code != http.StatusOK {
+		t.Fatalf("GET injected share: %d", pubRec.Code)
+	}
+	var pubResp publicPhotoShareResponse
+	_ = json.Unmarshal(pubRec.Body.Bytes(), &pubResp)
+	if pubResp.TotalRecordCount != 0 || len(pubResp.Items) != 0 {
+		t.Fatalf("expected non-Photo item filtered out of share, got %+v", pubResp)
+	}
+	if rec := doAuthJSON(t, mux, "", http.MethodGet, "/api/share/"+injectedToken+"/image/"+movie.ID, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for non-Photo item image endpoint, got %d", rec.Code)
+	}
+
+	// 3. Symlink escaping library root is rejected on image endpoint, while in-root symlink streams resolved path
+	if runtime.GOOS != "windows" {
+		escapeLink := filepath.Join(photoDir, "escape.jpg")
+		_ = os.Symlink(outsideSecret, escapeLink)
+		escapePhoto := &sqlite.ItemRecord{
+			ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID,
+			Type: "Photo", MediaType: "Photo", Name: "Escape", Path: escapeLink,
+		}
+		_ = repo.UpsertItem(ctx, escapePhoto)
+
+		safeLink := filepath.Join(photoDir, "safe_link.jpg")
+		_ = os.Symlink(realPhotoPath, safeLink)
+		safePhoto := &sqlite.ItemRecord{
+			ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID,
+			Type: "Photo", MediaType: "Photo", Name: "SafeLink", Path: safeLink,
+		}
+		_ = repo.UpsertItem(ctx, safePhoto)
+
+		cRec := doAuthJSON(t, mux, adminTok.AccessToken, http.MethodPost, "/api/photo-shares", map[string]any{
+			"ItemIds": []string{escapePhoto.ID, safePhoto.ID},
+		})
+		var sh PhotoShareView
+		_ = json.Unmarshal(cRec.Body.Bytes(), &sh)
+
+		if rec := doAuthJSON(t, mux, "", http.MethodGet, "/api/share/"+sh.Token+"/image/"+escapePhoto.ID, nil); rec.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500 rejecting escaping symlink photo, got %d", rec.Code)
+		}
+		safeRec := doAuthJSON(t, mux, "", http.MethodGet, "/api/share/"+sh.Token+"/image/"+safePhoto.ID, nil)
+		if safeRec.Code != http.StatusOK || !bytes.Equal(safeRec.Body.Bytes(), jpgBytes) {
+			t.Fatalf("expected 200 streaming in-root symlink photo, got code=%d", safeRec.Code)
+		}
+	}
+}
+
+func TestPhotoShares_HelperEdgeBranches(t *testing.T) {
+	h, _, _, _, userRepo, authSvc := setupWatchlistAndVisibilityTest(t)
+	ctx := context.Background()
+
+	// 1. resolveShareOwnerPolicy edge branches
+	if _, ok := h.resolveShareOwnerPolicy(ctx, nil); ok {
+		t.Error("expected false for nil share")
+	}
+	if _, ok := h.resolveShareOwnerPolicy(ctx, &photoShareRecord{OwnerUserID: ""}); ok {
+		t.Error("expected false for empty OwnerUserID")
+	}
+	if pol, ok := (&Handler{}).resolveShareOwnerPolicy(ctx, &photoShareRecord{}); !ok || !pol.isAdmin {
+		t.Error("expected admin fallback when userRepo is nil")
+	}
+	u, _ := authSvc.CreateUser(ctx, "nilrepo_user", "pass1234", false)
+	u.Policy.EnableAllFolders = false
+	u.Policy.EnabledFolders = []string{"lib-1", ""}
+	_ = userRepo.UpdateUserPolicy(ctx, u.ID, u.Policy)
+	hNilRepo := &Handler{userRepo: userRepo}
+	if pol, ok := hNilRepo.resolveShareOwnerPolicy(ctx, &photoShareRecord{OwnerUserID: u.ID}); !ok || len(pol.allowedLibraries) != 1 {
+		t.Errorf("expected 1 allowed library with nil repo fallback, got ok=%v libs=%v", ok, pol.allowedLibraries)
+	}
+
+	// 2. checkPhotoSharePasswordRateLimit window expiry & bucket cap pruning
+	now := time.Now()
+	rlH := &Handler{}
+	if !rlH.checkPhotoSharePasswordRateLimit("10.0.0.1", "tok", now.Add(-2*time.Minute)) {
+		t.Fatal("expected first attempt allowed")
+	}
+	if !rlH.checkPhotoSharePasswordRateLimit("10.0.0.1", "tok", now) {
+		t.Fatal("expected attempt after window expiry allowed")
+	}
+	rlH.photoSharePwRates = make(map[string][]time.Time, photoShareRateMaxBuckets)
+	for i := 0; i < photoShareRateMaxBuckets; i++ {
+		ts := now
+		if i == 0 {
+			ts = now.Add(-2 * time.Minute) // expired bucket to be pruned
+		}
+		rlH.photoSharePwRates[guid.New()] = []time.Time{ts}
+	}
+	// Pruning frees 1 expired bucket so new key succeeds
+	if !rlH.checkPhotoSharePasswordRateLimit("10.0.0.2", "tok", now) {
+		t.Fatal("expected pruning of expired bucket to allow new key")
+	}
+	// Now all buckets are fresh -> new key is rejected
+	if rlH.checkPhotoSharePasswordRateLimit("10.0.0.3", "tok", now) {
+		t.Fatal("expected rejection when all rate-limit buckets are active")
+	}
+
+	// 3. sharePasswordHashPrefix & verifyShareAuthCookie edge cases
+	if got := sharePasswordHashPrefix("short"); got != "short" {
+		t.Errorf("expected short prefix unchanged, got %q", got)
+	}
+	sh := &photoShareRecord{Token: "tok123", PasswordHash: "short"}
+	for _, val := range []string{"no-dot", "notanumber.sig", "1.sig", "9999999999.!!!bad-b64!!!"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/share/tok123", nil)
+		req.AddCookie(&http.Cookie{Name: photoShareCookieName, Value: val})
+		if h.verifyShareAuthCookie(req, sh, now.Unix()) {
+			t.Errorf("expected cookie %q to be rejected", val)
+		}
+	}
+
+	// 4. resolveSafeSharedImagePath with empty/missing library roots
+	dir := t.TempDir()
+	p := filepath.Join(dir, "img.jpg")
+	_ = os.WriteFile(p, makeSharedTestJPEG(t, 4, 4), 0o600)
+	if _, err := resolveSafeSharedImagePath(p, []string{"", filepath.Join(dir, "nonexistent"), dir}); err != nil {
+		t.Errorf("expected valid path after skipping empty/nonexistent roots, got %v", err)
+	}
+
+	// 5. PurgeUser with nil context
+	h.PurgeUser(nil, u.ID)
 }
 

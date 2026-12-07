@@ -687,7 +687,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 			for _, p := range lib.Paths {
 				cleanLib := filepath.Clean(p)
 				if cleanLib == targetDir || strings.HasPrefix(targetDir, cleanLib+string(os.PathSeparator)) {
-					_, _ = sc.ScanPath(c, lib.ID, targetDir)
+					sc.ScanPathAsync(lib.ID, targetDir)
 					break
 				}
 			}
@@ -735,6 +735,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		notifH.PurgeUser(c, userID)
 		opsH.PurgeUser(c, userID)
 		syncH.PurgeUser(c, userID)
+		collectionsH.PurgeUser(c, userID)
 		if compatExtSvc != nil {
 			compatExtSvc.PurgeUser(c, userID)
 		}

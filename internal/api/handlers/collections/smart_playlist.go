@@ -5,11 +5,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ambra-media/ambra/internal/api/dto"
 	"github.com/ambra-media/ambra/internal/api/httpx"
@@ -18,10 +20,14 @@ import (
 )
 
 const (
-	maxSmartPlaylistsPerUser   = 200
-	defaultSmartPlaylistLimit  = 50
-	maxSmartPlaylistLimit      = 500
-	smartPlaylistPostFetchCap  = 2000
+	maxSmartPlaylistsPerUser      = 200
+	defaultSmartPlaylistLimit     = 50
+	maxSmartPlaylistLimit         = 500
+	smartPlaylistPostFetchCap     = 2000
+	maxSmartPlaylistNameRunes     = 200
+	maxSmartPlaylistListItems     = 50
+	maxSmartPlaylistListItemRunes = 100
+	maxSmartPlaylistBodyBytes     = 32 << 10 // 32 KiB
 )
 
 // SmartPlaylistRule defines dynamic filter and sort criteria for a smart playlist.
@@ -53,9 +59,12 @@ func smartPlaylistsConfigKey(userID string) string {
 	return "smart_playlists:" + guid.Normalize(userID)
 }
 
-func normalizeStringList(in []string) []string {
+func normalizeStringListBounded(in []string, fieldName string) ([]string, error) {
 	if len(in) == 0 {
-		return nil
+		return nil, nil
+	}
+	if len(in) > maxSmartPlaylistListItems {
+		return nil, fmt.Errorf("%s exceeds maximum of %d items", fieldName, maxSmartPlaylistListItems)
 	}
 	out := make([]string, 0, len(in))
 	seen := make(map[string]struct{}, len(in))
@@ -63,6 +72,9 @@ func normalizeStringList(in []string) []string {
 		trimmed := strings.TrimSpace(s)
 		if trimmed == "" {
 			continue
+		}
+		if utf8.RuneCountInString(trimmed) > maxSmartPlaylistListItemRunes {
+			return nil, fmt.Errorf("%s entry exceeds maximum length of %d characters", fieldName, maxSmartPlaylistListItemRunes)
 		}
 		key := strings.ToLower(trimmed)
 		if _, dup := seen[key]; dup {
@@ -72,15 +84,22 @@ func normalizeStringList(in []string) []string {
 		out = append(out, trimmed)
 	}
 	if len(out) == 0 {
-		return nil
+		return nil, nil
 	}
-	return out
+	return out, nil
 }
 
 func normalizeSmartPlaylistRule(rule SmartPlaylistRule) (SmartPlaylistRule, error) {
 	out := rule
-	out.MediaTypes = normalizeStringList(rule.MediaTypes)
-	out.Genres = normalizeStringList(rule.Genres)
+	var err error
+	out.MediaTypes, err = normalizeStringListBounded(rule.MediaTypes, "MediaTypes")
+	if err != nil {
+		return out, err
+	}
+	out.Genres, err = normalizeStringListBounded(rule.Genres, "Genres")
+	if err != nil {
+		return out, err
+	}
 
 	if out.MinRating < 0 {
 		out.MinRating = 0
@@ -206,13 +225,17 @@ func (h *Handler) handleUpsertSmartPlaylist(w http.ResponseWriter, r *http.Reque
 		Name string            `json:"Name"`
 		Rule SmartPlaylistRule `json:"Rule"`
 	}
-	if r.Body == nil || httpx.DecodeJSONLimit(r, &body, 0) != nil {
+	if r.Body == nil || httpx.DecodeJSONLimit(r, &body, maxSmartPlaylistBodyBytes) != nil {
 		httpx.Error(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 	name := strings.TrimSpace(body.Name)
 	if name == "" {
 		httpx.Error(w, http.StatusBadRequest, "smart playlist name is required")
+		return
+	}
+	if utf8.RuneCountInString(name) > maxSmartPlaylistNameRunes {
+		httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("smart playlist name exceeds maximum length of %d characters", maxSmartPlaylistNameRunes))
 		return
 	}
 	normRule, err := normalizeSmartPlaylistRule(body.Rule)
@@ -444,12 +467,17 @@ func (h *Handler) handleGetSmartPlaylistItems(w http.ResponseWriter, r *http.Req
 		reqLimit = rule.Limit
 	}
 
+	overRuleLimit := false
 	if needsPostFilter {
 		filter.StartIndex = 0
 		filter.Limit = smartPlaylistPostFetchCap
+	} else if startIndex >= rule.Limit {
+		overRuleLimit = true
+		filter.StartIndex = 0
+		filter.Limit = 1
 	} else {
 		filter.StartIndex = startIndex
-		filter.Limit = reqLimit
+		filter.Limit = min(reqLimit, rule.Limit-startIndex)
 	}
 
 	items, total, err := h.repo.QueryItems(r.Context(), filter)
@@ -496,8 +524,13 @@ func (h *Handler) handleGetSmartPlaylistItems(w http.ResponseWriter, r *http.Req
 			end := min(total, startIndex+reqLimit)
 			items = filtered[startIndex:end]
 		}
-	} else if total > rule.Limit {
-		total = rule.Limit
+	} else {
+		if total > rule.Limit {
+			total = rule.Limit
+		}
+		if overRuleLimit {
+			items = []dto.BaseItemDto{}
+		}
 	}
 
 	h.hydratePhotoEXIFSlice(r.Context(), items)

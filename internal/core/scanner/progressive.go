@@ -1919,7 +1919,11 @@ func (s *Scanner) indexPhoto(ctx context.Context, lib *sqlite.LibraryRecord, med
 	}
 	if exif != nil {
 		if exif.Width > 0 && exif.Height > 0 {
-			ar := float64(exif.Width) / float64(exif.Height)
+			w, h := exif.Width, exif.Height
+			if exif.Orientation >= 5 && exif.Orientation <= 8 {
+				w, h = h, w
+			}
+			ar := float64(w) / float64(h)
 			rec.Extra.PrimaryImageAspectRatio = &ar
 		}
 		if exif.Orientation >= 1 && exif.Orientation <= 8 {

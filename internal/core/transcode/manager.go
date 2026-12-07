@@ -196,6 +196,9 @@ func (p *SessionParams) normalize() {
 		vc = "h264"
 	}
 	p.VideoCodec = vc
+	if p.VideoCodec == "av1" && (p.SegmentContainer == "" || p.SegmentContainer == "ts") {
+		p.SegmentContainer = "m4s"
+	}
 	switch strings.ToLower(strings.TrimSpace(p.AudioCodec)) {
 	case "aac", "mp3", "opus", "ac3", "eac3", "flac", "copy":
 		p.AudioCodec = strings.ToLower(strings.TrimSpace(p.AudioCodec))
@@ -647,10 +650,8 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 					args = append(args, "-crf", strconv.Itoa(params.SoftwareCRF))
 				}
 			case encoder == "libsvtav1":
+				// Omit -crf because -b:v is always set below; SVT-AV1 treats CRF + VBR as conflicting flags.
 				args = append(args, "-preset", "8", "-pix_fmt", "yuv420p")
-				if params.SoftwareCRF > 0 && params.SoftwareCRF <= 63 {
-					args = append(args, "-crf", strconv.Itoa(params.SoftwareCRF))
-				}
 			case strings.HasSuffix(encoder, "_videotoolbox"):
 				args = append(args, "-pix_fmt", "yuv420p")
 			case strings.HasSuffix(encoder, "_nvenc"):

@@ -9,6 +9,7 @@ import (
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -811,11 +812,153 @@ func TestExtractImageEXIF_OrientationAndGPS(t *testing.T) {
 	if sfRec.Extra.ProviderIDs["exif_orientation"] != "6" {
 		t.Errorf("exif_orientation=%q, want 6", sfRec.Extra.ProviderIDs["exif_orientation"])
 	}
+	// sf.jpg is 80x60 with Orientation=6 (90° CW), so display aspect ratio must be swapped to 60/80 = 0.75
+	if sfRec.Extra.PrimaryImageAspectRatio == nil || math.Abs(*sfRec.Extra.PrimaryImageAspectRatio-0.75) > 0.001 {
+		t.Errorf("PrimaryImageAspectRatio=%v, want 0.75 for 80x60 Orientation=6", sfRec.Extra.PrimaryImageAspectRatio)
+	}
 	if !strings.HasPrefix(sfRec.Extra.ProviderIDs["exif_lat"], "37.77") {
 		t.Errorf("exif_lat=%q, want prefix 37.77", sfRec.Extra.ProviderIDs["exif_lat"])
 	}
 	if !strings.HasPrefix(sfRec.Extra.ProviderIDs["exif_lon"], "-122.41") {
 		t.Errorf("exif_lon=%q, want prefix -122.41", sfRec.Extra.ProviderIDs["exif_lon"])
+	}
+}
+
+func makeISOBMFFBox(boxType string, payload []byte) []byte {
+	out := make([]byte, 8+len(payload))
+	binary.BigEndian.PutUint32(out[0:4], uint32(len(out)))
+	copy(out[4:8], boxType)
+	copy(out[8:], payload)
+	return out
+}
+
+func makeFullBox(boxType string, version byte, flags [3]byte, payload []byte) []byte {
+	body := make([]byte, 4+len(payload))
+	body[0] = version
+	copy(body[1:4], flags[:])
+	copy(body[4:], payload)
+	return makeISOBMFFBox(boxType, body)
+}
+
+func TestISOBMFFEXIFBoxParser(t *testing.T) {
+	le := binary.LittleEndian
+	tiffLE := buildTestTIFFWithGPS(le,
+		[]testTIFFEntry{
+			{tag: 0x010F, typ: 2, count: 6, val: []byte("Apple\x00")},
+			{tag: 0x0110, typ: 2, count: 14, val: []byte("iPhone 16 Pro\x00")},
+			{tag: 0x0112, typ: 3, count: 1, val: encodeUint16(le, 8)},
+		},
+		nil,
+		[]testTIFFEntry{
+			{tag: 0x0001, typ: 2, count: 2, val: []byte("N\x00")},
+			{tag: 0x0002, typ: 5, count: 3, val: encodeDMSRationals(le, 35, 1, 41, 1, 22, 1)},
+			{tag: 0x0003, typ: 2, count: 2, val: []byte("E\x00")},
+			{tag: 0x0004, typ: 5, count: 3, val: encodeDMSRationals(le, 139, 1, 41, 1, 30, 1)},
+		},
+	)
+
+	// 1. HEIC file where Exif payload lives past 256 KiB (after a 300 KiB mdat) AND exif_tiff_header_offset == 0 (no "Exif\x00\x00")
+	ftyp := makeISOBMFFBox("ftyp", []byte("heic\x00\x00\x00\x00mif1heic"))
+
+	// Build infe v2 (item_ID=2, protection=0, item_type="Exif")
+	infePayload := make([]byte, 8)
+	binary.BigEndian.PutUint16(infePayload[0:2], 2)
+	copy(infePayload[4:8], "Exif")
+	infe := makeFullBox("infe", 2, [3]byte{}, infePayload)
+	iinfPayload := make([]byte, 2+len(infe))
+	binary.BigEndian.PutUint16(iinfPayload[0:2], 1)
+	copy(iinfPayload[2:], infe)
+	iinf := makeFullBox("iinf", 0, [3]byte{}, iinfPayload)
+
+	// Exif item payload with 4-byte exif_tiff_header_offset == 0 followed immediately by TIFF II*\0
+	exifItemPayload := make([]byte, 4+len(tiffLE))
+	binary.BigEndian.PutUint32(exifItemPayload[0:4], 0)
+	copy(exifItemPayload[4:], tiffLE)
+
+	// Build placeholder iloc (v0: offset_size=4, length_size=4, base_offset_size=0) to compute exact file offset
+	buildIloc := func(fileOff, length uint32) []byte {
+		p := make([]byte, 2+2+2+2+2+2+4+4)
+		p[0] = 0x44 // offset_size=4, length_size=4
+		p[1] = 0x00 // base_offset_size=0
+		binary.BigEndian.PutUint16(p[2:4], 1)  // item_count=1
+		binary.BigEndian.PutUint16(p[4:6], 2)  // item_ID=2
+		binary.BigEndian.PutUint16(p[6:8], 0)  // data_reference_index=0
+		binary.BigEndian.PutUint16(p[8:10], 1) // extent_count=1
+		binary.BigEndian.PutUint32(p[10:14], fileOff)
+		binary.BigEndian.PutUint32(p[14:18], length)
+		return makeFullBox("iloc", 0, [3]byte{}, p[:18])
+	}
+
+	mdatPadding := make([]byte, 300<<10) // 300 KiB (> 256 KiB header read cap!)
+	mdat := makeISOBMFFBox("mdat", append(mdatPadding, exifItemPayload...))
+	metaDummy := makeFullBox("meta", 0, [3]byte{}, append(append([]byte(nil), iinf...), buildIloc(0, 0)...))
+	exifFileOffset := uint32(len(ftyp) + len(metaDummy) + 8 + len(mdatPadding))
+	metaReal := makeFullBox("meta", 0, [3]byte{}, append(append([]byte(nil), iinf...), buildIloc(exifFileOffset, uint32(len(exifItemPayload)))...))
+
+	var heicPast256K bytes.Buffer
+	heicPast256K.Write(ftyp)
+	heicPast256K.Write(metaReal)
+	heicPast256K.Write(mdat)
+
+	heicPath := filepath.Join(t.TempDir(), "large.heic")
+	if err := os.WriteFile(heicPath, heicPast256K.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotLarge, err := ExtractImageEXIF(heicPath)
+	if err != nil {
+		t.Fatalf("ExtractImageEXIF(large.heic): %v", err)
+	}
+	if gotLarge.CameraMake != "Apple" || gotLarge.CameraModel != "iPhone 16 Pro" || gotLarge.Orientation != 8 {
+		t.Fatalf("ISOBMFF EXIF past 256 KiB mismatch: %+v", gotLarge)
+	}
+	if gotLarge.Latitude == nil || math.Abs(*gotLarge.Latitude-35.6894) > 0.01 {
+		t.Fatalf("ISOBMFF GPS lat mismatch: %v", gotLarge.Latitude)
+	}
+
+	// 2. AVIF with infe v3, iloc v2 (construction_method=1 idat), and exif_tiff_header_offset == 6 ("Exif\x00\x00")
+	ftypAvif := makeISOBMFFBox("ftyp", []byte("avif\x00\x00\x00\x00mif1avif"))
+	infeV3Payload := make([]byte, 10)
+	binary.BigEndian.PutUint32(infeV3Payload[0:4], 7) // item_ID=7
+	copy(infeV3Payload[6:10], "Exif")
+	infeV3 := makeFullBox("infe", 3, [3]byte{}, infeV3Payload)
+	iinfV1Payload := make([]byte, 4+len(infeV3))
+	binary.BigEndian.PutUint32(iinfV1Payload[0:4], 1)
+	copy(iinfV1Payload[4:], infeV3)
+	iinfV1 := makeFullBox("iinf", 1, [3]byte{}, iinfV1Payload)
+
+	exifWithPrefix := make([]byte, 4+6+len(tiffLE))
+	binary.BigEndian.PutUint32(exifWithPrefix[0:4], 6)
+	copy(exifWithPrefix[4:10], "Exif\x00\x00")
+	copy(exifWithPrefix[10:], tiffLE)
+	idat := makeISOBMFFBox("idat", exifWithPrefix)
+
+	// iloc v2: offset_size=4, length_size=4, base_offset_size=4, index_size=0; item_count(4), item_ID(4), method(2)=1, data_ref(2)=0, base_offset(4)=0, extent_count(2)=1, off(4)=0, len(4)
+	ilocV2Body := make([]byte, 2+4+4+2+2+4+2+4+4)
+	ilocV2Body[0] = 0x44
+	ilocV2Body[1] = 0x40
+	binary.BigEndian.PutUint32(ilocV2Body[2:6], 1)    // item_count=1
+	binary.BigEndian.PutUint32(ilocV2Body[6:10], 7)   // item_ID=7
+	binary.BigEndian.PutUint16(ilocV2Body[10:12], 1)  // construction_method=1 (idat)
+	binary.BigEndian.PutUint16(ilocV2Body[12:14], 0)  // data_ref=0
+	binary.BigEndian.PutUint32(ilocV2Body[14:18], 0)  // base_offset=0
+	binary.BigEndian.PutUint16(ilocV2Body[18:20], 1)  // extent_count=1
+	binary.BigEndian.PutUint32(ilocV2Body[20:24], 0)  // extent_offset=0
+	binary.BigEndian.PutUint32(ilocV2Body[24:28], uint32(len(exifWithPrefix)))
+	ilocV2 := makeFullBox("iloc", 2, [3]byte{}, ilocV2Body)
+
+	metaAvif := makeFullBox("meta", 0, [3]byte{}, append(append(append([]byte(nil), iinfV1...), ilocV2...), idat...))
+	avifBytes := append(ftypAvif, metaAvif...)
+	gotAvif := parseImageEXIFBytes(avifBytes)
+	if gotAvif.CameraMake != "Apple" || gotAvif.Orientation != 8 {
+		t.Fatalf("AVIF idat/v2 EXIF mismatch: %+v", gotAvif)
+	}
+
+	// 3. Malformed ISOBMFF inputs must return false cleanly without panicking
+	if parseISOBMFFEXIF(nil, nil) {
+		t.Fatal("expected false for nil reader/out")
+	}
+	if parseISOBMFFEXIF(bytes.NewReader([]byte("short")), &PhotoEXIF{}) {
+		t.Fatal("expected false for short input")
 	}
 }
 

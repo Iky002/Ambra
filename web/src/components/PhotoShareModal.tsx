@@ -13,6 +13,10 @@ interface PhotoShareModalProps {
   onClose: () => void
 }
 
+function normalizeTimestamp(v: number | string): number | string {
+  return typeof v === 'number' && v > 0 && v < 1e12 ? v * 1000 : v
+}
+
 export function buildPublicShareUrl(token: string): string {
   const base =
     typeof window !== 'undefined' && window.location?.href
@@ -60,9 +64,9 @@ export function PhotoShareModal({
       const trimmedTitle = title.trim() || defaultTitle || t('photoShare.publicAlbumTitle')
       const hoursNum = Number(expiresInHours)
       return api.createPhotoShare({
-        Title: trimmedTitle,
+        Name: trimmedTitle,
         ParentId: libraryId,
-        ExpiresInHours: Number.isFinite(hoursNum) && hoursNum > 0 ? hoursNum : undefined,
+        ExpiresHours: Number.isFinite(hoursNum) && hoursNum > 0 ? hoursNum : undefined,
         Password: password.trim() || undefined,
       })
     },
@@ -258,15 +262,17 @@ export function PhotoShareModal({
                 >
                   <div className="min-w-0 flex-1">
                     <p className="flex items-center gap-1.5 truncate font-medium text-zinc-100">
-                      <span className="truncate">{share.Title}</span>
+                      <span className="truncate">{share.Name}</span>
                       {share.HasPassword && <Lock className="h-3 w-3 shrink-0 text-amber-400" />}
                     </p>
                     <p className="mt-0.5 truncate font-mono text-[10px] text-zinc-500">
                       {buildPublicShareUrl(share.Token)}
                     </p>
-                    {share.ExpiresAt && (
+                    {Boolean(share.ExpiresAt) && (
                       <p className="text-[10px] text-zinc-500">
-                        {t('photoShare.expiresAt', { date: formatDateTime(share.ExpiresAt) })}
+                        {t('photoShare.expiresAt', {
+                          date: formatDateTime(normalizeTimestamp(share.ExpiresAt!)),
+                        })}
                       </p>
                     )}
                   </div>

@@ -108,9 +108,12 @@ func (p *PhotoEXIF) cameraDisplayName() string {
 	}
 }
 
+// maxISOBMFFMetaBytes caps in-memory reads of an ISOBMFF meta box at 2 MiB.
+const maxISOBMFFMetaBytes = 2 << 20
+
 // ExtractImageEXIF reads at most maxEXIFFileRead bytes from path and extracts
 // image dimensions (JPEG/PNG/GIF via stdlib plus pure-Go WebP fallback) and
-// JPEG APP1 EXIF metadata (IFD0 + ExifIFD) without external dependencies.
+// JPEG APP1 / ISOBMFF (HEIC/AVIF) EXIF metadata (IFD0 + ExifIFD + GPS) without external dependencies.
 func ExtractImageEXIF(path string) (*PhotoEXIF, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -121,6 +124,15 @@ func ExtractImageEXIF(path string) (*PhotoEXIF, error) {
 	header, err := io.ReadAll(io.LimitReader(f, maxEXIFFileRead))
 	if err != nil {
 		return nil, err
+	}
+	if len(header) >= 12 && string(header[4:8]) == "ftyp" {
+		out := &PhotoEXIF{}
+		if !parseISOBMFFEXIF(f, out) {
+			if idx := bytes.Index(header, []byte("Exif\x00\x00")); idx >= 0 && idx+6 < len(header) {
+				parseTIFFEXIF(header[idx+6:], out)
+			}
+		}
+		return out, nil
 	}
 	return parseImageEXIFBytes(header), nil
 }
@@ -142,11 +154,351 @@ func parseImageEXIFBytes(data []byte) *PhotoEXIF {
 	if len(data) >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
 		parseJPEGEXIF(data, out)
 	} else if len(data) >= 12 && string(data[4:8]) == "ftyp" {
-		if idx := bytes.Index(data, []byte("Exif\x00\x00")); idx >= 0 && idx+6 < len(data) {
-			parseTIFFEXIF(data[idx+6:], out)
+		if !parseISOBMFFEXIF(bytes.NewReader(data), out) {
+			if idx := bytes.Index(data, []byte("Exif\x00\x00")); idx >= 0 && idx+6 < len(data) {
+				parseTIFFEXIF(data[idx+6:], out)
+			}
 		}
 	}
 	return out
+}
+
+type isobmffExtent struct {
+	offset uint64
+	length uint64
+}
+
+func parseISOBMFFEXIF(rs io.ReadSeeker, out *PhotoEXIF) bool {
+	if rs == nil || out == nil {
+		return false
+	}
+	fileSize, err := rs.Seek(0, io.SeekEnd)
+	if err != nil || fileSize < 12 {
+		return false
+	}
+	var pos int64
+	var hdr [16]byte
+	for boxes := 0; boxes < 256 && pos+8 <= fileSize; boxes++ {
+		if _, err := rs.Seek(pos, io.SeekStart); err != nil {
+			return false
+		}
+		if _, err := io.ReadFull(rs, hdr[:8]); err != nil {
+			return false
+		}
+		boxSize := uint64(binary.BigEndian.Uint32(hdr[0:4]))
+		boxType := string(hdr[4:8])
+		hdrLen := int64(8)
+		if boxSize == 1 {
+			if pos+16 > fileSize {
+				return false
+			}
+			if _, err := io.ReadFull(rs, hdr[8:16]); err != nil {
+				return false
+			}
+			boxSize = binary.BigEndian.Uint64(hdr[8:16])
+			hdrLen = 16
+		} else if boxSize == 0 {
+			boxSize = uint64(fileSize - pos)
+		}
+		if boxSize < uint64(hdrLen) || boxSize > uint64(fileSize-pos) {
+			return false
+		}
+		if boxType == "meta" {
+			payloadSize := int64(boxSize) - hdrLen
+			if payloadSize > 4 && payloadSize <= maxISOBMFFMetaBytes {
+				metaBuf := make([]byte, payloadSize)
+				if _, err := io.ReadFull(rs, metaBuf); err == nil {
+					if parseISOBMFFMeta(metaBuf, rs, fileSize, out) {
+						return true
+					}
+				}
+			}
+		}
+		pos += int64(boxSize)
+	}
+	return false
+}
+
+func parseISOBMFFMeta(meta []byte, rs io.ReadSeeker, fileSize int64, out *PhotoEXIF) bool {
+	if len(meta) <= 4 {
+		return false
+	}
+	var iinfData, ilocData, idatData []byte
+	pos := 4 // skip FullBox version (1) + flags (3)
+	for pos+8 <= len(meta) {
+		boxType, payload, next, ok := readISOBMFFChildBox(meta, pos)
+		if !ok {
+			break
+		}
+		switch boxType {
+		case "iinf":
+			iinfData = payload
+		case "iloc":
+			ilocData = payload
+		case "idat":
+			idatData = payload
+		}
+		pos = next
+	}
+	if len(iinfData) == 0 || len(ilocData) == 0 {
+		return false
+	}
+	exifID, ok := findISOBMFFExifItemID(iinfData)
+	if !ok {
+		return false
+	}
+	method, extents, ok := findISOBMFFItemLocations(ilocData, exifID)
+	if !ok || len(extents) == 0 {
+		return false
+	}
+
+	var exifBuf bytes.Buffer
+	remaining := uint64(maxEXIFFileRead)
+	switch method {
+	case 0: // file offset
+		for _, ext := range extents {
+			if ext.length == 0 || remaining == 0 {
+				continue
+			}
+			toRead := ext.length
+			if toRead > remaining {
+				toRead = remaining
+			}
+			if ext.offset > uint64(fileSize) || toRead > uint64(fileSize)-ext.offset {
+				return false
+			}
+			if _, err := rs.Seek(int64(ext.offset), io.SeekStart); err != nil {
+				return false
+			}
+			chunk := make([]byte, toRead)
+			if _, err := io.ReadFull(rs, chunk); err != nil {
+				return false
+			}
+			exifBuf.Write(chunk)
+			remaining -= toRead
+		}
+	case 1: // idat offset
+		for _, ext := range extents {
+			if ext.length == 0 || remaining == 0 {
+				continue
+			}
+			toRead := ext.length
+			if toRead > remaining {
+				toRead = remaining
+			}
+			if ext.offset > uint64(len(idatData)) || toRead > uint64(len(idatData))-ext.offset {
+				return false
+			}
+			exifBuf.Write(idatData[ext.offset : ext.offset+toRead])
+			remaining -= toRead
+		}
+	default:
+		return false
+	}
+
+	payload := exifBuf.Bytes()
+	if len(payload) < 4 {
+		return false
+	}
+	// ISO/IEC 23008-12 Annex A.2.1: 4-byte exif_tiff_header_offset precedes the TIFF header
+	// (0 means TIFF header II*\0 or MM\0* starts immediately at byte 4; 6 skips "Exif\x00\x00").
+	tiffOff := binary.BigEndian.Uint32(payload[0:4])
+	start := uint64(4) + uint64(tiffOff)
+	if start+8 > uint64(len(payload)) {
+		return false
+	}
+	parseTIFFEXIF(payload[start:], out)
+	return true
+}
+
+func readISOBMFFChildBox(buf []byte, pos int) (string, []byte, int, bool) {
+	if pos < 0 || pos+8 > len(buf) {
+		return "", nil, 0, false
+	}
+	size := uint64(binary.BigEndian.Uint32(buf[pos : pos+4]))
+	boxType := string(buf[pos+4 : pos+8])
+	hdrLen := 8
+	if size == 1 {
+		if pos+16 > len(buf) {
+			return "", nil, 0, false
+		}
+		size = binary.BigEndian.Uint64(buf[pos+8 : pos+16])
+		hdrLen = 16
+	} else if size == 0 {
+		size = uint64(len(buf) - pos)
+	}
+	if size < uint64(hdrLen) || size > uint64(len(buf)-pos) {
+		return "", nil, 0, false
+	}
+	end := pos + int(size)
+	return boxType, buf[pos+hdrLen : end], end, true
+}
+
+func findISOBMFFExifItemID(iinf []byte) (uint32, bool) {
+	if len(iinf) < 6 {
+		return 0, false
+	}
+	version := iinf[0]
+	var count uint32
+	pos := 4
+	if version == 0 {
+		count = uint32(binary.BigEndian.Uint16(iinf[4:6]))
+		pos = 6
+	} else {
+		if len(iinf) < 8 {
+			return 0, false
+		}
+		count = binary.BigEndian.Uint32(iinf[4:8])
+		pos = 8
+	}
+	if count > 4096 {
+		count = 4096
+	}
+	for i := uint32(0); i < count && pos+8 <= len(iinf); i++ {
+		boxType, payload, next, ok := readISOBMFFChildBox(iinf, pos)
+		if !ok {
+			break
+		}
+		pos = next
+		if boxType != "infe" || len(payload) < 4 {
+			continue
+		}
+		infeVer := payload[0]
+		switch infeVer {
+		case 2:
+			if len(payload) >= 12 && string(payload[8:12]) == "Exif" {
+				return uint32(binary.BigEndian.Uint16(payload[4:6])), true
+			}
+		case 3:
+			if len(payload) >= 14 && string(payload[10:14]) == "Exif" {
+				return binary.BigEndian.Uint32(payload[4:8]), true
+			}
+		}
+	}
+	return 0, false
+}
+
+func findISOBMFFItemLocations(iloc []byte, targetID uint32) (uint16, []isobmffExtent, bool) {
+	if len(iloc) < 8 {
+		return 0, nil, false
+	}
+	version := iloc[0]
+	offsetSize := int(iloc[4] >> 4)
+	lengthSize := int(iloc[4] & 0x0F)
+	baseOffsetSize := int(iloc[5] >> 4)
+	indexSize := 0
+	if version == 1 || version == 2 {
+		indexSize = int(iloc[5] & 0x0F)
+	}
+	if !isValidISOBMFFFieldSize(offsetSize) || !isValidISOBMFFFieldSize(lengthSize) ||
+		!isValidISOBMFFFieldSize(baseOffsetSize) || !isValidISOBMFFFieldSize(indexSize) {
+		return 0, nil, false
+	}
+
+	pos := 6
+	var itemCount uint32
+	if version < 2 {
+		itemCount = uint32(binary.BigEndian.Uint16(iloc[pos : pos+2]))
+		pos += 2
+	} else {
+		if len(iloc) < pos+4 {
+			return 0, nil, false
+		}
+		itemCount = binary.BigEndian.Uint32(iloc[pos : pos+4])
+		pos += 4
+	}
+	if itemCount > 4096 {
+		itemCount = 4096
+	}
+
+	for i := uint32(0); i < itemCount; i++ {
+		var itemID uint32
+		if version < 2 {
+			if pos+2 > len(iloc) {
+				return 0, nil, false
+			}
+			itemID = uint32(binary.BigEndian.Uint16(iloc[pos : pos+2]))
+			pos += 2
+		} else {
+			if pos+4 > len(iloc) {
+				return 0, nil, false
+			}
+			itemID = binary.BigEndian.Uint32(iloc[pos : pos+4])
+			pos += 4
+		}
+
+		var method uint16
+		if version == 1 || version == 2 {
+			if pos+2 > len(iloc) {
+				return 0, nil, false
+			}
+			method = binary.BigEndian.Uint16(iloc[pos:pos+2]) & 0x000F
+			pos += 2
+		}
+		if pos+2 > len(iloc) {
+			return 0, nil, false
+		}
+		dataRefIdx := binary.BigEndian.Uint16(iloc[pos : pos+2])
+		pos += 2
+
+		baseOffset, ok := readISOBMFFUint(iloc, &pos, baseOffsetSize)
+		if !ok || pos+2 > len(iloc) {
+			return 0, nil, false
+		}
+		extentCount := int(binary.BigEndian.Uint16(iloc[pos : pos+2]))
+		pos += 2
+
+		var extents []isobmffExtent
+		matched := itemID == targetID && dataRefIdx == 0 && (method == 0 || method == 1)
+		if matched && extentCount > 0 {
+			extents = make([]isobmffExtent, 0, extentCount)
+		}
+		for e := 0; e < extentCount; e++ {
+			if indexSize > 0 {
+				if _, ok := readISOBMFFUint(iloc, &pos, indexSize); !ok {
+					return 0, nil, false
+				}
+			}
+			extOff, ok1 := readISOBMFFUint(iloc, &pos, offsetSize)
+			extLen, ok2 := readISOBMFFUint(iloc, &pos, lengthSize)
+			if !ok1 || !ok2 {
+				return 0, nil, false
+			}
+			if matched {
+				extents = append(extents, isobmffExtent{
+					offset: baseOffset + extOff,
+					length: extLen,
+				})
+			}
+		}
+		if matched && len(extents) > 0 {
+			return method, extents, true
+		}
+	}
+	return 0, nil, false
+}
+
+func isValidISOBMFFFieldSize(n int) bool {
+	return n == 0 || n == 4 || n == 8
+}
+
+func readISOBMFFUint(buf []byte, pos *int, size int) (uint64, bool) {
+	if *pos+size > len(buf) {
+		return 0, false
+	}
+	var v uint64
+	switch size {
+	case 0:
+		return 0, true
+	case 4:
+		v = uint64(binary.BigEndian.Uint32(buf[*pos : *pos+4]))
+	case 8:
+		v = binary.BigEndian.Uint64(buf[*pos : *pos+8])
+	default:
+		return 0, false
+	}
+	*pos += size
+	return v, true
 }
 
 // parseWebPDimensions extracts width/height from RIFF/WEBP VP8X, VP8L, or VP8 headers.

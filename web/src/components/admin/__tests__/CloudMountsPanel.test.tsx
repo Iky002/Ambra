@@ -21,22 +21,26 @@ function renderPanel() {
 
 describe('CloudMountsPanel', () => {
   const initialMount: CloudMountConfig = {
-    Id: 'mount-1',
-    Name: 'Alist 4K',
-    Provider: 'alist',
-    BaseURL: 'https://alist.local',
-    Username: 'admin',
-    HasPassword: true,
-    HasToken: true,
-    RemotePath: '/Movies',
-    LocalStrmDir: '/media/strm/movies',
-    Enabled: false,
-    AutoSyncIntervalMin: 60,
-    LastSyncAt: '2026-01-01T10:00:00.000Z',
-    LastSyncStatus: 'ok',
-    LastSyncCreated: 5,
-    LastSyncUpdated: 1,
-    LastSyncRemoved: 0,
+    id: 'mount-1',
+    name: 'Alist 4K',
+    provider: 'alist',
+    base_url: 'https://alist.local',
+    username: 'admin',
+    password: '********',
+    token: '********',
+    remote_path: '/Movies',
+    local_strm_dir: '/media/strm/movies',
+    enabled: false,
+    allow_private_lan: true,
+    delete_orphans: true,
+    last_sync_at: '2026-01-01T10:00:00.000Z',
+    last_sync_stats: {
+      created: 5,
+      updated: 1,
+      removed: 0,
+      skipped: 0,
+      errors: 0,
+    },
   }
 
   beforeEach(() => {
@@ -52,11 +56,11 @@ describe('CloudMountsPanel', () => {
   it('lists mounts with masked credentials and triggers one-click sync', async () => {
     vi.spyOn(api, 'getCloudMounts').mockResolvedValue([initialMount])
     const syncSpy = vi.spyOn(api, 'syncCloudMount').mockResolvedValue({
-      MountId: 'mount-1',
-      Created: 3,
-      Updated: 2,
-      Removed: 1,
-      Status: 'ok',
+      created: 3,
+      updated: 2,
+      removed: 1,
+      skipped: 0,
+      errors: 0,
     })
 
     renderPanel()
@@ -75,17 +79,17 @@ describe('CloudMountsPanel', () => {
     expect(await screen.findByText(/3.*2.*1/)).toBeTruthy()
   })
 
-  it('creates a new disabled mount and browses remote folders', async () => {
+  it('creates a new disabled mount and browses remote folders using snake_case payloads', async () => {
     vi.spyOn(api, 'getCloudMounts').mockResolvedValue([])
     const browseSpy = vi.spyOn(api, 'browseCloudMount').mockResolvedValue([
-      { Name: 'Movies', Path: '/Movies', IsDir: true },
-      { Name: 'readme.txt', Path: '/readme.txt', IsDir: false },
+      { name: 'Movies', path: '/Movies', is_dir: true, size: 0 },
+      { name: 'readme.txt', path: '/readme.txt', is_dir: false, size: 128 },
     ])
     const saveSpy = vi.spyOn(api, 'saveCloudMount').mockResolvedValue({
       ...initialMount,
-      Id: 'mount-new',
-      Name: 'My WebDAV',
-      Provider: 'webdav',
+      id: 'mount-new',
+      name: 'My WebDAV',
+      provider: 'webdav',
     })
 
     renderPanel()
@@ -95,6 +99,7 @@ describe('CloudMountsPanel', () => {
     })
 
     fireEvent.click(screen.getByTestId('cloud-mounts-add-btn'))
+    expect(document.getElementById('cloud-mount-interval')).toBeNull()
 
     fireEvent.change(document.getElementById('cloud-mount-name') as HTMLInputElement, {
       target: { value: 'My WebDAV' },
@@ -108,7 +113,13 @@ describe('CloudMountsPanel', () => {
 
     fireEvent.click(screen.getByTestId('cloud-mount-browse-btn'))
     await waitFor(() => {
-      expect(browseSpy).toHaveBeenCalled()
+      expect(browseSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider: 'webdav',
+          base_url: 'https://dav.example.com',
+          path: '/',
+        }),
+      )
     })
     expect(await screen.findByText('Movies')).toBeTruthy()
 
@@ -118,11 +129,12 @@ describe('CloudMountsPanel', () => {
     await waitFor(() => {
       expect(saveSpy).toHaveBeenCalledWith(
         expect.objectContaining({
-          Name: 'My WebDAV',
-          Provider: 'webdav',
-          BaseURL: 'https://dav.example.com',
-          LocalStrmDir: '/data/strm/dav',
-          Enabled: false,
+          name: 'My WebDAV',
+          provider: 'webdav',
+          base_url: 'https://dav.example.com',
+          remote_path: '/',
+          local_strm_dir: '/data/strm/dav',
+          enabled: false,
         }),
       )
     })
