@@ -258,6 +258,7 @@ type ChapterInfo struct {
 // BaseItemDto is the central Emby media representation.
 type BaseItemDto struct {
 	Name                    string            `json:"Name"`
+	IsPublic                *bool             `json:"IsPublic,omitempty"`
 	OriginalTitle           string            `json:"OriginalTitle,omitempty"`
 	ServerId                string            `json:"ServerId"`
 	Id                      string            `json:"Id"`

@@ -125,6 +125,7 @@ type Handler struct {
 	store                     *sqlite.Store
 	userRepo                  *sqlite.UserRepo
 	transcodeMgr              *transcode.Manager
+	hwCaps                    *transcode.HWCapabilities
 	defaultUserID             string
 	auth                      AuthFuncs
 	streamSecret              []byte
@@ -194,6 +195,13 @@ func (h *Handler) SetDefaultUserID(userID string) {
 func (h *Handler) SetTranscodeManager(mgr *transcode.Manager) {
 	h.mu.Lock()
 	h.transcodeMgr = mgr
+	h.mu.Unlock()
+}
+
+// SetHWCapabilities injects hardware capabilities directly for DLNA transcoding (primarily for tests/overrides).
+func (h *Handler) SetHWCapabilities(caps *transcode.HWCapabilities) {
+	h.mu.Lock()
+	h.hwCaps = caps
 	h.mu.Unlock()
 }
 
@@ -1107,30 +1115,69 @@ func (h *Handler) streamDLNATranscode(w http.ResponseWriter, r *http.Request, it
 	if !isAudio {
 		h.mu.RLock()
 		mgr := h.transcodeMgr
+		overrideCaps := h.hwCaps
 		h.mu.RUnlock()
-		if mgr != nil {
+		if overrideCaps != nil {
+			caps = overrideCaps
+		} else if mgr != nil {
 			caps = mgr.Capabilities(r.Context())
 		}
 	}
-	args := buildDLNAFFmpegArgs(ffInput, isAudio, caps)
-	args = netutil.FilterFFmpegArgs(ffmpegPath, args)
-	procCtx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	cmd := exec.CommandContext(procCtx, ffmpegPath, args...)
-	stdout, err := cmd.StdoutPipe()
+
+	startAndReadFirstChunk := func(ffCaps *transcode.HWCapabilities) (*exec.Cmd, io.ReadCloser, context.CancelFunc, []byte, error) {
+		args := buildDLNAFFmpegArgs(ffInput, isAudio, ffCaps)
+		args = netutil.FilterFFmpegArgs(ffmpegPath, args)
+		procCtx, cancel := context.WithCancel(r.Context())
+		cmd := exec.CommandContext(procCtx, ffmpegPath, args...)
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			cancel()
+			return nil, nil, nil, nil, err
+		}
+		if err := cmd.Start(); err != nil {
+			cancel()
+			return nil, nil, nil, nil, err
+		}
+		buf := make([]byte, 32*1024)
+		for {
+			n, readErr := stdout.Read(buf)
+			if n > 0 {
+				return cmd, stdout, cancel, buf[:n], nil
+			}
+			if readErr != nil {
+				cancel()
+				_ = stdout.Close()
+				if waitErr := cmd.Wait(); waitErr != nil {
+					return nil, nil, nil, nil, waitErr
+				}
+				return nil, nil, nil, nil, readErr
+			}
+		}
+	}
+
+	cmd, stdout, cancel, firstChunk, err := startAndReadFirstChunk(caps)
+	if err != nil && r.Context().Err() == nil && !isAudio && caps != nil && caps.SelectVideoEncoder("h264") != "libx264" {
+		slog.Warn("dlna: hardware ffmpeg transcode failed before output, retrying with software libx264",
+			"item_id", itemID,
+			"encoder", caps.SelectVideoEncoder("h264"),
+			"err", err,
+		)
+		cmd, stdout, cancel, firstChunk, err = startAndReadFirstChunk(nil)
+	}
 	if err != nil {
-		httpx.Error(w, http.StatusInternalServerError, "failed to start dlna transcode")
+		httpx.Error(w, http.StatusBadGateway, "dlna transcode failed")
 		return
 	}
-	if err := cmd.Start(); err != nil {
-		httpx.Error(w, http.StatusInternalServerError, "failed to start dlna transcode")
-		return
-	}
+	defer func() {
+		cancel()
+		_ = stdout.Close()
+		_ = cmd.Wait()
+	}()
 	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(firstChunk); err != nil {
+		return
+	}
 	_, _ = io.Copy(w, stdout)
-	cancel()
-	_ = stdout.Close()
-	_ = cmd.Wait()
 }
 
 func buildDLNAFFmpegArgs(ffInput string, isAudio bool, caps *transcode.HWCapabilities) []string {
@@ -1188,9 +1235,24 @@ func buildDLNAFFmpegArgs(ffInput string, isAudio bool, caps *transcode.HWCapabil
 		args = append(args, "-preset", "veryfast", "-pix_fmt", "yuv420p")
 	case strings.HasSuffix(encoder, "_nvenc"):
 		args = append(args, "-preset", "p4")
+		if caps == nil || len(caps.Filters) == 0 || caps.HasFilter("scale_cuda") {
+			args = append(args, "-vf", "scale_cuda=format=nv12")
+		}
 	case strings.HasSuffix(encoder, "_videotoolbox"):
 		args = append(args, "-pix_fmt", "yuv420p")
-	case strings.HasSuffix(encoder, "_vaapi"), strings.HasSuffix(encoder, "_qsv"), strings.HasSuffix(encoder, "_rkmpp"):
+	case strings.HasSuffix(encoder, "_vaapi"):
+		if caps == nil || len(caps.Filters) == 0 || caps.HasFilter("scale_vaapi") {
+			args = append(args, "-vf", "format=nv12|vaapi,hwupload,scale_vaapi=format=nv12")
+		} else {
+			args = append(args, "-vf", "format=nv12|vaapi,hwupload")
+		}
+	case strings.HasSuffix(encoder, "_qsv"):
+		if caps == nil || len(caps.Filters) == 0 || caps.HasFilter("vpp_qsv") {
+			args = append(args, "-vf", "vpp_qsv=format=nv12")
+		} else if caps.HasFilter("scale_qsv") {
+			args = append(args, "-vf", "scale_qsv=format=nv12")
+		}
+	case strings.HasSuffix(encoder, "_rkmpp"):
 		// Hardware surface pipeline carries its own pixel format.
 	default:
 		args = append(args, "-pix_fmt", "yuv420p")

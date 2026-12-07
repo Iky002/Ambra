@@ -13,6 +13,8 @@ export interface PlaystateCommand {
   PlaySessionId?: string
   ItemId?: string
   PartyId?: string
+  IsPaused?: boolean
+  PlaybackRate?: number
 }
 
 export interface DisplayMessagePayload {

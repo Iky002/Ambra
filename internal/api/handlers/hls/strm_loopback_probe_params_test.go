@@ -280,3 +280,94 @@ func TestBuildSessionParamsVideoRangeTypeAndSourceAudioChannels(t *testing.T) {
 		t.Fatalf("unexpected fallback params: VideoRangeType=%q IsHDR=%v SourceAudioChannels=%d", pFB.VideoRangeType, pFB.IsHDR, pFB.SourceAudioChannels)
 	}
 }
+
+func TestBuildSessionParamsDolbyVisionStripping(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "test.db")
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	repo := sqlite.NewLibraryRepo(st)
+	cfg := config.Default(tmp)
+	mgr := transcode.NewManager(cfg, transcode.WithCapabilities(transcode.SoftwareOnlyCapabilities()))
+	defer mgr.Close()
+
+	libDir := filepath.Join(tmp, "movies")
+	_ = os.MkdirAll(libDir, 0o755)
+	lib, err := repo.CreateLibrary(context.Background(), "Movies", "movies", []string{libDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkvPath := filepath.Join(libDir, "dv8.mkv")
+	_ = os.WriteFile(mkvPath, []byte("fake-dv8"), 0o644)
+
+	h := New(repo, mgr, cfg)
+	rt := int64(1800 * 10_000_000)
+	item := &sqlite.ItemRecord{ID: guid.New(), LibraryID: lib.ID, Path: mkvPath, Type: "Movie", MediaType: "Video", RuntimeTicks: &rt}
+
+	makeSrc := func(codec, vrt string) *sqlite.MediaSourceRecord {
+		return &sqlite.MediaSourceRecord{
+			ID: item.ID, Path: mkvPath, RuntimeTicks: rt,
+			Streams: []sqlite.MediaStreamRecord{
+				{StreamIndex: 0, StreamType: "Video", Codec: codec, VideoRangeType: vrt},
+				{StreamIndex: 1, StreamType: "Audio", Codec: "aac", Channels: 2, IsDefault: true},
+			},
+		}
+	}
+
+	// 1. DirectStream (VideoCodec=copy) + HEVC + dual-layer DV without client DV support -> StripDolbyVision=true
+	for _, vrt := range []string{"DOVIWithHDR10", "DOVIWithHDR10Plus", "DOVIWithHLG", "DOVIWithSDR"} {
+		req := httptest.NewRequest(http.MethodGet, "/Videos/"+item.ID+"/main.m3u8?VideoCodec=copy&AudioCodec=aac", nil)
+		p, err := h.buildSessionParamsChecked(req, item, makeSrc("hevc", vrt), httpx.ParseQuery(req))
+		if err != nil {
+			t.Fatalf("vrt=%s: %v", vrt, err)
+		}
+		if !p.StripDolbyVision || p.SourceVideoCodec != "hevc" {
+			t.Fatalf("vrt=%s: expected StripDolbyVision=true and SourceVideoCodec=hevc, got strip=%v codec=%q", vrt, p.StripDolbyVision, p.SourceVideoCodec)
+		}
+	}
+
+	// 2. Client indicates DV support via EnableDolbyVision=true, hevc-videorangetype=DOVIWithHDR10, or StripDolbyVision=false -> StripDolbyVision=false
+	for _, qs := range []string{
+		"VideoCodec=copy&EnableDolbyVision=true",
+		"VideoCodec=copy&hevc-videorangetype=DOVIWithHDR10",
+		"VideoCodec=copy&VideoRangeType=DOVI",
+		"VideoCodec=copy&StripDolbyVision=false",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/Videos/"+item.ID+"/main.m3u8?"+qs, nil)
+		p, err := h.buildSessionParamsChecked(req, item, makeSrc("hevc", "DOVIWithHDR10"), httpx.ParseQuery(req))
+		if err != nil {
+			t.Fatalf("qs=%s: %v", qs, err)
+		}
+		if p.StripDolbyVision {
+			t.Fatalf("qs=%s: expected StripDolbyVision=false when client indicates DV support", qs)
+		}
+	}
+
+	// 3. Non-HEVC source, Profile 5 DOVI, or full transcode (VideoCodec=h264) -> StripDolbyVision=false
+	cases := []struct {
+		name  string
+		qs    string
+		codec string
+		vrt   string
+	}{
+		{"h264_source", "VideoCodec=copy", "h264", "DOVIWithHDR10"},
+		{"profile5_dovi", "VideoCodec=copy", "hevc", "DOVI"},
+		{"full_transcode", "VideoCodec=h264", "hevc", "DOVIWithHDR10"},
+		{"sdr", "VideoCodec=copy", "hevc", "SDR"},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, "/Videos/"+item.ID+"/main.m3u8?"+tc.qs, nil)
+		p, err := h.buildSessionParamsChecked(req, item, makeSrc(tc.codec, tc.vrt), httpx.ParseQuery(req))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if p.StripDolbyVision {
+			t.Fatalf("%s: expected StripDolbyVision=false", tc.name)
+		}
+	}
+}
+

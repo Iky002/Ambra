@@ -1135,55 +1135,68 @@ func (h *Handler) handleRemoteSearch(itemType string) http.HandlerFunc {
 		title := strings.TrimSpace(req.SearchInfo.Name)
 		year := req.SearchInfo.Year
 		var seasonNum, episodeNum int
+		var hasSeasonNum, hasEpisodeNum bool
 		if strings.EqualFold(itemType, "Season") && req.SearchInfo.IndexNumber != nil {
 			seasonNum = *req.SearchInfo.IndexNumber
+			hasSeasonNum = true
 		} else if strings.EqualFold(itemType, "Episode") {
 			if req.SearchInfo.ParentIndexNumber != nil {
 				seasonNum = *req.SearchInfo.ParentIndexNumber
+				hasSeasonNum = true
 			}
 			if req.SearchInfo.IndexNumber != nil {
 				episodeNum = *req.SearchInfo.IndexNumber
+				hasEpisodeNum = true
 			}
 		}
 
 		providerIDs := make(map[string]string)
-		for k, v := range req.SearchInfo.SeriesProviderIds {
-			if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+		mergeProviderIDs := func(src map[string]string, overwrite bool) {
+			for k, v := range src {
+				if strings.TrimSpace(k) == "" || strings.TrimSpace(v) == "" {
+					continue
+				}
+				if !overwrite {
+					exists := false
+					for ek := range providerIDs {
+						if strings.EqualFold(ek, k) {
+							exists = true
+							break
+						}
+					}
+					if exists {
+						continue
+					}
+				}
 				providerIDs[k] = v
 			}
 		}
-		for k, v := range req.SearchInfo.ProviderIds {
-			if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
-				providerIDs[k] = v
-			}
-		}
+		mergeProviderIDs(req.SearchInfo.SeriesProviderIds, true)
+		mergeProviderIDs(req.SearchInfo.ProviderIds, true)
 
-		if (strings.EqualFold(itemType, "Season") || strings.EqualFold(itemType, "Episode")) &&
-			strings.TrimSpace(req.ItemId) != "" && h.repo != nil {
+		isSeasonOrEpisode := strings.EqualFold(itemType, "Season") || strings.EqualFold(itemType, "Episode")
+		if isSeasonOrEpisode && strings.TrimSpace(req.ItemId) != "" && h.repo != nil {
 			if rec, err := h.repo.GetItemRecordByID(r.Context(), guid.Normalize(req.ItemId)); err == nil && rec != nil {
 				if title == "" {
 					title = strings.TrimSpace(rec.Name)
 				}
-				if strings.EqualFold(itemType, "Season") && seasonNum == 0 && rec.IndexNumber != nil {
+				if strings.EqualFold(itemType, "Season") && !hasSeasonNum && rec.IndexNumber != nil {
 					seasonNum = *rec.IndexNumber
+					hasSeasonNum = true
 				}
 				if strings.EqualFold(itemType, "Episode") {
-					if seasonNum == 0 && rec.ParentIndexNumber != nil {
+					if !hasSeasonNum && rec.ParentIndexNumber != nil {
 						seasonNum = *rec.ParentIndexNumber
+						hasSeasonNum = true
 					}
-					if episodeNum == 0 && rec.IndexNumber != nil {
+					if !hasEpisodeNum && rec.IndexNumber != nil {
 						episodeNum = *rec.IndexNumber
+						hasEpisodeNum = true
 					}
 				}
-				if len(providerIDs) == 0 {
-					for k, v := range rec.Extra.ProviderIDs {
-						if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
-							providerIDs[k] = v
-						}
-					}
-				}
-				// Walk up to parent Series to inherit Series ProviderIDs if not explicitly supplied.
-				if len(providerIDs) == 0 && rec.ParentID != "" {
+				mergeProviderIDs(rec.Extra.ProviderIDs, false)
+				// Always walk up to parent Series to fill in missing ProviderIDs keys without overwriting explicitly supplied ones.
+				if rec.ParentID != "" {
 					parentID := rec.ParentID
 					for depth := 0; depth < 2 && parentID != ""; depth++ {
 						parentRec, pErr := h.repo.GetItemRecordByID(r.Context(), parentID)
@@ -1191,11 +1204,7 @@ func (h *Handler) handleRemoteSearch(itemType string) http.HandlerFunc {
 							break
 						}
 						if strings.EqualFold(parentRec.Type, "Series") {
-							for k, v := range parentRec.Extra.ProviderIDs {
-								if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
-									providerIDs[k] = v
-								}
-							}
+							mergeProviderIDs(parentRec.Extra.ProviderIDs, false)
 							if title == "" {
 								title = strings.TrimSpace(parentRec.Name)
 							}
@@ -1231,7 +1240,7 @@ func (h *Handler) handleRemoteSearch(itemType string) http.HandlerFunc {
 					!(strings.EqualFold(req.SearchProviderName, "TheMovieDb") && strings.Contains(strings.ToLower(manifest.ID), "tmdb")) {
 					continue
 				}
-				if cs, ok := p.(candidateSearcher); ok && title != "" && len(providerIDs) == 0 {
+				if cs, ok := p.(candidateSearcher); ok && !isSeasonOrEpisode && title != "" && len(providerIDs) == 0 {
 					candidates, err := cs.SearchCandidates(r.Context(), itemType, title, year, lang)
 					if err == nil && len(candidates) > 0 {
 						for _, c := range candidates {

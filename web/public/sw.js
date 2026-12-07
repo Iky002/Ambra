@@ -42,19 +42,57 @@ self.addEventListener('fetch', (event) => {
     return
   }
 
-  event.respondWith(
-    caches.match(request).then((cached) => {
-      const networkFetch = fetch(request)
+  // Network-first for navigation requests and index.html so SPA deploys take effect immediately
+  const isNavigation =
+    request.mode === 'navigate' ||
+    url.pathname.endsWith('/index.html') ||
+    url.pathname === '/index.html'
+  if (isNavigation) {
+    event.respondWith(
+      fetch(request)
         .then((response) => {
           if (response && response.ok && response.type === 'basic') {
             const copy = response.clone()
-            void caches.open(CACHE_NAME).then((cache) => cache.put(request, copy))
+            void caches.open(CACHE_NAME).then((cache) => cache.put('./index.html', copy))
           }
           return response
         })
-        .catch(() => cached)
+        .catch(() =>
+          caches.match('./index.html').then((cached) => cached || Response.error()),
+        ),
+    )
+    return
+  }
 
-      return cached || networkFetch
-    }),
+  // Cache-first only for hashed immutable assets under /assets/
+  if (url.pathname.includes('/assets/')) {
+    event.respondWith(
+      caches.match(request).then((cached) => {
+        if (cached) return cached
+        return fetch(request)
+          .then((response) => {
+            if (response && response.ok && response.type === 'basic') {
+              const copy = response.clone()
+              void caches.open(CACHE_NAME).then((cache) => cache.put(request, copy))
+            }
+            return response
+          })
+          .catch(() => cached || Response.error())
+      }),
+    )
+    return
+  }
+
+  // Network-first with cache fallback for other static shell assets
+  event.respondWith(
+    fetch(request)
+      .then((response) => {
+        if (response && response.ok && response.type === 'basic') {
+          const copy = response.clone()
+          void caches.open(CACHE_NAME).then((cache) => cache.put(request, copy))
+        }
+        return response
+      })
+      .catch(() => caches.match(request).then((cached) => cached || Response.error())),
   )
 })

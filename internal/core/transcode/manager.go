@@ -154,8 +154,9 @@ type SessionParams struct {
 	SubtitleCodec         string // e.g. "ass", "srt", "pgssub", "dvd_subtitle"
 	SubtitlePath          string // external subtitle path when IsExternal
 	IsHDR                 bool   // true when source video is HDR (enables tonemap filter when transcoding)
+	SourceVideoCodec      string // optional source video codec (e.g. "hevc", "h264", "av1")
 	VideoRangeType        string // optional Emby/Jellyfin range type: DOVI, DOVIWithHDR10, HDR10Plus, HDR10, HLG, SDR
-	StripDolbyVision      bool   // when true with VideoCodec=="copy", injects -bsf:v hevc_metadata=remove_dovi=1 for DirectStream HDR10 fallback
+	StripDolbyVision      bool   // when true with VideoCodec=="copy" and HEVC dual-layer DV, injects -bsf:v <caps.DoviStripBSF> for DirectStream HDR10 fallback
 	SegmentDuration       int    // seconds, default 6
 	SegmentContainer      string // "ts" (default), "mp4", "m4s"
 	DurationSec           float64
@@ -266,9 +267,13 @@ func shouldStripDolbyVision(params SessionParams) bool {
 	if !params.StripDolbyVision {
 		return false
 	}
+	srcCodec := strings.ToLower(strings.TrimSpace(params.SourceVideoCodec))
+	if !strings.Contains(srcCodec, "hevc") && !strings.Contains(srcCodec, "h265") {
+		return false
+	}
 	vrt := strings.ToUpper(strings.TrimSpace(params.VideoRangeType))
 	switch vrt {
-	case "", "DOVIWITHHDR10", "DOVIWITHHDR10PLUS", "DOVIWITHHLG", "DOVIWITHSDR":
+	case "DOVIWITHHDR10", "DOVIWITHHDR10PLUS", "DOVIWITHHLG", "DOVIWITHSDR":
 		return true
 	default:
 		return false
@@ -608,8 +613,8 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 		// Video encoding: DirectStream (-c:v copy) vs Transcode
 		if isVideoCopy {
 			args = append(args, "-c:v", "copy")
-			if shouldStripDolbyVision(params) {
-				args = append(args, "-bsf:v", "hevc_metadata=remove_dovi=1")
+			if shouldStripDolbyVision(params) && caps != nil && strings.TrimSpace(caps.DoviStripBSF) != "" {
+				args = append(args, "-bsf:v", strings.TrimSpace(caps.DoviStripBSF))
 			}
 		} else {
 			args = append(args, "-c:v", encoder)
@@ -1122,6 +1127,7 @@ func sessionParamsDiffer(a, b SessionParams) bool {
 		a.MaxHeight != b.MaxHeight ||
 		a.StartTimeTicks != b.StartTimeTicks ||
 		a.IsHDR != b.IsHDR ||
+		!strings.EqualFold(strings.TrimSpace(a.SourceVideoCodec), strings.TrimSpace(b.SourceVideoCodec)) ||
 		!strings.EqualFold(strings.TrimSpace(a.VideoRangeType), strings.TrimSpace(b.VideoRangeType)) ||
 		a.StripDolbyVision != b.StripDolbyVision ||
 		a.SubtitleRelativeIndex != b.SubtitleRelativeIndex ||

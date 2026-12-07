@@ -268,7 +268,7 @@ export function PlayerPage() {
   const authAccessTokenRef = useRef<string | undefined>(auth?.accessToken)
   authAccessTokenRef.current = auth?.accessToken
   const canServerTranscode =
-    isAdmin || user?.Policy?.EnableVideoPlaybackTranscoding !== false
+    isAdmin || Boolean(user?.Policy?.EnableVideoPlaybackTranscoding)
   const partyParam = searchParams.get('party')
   const [watchTogetherOpen, setWatchTogetherOpen] = useState(
     () => partyParam === 'create' || Boolean(partyParam),
@@ -2211,6 +2211,13 @@ export function PlayerPage() {
         const party = activePartyRef.current
         if (!party || cmd.PartyId !== party.Id) return
         if (cmd.ItemId && cmd.ItemId !== id) return
+        if (
+          cmd.ControllingUserId &&
+          cmd.ControllingUserId.replace(/-/g, '').toLowerCase() ===
+            userId.replace(/-/g, '').toLowerCase()
+        ) {
+          return
+        }
         const v = videoRef.current
         if (!v) return
         suppressPartyEmitUntilRef.current = Date.now() + 1200
@@ -2242,6 +2249,11 @@ export function PlayerPage() {
             togglePlay()
             break
           case 'Seek':
+            if (cmd.IsPaused === false && v.paused) {
+              v.play().catch(() => undefined)
+            } else if (cmd.IsPaused === true && !v.paused) {
+              v.pause()
+            }
             pokeOsd()
             break
           default:
@@ -2296,7 +2308,7 @@ export function PlayerPage() {
           break
       }
     })
-  }, [id, subscribePlaystate, togglePlay, reportState, handleExit, pokeOsd])
+  }, [id, userId, subscribePlaystate, togglePlay, reportState, handleExit, pokeOsd])
 
   const handleSelectQuality = useCallback(
     (presetId: QualityPresetId) => {

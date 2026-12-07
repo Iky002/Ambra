@@ -12,6 +12,7 @@ import (
 
 	"github.com/ambra-media/ambra/internal/config"
 	"github.com/ambra-media/ambra/internal/core/transcode"
+	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
 
@@ -146,27 +147,41 @@ func TestBuildDLNAFFmpegArgsHWAccelerationAndFallback(t *testing.T) {
 		t.Fatalf("expected audio-only mp3 args, got: %s", aud)
 	}
 
-	// 3. VAAPI hardware acceleration
+	// 3. VAAPI hardware acceleration (with and without scale_vaapi)
 	vaapi := join(buildDLNAFFmpegArgs("/media/movie.mkv", false, &transcode.HWCapabilities{
 		PreferredH264Encoder: "h264_vaapi",
 		VAAPIDevice:          "/dev/dri/renderD129",
 	}))
-	if !contains(vaapi, "-vaapi_device /dev/dri/renderD129") || !contains(vaapi, "-hwaccel_output_format vaapi") || !contains(vaapi, "-c:v h264_vaapi") {
-		t.Fatalf("expected VAAPI args, got: %s", vaapi)
+	if !contains(vaapi, "-vaapi_device /dev/dri/renderD129") || !contains(vaapi, "-hwaccel_output_format vaapi") || !contains(vaapi, "-c:v h264_vaapi") || !contains(vaapi, "-vf format=nv12|vaapi,hwupload,scale_vaapi=format=nv12") {
+		t.Fatalf("expected VAAPI args with 8-bit surface normalization, got: %s", vaapi)
+	}
+	vaapiNoScale := join(buildDLNAFFmpegArgs("/media/movie.mkv", false, &transcode.HWCapabilities{
+		PreferredH264Encoder: "h264_vaapi",
+		Filters:              map[string]bool{"other": true},
+	}))
+	if !contains(vaapiNoScale, "-vf format=nv12|vaapi,hwupload") || contains(vaapiNoScale, "scale_vaapi") {
+		t.Fatalf("expected VAAPI args without scale_vaapi when filter unavailable, got: %s", vaapiNoScale)
 	}
 
 	// 4. NVENC hardware acceleration (and HTTP input)
 	nvenc := join(buildDLNAFFmpegArgs("http://127.0.0.1:8080/live.ts", false, &transcode.HWCapabilities{
 		PreferredH264Encoder: "h264_nvenc",
 	}))
-	if !contains(nvenc, "-hwaccel cuda -hwaccel_output_format cuda") || !contains(nvenc, "-c:v h264_nvenc -preset p4") || !contains(nvenc, "-max_redirects 0") {
-		t.Fatalf("expected NVENC + HTTP args, got: %s", nvenc)
+	if !contains(nvenc, "-hwaccel cuda -hwaccel_output_format cuda") || !contains(nvenc, "-c:v h264_nvenc -preset p4") || !contains(nvenc, "-vf scale_cuda=format=nv12") || !contains(nvenc, "-max_redirects 0") {
+		t.Fatalf("expected NVENC + HTTP + scale_cuda args, got: %s", nvenc)
 	}
 
-	// 5. QSV, VideoToolbox, RKMPP, and AMF/default hardware encoders
+	// 5. QSV (vpp_qsv and scale_qsv), VideoToolbox, RKMPP, and AMF/default hardware encoders
 	qsv := join(buildDLNAFFmpegArgs("/media/m.mkv", false, &transcode.HWCapabilities{PreferredH264Encoder: "h264_qsv"}))
-	if !contains(qsv, "-hwaccel qsv -hwaccel_output_format qsv") || !contains(qsv, "-c:v h264_qsv") {
-		t.Fatalf("expected QSV args, got: %s", qsv)
+	if !contains(qsv, "-hwaccel qsv -hwaccel_output_format qsv") || !contains(qsv, "-c:v h264_qsv") || !contains(qsv, "-vf vpp_qsv=format=nv12") {
+		t.Fatalf("expected QSV args with vpp_qsv=format=nv12, got: %s", qsv)
+	}
+	qsvScale := join(buildDLNAFFmpegArgs("/media/m.mkv", false, &transcode.HWCapabilities{
+		PreferredH264Encoder: "h264_qsv",
+		Filters:              map[string]bool{"scale_qsv": true},
+	}))
+	if !contains(qsvScale, "-vf scale_qsv=format=nv12") {
+		t.Fatalf("expected QSV args with scale_qsv=format=nv12, got: %s", qsvScale)
 	}
 	vt := join(buildDLNAFFmpegArgs("/media/m.mkv", false, &transcode.HWCapabilities{PreferredH264Encoder: "h264_videotoolbox"}))
 	if !contains(vt, "-hwaccel videotoolbox") || !contains(vt, "-c:v h264_videotoolbox -pix_fmt yuv420p") {
@@ -179,5 +194,71 @@ func TestBuildDLNAFFmpegArgsHWAccelerationAndFallback(t *testing.T) {
 	amf := join(buildDLNAFFmpegArgs("/media/m.mkv", false, &transcode.HWCapabilities{PreferredH264Encoder: "h264_amf"}))
 	if !contains(amf, "-c:v h264_amf -pix_fmt yuv420p") {
 		t.Fatalf("expected AMF args, got: %s", amf)
+	}
+}
+
+func TestStreamDLNATranscodeHWFallbackAnd502(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default(tmp)
+	cfg.EnableDLNA = true
+	h := New(cfg, nil, nil)
+	h.SetHWCapabilities(&transcode.HWCapabilities{
+		PreferredH264Encoder: "h264_vaapi",
+		VAAPIDevice:          "/dev/dri/renderD128",
+	})
+
+	mediaFile := filepath.Join(tmp, "video10bit.mkv")
+	if err := os.WriteFile(mediaFile, []byte("FAKE10BIT"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	item := &sqlite.ItemRecord{ID: guid.New(), Type: "Movie", MediaType: "Video", Path: mediaFile}
+
+	// 1. HW ffmpeg fails before outputting bytes -> automatically retries with libx264 and streams 200.
+	mockFallback := filepath.Join(tmp, "mock-dlna-fallback.sh")
+	scriptFallback := `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "h264_vaapi" ]; then
+    exit 1
+  fi
+done
+printf 'DLNA-SW-MPEGTS-DATA'
+`
+	if err := os.WriteFile(mockFallback, []byte(scriptFallback), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.FFmpegPath = mockFallback
+
+	req := httptest.NewRequest(http.MethodGet, "/Dlna/test/stream/"+item.ID, nil)
+	req.RemoteAddr = "127.0.0.1:50000"
+	rec := httptest.NewRecorder()
+	h.streamDLNATranscode(rec, req, item, mediaFile, nil)
+	if rec.Code != http.StatusOK || rec.Body.String() != "DLNA-SW-MPEGTS-DATA" {
+		t.Fatalf("expected 200 with SW fallback bytes, got %d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// 2. Both HW and SW ffmpeg fail before producing bytes -> returns 502 Bad Gateway.
+	mockFail := filepath.Join(tmp, "mock-dlna-fail.sh")
+	if err := os.WriteFile(mockFail, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.FFmpegPath = mockFail
+
+	recFail := httptest.NewRecorder()
+	h.streamDLNATranscode(recFail, req, item, mediaFile, nil)
+	if recFail.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 when both HW and SW fail before output, got %d body=%q", recFail.Code, recFail.Body.String())
+	}
+
+	// 3. FFmpeg exits 0 with empty stdout (EOF without bytes) -> returns 502 Bad Gateway.
+	mockEmpty := filepath.Join(tmp, "mock-dlna-empty.sh")
+	if err := os.WriteFile(mockEmpty, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.FFmpegPath = mockEmpty
+
+	recEmpty := httptest.NewRecorder()
+	h.streamDLNATranscode(recEmpty, req, item, mediaFile, nil)
+	if recEmpty.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on empty stdout EOF, got %d", recEmpty.Code)
 	}
 }

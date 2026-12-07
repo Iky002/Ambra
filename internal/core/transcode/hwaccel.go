@@ -109,6 +109,7 @@ type HWCapabilities struct {
 	PreferredH264Encoder string          `json:"PreferredH264Encoder"`
 	PreferredHEVCEncoder string          `json:"PreferredHEVCEncoder"`
 	VAAPIDevice          string          `json:"VAAPIDevice,omitempty"`
+	DoviStripBSF         string          `json:"DoviStripBSF,omitempty"`
 	Codecs               []CodecInfo     `json:"Codecs"`
 	ProbedAt             time.Time       `json:"ProbedAt"`
 }
@@ -255,8 +256,43 @@ func ProbeHardware(ctx context.Context, ffmpegPath string) *HWCapabilities {
 	if len(filters) > 0 {
 		caps.Filters = filters
 	}
+	caps.DoviStripBSF = probeDoviStripBSF(probeCtx, ffmpegPath)
 	caps.FFmpegAvailable = true
 	return caps
+}
+
+// ParseBitStreamFilters parses the output of `ffmpeg -hide_banner -bsfs` into a lowercase set of BSF names.
+func ParseBitStreamFilters(output string) map[string]bool {
+	bsfs := make(map[string]bool)
+	for _, rawLine := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasSuffix(line, ":") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 1 {
+			bsfs[strings.ToLower(fields[0])] = true
+		}
+	}
+	return bsfs
+}
+
+func probeDoviStripBSF(ctx context.Context, ffmpegPath string) string {
+	bsfOut, err := runFFmpegOutput(ctx, ffmpegPath, "-hide_banner", "-bsfs")
+	if err != nil {
+		return ""
+	}
+	bsfs := ParseBitStreamFilters(bsfOut)
+	if bsfs["dovi_rpu"] {
+		return "dovi_rpu=strip=1"
+	}
+	if bsfs["hevc_metadata"] {
+		helpOut, helpErr := runFFmpegOutput(ctx, ffmpegPath, "-hide_banner", "-h", "bsf=hevc_metadata")
+		if helpErr == nil && strings.Contains(strings.ToLower(helpOut), "remove_dovi") {
+			return "hevc_metadata=remove_dovi=1"
+		}
+	}
+	return ""
 }
 
 func runFFmpegOutput(ctx context.Context, ffmpegPath string, args ...string) (string, error) {

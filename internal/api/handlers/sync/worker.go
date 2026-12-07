@@ -675,7 +675,8 @@ func (h *Handler) processQueuedSyncItem(ctx context.Context, work *queuedSyncWor
 			"encoder", caps.SelectVideoEncoder("h264"),
 			"err", runErr,
 		)
-		swArgs := netutil.FilterFFmpegArgs(ffmpegBin, buildSyncFFmpegArgsWithHW(ffInput, tmpOut, work.mediaType, work.bitrate, nil, isHDR))
+		swHDR := isHDR && syncSupportsSoftwareTonemap(caps)
+		swArgs := netutil.FilterFFmpegArgs(ffmpegBin, buildSyncFFmpegArgsWithHW(ffInput, tmpOut, work.mediaType, work.bitrate, nil, swHDR))
 		outBytes, runErr = runFFmpeg(swArgs)
 	}
 	if itemCtx.Err() != nil {
@@ -753,6 +754,10 @@ func (h *Handler) markSyncItemFailed(ctx context.Context, jobID, jobItemID, reas
 	h.mu.Unlock()
 }
 
+func syncSupportsSoftwareTonemap(caps *transcode.HWCapabilities) bool {
+	return caps == nil || len(caps.Filters) == 0 || (caps.HasFilter("zscale") && caps.HasFilter("tonemap"))
+}
+
 func syncHWAccelForEncoder(encoder string) string {
 	switch {
 	case strings.HasSuffix(encoder, "_vaapi"):
@@ -805,11 +810,13 @@ func buildSyncFFmpegArgsWithHW(inputPath, outPath, mediaType string, targetBitra
 				tonemapFilter = "tonemap_cuda=format=nv12:tonemap=hable"
 				hwTonemap = true
 			default:
-				pixFmt := "yuv420p"
-				if hwAccel == "vaapi" || hwAccel == "qsv" || hwAccel == "rkmpp" {
-					pixFmt = "nv12"
+				if syncSupportsSoftwareTonemap(caps) {
+					pixFmt := "yuv420p"
+					if hwAccel == "vaapi" || hwAccel == "qsv" || hwAccel == "rkmpp" {
+						pixFmt = "nv12"
+					}
+					tonemapFilter = "zscale=t=linear:npl=100,tonemap=hable,zscale=p=bt709:t=bt709:m=bt709,format=" + pixFmt
 				}
-				tonemapFilter = "zscale=t=linear:npl=100,tonemap=hable,zscale=p=bt709:t=bt709:m=bt709,format=" + pixFmt
 				hwTonemap = false
 			}
 		}

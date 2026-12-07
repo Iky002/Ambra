@@ -2,10 +2,12 @@ package ops
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"errors"
 	"io"
 	"math"
+	"math/big"
 	"net/http"
 	"strings"
 	"time"
@@ -26,6 +28,8 @@ const (
 	maxPlaybackRate         = 4.0
 	maxPartyNameLen         = 128
 	maxPartyInviteCodeLen   = 64
+	partyInviteCodeAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	partyInviteCodeLen      = 6
 	maxPartyItemIDLen       = 128
 	maxPartyJoinFails       = 5
 	partyJoinFailWindow     = 10 * time.Minute
@@ -784,6 +788,19 @@ func (h *Handler) handleLeaveCurrentParty(w http.ResponseWriter, r *http.Request
 	httpx.NoContent(w)
 }
 
+func generatePartyInviteCode() string {
+	maxIdx := big.NewInt(int64(len(partyInviteCodeAlphabet)))
+	out := make([]byte, partyInviteCodeLen)
+	for i := range out {
+		n, err := rand.Int(rand.Reader, maxIdx)
+		if err != nil {
+			return strings.ToUpper(guid.New()[:partyInviteCodeLen])
+		}
+		out[i] = partyInviteCodeAlphabet[n.Int64()]
+	}
+	return string(out)
+}
+
 func (h *Handler) handleCreateParty(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name          string `json:"Name"`
@@ -834,6 +851,9 @@ func (h *Handler) handleCreateParty(w http.ResponseWriter, r *http.Request) {
 		isPublic = *req.IsPublic
 	} else if inviteCode != "" {
 		isPublic = false
+	}
+	if !isPublic && inviteCode == "" {
+		inviteCode = generatePartyInviteCode()
 	}
 
 	now := h.now()

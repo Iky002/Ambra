@@ -1619,6 +1619,9 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 		}
 	}
 	runtimeTicks := resolveRuntimeTicks(item, src)
+	sourceVideoCodec := extractSourceVideoCodec(src)
+	videoRangeType := extractVideoRangeType(src)
+	stripDV := shouldStripDolbyVisionForHLSRequest(videoCodec, sourceVideoCodec, videoRangeType, q)
 	return transcode.SessionParams{
 		PlaySessionID:         playSessionID,
 		DeviceID:              deviceID,
@@ -1642,12 +1645,60 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 		SubtitleCodec:         subCodec,
 		SubtitlePath:          subPath,
 		IsHDR:                 extractVideoIsHDR(src),
-		VideoRangeType:        extractVideoRangeType(src),
+		SourceVideoCodec:      sourceVideoCodec,
+		VideoRangeType:        videoRangeType,
+		StripDolbyVision:      stripDV,
 		SegmentDuration:       segDur,
 		SegmentContainer:      q.Get("SegmentContainer"),
 		DurationSec:           float64(runtimeTicks) / float64(transcode.TicksPerSecond),
 		InputHeaders:          inputHeaders,
 	}, strmErr
+}
+
+func extractSourceVideoCodec(src *sqlite.MediaSourceRecord) string {
+	if src == nil {
+		return ""
+	}
+	for _, st := range src.Streams {
+		if strings.EqualFold(st.StreamType, "Video") {
+			if c := strings.TrimSpace(st.Codec); c != "" {
+				return c
+			}
+		}
+	}
+	return ""
+}
+
+func shouldStripDolbyVisionForHLSRequest(videoCodec, sourceVideoCodec, videoRangeType string, q httpx.Query) bool {
+	if !strings.EqualFold(strings.TrimSpace(videoCodec), "copy") {
+		return false
+	}
+	srcLower := strings.ToLower(strings.TrimSpace(sourceVideoCodec))
+	if !strings.Contains(srcLower, "hevc") && !strings.Contains(srcLower, "h265") {
+		return false
+	}
+	switch strings.ToUpper(strings.TrimSpace(videoRangeType)) {
+	case "DOVIWITHHDR10", "DOVIWITHHDR10PLUS", "DOVIWITHHLG", "DOVIWITHSDR":
+	default:
+		return false
+	}
+	return !clientSupportsDolbyVision(q)
+}
+
+func clientSupportsDolbyVision(q httpx.Query) bool {
+	if b := q.Bool("EnableDolbyVision"); b != nil {
+		return *b
+	}
+	if b := q.Bool("StripDolbyVision"); b != nil {
+		return !*b
+	}
+	for _, key := range []string{"hevc-videorangetype", "VideoRangeType", "VideoCodec", "SupportedVideoCodecs"} {
+		v := strings.ToLower(strings.TrimSpace(q.Get(key)))
+		if strings.Contains(v, "dovi") || strings.Contains(v, "dolby") || strings.Contains(v, "dvhe") || strings.Contains(v, "dvh1") {
+			return true
+		}
+	}
+	return false
 }
 
 func isHTTPURL(s string) bool {
