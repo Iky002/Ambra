@@ -55,6 +55,9 @@ var (
 		".png":  true,
 		".webp": true,
 		".gif":  true,
+		".heic": true,
+		".heif": true,
+		".avif": true,
 	}
 
 	reSeasonEpisode   = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(（【])S(\d{1,2})[\s._\-]*E(\d{1,4})(?:(?:[\s._\-]*-?[\s._\-]*E|-)(\d{1,4}))?(?:[\s._\-\]\)）】]|$)`)

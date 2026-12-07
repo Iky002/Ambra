@@ -12,6 +12,11 @@ import type {
   BackupRestoreResult,
   BaseItemDto,
   ChannelMappingOptionsResponse,
+  CloudMountBrowseEntry,
+  CloudMountBrowseRequest,
+  CloudMountConfig,
+  CloudMountSyncResult,
+  CloudMountUpsertPayload,
   DeviceInfo,
   FileSystemEntry,
   InvitePreview,
@@ -37,9 +42,12 @@ import type {
   Party,
   PartyInfoResponse,
   PartyMessage,
+  PhotoShare,
+  PhotoShareCreatePayload,
   PlaybackInfoResponse,
   PlaybackReport,
   PluginInfo,
+  PublicPhotoShareResponse,
   PublicSystemInfo,
   QueryResult,
   QuickConnectResult,
@@ -59,6 +67,8 @@ import type {
   SetupAdminRequest,
   SetupCompleteRequest,
   SetupStatus,
+  SmartPlaylist,
+  SmartPlaylistUpsertPayload,
   SyncJob,
   SyncJobCreationResult,
   SyncJobItem,
@@ -2130,6 +2140,128 @@ export const api = {
 
   getLiveTvChannelCatchupUrl: (channelId: string, start: string | Date, end: string | Date) =>
     getLiveTvChannelCatchupUrl(channelId, start, end),
+
+  // ==================== Cloud Mounts (WebDAV / Alist / OpenList) APIs ====================
+
+  getCloudMounts: () => embyFetch<CloudMountConfig[]>('/api/admin/cloud-mounts'),
+
+  saveCloudMount: (payload: CloudMountUpsertPayload) =>
+    embyFetch<CloudMountConfig>('/api/admin/cloud-mounts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteCloudMount: (id: string) =>
+    embyFetch<void>(`/api/admin/cloud-mounts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  syncCloudMount: (id: string) =>
+    embyFetch<CloudMountSyncResult>(`/api/admin/cloud-mounts/${encodeURIComponent(id)}/sync`, {
+      method: 'POST',
+    }),
+
+  browseCloudMount: (req: CloudMountBrowseRequest) =>
+    embyFetch<CloudMountBrowseEntry[]>('/api/admin/cloud-mounts/browse', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    }),
+
+  // ==================== Smart Playlists APIs ====================
+
+  getSmartPlaylists: () => embyFetch<SmartPlaylist[]>('/api/smart-playlists'),
+
+  saveSmartPlaylist: (payload: SmartPlaylistUpsertPayload) =>
+    embyFetch<SmartPlaylist>('/api/smart-playlists', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteSmartPlaylist: (id: string) =>
+    embyFetch<void>(`/api/smart-playlists/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  getSmartPlaylistItems: (id: string) =>
+    embyFetch<QueryResult<BaseItemDto>>(`/api/smart-playlists/${encodeURIComponent(id)}/items`),
+
+  // ==================== Photo Shares APIs ====================
+
+  getPhotoShares: () => embyFetch<PhotoShare[]>('/api/photo-shares'),
+
+  createPhotoShare: (payload: PhotoShareCreatePayload) =>
+    embyFetch<PhotoShare>('/api/photo-shares', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deletePhotoShare: (token: string) =>
+    embyFetch<void>(`/api/photo-shares/${encodeURIComponent(token)}`, {
+      method: 'DELETE',
+    }),
+
+  getPublicPhotoShare: (token: string, password?: string) => {
+    const q = new URLSearchParams()
+    if (password) q.set('password', password)
+    const qs = q.toString()
+    const headers: Record<string, string> = {}
+    if (password) headers['X-Share-Password'] = password
+    return embyFetch<PublicPhotoShareResponse>(
+      `/api/share/${encodeURIComponent(token)}${qs ? `?${qs}` : ''}`,
+      { headers },
+      false,
+    )
+  },
+}
+
+export function getHlsMasterUrl(
+  itemId: string,
+  options?: {
+    mediaSourceId?: string
+    playSessionId?: string
+    audioStreamIndex?: number
+    maxStreamingBitrate?: number
+    maxWidth?: number
+    maxHeight?: number
+    abr?: boolean
+  },
+): string {
+  if (!itemId) return ''
+  const q = new URLSearchParams()
+  if (options?.mediaSourceId) q.set('MediaSourceId', options.mediaSourceId)
+  if (options?.playSessionId) q.set('PlaySessionId', options.playSessionId)
+  if (options?.audioStreamIndex !== undefined) {
+    q.set('AudioStreamIndex', String(options.audioStreamIndex))
+  }
+  if (options?.abr) {
+    q.set('abr', 'true')
+  } else {
+    if (options?.maxStreamingBitrate) {
+      q.set('MaxStreamingBitrate', String(options.maxStreamingBitrate))
+    }
+    if (options?.maxWidth) q.set('MaxWidth', String(options.maxWidth))
+    if (options?.maxHeight) q.set('MaxHeight', String(options.maxHeight))
+  }
+  const qs = q.toString()
+  return resolveApiUrl(
+    `/emby/Videos/${encodeURIComponent(itemId)}/master.m3u8${qs ? `?${qs}` : ''}`,
+  )
+}
+
+export function getPhotoShareImageUrl(
+  token: string,
+  itemId: string,
+  options?: { maxWidth?: number; password?: string },
+): string {
+  if (!token || !itemId) return ''
+  if (isDemoMode()) {
+    return getCachedDemoServer()?.getDemoImageUrl(itemId, 'Primary') ?? ''
+  }
+  const q = new URLSearchParams()
+  if (options?.maxWidth) q.set('maxWidth', String(options.maxWidth))
+  if (options?.password) q.set('password', options.password)
+  const qs = q.toString()
+  return `/api/share/${encodeURIComponent(token)}/image/${encodeURIComponent(itemId)}${qs ? `?${qs}` : ''}`
 }
 
 export function getBifUrl(

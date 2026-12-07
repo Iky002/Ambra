@@ -410,6 +410,7 @@ func purgeUserScopedStateTx(ctx context.Context, tx *sql.Tx, norm, rawID string)
 			"user_connect_link:" + uid,
 			"party:last_leave:" + uid,
 			"watchlist:" + uid,
+			"smart_playlists:" + uid,
 		}
 		for _, k := range exactKeys {
 			_, _ = tx.ExecContext(ctx, `DELETE FROM server_config WHERE key = ?`, k)

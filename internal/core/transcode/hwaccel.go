@@ -108,6 +108,7 @@ type HWCapabilities struct {
 	PreferredHWAccel     string          `json:"PreferredHWAccel"`
 	PreferredH264Encoder string          `json:"PreferredH264Encoder"`
 	PreferredHEVCEncoder string          `json:"PreferredHEVCEncoder"`
+	PreferredAV1Encoder  string          `json:"PreferredAV1Encoder,omitempty"`
 	VAAPIDevice          string          `json:"VAAPIDevice,omitempty"`
 	DoviStripBSF         string          `json:"DoviStripBSF,omitempty"`
 	Codecs               []CodecInfo     `json:"Codecs"`
@@ -122,15 +123,15 @@ func (c *HWCapabilities) HasFilter(name string) bool {
 	return c.Filters[strings.ToLower(strings.TrimSpace(name))]
 }
 
-// SoftwareOnlyCapabilities returns a software-only HWCapabilities (libx264 / libx265)
+// SoftwareOnlyCapabilities returns a software-only HWCapabilities (libx264 / libx265 / libsvtav1)
 // used as a safe fallback when hardware encoders are unavailable or fail at runtime.
 func SoftwareOnlyCapabilities() *HWCapabilities {
-	caps := BuildHWCapabilities(nil, map[string]bool{"libx264": true, "libx265": true}, runtime.GOOS)
+	caps := BuildHWCapabilities(nil, map[string]bool{"libx264": true, "libx265": true, "libsvtav1": true}, runtime.GOOS)
 	caps.FFmpegAvailable = true
 	return caps
 }
 
-// SelectVideoEncoder chooses the best available encoder for the requested target codec ("h264" or "hevc").
+// SelectVideoEncoder chooses the best available encoder for the requested target codec ("h264", "hevc", or "av1").
 func (c *HWCapabilities) SelectVideoEncoder(targetCodec string) string {
 	switch strings.ToLower(strings.TrimSpace(targetCodec)) {
 	case "hevc", "h265":
@@ -138,6 +139,11 @@ func (c *HWCapabilities) SelectVideoEncoder(targetCodec string) string {
 			return c.PreferredHEVCEncoder
 		}
 		return "libx265"
+	case "av1", "av01":
+		if c != nil && c.PreferredAV1Encoder != "" {
+			return c.PreferredAV1Encoder
+		}
+		return "libsvtav1"
 	default:
 		if c != nil && c.PreferredH264Encoder != "" {
 			return c.PreferredH264Encoder
@@ -402,6 +408,7 @@ type hwCandidate struct {
 	framework string
 	h264Enc   string
 	hevcEnc   string
+	av1Enc    string
 	tonemap   string
 	onlyOS    string // optional GOOS filter
 }
@@ -420,6 +427,7 @@ var hwCandidates = []hwCandidate{
 		framework: "NVENC",
 		h264Enc:   "h264_nvenc",
 		hevcEnc:   "hevc_nvenc",
+		av1Enc:    "av1_nvenc",
 		tonemap:   "zscale=t=linear:npl=100,tonemap=hable,zscale=p=bt709:t=bt709:m=bt709,format=yuv420p",
 	},
 	{
@@ -427,6 +435,7 @@ var hwCandidates = []hwCandidate{
 		framework: "QSV",
 		h264Enc:   "h264_qsv",
 		hevcEnc:   "hevc_qsv",
+		av1Enc:    "av1_qsv",
 		tonemap:   "zscale=t=linear:npl=100,tonemap=hable,zscale=p=bt709:t=bt709:m=bt709,format=nv12",
 	},
 	{
@@ -434,6 +443,7 @@ var hwCandidates = []hwCandidate{
 		framework: "VAAPI",
 		h264Enc:   "h264_vaapi",
 		hevcEnc:   "hevc_vaapi",
+		av1Enc:    "av1_vaapi",
 		tonemap:   "tonemap_vaapi=format=nv12:matrix=bt709:primaries=bt709:transfer=bt709",
 	},
 	{
@@ -449,6 +459,7 @@ var hwCandidates = []hwCandidate{
 		framework: "AMF",
 		h264Enc:   "h264_amf",
 		hevcEnc:   "hevc_amf",
+		av1Enc:    "av1_amf",
 		tonemap:   "zscale=t=linear:npl=100,tonemap=hable,zscale=p=bt709:t=bt709:m=bt709,format=yuv420p",
 		onlyOS:    "windows",
 	},
@@ -475,6 +486,12 @@ func BuildHWCapabilities(accels []string, encoders map[string]bool, goos string)
 	if caps.AvailableHWAccels == nil {
 		caps.AvailableHWAccels = []string{}
 	}
+
+	type av1Candidate struct {
+		accel   string
+		encoder string
+	}
+	var hwAV1Candidates []av1Candidate
 
 	// Register hardware encoders in priority order
 	for _, cand := range hwCandidates {
@@ -507,6 +524,7 @@ func BuildHWCapabilities(accels []string, encoders map[string]bool, goos string)
 			(cand.framework == "AMF" && (accelSet["amf"] || accelSet["dxva2"]))
 		hasH264 := encoders[cand.h264Enc]
 		hasHEVC := encoders[cand.hevcEnc]
+		hasAV1 := cand.av1Enc != "" && encoders[cand.av1Enc]
 
 		// Require encoder to exist; for videotoolbox/nvenc/qsv/vaapi also accept if encoder is present when accel matches
 		if hasH264 && (hasAccel || len(accels) == 0) {
@@ -559,9 +577,49 @@ func BuildHWCapabilities(accels []string, encoders map[string]bool, goos string)
 				IsEnabledByDefault:    true,
 			})
 		}
+		if hasAV1 && (hasAccel || len(accels) == 0) {
+			if caps.PreferredHWAccel == "" {
+				caps.PreferredHWAccel = cand.accel
+			}
+			hwAV1Candidates = append(hwAV1Candidates, av1Candidate{
+				accel:   cand.accel,
+				encoder: cand.av1Enc,
+			})
+			caps.Codecs = append(caps.Codecs, CodecInfo{
+				Name:                  cand.framework + " AV1",
+				CodecType:             "VideoEncoder",
+				ShortName:             cand.av1Enc,
+				VideoMediaType:        "av1",
+				Direction:             "Encoder",
+				FrameworkCodec:        cand.av1Enc,
+				IsHardwareCodec:       true,
+				SecondaryFramework:    cand.framework,
+				TonemapFilter:         cand.tonemap,
+				SupportedColorFormats: []string{"nv12", "p010le", "yuv420p"},
+				MinWidth:              64,
+				MaxWidth:              7680,
+				MinHeight:             64,
+				MaxHeight:             4320,
+				IsEnabledByDefault:    true,
+			})
+		}
 	}
 
-	// Always register software fallback encoders (libx264 / libx265)
+	// Select PreferredAV1Encoder: prioritize HW AV1 matching active PreferredHWAccel -> libsvtav1.
+	for _, c := range hwAV1Candidates {
+		if c.accel == caps.PreferredHWAccel {
+			caps.PreferredAV1Encoder = c.encoder
+			break
+		}
+	}
+	if caps.PreferredAV1Encoder == "" && len(hwAV1Candidates) > 0 && caps.PreferredHWAccel == "" {
+		caps.PreferredAV1Encoder = hwAV1Candidates[0].encoder
+	}
+	if caps.PreferredAV1Encoder == "" && (len(encoders) == 0 || encoders["libsvtav1"]) {
+		caps.PreferredAV1Encoder = "libsvtav1"
+	}
+
+	// Always register software fallback encoders (libx264 / libx265 / libsvtav1)
 	if len(encoders) == 0 || encoders["libx264"] {
 		caps.Codecs = append(caps.Codecs, CodecInfo{
 			Name:                  "x264 Software",
@@ -588,6 +646,24 @@ func BuildHWCapabilities(accels []string, encoders map[string]bool, goos string)
 			VideoMediaType:        "hevc",
 			Direction:             "Encoder",
 			FrameworkCodec:        "libx265",
+			IsHardwareCodec:       false,
+			TonemapFilter:         "zscale=t=linear:npl=100,tonemap=hable,zscale=p=bt709:t=bt709:m=bt709,format=yuv420p",
+			SupportedColorFormats: []string{"yuv420p", "yuv420p10le"},
+			MinWidth:              64,
+			MaxWidth:              7680,
+			MinHeight:             64,
+			MaxHeight:             4320,
+			IsEnabledByDefault:    false,
+		})
+	}
+	if len(encoders) == 0 || encoders["libsvtav1"] {
+		caps.Codecs = append(caps.Codecs, CodecInfo{
+			Name:                  "SVT-AV1 Software",
+			CodecType:             "VideoEncoder",
+			ShortName:             "libsvtav1",
+			VideoMediaType:        "av1",
+			Direction:             "Encoder",
+			FrameworkCodec:        "libsvtav1",
 			IsHardwareCodec:       false,
 			TonemapFilter:         "zscale=t=linear:npl=100,tonemap=hable,zscale=p=bt709:t=bt709:m=bt709,format=yuv420p",
 			SupportedColorFormats: []string{"yuv420p", "yuv420p10le"},

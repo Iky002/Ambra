@@ -265,6 +265,16 @@ func (s *Service) getImageFromRecord(ctx context.Context, rec *sqlite.ImageRecor
 				if err := validateWebPPayload(data); err != nil {
 					return nil, err
 				}
+			} else if IsFFmpegFallbackImage(rec.Path, ct, data) {
+				jpegData, tErr := TranscodeToJPEG(context.WithoutCancel(ctx), rec.Path)
+				if tErr != nil {
+					return nil, tErr
+				}
+				return &ImagePayload{
+					Data:        jpegData,
+					ContentType: "image/jpeg",
+					ETag:        fmt.Sprintf(`"%s"`, rec.Tag),
+				}, nil
 			}
 			return &ImagePayload{
 				Data:        data,
@@ -304,10 +314,18 @@ func (s *Service) getImageFromRecord(ctx context.Context, rec *sqlite.ImageRecor
 		}
 		origCT := contentTypeForImage(rec.Path, rawData)
 		isWebP := isWebPDataOrContentType(origCT, rawData)
+		isFFmpegFallback := !isWebP && IsFFmpegFallbackImage(rec.Path, origCT, rawData)
 		if isWebP {
 			if err := validateWebPPayload(rawData); err != nil {
 				return nil, err
 			}
+		} else if isFFmpegFallback {
+			jpegData, tErr := TranscodeToJPEG(context.WithoutCancel(ctx), rec.Path)
+			if tErr != nil {
+				return nil, tErr
+			}
+			rawData = jpegData
+			origCT = "image/jpeg"
 		} else {
 			// Pre-check image dimensions before full decode to guard against pixel bombs.
 			if cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(rawData)); cfgErr == nil {
@@ -320,7 +338,7 @@ func (s *Service) getImageFromRecord(ctx context.Context, rec *sqlite.ImageRecor
 		s.processCount.Add(1)
 		outData, outCT, transformed, procErr := ProcessImage(rawData, origCT, opts)
 		if procErr != nil {
-			if isWebP {
+			if isWebP || isFFmpegFallback {
 				return nil, procErr
 			}
 			// Only fall back to original bytes when magic-byte sniffing confirms a safe raster image format.
@@ -335,7 +353,7 @@ func (s *Service) getImageFromRecord(ctx context.Context, rec *sqlite.ImageRecor
 			}, nil
 		}
 
-		if transformed {
+		if transformed || isFFmpegFallback {
 			_ = s.writeDiskCache(cacheKey, outCT, outData)
 		}
 
@@ -625,6 +643,10 @@ func contentTypeForImage(path string, data []byte) string {
 		return "image/bmp"
 	case ".avif":
 		return "image/avif"
+	case ".heic":
+		return "image/heic"
+	case ".heif":
+		return "image/heif"
 	default:
 		detected := http.DetectContentType(data)
 		if isSafeRasterContentType(detected) {

@@ -22,6 +22,7 @@ import (
 
 	"github.com/ambra-media/ambra/internal/api/handlers/audio"
 	"github.com/ambra-media/ambra/internal/api/handlers/catalog"
+	cloudsynchandler "github.com/ambra-media/ambra/internal/api/handlers/cloudsync"
 	"github.com/ambra-media/ambra/internal/api/handlers/collections"
 	"github.com/ambra-media/ambra/internal/api/handlers/compatcore"
 	"github.com/ambra-media/ambra/internal/api/handlers/compatext"
@@ -49,6 +50,7 @@ import (
 	"github.com/ambra-media/ambra/internal/config"
 	"github.com/ambra-media/ambra/internal/core/auth"
 	"github.com/ambra-media/ambra/internal/core/budget"
+	corecloud "github.com/ambra-media/ambra/internal/core/cloudsync"
 	"github.com/ambra-media/ambra/internal/core/dvr"
 	"github.com/ambra-media/ambra/internal/core/governance"
 	"github.com/ambra-media/ambra/internal/core/imaging"
@@ -667,6 +669,63 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 			reportProgress(10)
 			err := updSvc.RunScheduledCheck(c)
 			reportProgress(100)
+			return err
+		},
+	})
+
+	cloudSyncSvc := corecloud.NewService(store)
+	cloudSyncSvc.SetOnSyncComplete(func(c context.Context, mount corecloud.MountConfig) {
+		targetDir := filepath.Clean(strings.TrimSpace(mount.LocalStrmDir))
+		if targetDir == "" || targetDir == "." {
+			return
+		}
+		libs, err := libRepo.ListLibraries(c)
+		if err != nil {
+			return
+		}
+		for _, lib := range libs {
+			for _, p := range lib.Paths {
+				cleanLib := filepath.Clean(p)
+				if cleanLib == targetDir || strings.HasPrefix(targetDir, cleanLib+string(os.PathSeparator)) {
+					_, _ = sc.ScanPath(c, lib.ID, targetDir)
+					break
+				}
+			}
+		}
+	})
+	cloudsynchandler.New(cloudSyncSvc).RegisterRoutes(mediaMux, cloudsynchandler.AuthFuncs{
+		RequireAuth:   authMW.RequireAuth,
+		RequireAdmin:  authMW.RequireAdmin,
+		UserIDFromCtx: userIDFromCtx,
+	})
+	taskMgr.Register(scheduler.TaskDefinition{
+		ID:          "sync-cloud-mounts",
+		Key:         "SyncCloudMounts",
+		Name:        "同步云盘挂载并生成 STRM",
+		Category:    "Library",
+		Description: "定时增量同步已启用的 WebDAV / Alist / OpenList 挂载源并自动维护本地 .strm 文件（默认无启用源时跳过）",
+		Triggers: []scheduler.TaskTriggerInfo{
+			{Type: "IntervalTrigger", IntervalTicks: &sixHoursTicks},
+		},
+		Run: func(c context.Context, reportProgress func(float64)) error {
+			reportProgress(10)
+			_, err := cloudSyncSvc.SyncAllEnabled(c)
+			reportProgress(100)
+			return err
+		},
+	})
+	introDetector := scanner.NewIntroDetector(libRepo, snap.FFmpegPath)
+	taskMgr.Register(scheduler.TaskDefinition{
+		ID:          "detect-media-markers",
+		Key:         "DetectMediaMarkers",
+		Name:        "自动检测剧集片头与片尾标记",
+		Category:    "Library",
+		Description: "基于同季音频指纹比对与片尾静音/黑帧分析，为剧集自动生成片头/片尾跳过标记",
+		Triggers: []scheduler.TaskTriggerInfo{
+			{Type: "IntervalTrigger", IntervalTicks: &dailyBackupTicks},
+		},
+		Run: func(c context.Context, reportProgress func(float64)) error {
+			_, err := introDetector.DetectAllSeriesMarkers(c, reportProgress)
 			return err
 		},
 	})

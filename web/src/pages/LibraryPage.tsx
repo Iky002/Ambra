@@ -20,9 +20,11 @@ import {
   LayoutGrid,
   List,
   Loader2,
+  MapPin,
   Mic2,
   Music,
   RotateCcw,
+  Share2,
   SlidersHorizontal,
   Sparkles,
   Star,
@@ -35,6 +37,8 @@ import { api, getFallbackImageUrl, getImageUrl } from '../api/client'
 import type { BaseItemDto, NameIdPair } from '../api/types'
 import { MediaCard } from '../components/MediaCard'
 import { PhotoLightboxModal } from '../components/PhotoLightboxModal'
+import { PhotoMapView } from '../components/PhotoMapView'
+import { PhotoShareModal } from '../components/PhotoShareModal'
 import { AddToCollectionModal } from '../components/media/AddToCollectionModal'
 import { QueryErrorState } from '../components/QueryErrorState'
 import { useAudioPlayer } from '../context/AudioPlayerContext'
@@ -91,15 +95,28 @@ function getResponsiveGridCols(viewportWidth: number): number {
   return 7
 }
 
-type LibraryViewMode = 'grid' | 'list'
+type LibraryViewMode = 'grid' | 'list' | 'timeline' | 'map'
 
 function readStoredViewMode(): LibraryViewMode {
   try {
     const saved = localStorage.getItem(VIEW_MODE_STORAGE_KEY)
-    return saved === 'list' ? 'list' : 'grid'
+    if (saved === 'list' || saved === 'timeline' || saved === 'map') return saved
+    return 'grid'
   } catch {
     return 'grid'
   }
+}
+
+function getItemYearMonth(item: BaseItemDto): string {
+  const raw = item.PremiereDate || item.DateCreated
+  if (!raw) return '0000-00'
+  const match = raw.match(/^(\d{4})-(\d{2})/)
+  if (match) return `${match[1]}-${match[2]}`
+  const d = new Date(raw)
+  if (!Number.isNaN(d.getTime())) {
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`
+  }
+  return '0000-00'
 }
 
 export function LibraryPage() {
@@ -116,6 +133,7 @@ export function LibraryPage() {
   const [statusFilter, setStatusFilter] = useState('')
   const [letterFilter, setLetterFilter] = useState(() => searchParams.get('letter') || '')
   const [viewMode, setViewMode] = useState<LibraryViewMode>(() => readStoredViewMode())
+  const [photoShareOpen, setPhotoShareOpen] = useState(false)
   const [genreFilter, setGenreFilter] = useState(() => searchParams.get('genre') || '')
   const [yearFilter, setYearFilter] = useState(() => searchParams.get('year') || '')
   const [tagFilter, setTagFilter] = useState(() => searchParams.get('tag') || '')
@@ -645,20 +663,43 @@ export function LibraryPage() {
             )}
           </button>
 
-          {/* 网格/列表视图切换 */}
+          {/* 视图切换（照片库额外支持时间轴与地图） */}
           <div
             role="group"
             aria-label={t('libraryUi.viewSwitcherAria')}
             className="inline-flex items-center rounded-xl border border-white/10 bg-white/[0.04] p-0.5"
           >
+            {isPhotoLibrary && (
+              <button
+                type="button"
+                data-testid="photo-view-timeline"
+                aria-label={t('photoView.timeline')}
+                aria-pressed={viewMode === 'timeline'}
+                title={t('photoView.timeline')}
+                onClick={() => handleSetViewMode('timeline')}
+                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium transition-colors ${
+                  viewMode === 'timeline'
+                    ? 'bg-amber-500 text-zinc-950 shadow-sm'
+                    : 'text-zinc-400 hover:text-zinc-100'
+                }`}
+              >
+                <Calendar className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">{t('photoView.timeline')}</span>
+              </button>
+            )}
             <button
               type="button"
+              data-testid="photo-view-grid"
               aria-label={t('libraryUi.gridView')}
-              aria-pressed={viewMode === 'grid'}
+              aria-pressed={
+                viewMode === 'grid' ||
+                (!isPhotoLibrary && (viewMode === 'timeline' || viewMode === 'map'))
+              }
               title={t('libraryUi.gridView')}
               onClick={() => handleSetViewMode('grid')}
               className={`rounded-lg p-1.5 transition-colors ${
-                viewMode === 'grid'
+                viewMode === 'grid' ||
+                (!isPhotoLibrary && (viewMode === 'timeline' || viewMode === 'map'))
                   ? 'bg-amber-500 text-zinc-950 shadow-sm'
                   : 'text-zinc-400 hover:text-zinc-100'
               }`}
@@ -667,6 +708,7 @@ export function LibraryPage() {
             </button>
             <button
               type="button"
+              data-testid="photo-view-list"
               aria-label={t('libraryUi.listView')}
               aria-pressed={viewMode === 'list'}
               title={t('libraryUi.listView')}
@@ -679,7 +721,37 @@ export function LibraryPage() {
             >
               <List className="h-3.5 w-3.5" />
             </button>
+            {isPhotoLibrary && (
+              <button
+                type="button"
+                data-testid="photo-view-map"
+                aria-label={t('photoView.map')}
+                aria-pressed={viewMode === 'map'}
+                title={t('photoView.map')}
+                onClick={() => handleSetViewMode('map')}
+                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium transition-colors ${
+                  viewMode === 'map'
+                    ? 'bg-amber-500 text-zinc-950 shadow-sm'
+                    : 'text-zinc-400 hover:text-zinc-100'
+                }`}
+              >
+                <MapPin className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">{t('photoView.map')}</span>
+              </button>
+            )}
           </div>
+
+          {isPhotoLibrary && (
+            <button
+              type="button"
+              data-testid="photo-share-btn"
+              onClick={() => setPhotoShareOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-500/25"
+            >
+              <Share2 className="h-3.5 w-3.5" />
+              <span>{t('photoShare.shareAlbumBtn')}</span>
+            </button>
+          )}
 
           {/* 多选批量操作开关 */}
           <button
@@ -1008,6 +1080,56 @@ export function LibraryPage() {
         <div className="rounded-2xl border border-white/8 bg-white/[0.02] py-20 text-center text-sm text-zinc-500">
           {t('libraryUi.emptyFilteredItems')}
         </div>
+      ) : isPhotoLibrary && viewMode === 'map' ? (
+        <PhotoMapView photos={items} onSelectPhoto={handleOpenPhoto} />
+      ) : isPhotoLibrary && viewMode === 'timeline' ? (
+        <div data-testid="photo-timeline-view" className="space-y-6">
+          {Array.from(
+            items.reduce((acc, item) => {
+              const ym = getItemYearMonth(item)
+              const list = acc.get(ym) || []
+              list.push(item)
+              acc.set(ym, list)
+              return acc
+            }, new Map<string, BaseItemDto[]>()),
+          )
+            .sort(([a], [b]) => b.localeCompare(a))
+            .map(([ym, groupItems]) => (
+              <section key={ym} data-testid={`photo-timeline-group-${ym}`} className="space-y-3">
+                <div className="sticky top-16 z-10 flex items-center justify-between rounded-xl border border-white/10 bg-[#0d0d14]/92 px-3.5 py-2 backdrop-blur-md">
+                  <h2 className="flex items-center gap-2 text-sm font-semibold text-amber-300">
+                    <Calendar className="h-4 w-4" />
+                    <span>{ym === '0000-00' ? t('photoView.unknownDate') : ym}</span>
+                  </h2>
+                  <span className="rounded-full bg-white/10 px-2 py-0.5 text-[11px] font-medium text-zinc-300">
+                    {groupItems.length}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+                  {groupItems.map((item) => (
+                    <div
+                      key={item.Id}
+                      data-testid={`photo-timeline-card-${item.Id}`}
+                      onClickCapture={(e) => {
+                        if (item.Type === 'Photo' && !selectMode) {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          handleOpenPhoto(item)
+                        }
+                      }}
+                    >
+                      <MediaCard
+                        item={item}
+                        selectable={selectMode}
+                        selected={selectedIds.has(item.Id)}
+                        onToggleSelect={toggleSelectItem}
+                      />
+                    </div>
+                  ))}
+                </div>
+              </section>
+            ))}
+        </div>
       ) : viewMode === 'list' ? (
         <div
           data-testid="library-list-view"
@@ -1077,6 +1199,15 @@ export function LibraryPage() {
           activeIndex={lightboxIndex}
           onChangeIndex={setLightboxIndex}
           onClose={() => setLightboxIndex(null)}
+        />
+      )}
+
+      {isPhotoLibrary && (
+        <PhotoShareModal
+          open={photoShareOpen}
+          libraryId={id}
+          defaultTitle={libraryInfo?.Name || t('photoShare.publicAlbumTitle')}
+          onClose={() => setPhotoShareOpen(false)}
         />
       )}
 

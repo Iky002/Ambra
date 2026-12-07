@@ -12,6 +12,7 @@ import {
   Lock,
   Play,
   Plus,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react'
@@ -20,12 +21,13 @@ import { api } from '../api/client'
 import type { BaseItemDto } from '../api/types'
 import { MediaCard } from '../components/MediaCard'
 import { QueryErrorState } from '../components/QueryErrorState'
+import { SmartPlaylistsPanel } from '../components/SmartPlaylistsPanel'
 import { useAudioPlayer } from '../context/AudioPlayerContext'
 import { useAuth } from '../context/AuthContext'
 import { useI18n } from '../i18n/I18nContext'
 import { AdminModal, FeedbackBanner } from './admin/adminUtils'
 
-type CollectionTab = 'BoxSet' | 'Playlist'
+type CollectionTab = 'BoxSet' | 'Playlist' | 'SmartPlaylist'
 const COLLECTIONS_PAGE_SIZE = 48
 
 function normGuid(id: string): string {
@@ -57,7 +59,8 @@ export function CollectionsPage() {
   const [boxSetLimit, setBoxSetLimit] = useState(COLLECTIONS_PAGE_SIZE)
   const [playlistLimit, setPlaylistLimit] = useState(COLLECTIONS_PAGE_SIZE)
   const [createOpen, setCreateOpen] = useState(false)
-  const [createType, setCreateType] = useState<CollectionTab>('BoxSet')
+  const [smartCreateOpen, setSmartCreateOpen] = useState(false)
+  const [createType, setCreateType] = useState<'BoxSet' | 'Playlist'>('BoxSet')
   const [newName, setNewName] = useState('')
   const [deleteTarget, setDeleteTarget] = useState<BaseItemDto | null>(null)
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
@@ -272,8 +275,8 @@ export function CollectionsPage() {
     },
   })
 
-  const openCreateModal = (type: CollectionTab) => {
-    const allowedType: CollectionTab = !isAdmin && type === 'BoxSet' ? 'Playlist' : type
+  const openCreateModal = (type: 'BoxSet' | 'Playlist') => {
+    const allowedType: 'BoxSet' | 'Playlist' = !isAdmin && type === 'BoxSet' ? 'Playlist' : type
     setCreateType(allowedType)
     setNewName('')
     setCreateOpen(true)
@@ -605,9 +608,33 @@ export function CollectionsPage() {
                 {playlistsTotal}
               </span>
             </button>
+
+            <button
+              type="button"
+              data-testid="collections-smart-tab"
+              onClick={() => setActiveTab('SmartPlaylist')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors ${
+                activeTab === 'SmartPlaylist'
+                  ? 'bg-amber-500 text-zinc-950 shadow-sm'
+                  : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100'
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>{t('smartPlaylists.tabLabel')}</span>
+            </button>
           </div>
 
-          {(activeTab === 'Playlist' || isAdmin) && (
+          {activeTab === 'SmartPlaylist' ? (
+            <button
+              type="button"
+              data-testid="smart-playlist-header-create-btn"
+              onClick={() => setSmartCreateOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 shadow-md shadow-amber-500/20 transition-colors hover:bg-amber-400"
+            >
+              <Plus className="h-4 w-4" />
+              <span>{t('smartPlaylists.createBtn')}</span>
+            </button>
+          ) : (activeTab === 'Playlist' || isAdmin) ? (
             <button
               type="button"
               onClick={() => openCreateModal(activeTab)}
@@ -620,7 +647,7 @@ export function CollectionsPage() {
                   : t('collections.createPlaylist')}
               </span>
             </button>
-          )}
+          ) : null}
         </div>
       </div>
 
@@ -633,7 +660,12 @@ export function CollectionsPage() {
       )}
 
       {/* 列表网格 */}
-      {isLoading ? (
+      {activeTab === 'SmartPlaylist' ? (
+        <SmartPlaylistsPanel
+          externalCreateOpen={smartCreateOpen}
+          onExternalCreateClose={() => setSmartCreateOpen(false)}
+        />
+      ) : isLoading ? (
         <div className="flex h-64 items-center justify-center">
           <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
         </div>

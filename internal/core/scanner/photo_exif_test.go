@@ -573,3 +573,249 @@ func TestPhotoLibraryScanning_EXIF_Sidecars_AndScanPath(t *testing.T) {
 		t.Fatalf("isSidecarArtworkForSiblingVideo on missing dir should be false")
 	}
 }
+
+func buildTestTIFFWithGPS(bo binary.ByteOrder, ifd0 []testTIFFEntry, exifIFD []testTIFFEntry, gpsIFD []testTIFFEntry) []byte {
+	buf := make([]byte, 8)
+	if bo == binary.LittleEndian {
+		copy(buf[0:2], "II")
+	} else {
+		copy(buf[0:2], "MM")
+	}
+	bo.PutUint16(buf[2:4], 42)
+	bo.PutUint32(buf[4:8], 8)
+
+	hasExif := len(exifIFD) > 0
+	hasGPS := len(gpsIFD) > 0
+	ifd0Count := len(ifd0)
+	if hasExif {
+		ifd0Count++
+	}
+	if hasGPS {
+		ifd0Count++
+	}
+	dataStart := 8 + (2 + ifd0Count*12 + 4)
+
+	exifOff := 0
+	if hasExif {
+		exifOff = dataStart
+		dataStart += 2 + len(exifIFD)*12 + 4
+	}
+	gpsOff := 0
+	if hasGPS {
+		gpsOff = dataStart
+		dataStart += 2 + len(gpsIFD)*12 + 4
+	}
+
+	out := make([]byte, dataStart)
+	copy(out[:8], buf)
+
+	writeIFD := func(offset int, entries []testTIFFEntry, extraExifPtr, extraGPSPtr int) {
+		count := len(entries)
+		if extraExifPtr > 0 {
+			count++
+		}
+		if extraGPSPtr > 0 {
+			count++
+		}
+		bo.PutUint16(out[offset:offset+2], uint16(count))
+		pos := offset + 2
+		for _, e := range entries {
+			bo.PutUint16(out[pos:pos+2], e.tag)
+			bo.PutUint16(out[pos+2:pos+4], e.typ)
+			bo.PutUint32(out[pos+4:pos+8], e.count)
+			if len(e.val) <= 4 {
+				copy(out[pos+8:pos+12], e.val)
+			} else {
+				valOff := uint32(len(out))
+				bo.PutUint32(out[pos+8:pos+12], valOff)
+				out = append(out, e.val...)
+			}
+			pos += 12
+		}
+		if extraExifPtr > 0 {
+			bo.PutUint16(out[pos:pos+2], 0x8769)
+			bo.PutUint16(out[pos+2:pos+4], 4)
+			bo.PutUint32(out[pos+4:pos+8], 1)
+			bo.PutUint32(out[pos+8:pos+12], uint32(extraExifPtr))
+			pos += 12
+		}
+		if extraGPSPtr > 0 {
+			bo.PutUint16(out[pos:pos+2], 0x8825)
+			bo.PutUint16(out[pos+2:pos+4], 4)
+			bo.PutUint32(out[pos+4:pos+8], 1)
+			bo.PutUint32(out[pos+8:pos+12], uint32(extraGPSPtr))
+		}
+	}
+
+	writeIFD(8, ifd0, exifOff, gpsOff)
+	if hasExif {
+		writeIFD(exifOff, exifIFD, 0, 0)
+	}
+	if hasGPS {
+		writeIFD(gpsOff, gpsIFD, 0, 0)
+	}
+	return out
+}
+
+func encodeDMSRationals(bo binary.ByteOrder, degNum, degDen, minNum, minDen, secNum, secDen uint32) []byte {
+	var b []byte
+	b = append(b, encodeRational(bo, degNum, degDen)...)
+	b = append(b, encodeRational(bo, minNum, minDen)...)
+	b = append(b, encodeRational(bo, secNum, secDen)...)
+	return b
+}
+
+func TestIsImageFile_HEIC_HEIF_AVIF(t *testing.T) {
+	for _, p := range []string{"a.heic", "B.HEIC", "c.heif", "D.HEIF", "e.avif", "F.AVIF", "g.jpg", "h.png", "i.webp", "j.gif"} {
+		if !IsImageFile(p) {
+			t.Errorf("IsImageFile(%q) = false, want true", p)
+		}
+	}
+	for _, p := range []string{"a.mp4", "b.mkv", "c.txt"} {
+		if IsImageFile(p) {
+			t.Errorf("IsImageFile(%q) = true, want false", p)
+		}
+	}
+}
+
+func TestExtractImageEXIF_OrientationAndGPS(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Little-Endian JPEG: Orientation=6, GPS = 37°46'29.64" N, 122°25'9.84" W (San Francisco)
+	le := binary.LittleEndian
+	tiffLE := buildTestTIFFWithGPS(le,
+		[]testTIFFEntry{
+			{tag: 0x010F, typ: 2, count: 6, val: []byte("Apple\x00")},
+			{tag: 0x0112, typ: 3, count: 1, val: encodeUint16(le, 6)},
+		},
+		nil,
+		[]testTIFFEntry{
+			{tag: 0x0001, typ: 2, count: 2, val: []byte("N\x00")},
+			{tag: 0x0002, typ: 5, count: 3, val: encodeDMSRationals(le, 37, 1, 46, 1, 2964, 100)},
+			{tag: 0x0003, typ: 2, count: 2, val: []byte("W\x00")},
+			{tag: 0x0004, typ: 5, count: 3, val: encodeDMSRationals(le, 122, 1, 25, 1, 984, 100)},
+		},
+	)
+	sfPath := filepath.Join(dir, "sf.jpg")
+	if err := os.WriteFile(sfPath, makeJPEGWithEXIF(t, 80, 60, tiffLE), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exifSF, err := ExtractImageEXIF(sfPath)
+	if err != nil {
+		t.Fatalf("ExtractImageEXIF sf: %v", err)
+	}
+	if exifSF.Orientation != 6 {
+		t.Fatalf("Orientation=%d, want 6", exifSF.Orientation)
+	}
+	if exifSF.Latitude == nil || exifSF.Longitude == nil {
+		t.Fatalf("expected non-nil Latitude/Longitude, got lat=%v lon=%v", exifSF.Latitude, exifSF.Longitude)
+	}
+	wantLat := 37.0 + 46.0/60.0 + 29.64/3600.0
+	wantLon := -(122.0 + 25.0/60.0 + 9.84/3600.0)
+	if diff := *exifSF.Latitude - wantLat; diff < -1e-6 || diff > 1e-6 {
+		t.Errorf("Latitude=%.6f, want %.6f", *exifSF.Latitude, wantLat)
+	}
+	if diff := *exifSF.Longitude - wantLon; diff < -1e-6 || diff > 1e-6 {
+		t.Errorf("Longitude=%.6f, want %.6f", *exifSF.Longitude, wantLon)
+	}
+
+	// 2. Big-Endian ISOBMFF (.heic) with embedded Exif\x00\x00: Orientation=3, GPS = 33°52'7.68" S, 151°12'33.48" E (Sydney)
+	be := binary.BigEndian
+	tiffBE := buildTestTIFFWithGPS(be,
+		[]testTIFFEntry{
+			{tag: 0x0112, typ: 3, count: 1, val: encodeUint16(be, 3)},
+		},
+		nil,
+		[]testTIFFEntry{
+			{tag: 0x0001, typ: 2, count: 2, val: []byte("S\x00")},
+			{tag: 0x0002, typ: 5, count: 3, val: encodeDMSRationals(be, 33, 1, 52, 1, 768, 100)},
+			{tag: 0x0003, typ: 2, count: 2, val: []byte("E\x00")},
+			{tag: 0x0004, typ: 5, count: 3, val: encodeDMSRationals(be, 151, 1, 12, 1, 3348, 100)},
+		},
+	)
+	heicBytes := append([]byte{0, 0, 0, 24}, []byte("ftypheic0000\x00\x00\x00\x00")...)
+	heicBytes = append(heicBytes, []byte("Exif\x00\x00")...)
+	heicBytes = append(heicBytes, tiffBE...)
+	sydneyPath := filepath.Join(dir, "sydney.heic")
+	if err := os.WriteFile(sydneyPath, heicBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exifSyd, err := ExtractImageEXIF(sydneyPath)
+	if err != nil {
+		t.Fatalf("ExtractImageEXIF heic: %v", err)
+	}
+	if exifSyd.Orientation != 3 {
+		t.Fatalf("HEIC Orientation=%d, want 3", exifSyd.Orientation)
+	}
+	if exifSyd.Latitude == nil || *exifSyd.Latitude > -33.8 || *exifSyd.Latitude < -33.9 {
+		t.Errorf("HEIC Latitude=%v, want ~-33.8688", exifSyd.Latitude)
+	}
+	if exifSyd.Longitude == nil || *exifSyd.Longitude < 151.2 || *exifSyd.Longitude > 151.3 {
+		t.Errorf("HEIC Longitude=%v, want ~151.2093", exifSyd.Longitude)
+	}
+
+	// 3. Edge cases: invalid orientation (9), zero denominator GPS, out-of-range GPS
+	badTIFF := buildTestTIFFWithGPS(le,
+		[]testTIFFEntry{
+			{tag: 0x0112, typ: 3, count: 1, val: encodeUint16(le, 9)},
+		},
+		nil,
+		[]testTIFFEntry{
+			{tag: 0x0001, typ: 2, count: 2, val: []byte("N\x00")},
+			{tag: 0x0002, typ: 5, count: 3, val: encodeDMSRationals(le, 10, 0, 0, 1, 0, 1)}, // den=0
+			{tag: 0x0003, typ: 2, count: 2, val: []byte("E\x00")},
+			{tag: 0x0004, typ: 5, count: 3, val: encodeDMSRationals(le, 200, 1, 0, 1, 0, 1)}, // > 180
+		},
+	)
+	badExif := parseImageEXIFBytes(makeJPEGWithEXIF(t, 16, 16, badTIFF))
+	if badExif.Orientation != 0 || badExif.Latitude != nil || badExif.Longitude != nil {
+		t.Fatalf("expected invalid orientation/GPS to be ignored, got %+v", badExif)
+	}
+
+	// 4. Progressive scanner persists exif_orientation, exif_lat, exif_lon in ProviderIDs for JPEG & HEIC/AVIF
+	ctx := context.Background()
+	cfg := config.Default(t.TempDir())
+	store, err := sqlite.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	repo := sqlite.NewLibraryRepo(store)
+	sc := New(repo, nil, nil, cfg)
+
+	photoRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(photoRoot, "sf.jpg"), makeJPEGWithEXIF(t, 80, 60, tiffLE), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(photoRoot, "sydney.heic"), heicBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(photoRoot, "sample.avif"), append([]byte{0, 0, 0, 24}, []byte("ftypavif0000")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lib, err := repo.CreateLibrary(ctx, "Photos", "photos", []string{photoRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats, err := sc.ScanLibraryProgressive(ctx, lib.ID)
+	if err != nil {
+		t.Fatalf("ScanLibraryProgressive: %v", err)
+	}
+	if stats.ItemsAdded != 3 {
+		t.Fatalf("expected 3 photos added (jpg + heic + avif), got %d", stats.ItemsAdded)
+	}
+	sfRec, err := repo.FindItemByMediaSourcePath(ctx, lib.ID, filepath.Join(photoRoot, "sf.jpg"))
+	if err != nil || sfRec == nil {
+		t.Fatalf("FindItemByMediaSourcePath sf.jpg: %v", err)
+	}
+	if sfRec.Extra.ProviderIDs["exif_orientation"] != "6" {
+		t.Errorf("exif_orientation=%q, want 6", sfRec.Extra.ProviderIDs["exif_orientation"])
+	}
+	if !strings.HasPrefix(sfRec.Extra.ProviderIDs["exif_lat"], "37.77") {
+		t.Errorf("exif_lat=%q, want prefix 37.77", sfRec.Extra.ProviderIDs["exif_lat"])
+	}
+	if !strings.HasPrefix(sfRec.Extra.ProviderIDs["exif_lon"], "-122.41") {
+		t.Errorf("exif_lon=%q, want prefix -122.41", sfRec.Extra.ProviderIDs["exif_lon"])
+	}
+}
+

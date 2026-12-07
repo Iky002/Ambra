@@ -40,6 +40,7 @@ import {
   buildEmbyAuthHeader,
   getBifUrl,
   getDeviceId,
+  getHlsMasterUrl,
   getStoredAuth,
   getUniversalAudioTranscodeUrl,
   isSameOriginUrl,
@@ -169,7 +170,7 @@ type PlayMethodMode =
   | 'Client WASM Remux'
   | 'Server HLS'
 
-type QualityPresetId = 'auto' | '1080p8' | '720p4' | '480p1.5'
+type QualityPresetId = 'auto' | 'abr' | '1080p8' | '720p4' | '480p1.5'
 
 interface QualityPreset {
   id: QualityPresetId
@@ -180,6 +181,7 @@ interface QualityPreset {
   maxBitrate?: number
   maxWidth?: number
   maxHeight?: number
+  abr?: boolean
 }
 
 const QUALITY_PRESETS: QualityPreset[] = [
@@ -189,6 +191,14 @@ const QUALITY_PRESETS: QualityPreset[] = [
     shortLabel: 'Auto',
     labelKey: 'player.qualityAuto',
     shortLabelKey: 'playerUi.qualityAutoShort',
+  },
+  {
+    id: 'abr',
+    label: 'Auto (ABR)',
+    shortLabel: 'ABR',
+    labelKey: 'player.qualityAbr',
+    shortLabelKey: 'playerUi.qualityAbrShort',
+    abr: true,
   },
   {
     id: '1080p8',
@@ -857,23 +867,17 @@ export function PlayerPage() {
 
     const activeQuality = QUALITY_PRESETS.find((q) => q.id === qualityPreset) || QUALITY_PRESETS[0]
 
-    const hlsParams = new URLSearchParams({
-      MediaSourceId: activeSource.Id,
+    const fallbackMasterHlsUrl = getHlsMasterUrl(id, {
+      mediaSourceId: activeSource.Id,
+      playSessionId: playbackInfo?.PlaySessionId,
+      audioStreamIndex: effectiveAudioIndex,
+      maxStreamingBitrate:
+        qualityPreset !== 'auto' && !activeQuality.abr ? activeQuality.maxBitrate : undefined,
+      maxWidth: qualityPreset !== 'auto' && !activeQuality.abr ? activeQuality.maxWidth : undefined,
+      maxHeight:
+        qualityPreset !== 'auto' && !activeQuality.abr ? activeQuality.maxHeight : undefined,
+      abr: Boolean(activeQuality.abr),
     })
-    if (playbackInfo?.PlaySessionId) hlsParams.set('PlaySessionId', playbackInfo.PlaySessionId)
-    if (effectiveAudioIndex !== undefined) {
-      hlsParams.set('AudioStreamIndex', String(effectiveAudioIndex))
-    }
-    if (qualityPreset !== 'auto') {
-      if (activeQuality.maxBitrate) {
-        hlsParams.set('MaxStreamingBitrate', String(activeQuality.maxBitrate))
-      }
-      if (activeQuality.maxWidth) hlsParams.set('MaxWidth', String(activeQuality.maxWidth))
-      if (activeQuality.maxHeight) hlsParams.set('MaxHeight', String(activeQuality.maxHeight))
-    }
-    const fallbackMasterHlsUrl = resolveApiUrl(
-      `/emby/Videos/${encodeURIComponent(id)}/master.m3u8?${hlsParams.toString()}`,
-    )
 
     const hlsUrl =
       qualityPreset !== 'auto' || needsTrackSwitchRemux || isExternalAudioSelected
