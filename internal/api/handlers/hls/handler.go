@@ -506,6 +506,10 @@ func (h *Handler) handleMasterPlaylist(w http.ResponseWriter, r *http.Request) {
 		writeHLSSourceError(w, item, strmErr)
 		return
 	}
+	if h.mgr != nil {
+		params = h.mgr.ApplyEncodingOptions(params)
+	}
+	promoteAV1SegmentContainer(&params)
 	releaseSlot, ok := h.authorizeAndAcquireHLS(w, r, item, params)
 	if !ok {
 		return
@@ -533,7 +537,7 @@ func (h *Handler) handleMasterPlaylist(w http.ResponseWriter, r *http.Request) {
 		!strings.EqualFold(strings.TrimSpace(params.VideoCodec), "copy") &&
 		!params.AudioOnly &&
 		!strings.EqualFold(strings.TrimSpace(params.VideoCodec), "none") {
-		variants := transcode.BuildABRVariants(width, height, params.VideoBitrate, params.VideoCodec, params.AudioCodec, preservedQuery)
+		variants := transcode.BuildABRVariants(width, height, params.VideoBitrate, params.AudioBitrate, params.VideoCodec, params.AudioCodec, preservedQuery)
 		m3u8 = transcode.BuildABRMasterPlaylistWithOptions(variants, params.SegmentContainer, subtitles)
 	} else {
 		m3u8 = transcode.BuildMasterPlaylist(transcode.PlaylistParams{
@@ -556,6 +560,17 @@ func (h *Handler) handleMasterPlaylist(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		_, _ = w.Write([]byte(m3u8))
+	}
+}
+
+func promoteAV1SegmentContainer(params *transcode.SessionParams) {
+	if params == nil {
+		return
+	}
+	vc := strings.ToLower(strings.TrimSpace(params.VideoCodec))
+	sc := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(params.SegmentContainer), "."))
+	if (vc == "av1" || vc == "av01") && (sc == "" || sc == "ts") {
+		params.SegmentContainer = "m4s"
 	}
 }
 
@@ -593,6 +608,10 @@ func (h *Handler) handleMediaPlaylist(w http.ResponseWriter, r *http.Request) {
 		writeHLSSourceError(w, item, strmErr)
 		return
 	}
+	if h.mgr != nil {
+		params = h.mgr.ApplyEncodingOptions(params)
+	}
+	promoteAV1SegmentContainer(&params)
 	releaseSlot, ok := h.authorizeAndAcquireHLS(w, r, item, params)
 	if !ok {
 		return

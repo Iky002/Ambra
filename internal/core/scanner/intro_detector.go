@@ -30,6 +30,7 @@ const (
 	introTicksPerSecond  = int64(10_000_000)
 	ffmpegIntroTimeout   = 60 * time.Second
 	maxPCMReadBytes      = introScanWindowSec*introSampleRate*2 + 16384
+	maxFFmpegStderrBytes = 2 << 20 // 2 MiB
 )
 
 // AudioFeatureFrame holds per-second acoustic features extracted from 8kHz mono s16le PCM audio.
@@ -204,27 +205,49 @@ func (d *IntroDetector) DetectSeasonMarkers(ctx context.Context, seasonID string
 
 		introStart := 0.0
 		introEnd := 0.0
-		if bestIntro[i].found {
+		hasIntro := false
+		if bestIntro[i].found && !hasAnyIntroMarker(ep.Extra.Chapters) {
 			introStart = float64(bestIntro[i].startSec)
 			introEnd = float64(bestIntro[i].endSec)
+			hasIntro = true
 		}
 
 		creditsStart := 0.0
 		hasCredits := false
 		durSec := episodeDurationSec(ep)
-		if durSec > 60 {
+		if !hasCreditsMarker(ep.Extra.Chapters) && durSec > 60 {
 			if cs, ok, cErr := creditsFn(ctx, ep.Path, durSec); cErr == nil && ok {
 				creditsStart = cs
 				hasCredits = true
 			}
 		}
 
-		if !bestIntro[i].found && !hasCredits {
+		if !hasIntro && !hasCredits {
 			continue
 		}
 
-		merged := MergeAutoMarkers(ep.Extra.Chapters, introStart, introEnd, creditsStart)
-		epCopy := *ep
+		latest, fetchErr := d.libRepo.GetItemRecordByID(ctx, ep.ID)
+		if fetchErr != nil || latest == nil {
+			continue
+		}
+		if HasIntroMarkers(latest.Extra.Chapters) {
+			continue
+		}
+		if hasAnyIntroMarker(latest.Extra.Chapters) {
+			introStart = 0
+			introEnd = 0
+			hasIntro = false
+		}
+		if hasCreditsMarker(latest.Extra.Chapters) {
+			creditsStart = 0
+			hasCredits = false
+		}
+		if !hasIntro && !hasCredits {
+			continue
+		}
+
+		merged := MergeAutoMarkers(latest.Extra.Chapters, introStart, introEnd, creditsStart)
+		epCopy := *latest
 		epCopy.Extra.Chapters = merged
 		if upErr := d.libRepo.UpsertItem(ctx, &epCopy); upErr != nil {
 			return updated, fmt.Errorf("persist chapter markers for %s: %w", ep.ID, upErr)
@@ -319,6 +342,25 @@ func HasIntroMarkers(chapters []sqlite.ChapterRecord) bool {
 		}
 	}
 	return hasStart && hasEnd
+}
+
+func hasAnyIntroMarker(chapters []sqlite.ChapterRecord) bool {
+	for _, ch := range chapters {
+		switch strings.TrimSpace(ch.MarkerType) {
+		case "IntroStart", "IntroEnd":
+			return true
+		}
+	}
+	return false
+}
+
+func hasCreditsMarker(chapters []sqlite.ChapterRecord) bool {
+	for _, ch := range chapters {
+		if strings.TrimSpace(ch.MarkerType) == "CreditsStart" {
+			return true
+		}
+	}
+	return false
 }
 
 // MergeAutoMarkers merges detected IntroStart/IntroEnd/CreditsStart markers with existing chapters,
@@ -735,6 +777,7 @@ func (d *IntroDetector) extractAudioFingerprint(ctx context.Context, mediaPath s
 	defer cancel()
 
 	cmd := exec.CommandContext(tCtx, d.ffmpegPath,
+		"-nostdin",
 		"-hide_banner", "-loglevel", "error",
 		"-t", strconv.Itoa(introScanWindowSec),
 		"-i", mediaPath,
@@ -747,7 +790,7 @@ func (d *IntroDetector) extractAudioFingerprint(ctx context.Context, mediaPath s
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	cmd.Stdout = &limitedWriter{w: &stdout, remaining: maxPCMReadBytes}
-	cmd.Stderr = &stderr
+	cmd.Stderr = &limitedWriter{w: &stderr, remaining: maxFFmpegStderrBytes}
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("ffmpeg audio fingerprint failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
@@ -767,6 +810,7 @@ func (d *IntroDetector) detectCreditsStart(ctx context.Context, mediaPath string
 	defer cancel()
 
 	cmd := exec.CommandContext(tCtx, d.ffmpegPath,
+		"-nostdin",
 		"-hide_banner", "-nostats",
 		"-ss", strconv.FormatFloat(seekOffset, 'f', 3, 64),
 		"-i", mediaPath,
@@ -775,7 +819,7 @@ func (d *IntroDetector) detectCreditsStart(ctx context.Context, mediaPath string
 		"-f", "null", "-",
 	)
 	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	cmd.Stderr = &limitedWriter{w: &stderr, remaining: maxFFmpegStderrBytes}
 	if err := cmd.Run(); err != nil {
 		return 0, false, fmt.Errorf("ffmpeg credits detection failed: %w", err)
 	}

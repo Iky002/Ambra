@@ -3,7 +3,10 @@ package collections
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -463,6 +466,131 @@ func TestSmartPlaylists_EdgeCasesAndStoreErrors(t *testing.T) {
 	h.hydratePhotoEXIF(ctx, &dtoPhoto)
 	if dtoPhoto.Orientation != 8 {
 		t.Errorf("expected Orientation=8 via repo fallback, got %d", dtoPhoto.Orientation)
+	}
+}
+
+func TestSmartPlaylists_PaginationAndStorageBounds(t *testing.T) {
+	_, mux, _, repo, _, authSvc := setupWatchlistAndVisibilityTest(t)
+	ctx := context.Background()
+
+	_, _ = authSvc.CreateUser(ctx, "pager", "pager123", true)
+	tok, _ := authSvc.AuthenticateByName(ctx, "pager", "pager123", "", auth.ClientInfo{DeviceID: "d1"})
+
+	lib, err := repo.CreateLibrary(ctx, "Movies", "movies", []string{t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 5; i++ {
+		m := &sqlite.ItemRecord{
+			ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID,
+			Type: "Movie", MediaType: "Video",
+			Name:     fmt.Sprintf("Movie %02d", i),
+			SortName: fmt.Sprintf("movie %02d", i),
+		}
+		if err := repo.UpsertItem(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Pagination clamping when !needsPostFilter (rule.Limit = 3, 5 items exist in DB)
+	cRec := doAuthJSON(t, mux, tok.AccessToken, http.MethodPost, "/api/smart-playlists", map[string]any{
+		"Name": "Top 3 Movies",
+		"Rule": SmartPlaylistRule{
+			MediaTypes: []string{"Movie"},
+			SortBy:     "SortName",
+			SortOrder:  "Ascending",
+			Limit:      3,
+		},
+	})
+	if cRec.Code != http.StatusOK {
+		t.Fatalf("create smart playlist: %d %s", cRec.Code, cRec.Body.String())
+	}
+	var pl SmartPlaylist
+	_ = json.Unmarshal(cRec.Body.Bytes(), &pl)
+
+	// StartIndex=0, Limit=2 -> 2 items, TotalRecordCount=3
+	p1 := doAuthJSON(t, mux, tok.AccessToken, http.MethodGet, "/api/smart-playlists/"+pl.ID+"/items?StartIndex=0&Limit=2", nil)
+	var r1 dto.QueryResult[dto.BaseItemDto]
+	_ = json.Unmarshal(p1.Body.Bytes(), &r1)
+	if len(r1.Items) != 2 || r1.TotalRecordCount != 3 {
+		t.Fatalf("page 1: expected 2 items and total=3, got len=%d total=%d", len(r1.Items), r1.TotalRecordCount)
+	}
+
+	// StartIndex=2, Limit=5 -> clamped to rule.Limit-startIndex = 1 item, TotalRecordCount=3
+	p2 := doAuthJSON(t, mux, tok.AccessToken, http.MethodGet, "/api/smart-playlists/"+pl.ID+"/items?StartIndex=2&Limit=5", nil)
+	var r2 dto.QueryResult[dto.BaseItemDto]
+	_ = json.Unmarshal(p2.Body.Bytes(), &r2)
+	if len(r2.Items) != 1 || r2.TotalRecordCount != 3 {
+		t.Fatalf("page 2: expected 1 item (clamped to rule.Limit-startIndex) and total=3, got len=%d total=%d", len(r2.Items), r2.TotalRecordCount)
+	}
+
+	// StartIndex=3 (== rule.Limit) -> empty Items, TotalRecordCount=3
+	p3 := doAuthJSON(t, mux, tok.AccessToken, http.MethodGet, "/api/smart-playlists/"+pl.ID+"/items?StartIndex=3&Limit=5", nil)
+	var r3 dto.QueryResult[dto.BaseItemDto]
+	_ = json.Unmarshal(p3.Body.Bytes(), &r3)
+	if len(r3.Items) != 0 || r3.TotalRecordCount != 3 {
+		t.Fatalf("page 3: expected 0 items and total=3, got len=%d total=%d", len(r3.Items), r3.TotalRecordCount)
+	}
+
+	// 2. Storage bounds: Name > 200 runes -> 400; exactly 200 runes -> 200
+	if rec := doAuthJSON(t, mux, tok.AccessToken, http.MethodPost, "/api/smart-playlists", map[string]any{
+		"Name": strings.Repeat("a", maxSmartPlaylistNameRunes+1),
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for Name > %d runes, got %d", maxSmartPlaylistNameRunes, rec.Code)
+	}
+	if rec := doAuthJSON(t, mux, tok.AccessToken, http.MethodPost, "/api/smart-playlists", map[string]any{
+		"Name": strings.Repeat("a", maxSmartPlaylistNameRunes),
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for Name == %d runes, got %d", maxSmartPlaylistNameRunes, rec.Code)
+	}
+
+	// MediaTypes > 50 items -> 400
+	tooManyTypes := make([]string, maxSmartPlaylistListItems+1)
+	for i := range tooManyTypes {
+		tooManyTypes[i] = fmt.Sprintf("Type%d", i)
+	}
+	if rec := doAuthJSON(t, mux, tok.AccessToken, http.MethodPost, "/api/smart-playlists", map[string]any{
+		"Name": "Too Many Types",
+		"Rule": SmartPlaylistRule{MediaTypes: tooManyTypes},
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for > %d MediaTypes, got %d", maxSmartPlaylistListItems, rec.Code)
+	}
+
+	// Genres > 50 items -> 400
+	tooManyGenres := make([]string, maxSmartPlaylistListItems+1)
+	for i := range tooManyGenres {
+		tooManyGenres[i] = fmt.Sprintf("Genre%d", i)
+	}
+	if rec := doAuthJSON(t, mux, tok.AccessToken, http.MethodPost, "/api/smart-playlists", map[string]any{
+		"Name": "Too Many Genres",
+		"Rule": SmartPlaylistRule{Genres: tooManyGenres},
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for > %d Genres, got %d", maxSmartPlaylistListItems, rec.Code)
+	}
+
+	// MediaTypes or Genres entry > 100 chars -> 400
+	if rec := doAuthJSON(t, mux, tok.AccessToken, http.MethodPost, "/api/smart-playlists", map[string]any{
+		"Name": "Long MediaType",
+		"Rule": SmartPlaylistRule{MediaTypes: []string{strings.Repeat("x", maxSmartPlaylistListItemRunes+1)}},
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for MediaTypes entry > %d chars, got %d", maxSmartPlaylistListItemRunes, rec.Code)
+	}
+	if rec := doAuthJSON(t, mux, tok.AccessToken, http.MethodPost, "/api/smart-playlists", map[string]any{
+		"Name": "Long Genre",
+		"Rule": SmartPlaylistRule{Genres: []string{strings.Repeat("g", maxSmartPlaylistListItemRunes+1)}},
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for Genres entry > %d chars, got %d", maxSmartPlaylistListItemRunes, rec.Code)
+	}
+
+	// Body > 32 KiB -> 400
+	oversizedBody := `{"Name":"Big","Rule":{"SortBy":"DateCreated"},"Extra":"` + strings.Repeat("z", maxSmartPlaylistBodyBytes+128) + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/smart-playlists", strings.NewReader(oversizedBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Emby-Token", tok.AccessToken)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for JSON body > 32 KiB, got %d", rec.Code)
 	}
 }
 

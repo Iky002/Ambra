@@ -62,6 +62,7 @@ func defaultFfmpegOptions() map[string]any {
 		"H264Preset":               "veryfast",
 		"EnableHardwareEncoding":   true,
 		"AllowHevcEncoding":        true,
+		"EnableAV1Encoding":        false,
 		"EnableSubtitleExtraction": true,
 		"TranscodingTempPath":      "",
 		"EncoderAppPathDisplay":    "ffmpeg",

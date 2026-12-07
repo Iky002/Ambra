@@ -27,13 +27,15 @@ describe('SmartPlaylistsPanel & HLS ABR URL builder', () => {
     Id: 'sp-1',
     Name: 'Sci-Fi Classics',
     Description: 'Top rated sci-fi',
-    Rules: {
+    Rule: {
       MediaTypes: ['Movie'],
       Genres: ['Sci-Fi'],
       MinRating: 8,
       Limit: 20,
     },
     ItemCount: 2,
+    CreatedAt: 1767225600,
+    UpdatedAt: 1767225600,
   }
 
   const sampleItems: BaseItemDto[] = [
@@ -51,14 +53,16 @@ describe('SmartPlaylistsPanel & HLS ABR URL builder', () => {
     localStorage.clear()
   })
 
-  it('builds HLS master URL with abr=true when ABR is requested', () => {
+  it('builds HLS master URL with abr=true and optional VideoCodec', () => {
     const url = getHlsMasterUrl('vid-42', {
       mediaSourceId: 'src-1',
       playSessionId: 'ps-1',
+      videoCodec: 'h264',
       abr: true,
     })
     expect(url).toContain('/emby/Videos/vid-42/master.m3u8?')
     expect(url).toContain('abr=true')
+    expect(url).toContain('VideoCodec=h264')
     expect(url).not.toContain('MaxStreamingBitrate')
   })
 
@@ -95,12 +99,14 @@ describe('SmartPlaylistsPanel & HLS ABR URL builder', () => {
     })
   })
 
-  it('creates a new rule-based smart playlist via modal', async () => {
+  it('creates a new rule-based smart playlist via modal using singular Rule', async () => {
     vi.spyOn(api, 'getSmartPlaylists').mockResolvedValue([])
     const saveSpy = vi.spyOn(api, 'saveSmartPlaylist').mockResolvedValue({
       Id: 'sp-new',
       Name: 'Chill Tracks',
-      Rules: { MediaTypes: ['Audio'], Genres: ['Ambient'], MinRating: 7.5, Limit: 50 },
+      Rule: { MediaTypes: ['Audio'], Genres: ['Ambient'], MinRating: 7.5, Limit: 50 },
+      CreatedAt: 1767225600,
+      UpdatedAt: 1767225600,
     })
 
     renderSmartPlaylists()
@@ -127,7 +133,7 @@ describe('SmartPlaylistsPanel & HLS ABR URL builder', () => {
       expect(saveSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           Name: 'Chill Tracks',
-          Rules: expect.objectContaining({
+          Rule: expect.objectContaining({
             MediaTypes: ['Audio'],
             Genres: ['Ambient'],
             MinRating: 7.5,

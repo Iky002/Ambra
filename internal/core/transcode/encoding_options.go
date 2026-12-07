@@ -26,6 +26,7 @@ type EncodingOptions struct {
 	HardwareAccelerationMode string
 	EnableHardwareEncoding   bool
 	AllowHevcEncoding        bool
+	EnableAV1Encoding        bool
 	EnableThrottling         bool
 	ThrottleBufferSize       int
 	ThrottleHysteresis       int
@@ -43,6 +44,7 @@ func DefaultEncodingOptions() EncodingOptions {
 		HardwareAccelerationMode: "1",
 		EnableHardwareEncoding:   true,
 		AllowHevcEncoding:        true,
+		EnableAV1Encoding:        false,
 		EnableThrottling:         true,
 		ThrottleBufferSize:       defaultThrottleBufferSec,
 		ThrottleHysteresis:       defaultThrottleHysteresisSec,
@@ -156,6 +158,9 @@ func (m *Manager) ReloadEncodingOptions(ctx context.Context) {
 		}
 		if v, exists := ffMap["AllowHevcEncoding"]; exists {
 			opts.AllowHevcEncoding = anyToBool(v, opts.AllowHevcEncoding)
+		}
+		if v, exists := ffMap["EnableAV1Encoding"]; exists {
+			opts.EnableAV1Encoding = anyToBool(v, opts.EnableAV1Encoding)
 		}
 		if v, exists := ffMap["EnableThrottling"]; exists && !overrideThrottle {
 			opts.EnableThrottling = anyToBool(v, opts.EnableThrottling)
@@ -333,6 +338,14 @@ func (m *Manager) CurrentTempDir() string {
 	return m.effectiveTranscodeBaseDir()
 }
 
+// ApplyEncodingOptions applies the active runtime encoding options (such as codec allow-lists) to params.
+func (m *Manager) ApplyEncodingOptions(p SessionParams) SessionParams {
+	if m == nil {
+		return p
+	}
+	return m.applyEncodingOptionsToParams(p)
+}
+
 func (m *Manager) applyEncodingOptionsToParams(p SessionParams) SessionParams {
 	m.encMu.RLock()
 	opts := m.encOpts
@@ -342,6 +355,12 @@ func (m *Manager) applyEncodingOptionsToParams(p SessionParams) SessionParams {
 	if !opts.AllowHevcEncoding {
 		vc := strings.ToLower(strings.TrimSpace(p.VideoCodec))
 		if vc == "hevc" || vc == "h265" {
+			p.VideoCodec = "h264"
+		}
+	}
+	if !opts.EnableAV1Encoding {
+		vc := strings.ToLower(strings.TrimSpace(p.VideoCodec))
+		if vc == "av1" || vc == "av01" {
 			p.VideoCodec = "h264"
 		}
 	}

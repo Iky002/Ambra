@@ -1,16 +1,20 @@
 package hls_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
 
 func TestHandleMasterPlaylist_ABRMultiVariantAndAV1(t *testing.T) {
-	mux, _, itemID, _ := setupHLSTest(t)
+	mux, mgr, itemID, mediaPath := setupHLSTest(t)
 
-	// 1. abr=true with VideoCodec=h264 -> multi-variant ladder (1080p, 720p, 480p)
+	// 1. abr=true with VideoCodec=h264 -> multi-variant ladder (1080p, 720p, 480p) with distinct PlaySessionId and audio bitrate
 	req := httptest.NewRequest(http.MethodGet, "/Videos/"+itemID+"/master.m3u8?abr=true&VideoCodec=h264&AudioCodec=aac&PlaySessionId=ps-abr-1", nil)
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
@@ -25,6 +29,16 @@ func TestHandleMasterPlaylist_ABRMultiVariantAndAV1(t *testing.T) {
 		!strings.Contains(body, "RESOLUTION=1280x720") ||
 		!strings.Contains(body, "RESOLUTION=854x480") {
 		t.Fatalf("missing expected ABR resolutions:\n%s", body)
+	}
+	if !strings.Contains(body, "BANDWIDTH=8192000") ||
+		!strings.Contains(body, "BANDWIDTH=4192000") ||
+		!strings.Contains(body, "BANDWIDTH=1692000") {
+		t.Fatalf("expected BANDWIDTH to include 192kbps audio bitrate:\n%s", body)
+	}
+	if !strings.Contains(body, "PlaySessionId=ps-abr-1-abr-1080p-8000000") ||
+		!strings.Contains(body, "PlaySessionId=ps-abr-1-abr-720p-4000000") ||
+		!strings.Contains(body, "PlaySessionId=ps-abr-1-abr-480p-1500000") {
+		t.Fatalf("expected isolated PlaySessionId per ABR rung:\n%s", body)
 	}
 	if !strings.Contains(body, "MaxWidth=1280") ||
 		!strings.Contains(body, "MaxHeight=720") ||
@@ -53,7 +67,30 @@ func TestHandleMasterPlaylist_ABRMultiVariantAndAV1(t *testing.T) {
 		t.Fatalf("expected valid VOD media playlist from variant URI, got:\n%s", recMedia.Body.String())
 	}
 
-	// 2. EnableAdaptiveBitrate=true with VideoCodec=av1 and MaxStreamingBitrate=5000000 -> clamped to 720p/480p with av01 codec
+	// 2a. EnableAdaptiveBitrate=true with VideoCodec=av1 when EnableAV1Encoding is false (default) -> downgraded to h264, never advertises av01
+	reqAV1Disabled := httptest.NewRequest(http.MethodGet, "/Videos/"+itemID+"/master.m3u8?EnableAdaptiveBitrate=true&VideoCodec=av1&AudioCodec=aac&MaxStreamingBitrate=5000000", nil)
+	recAV1Disabled := httptest.NewRecorder()
+	mux.ServeHTTP(recAV1Disabled, reqAV1Disabled)
+	if recAV1Disabled.Code != http.StatusOK {
+		t.Fatalf("EnableAdaptiveBitrate AV1 disabled status = %d, want 200", recAV1Disabled.Code)
+	}
+	bodyAV1Disabled := recAV1Disabled.Body.String()
+	if strings.Contains(bodyAV1Disabled, "av01") || !strings.Contains(bodyAV1Disabled, `CODECS="avc1.640028,mp4a.40.2"`) {
+		t.Fatalf("expected AV1 downgraded to H.264 when EnableAV1Encoding=false, got:\n%s", bodyAV1Disabled)
+	}
+
+	// 2b. Enable EnableAV1Encoding in SQLite store and reload -> master.m3u8 advertises av01 and promotes to fMP4 (EXT-X-VERSION:7)
+	st, err := sqlite.Open(filepath.Join(filepath.Dir(mediaPath), "ambra.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	if _, err := st.Writer.Exec(`INSERT OR REPLACE INTO server_config(key, value_json, updated_at) VALUES ('encoding_ffmpeg_options', '{"EnableAV1Encoding":true}', 1)`); err != nil {
+		t.Fatalf("enable AV1 in server_config: %v", err)
+	}
+	mgr.SetStore(st)
+	mgr.ReloadEncodingOptions(context.Background())
+
 	reqAV1 := httptest.NewRequest(http.MethodGet, "/Videos/"+itemID+"/master.m3u8?EnableAdaptiveBitrate=true&VideoCodec=av1&AudioCodec=aac&MaxStreamingBitrate=5000000", nil)
 	recAV1 := httptest.NewRecorder()
 	mux.ServeHTTP(recAV1, reqAV1)
@@ -66,6 +103,23 @@ func TestHandleMasterPlaylist_ABRMultiVariantAndAV1(t *testing.T) {
 	}
 	if !strings.Contains(bodyAV1, `CODECS="av01.0.08M.08,mp4a.40.2"`) {
 		t.Fatalf("expected AV1 CODECS attribute in ABR master playlist, got:\n%s", bodyAV1)
+	}
+	if !strings.Contains(bodyAV1, "#EXT-X-VERSION:7") {
+		t.Fatalf("expected AV1 master playlist promoted to fMP4 (EXT-X-VERSION:7), got:\n%s", bodyAV1)
+	}
+
+	// 2c. Media playlist for AV1 with ts/empty container promotes to m4s + EXT-X-MAP
+	reqAV1Media := httptest.NewRequest(http.MethodGet, "/Videos/"+itemID+"/main.m3u8?VideoCodec=av1&SegmentContainer=ts", nil)
+	recAV1Media := httptest.NewRecorder()
+	mux.ServeHTTP(recAV1Media, reqAV1Media)
+	if recAV1Media.Code != http.StatusOK {
+		t.Fatalf("AV1 main.m3u8 status = %d, want 200", recAV1Media.Code)
+	}
+	bodyAV1Media := recAV1Media.Body.String()
+	if !strings.Contains(bodyAV1Media, "#EXT-X-VERSION:7") ||
+		!strings.Contains(bodyAV1Media, `#EXT-X-MAP:URI="hls1/main/init.mp4`) ||
+		!strings.Contains(bodyAV1Media, "hls1/main/0.m4s") {
+		t.Fatalf("expected AV1 media playlist promoted to fMP4 m4s, got:\n%s", bodyAV1Media)
 	}
 
 	// 3. abr=true with VideoCodec=copy -> MUST NOT emit ABR ladder (single variant DirectStream)

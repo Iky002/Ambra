@@ -10,7 +10,7 @@ import {
 } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { api } from '../api/client'
-import type { BaseItemDto, SmartPlaylist, SmartPlaylistRules } from '../api/types'
+import type { BaseItemDto, SmartPlaylist, SmartPlaylistRule } from '../api/types'
 import { useAudioPlayer } from '../context/AudioPlayerContext'
 import { useI18n } from '../i18n/I18nContext'
 import { AdminModal, FeedbackBanner } from '../pages/admin/adminUtils'
@@ -107,7 +107,7 @@ export function SmartPlaylistsPanel({
       const genres = state.GenresText.split(',')
         .map((g) => g.trim())
         .filter(Boolean)
-      const rules: SmartPlaylistRules = {
+      const rule: SmartPlaylistRule = {
         MediaTypes: state.MediaTypes.length > 0 ? state.MediaTypes : undefined,
         Genres: genres.length > 0 ? genres : undefined,
         MinRating: state.MinRating ? Number(state.MinRating) : undefined,
@@ -122,7 +122,7 @@ export function SmartPlaylistsPanel({
       return api.saveSmartPlaylist({
         Name: trimmed,
         Description: state.Description.trim() || undefined,
-        Rules: rules,
+        Rule: rule,
       })
     },
     onSuccess: async (created) => {
@@ -316,7 +316,7 @@ export function SmartPlaylistsPanel({
 
                 {/* Rule tags */}
                 <div className="flex flex-wrap gap-1.5 text-[10px]">
-                  {sp.Rules?.MediaTypes?.map((mt) => (
+                  {sp.Rule?.MediaTypes?.map((mt) => (
                     <span
                       key={mt}
                       className="rounded-md bg-white/[0.06] px-2 py-0.5 text-zinc-300"
@@ -324,7 +324,7 @@ export function SmartPlaylistsPanel({
                       {mt}
                     </span>
                   ))}
-                  {sp.Rules?.Genres?.map((g) => (
+                  {sp.Rule?.Genres?.map((g) => (
                     <span
                       key={g}
                       className="rounded-md bg-sky-500/15 px-2 py-0.5 text-sky-300"
@@ -332,17 +332,17 @@ export function SmartPlaylistsPanel({
                       {g}
                     </span>
                   ))}
-                  {sp.Rules?.MinRating ? (
+                  {sp.Rule?.MinRating ? (
                     <span className="rounded-md bg-amber-500/15 px-2 py-0.5 text-amber-300">
-                      ★ ≥ {sp.Rules.MinRating}
+                      ★ ≥ {sp.Rule.MinRating}
                     </span>
                   ) : null}
-                  {sp.Rules?.FavoritesOnly && (
+                  {sp.Rule?.FavoritesOnly && (
                     <span className="rounded-md bg-pink-500/15 px-2 py-0.5 text-pink-300">
                       {t('smartPlaylists.favoritesOnly')}
                     </span>
                   )}
-                  {sp.Rules?.UnplayedOnly && (
+                  {sp.Rule?.UnplayedOnly && (
                     <span className="rounded-md bg-emerald-500/15 px-2 py-0.5 text-emerald-300">
                       {t('smartPlaylists.unplayedOnly')}
                     </span>

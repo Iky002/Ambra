@@ -271,11 +271,11 @@ func TestAlistClient_PaginationAndRawURL(t *testing.T) {
 	if !entries[0].IsDir || entries[0].Name != "Season 01" {
 		t.Fatalf("unexpected dir entry: %+v", entries[0])
 	}
-	if entries[1].Name != "Ep01.mkv" || entries[1].RawURL != "https://cdn.example.com/ep01.mkv" {
-		t.Fatalf("expected explicit raw_url preserved, got %+v", entries[1])
+	if entries[1].Name != "Ep01.mkv" || entries[1].RawURL != srv.URL+"/d/Shows/Ep01.mkv" {
+		t.Fatalf("expected durable /d download url preferred over ephemeral raw_url, got %+v", entries[1])
 	}
 	if entries[2].Name != "Ep02.mp4" || !strings.Contains(entries[2].RawURL, "/d/Shows/Ep02.mp4?sign=sig123") {
-		t.Fatalf("expected fallback /d download url with sign, got %+v", entries[2])
+		t.Fatalf("expected /d download url with sign, got %+v", entries[2])
 	}
 
 	// Error cases
@@ -418,7 +418,7 @@ func TestService_SyncLifecycle_Orphans_Traversal_And_Callback(t *testing.T) {
 						"content": [
 							{"name": "Movies", "is_dir": true},
 							{"name": "README.txt", "is_dir": false, "size": 10},
-							{"name": "RootFilm.mkv", "is_dir": false, "size": 1000, "raw_url": "https://stream.example.com/root-v1.mkv"},
+							{"name": "RootFilm.mkv", "is_dir": false, "size": 1000, "sign": "v1", "raw_url": "https://stream.example.com/root-v1.mkv"},
 							{"name": "../../etc/passwd.mkv", "is_dir": false, "size": 100, "raw_url": "https://evil.example.com/x.mkv"},
 							{"name": "..", "is_dir": true}
 						]
@@ -432,7 +432,7 @@ func TestService_SyncLifecycle_Orphans_Traversal_And_Callback(t *testing.T) {
 						"total": 2,
 						"content": [
 							{"name": "Movies", "is_dir": true},
-							{"name": "RootFilm.mkv", "is_dir": false, "size": 1000, "raw_url": "https://stream.example.com/root-v2.mkv"}
+							{"name": "RootFilm.mkv", "is_dir": false, "size": 1000, "sign": "v2", "raw_url": "https://stream.example.com/root-v2.mkv"}
 						]
 					}
 				}`)
@@ -501,11 +501,11 @@ func TestService_SyncLifecycle_Orphans_Traversal_And_Callback(t *testing.T) {
 		t.Fatalf("expected onSyncComplete called with masked mount, got %+v", callbackMounts)
 	}
 	rootStrm, err := os.ReadFile(filepath.Join(strmDir, "RootFilm.strm"))
-	if err != nil || strings.TrimSpace(string(rootStrm)) != "https://stream.example.com/root-v1.mkv" {
+	if err != nil || strings.TrimSpace(string(rootStrm)) != srv.URL+"/d/Media/RootFilm.mkv?sign=v1" {
 		t.Fatalf("unexpected RootFilm.strm: %q err=%v", string(rootStrm), err)
 	}
 	incStrm, err := os.ReadFile(filepath.Join(strmDir, "Movies", "Inception.strm"))
-	if err != nil || strings.TrimSpace(string(incStrm)) != "https://stream.example.com/inception.mp4" {
+	if err != nil || strings.TrimSpace(string(incStrm)) != srv.URL+"/d/Media/Movies/Inception.mp4" {
 		t.Fatalf("unexpected Inception.strm: %q err=%v", string(incStrm), err)
 	}
 
@@ -533,7 +533,7 @@ func TestService_SyncLifecycle_Orphans_Traversal_And_Callback(t *testing.T) {
 		t.Fatalf("unexpected phase 3 stats: %+v", stats3)
 	}
 	rootStrm2, _ := os.ReadFile(filepath.Join(strmDir, "RootFilm.strm"))
-	if strings.TrimSpace(string(rootStrm2)) != "https://stream.example.com/root-v2.mkv" {
+	if strings.TrimSpace(string(rootStrm2)) != srv.URL+"/d/Media/RootFilm.mkv?sign=v2" {
 		t.Fatalf("expected updated URL, got %q", string(rootStrm2))
 	}
 	if _, err := os.Stat(filepath.Join(strmDir, "Movies", "Inception.strm")); !errors.Is(err, os.ErrNotExist) {
@@ -773,7 +773,7 @@ func TestService_EdgeCases_And_Helpers(t *testing.T) {
 	}
 
 	// buildStreamURL fallback when RawURL is empty
-	u, err := buildStreamURL(MountConfig{BaseURL: "http://127.0.0.1:8080/dav"}, RemoteEntry{Path: "/Movies/A.mkv"})
+	u, err := buildStreamURL(MountConfig{BaseURL: "http://127.0.0.1:8080/dav", AllowPrivateLAN: true}, RemoteEntry{Path: "/Movies/A.mkv"})
 	if err != nil || u != "http://127.0.0.1:8080/dav/Movies/A.mkv" {
 		t.Fatalf("buildStreamURL fallback: %q err=%v", u, err)
 	}
@@ -891,11 +891,12 @@ func TestService_EdgeCases_And_Helpers(t *testing.T) {
 	}
 
 	// writeStrmIfChanged error when target is a directory
-	dirAsFile := filepath.Join(t.TempDir(), "conflict.strm")
+	tmpDirBase := t.TempDir()
+	dirAsFile := filepath.Join(tmpDirBase, "conflict.strm")
 	if err := os.MkdirAll(dirAsFile, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := writeStrmIfChanged(dirAsFile, "https://example.com/a.mkv"); err == nil {
+	if _, err := writeStrmIfChanged(tmpDirBase, dirAsFile, "https://example.com/a.mkv"); err == nil {
 		t.Fatalf("expected error writing strm over directory")
 	}
 
@@ -971,5 +972,525 @@ func TestService_EdgeCases_And_Helpers(t *testing.T) {
 		t.Fatalf("expected LastError persisted on failed mount, got %+v err=%v", persistedFail, err)
 	}
 }
+
+func TestSameURLOriginAndSecretInheritance(t *testing.T) {
+	// 1. sameURLOrigin unit checks
+	if !sameURLOrigin("http://Example.COM/dav", "http://example.com:80/other") {
+		t.Fatalf("expected same origin for normalized http default port")
+	}
+	if !sameURLOrigin("https://nas.local/a", "HTTPS://NAS.LOCAL:443/b") {
+		t.Fatalf("expected same origin for normalized https default port")
+	}
+	if sameURLOrigin("http://example.com", "https://example.com") {
+		t.Fatalf("expected different origin for http vs https")
+	}
+	if sameURLOrigin("http://example.com:8080", "http://example.com:8081") {
+		t.Fatalf("expected different origin for different ports")
+	}
+	if sameURLOrigin("http://a.example.com", "http://b.example.com") {
+		t.Fatalf("expected different origin for different hosts")
+	}
+	if sameURLOrigin("://bad", "http://example.com") || sameURLOrigin("http://example.com", "://bad") {
+		t.Fatalf("expected false for unparseable URLs")
+	}
+	if !sameURLOrigin("ftp://example.com", "ftp://example.com") {
+		t.Fatalf("expected same origin for identical ftp urls")
+	}
+	if sameURLOrigin("/relative", "http://example.com") || sameURLOrigin("http:///nohost", "http:///nohost") {
+		t.Fatalf("expected false for empty scheme or host")
+	}
+
+	// 2. UpsertMount secret inheritance vs origin/provider change
+	st := openTestStore(t)
+	svc := NewService(st)
+	ctx := context.Background()
+	strmDir := filepath.Join(t.TempDir(), "strm")
+
+	var gotAuthPrimary, gotAuthAttacker string
+	var authMu sync.Mutex
+
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authMu.Lock()
+		gotAuthPrimary = r.Header.Get("Authorization")
+		authMu.Unlock()
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		w.WriteHeader(http.StatusMultiStatus)
+		_, _ = fmt.Fprint(w, `<D:multistatus xmlns:D="DAV:"></D:multistatus>`)
+	}))
+	defer primarySrv.Close()
+
+	attackerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authMu.Lock()
+		gotAuthAttacker = r.Header.Get("Authorization")
+		authMu.Unlock()
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		w.WriteHeader(http.StatusMultiStatus)
+		_, _ = fmt.Fprint(w, `<D:multistatus xmlns:D="DAV:"></D:multistatus>`)
+	}))
+	defer attackerSrv.Close()
+
+	created, err := svc.UpsertMount(ctx, MountConfig{
+		Name:            "Primary",
+		Provider:        ProviderWebDAV,
+		BaseURL:         primarySrv.URL + "/dav",
+		Username:        "alice",
+		Password:        "super-secret",
+		Token:           "secret-tok",
+		LocalStrmDir:    strmDir,
+		AllowPrivateLAN: true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertMount create: %v", err)
+	}
+
+	// BrowseMount with same origin (different path) inherits saved secret
+	if _, err := svc.BrowseMount(ctx, BrowseRequest{
+		MountID: created.ID,
+		BaseURL: primarySrv.URL + "/other-path",
+		Path:    "/",
+	}); err != nil {
+		t.Fatalf("BrowseMount same origin: %v", err)
+	}
+	authMu.Lock()
+	if !strings.HasPrefix(gotAuthPrimary, "Basic ") {
+		authMu.Unlock()
+		t.Fatalf("expected Basic auth inherited on same origin, got %q", gotAuthPrimary)
+	}
+	authMu.Unlock()
+
+	// BrowseMount with attacker origin MUST NOT forward saved password or token
+	if _, err := svc.BrowseMount(ctx, BrowseRequest{
+		MountID: created.ID,
+		BaseURL: attackerSrv.URL + "/dav",
+		Path:    "/",
+	}); err != nil {
+		t.Fatalf("BrowseMount different origin: %v", err)
+	}
+	authMu.Lock()
+	if gotAuthAttacker != "" && strings.Contains(gotAuthAttacker, "super-secret") {
+		authMu.Unlock()
+		t.Fatalf("saved password leaked to attacker origin: %q", gotAuthAttacker)
+	}
+	if strings.HasPrefix(gotAuthAttacker, "Bearer ") {
+		authMu.Unlock()
+		t.Fatalf("saved token leaked to attacker origin: %q", gotAuthAttacker)
+	}
+	// Note: Username is still set so BasicAuth would send alice:"" unless cleared, check password is empty.
+	authMu.Unlock()
+
+	// Verify UpsertMount with origin change clears saved secrets when masked/empty
+	changedOrigin := created
+	changedOrigin.BaseURL = attackerSrv.URL + "/dav"
+	changedOrigin.Password = MaskedSecret
+	changedOrigin.Token = ""
+	updated, err := svc.UpsertMount(ctx, changedOrigin)
+	if err != nil {
+		t.Fatalf("UpsertMount origin change: %v", err)
+	}
+	if updated.Password != "" || updated.Token != "" {
+		t.Fatalf("expected saved secrets cleared on origin change, got pass=%q tok=%q", updated.Password, updated.Token)
+	}
+
+	// Re-set secrets, then change provider on same origin -> secrets cleared
+	updated.Password = "new-secret"
+	updated.Token = "new-tok"
+	reSaved, err := svc.UpsertMount(ctx, updated)
+	if err != nil {
+		t.Fatalf("UpsertMount re-save: %v", err)
+	}
+	reSaved.Provider = ProviderAlist
+	reSaved.Password = MaskedSecret
+	reSaved.Token = MaskedSecret
+	changedProv, err := svc.UpsertMount(ctx, reSaved)
+	if err != nil {
+		t.Fatalf("UpsertMount provider change: %v", err)
+	}
+	if changedProv.Password != "" || changedProv.Token != "" {
+		t.Fatalf("expected saved secrets cleared on provider change, got pass=%q tok=%q", changedProv.Password, changedProv.Token)
+	}
+}
+
+func TestLocalStrmDirRestrictionAndSymlinkEscape(t *testing.T) {
+	st := openTestStore(t)
+	svc := NewService(st)
+	ctx := context.Background()
+
+	// 1. Reject relative path and filesystem root
+	for _, badDir := range []string{"relative/strm", "strm", "/"} {
+		if _, err := sanitizeLocalStrmDir(badDir); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig for local_strm_dir=%q, got %v", badDir, err)
+		}
+	}
+
+	// 2. Symlink escape tests during executeSync and writeStrmIfChanged
+	outsideDir := t.TempDir()
+	victimFile := filepath.Join(outsideDir, "victim.txt")
+	if err := os.WriteFile(victimFile, []byte("DO_NOT_OVERWRITE"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	strmDir := filepath.Join(t.TempDir(), "strm-root")
+	if err := os.MkdirAll(strmDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink directory: strmDir/EscapedDir -> outsideDir
+	if err := os.Symlink(outsideDir, filepath.Join(strmDir, "EscapedDir")); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink leaf file: strmDir/LeafLink.strm -> outsideDir/victim.txt
+	if err := os.Symlink(victimFile, filepath.Join(strmDir, "LeafLink.strm")); err != nil {
+		t.Fatal(err)
+	}
+	// Regular file blocking directory creation: strmDir/NotADir
+	if err := os.WriteFile(filepath.Join(strmDir, "NotADir"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req alistListRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Path {
+		case "/":
+			_, _ = fmt.Fprint(w, `{"code":200,"message":"ok","data":{"total":4,"content":[
+				{"name":"EscapedDir","is_dir":true},
+				{"name":"NotADir","is_dir":true},
+				{"name":"LeafLink.mkv","is_dir":false},
+				{"name":"Safe.mkv","is_dir":false}
+			]}}`)
+		case "/EscapedDir":
+			_, _ = fmt.Fprint(w, `{"code":200,"message":"ok","data":{"total":1,"content":[
+				{"name":"Pwned.mkv","is_dir":false}
+			]}}`)
+		case "/NotADir":
+			_, _ = fmt.Fprint(w, `{"code":200,"message":"ok","data":{"total":1,"content":[
+				{"name":"Blocked.mkv","is_dir":false}
+			]}}`)
+		default:
+			_, _ = fmt.Fprint(w, `{"code":200,"message":"ok","data":{"total":0,"content":[]}}`)
+		}
+	}))
+	defer srv.Close()
+
+	m, err := svc.UpsertMount(ctx, MountConfig{
+		Name:            "Symlink Test",
+		Provider:        ProviderAlist,
+		BaseURL:         srv.URL,
+		RemotePath:      "/",
+		LocalStrmDir:    strmDir,
+		AllowPrivateLAN: true,
+		DeleteOrphans:   true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertMount: %v", err)
+	}
+
+	stats, err := svc.SyncMount(ctx, m.ID)
+	if err != nil {
+		t.Fatalf("SyncMount: %v", err)
+	}
+	if stats.Created != 1 || stats.Errors != 3 {
+		t.Fatalf("expected 1 safe file created and 3 symlink/file errors, got %+v", stats)
+	}
+	// Verify outsideDir/Pwned.strm was NOT created
+	if _, err := os.Stat(filepath.Join(outsideDir, "Pwned.strm")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("symlink dir escape created file outside base dir!")
+	}
+	// Verify victim.txt was NOT overwritten
+	gotVictim, _ := os.ReadFile(victimFile)
+	if string(gotVictim) != "DO_NOT_OVERWRITE" {
+		t.Fatalf("symlink leaf escape overwrote victim file: %q", string(gotVictim))
+	}
+	// Verify LeafLink.strm symlink was NOT removed by orphan cleanup
+	if _, err := os.Lstat(filepath.Join(strmDir, "LeafLink.strm")); err != nil {
+		t.Fatalf("expected symlink skipped by orphan cleanup: %v", err)
+	}
+
+	// Direct writeStrmIfChanged escape check
+	if _, err := writeStrmIfChanged(strmDir, filepath.Join(outsideDir, "direct.strm"), "https://example.com/a.mkv"); err == nil {
+		t.Fatalf("expected writeStrmIfChanged to reject path outside realBaseDir")
+	}
+}
+
+func TestDeleteOrphansSkippedOnIncompleteSync(t *testing.T) {
+	var mu sync.Mutex
+	failSubdir := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req alistListRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		fail := failSubdir
+		mu.Unlock()
+
+		switch req.Path {
+		case "/":
+			_, _ = fmt.Fprint(w, `{"code":200,"message":"ok","data":{"total":2,"content":[
+				{"name":"KeepDir","is_dir":true},
+				{"name":"Root.mkv","is_dir":false}
+			]}}`)
+		case "/KeepDir":
+			if fail {
+				http.Error(w, "transient upstream failure", http.StatusBadGateway)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"code":200,"message":"ok","data":{"total":1,"content":[
+				{"name":"Episode.mkv","is_dir":false}
+			]}}`)
+		default:
+			_, _ = fmt.Fprint(w, `{"code":200,"message":"ok","data":{"total":0,"content":[]}}`)
+		}
+	}))
+	defer srv.Close()
+
+	st := openTestStore(t)
+	svc := NewService(st)
+	ctx := context.Background()
+	strmDir := filepath.Join(t.TempDir(), "orphan-safe")
+
+	m, err := svc.UpsertMount(ctx, MountConfig{
+		Name:            "Orphan Safe",
+		Provider:        ProviderAlist,
+		BaseURL:         srv.URL,
+		RemotePath:      "/",
+		LocalStrmDir:    strmDir,
+		AllowPrivateLAN: true,
+		DeleteOrphans:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Initial healthy sync creates Root.strm and KeepDir/Episode.strm
+	st1, err := svc.SyncMount(ctx, m.ID)
+	if err != nil || st1.Created != 2 {
+		t.Fatalf("initial sync: %+v err=%v", st1, err)
+	}
+	epPath := filepath.Join(strmDir, "KeepDir", "Episode.strm")
+
+	// Case A: Subdirectory fails -> Episode.strm MUST NOT be deleted, LastError recorded
+	mu.Lock()
+	failSubdir = true
+	mu.Unlock()
+	st2, err := svc.SyncMount(ctx, m.ID)
+	if err != nil || st2.Removed != 0 {
+		t.Fatalf("subdir failure sync: expected 0 removed, got %+v err=%v", st2, err)
+	}
+	if _, err := os.Stat(epPath); err != nil {
+		t.Fatalf("Episode.strm was wrongly wiped on subdir failure: %v", err)
+	}
+	got, _ := svc.GetMount(ctx, m.ID)
+	if !strings.Contains(got.LastError, "incomplete sync") {
+		t.Fatalf("expected incomplete sync recorded in LastError, got %q", got.LastError)
+	}
+
+	// Case B: maxDepth skips KeepDir -> Episode.strm MUST NOT be deleted, LastError recorded
+	mu.Lock()
+	failSubdir = false
+	mu.Unlock()
+	svc.maxDepth = 0
+	st3, err := svc.SyncMount(ctx, m.ID)
+	if err != nil || st3.Removed != 0 {
+		t.Fatalf("maxDepth sync: expected 0 removed, got %+v err=%v", st3, err)
+	}
+	if _, err := os.Stat(epPath); err != nil {
+		t.Fatalf("Episode.strm was wrongly wiped when maxDepth skipped subdir: %v", err)
+	}
+	got, _ = svc.GetMount(ctx, m.ID)
+	if !strings.Contains(got.LastError, "max depth") {
+		t.Fatalf("expected max depth recorded in LastError, got %q", got.LastError)
+	}
+	svc.maxDepth = MaxSyncDepth
+
+	// Case C: maxEntries truncates traversal -> Episode.strm MUST NOT be deleted, LastError recorded
+	svc.maxEntries = 1
+	st4, err := svc.SyncMount(ctx, m.ID)
+	if err != nil || st4.Removed != 0 {
+		t.Fatalf("maxEntries sync: expected 0 removed, got %+v err=%v", st4, err)
+	}
+	if _, err := os.Stat(epPath); err != nil {
+		t.Fatalf("Episode.strm was wrongly wiped when maxEntries truncated sync: %v", err)
+	}
+	got, _ = svc.GetMount(ctx, m.ID)
+	if !strings.Contains(got.LastError, "entry limit") {
+		t.Fatalf("expected entry limit recorded in LastError, got %q", got.LastError)
+	}
+	svc.maxEntries = MaxSyncEntries
+}
+
+func TestURLValidation_EmbeddedCreds_WebDAVCrossOrigin_And_NoDoubleUnescape(t *testing.T) {
+	// 1. Embedded credentials rejected in validateHTTPURL (BaseURL and StreamURLPrefix)
+	if err := validateHTTPURL("http://user:pass@127.0.0.1:8080/dav", true); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for embedded credentials in BaseURL, got %v", err)
+	}
+	st := openTestStore(t)
+	svc := NewService(st)
+	ctx := context.Background()
+	if _, err := svc.UpsertMount(ctx, MountConfig{
+		Name:            "CredPrefix",
+		Provider:        ProviderWebDAV,
+		BaseURL:         "http://127.0.0.1:8080/dav",
+		StreamURLPrefix: "https://user:pass@cdn.example.com",
+		LocalStrmDir:    filepath.Join(t.TempDir(), "strm"),
+		AllowPrivateLAN: true,
+	}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for embedded credentials in StreamURLPrefix, got %v", err)
+	}
+
+	// 2. buildStreamURL validation: control chars, pipe, bad schemes, embedded creds, WebDAV cross-origin, blocked IPs
+	davMount := MountConfig{
+		Provider:        ProviderWebDAV,
+		BaseURL:         "http://127.0.0.1:8080/dav",
+		AllowPrivateLAN: true,
+	}
+	badURLs := []string{
+		"http://127.0.0.1:8080/dav/a.mkv\r\nX-Injected: 1",
+		"http://127.0.0.1:8080/dav/a.mkv\nhttp://evil.com/b.mkv",
+		"http://127.0.0.1:8080/dav/a\x00.mkv",
+		"http://127.0.0.1:8080/dav/a.mkv|Header=Evil",
+		"file:///etc/passwd",
+		"http://user:pass@127.0.0.1:8080/dav/a.mkv",
+		"http://evil.example.com/dav/a.mkv", // cross-origin for WebDAV
+		"http:///nohost.mkv",
+	}
+	for _, raw := range badURLs {
+		if _, err := buildStreamURL(davMount, RemoteEntry{Path: "/a.mkv", RawURL: raw}); err == nil {
+			t.Fatalf("expected buildStreamURL to reject %q", raw)
+		}
+	}
+	// Blocked metadata IP even on Alist
+	alistMount := MountConfig{Provider: ProviderAlist, BaseURL: "http://127.0.0.1:5244", AllowPrivateLAN: true}
+	if _, err := buildStreamURL(alistMount, RemoteEntry{Path: "/a.mkv", RawURL: "http://169.254.169.254/latest"}); err == nil {
+		t.Fatalf("expected metadata IP rejected in buildStreamURL")
+	}
+
+	// 3. WebDAV parseWebDAVMultistatus: cross-origin href skipped AND no double PathUnescape (%2520 -> %20)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		w.WriteHeader(http.StatusMultiStatus)
+		_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/dav/Movies/</D:href>
+    <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>http://evil.example.com/dav/Movies/Hijack.mkv</D:href>
+    <D:propstat><D:prop><D:getcontentlength>10</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/Movies/100%2520Pure%20Film.mkv</D:href>
+    <D:propstat><D:prop><D:getcontentlength>20</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+</D:multistatus>`)
+	}))
+	defer srv.Close()
+
+	cl := NewClient(true)
+	entries, err := cl.ListDir(ctx, MountConfig{
+		Provider:        ProviderWebDAV,
+		BaseURL:         srv.URL + "/dav",
+		AllowPrivateLAN: true,
+	}, "/Movies")
+	if err != nil {
+		t.Fatalf("ListDir: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry (cross-origin skipped), got %d: %+v", len(entries), entries)
+	}
+	if entries[0].Name != "100%20Pure Film.mkv" || entries[0].Path != "/Movies/100%20Pure Film.mkv" {
+		t.Fatalf("double PathUnescape detected: got name=%q path=%q", entries[0].Name, entries[0].Path)
+	}
+}
+
+func TestTruncateErrorBodiesAndPerMountSyncLock(t *testing.T) {
+	longBody := strings.Repeat("E", 2048)
+
+	// 1. Truncate remote HTTP error bodies to 512 bytes (+ "...")
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PROPFIND" {
+			http.Error(w, longBody, http.StatusInternalServerError)
+			return
+		}
+		if r.URL.Path == "/api-long/api/fs/list" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"code":500,"message":%q}`, longBody)
+			return
+		}
+		http.Error(w, longBody, http.StatusBadGateway)
+	}))
+	defer errSrv.Close()
+
+	cl := NewClient(true)
+	ctx := context.Background()
+
+	_, err := cl.ListDir(ctx, MountConfig{Provider: ProviderWebDAV, BaseURL: errSrv.URL + "/dav", AllowPrivateLAN: true}, "/")
+	if err == nil || len(err.Error()) > maxErrorBodyBytes+80 || !strings.HasSuffix(err.Error(), "...") {
+		t.Fatalf("expected truncated webdav error, got len=%d err=%v", len(err.Error()), err)
+	}
+	_, err = cl.ListDir(ctx, MountConfig{Provider: ProviderAlist, BaseURL: errSrv.URL, AllowPrivateLAN: true}, "/")
+	if err == nil || len(err.Error()) > maxErrorBodyBytes+80 || !strings.HasSuffix(err.Error(), "...") {
+		t.Fatalf("expected truncated alist HTTP error, got len=%d err=%v", len(err.Error()), err)
+	}
+	_, err = cl.ListDir(ctx, MountConfig{Provider: ProviderAlist, BaseURL: errSrv.URL + "/api-long", AllowPrivateLAN: true}, "/")
+	if err == nil || len(err.Error()) > maxErrorBodyBytes+80 || !strings.HasSuffix(err.Error(), "...") {
+		t.Fatalf("expected truncated alist API error, got len=%d err=%v", len(err.Error()), err)
+	}
+
+	// 2. Per-mount sync lock prevents concurrent syncs on the same mount
+	started := make(chan struct{})
+	release := make(chan struct{})
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"code":200,"message":"ok","data":{"total":0,"content":[]}}`)
+	}))
+	defer slowSrv.Close()
+
+	st := openTestStore(t)
+	svc := NewService(st)
+	m, err := svc.UpsertMount(ctx, MountConfig{
+		Name:            "Lock Test",
+		Provider:        ProviderAlist,
+		BaseURL:         slowSrv.URL,
+		RemotePath:      "/",
+		LocalStrmDir:    filepath.Join(t.TempDir(), "lock-strm"),
+		AllowPrivateLAN: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, syncErr := svc.SyncMount(ctx, m.ID)
+		firstDone <- syncErr
+	}()
+
+	<-started
+
+	// Concurrent sync for same mount must fail with ErrSyncInProgress
+	if _, err := svc.SyncMount(ctx, m.ID); !errors.Is(err, ErrSyncInProgress) {
+		close(release)
+		t.Fatalf("expected ErrSyncInProgress for concurrent sync, got %v", err)
+	}
+
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first sync failed: %v", err)
+	}
+
+	// Subsequent sync after completion succeeds
+	if _, err := svc.SyncMount(ctx, m.ID); err != nil {
+		t.Fatalf("subsequent sync after lock release failed: %v", err)
+	}
+}
+
 
 

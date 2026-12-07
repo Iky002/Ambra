@@ -8,6 +8,10 @@ import { AmbraLogo } from '../components/AmbraLogo'
 import { PhotoLightboxModal } from '../components/PhotoLightboxModal'
 import { useI18n } from '../i18n/I18nContext'
 
+function normalizeTimestamp(v: number | string): number | string {
+  return typeof v === 'number' && v > 0 && v < 1e12 ? v * 1000 : v
+}
+
 export function PhotoSharePage() {
   const { token = '' } = useParams<{ token: string }>()
   const { t, formatDateTime } = useI18n()
@@ -34,6 +38,7 @@ export function PhotoSharePage() {
     )
 
   const requiresPassword = Boolean(data?.RequiresPassword || errRequiresPassword)
+  const shareInfo = data?.Share
   const items: BaseItemDto[] = data?.Items || []
 
   const handlePasswordSubmit = (e: React.FormEvent) => {
@@ -49,12 +54,16 @@ export function PhotoSharePage() {
             <AmbraLogo className="h-7 w-7 shrink-0" />
             <div className="min-w-0">
               <h1 className="truncate text-base font-bold text-white">
-                {data?.Title || t('photoShare.publicAlbumTitle')}
+                {shareInfo?.Name || t('photoShare.publicAlbumTitle')}
               </h1>
-              {data?.ExpiresAt && (
+              {Boolean(shareInfo?.ExpiresAt) && (
                 <p className="flex items-center gap-1 text-[11px] text-zinc-400">
                   <Calendar className="h-3 w-3 text-amber-400" />
-                  <span>{t('photoShare.expiresAt', { date: formatDateTime(data.ExpiresAt) })}</span>
+                  <span>
+                    {t('photoShare.expiresAt', {
+                      date: formatDateTime(normalizeTimestamp(shareInfo!.ExpiresAt!)),
+                    })}
+                  </span>
                 </p>
               )}
             </div>
@@ -133,7 +142,6 @@ export function PhotoSharePage() {
             {items.map((photo, idx) => {
               const src = getPhotoShareImageUrl(token, photo.Id, {
                 maxWidth: 600,
-                password: submittedPassword || undefined,
               })
               return (
                 <button
@@ -168,7 +176,6 @@ export function PhotoSharePage() {
           resolveImageUrl={(photo, zoomed) =>
             getPhotoShareImageUrl(token, photo.Id, {
               maxWidth: zoomed ? 3840 : 1920,
-              password: submittedPassword || undefined,
             })
           }
         />

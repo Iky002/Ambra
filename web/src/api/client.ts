@@ -147,7 +147,7 @@ export function buildEmbyAuthHeader(token?: string): string {
     'Client="Ambra Web"',
     'Device="Web Browser"',
     `DeviceId="${deviceId}"`,
-    'Version="0.18.0"',
+    'Version="0.18.1"',
   ]
   if (token) {
     parts.push(`Token="${token}"`)
@@ -2143,7 +2143,10 @@ export const api = {
 
   // ==================== Cloud Mounts (WebDAV / Alist / OpenList) APIs ====================
 
-  getCloudMounts: () => embyFetch<CloudMountConfig[]>('/api/admin/cloud-mounts'),
+  getCloudMounts: async (): Promise<CloudMountConfig[]> => {
+    const res = await embyFetch<{ mounts?: CloudMountConfig[] }>('/api/admin/cloud-mounts')
+    return res?.mounts ?? []
+  },
 
   saveCloudMount: (payload: CloudMountUpsertPayload) =>
     embyFetch<CloudMountConfig>('/api/admin/cloud-mounts', {
@@ -2161,15 +2164,23 @@ export const api = {
       method: 'POST',
     }),
 
-  browseCloudMount: (req: CloudMountBrowseRequest) =>
-    embyFetch<CloudMountBrowseEntry[]>('/api/admin/cloud-mounts/browse', {
-      method: 'POST',
-      body: JSON.stringify(req),
-    }),
+  browseCloudMount: async (req: CloudMountBrowseRequest): Promise<CloudMountBrowseEntry[]> => {
+    const res = await embyFetch<{ entries?: CloudMountBrowseEntry[] }>(
+      '/api/admin/cloud-mounts/browse',
+      {
+        method: 'POST',
+        body: JSON.stringify(req),
+      },
+    )
+    return res?.entries ?? []
+  },
 
   // ==================== Smart Playlists APIs ====================
 
-  getSmartPlaylists: () => embyFetch<SmartPlaylist[]>('/api/smart-playlists'),
+  getSmartPlaylists: async (): Promise<SmartPlaylist[]> => {
+    const res = await embyFetch<QueryResult<SmartPlaylist>>('/api/smart-playlists')
+    return res?.Items ?? []
+  },
 
   saveSmartPlaylist: (payload: SmartPlaylistUpsertPayload) =>
     embyFetch<SmartPlaylist>('/api/smart-playlists', {
@@ -2187,7 +2198,10 @@ export const api = {
 
   // ==================== Photo Shares APIs ====================
 
-  getPhotoShares: () => embyFetch<PhotoShare[]>('/api/photo-shares'),
+  getPhotoShares: async (): Promise<PhotoShare[]> => {
+    const res = await embyFetch<QueryResult<PhotoShare>>('/api/photo-shares')
+    return res?.Items ?? []
+  },
 
   createPhotoShare: (payload: PhotoShareCreatePayload) =>
     embyFetch<PhotoShare>('/api/photo-shares', {
@@ -2201,13 +2215,10 @@ export const api = {
     }),
 
   getPublicPhotoShare: (token: string, password?: string) => {
-    const q = new URLSearchParams()
-    if (password) q.set('password', password)
-    const qs = q.toString()
     const headers: Record<string, string> = {}
     if (password) headers['X-Share-Password'] = password
     return embyFetch<PublicPhotoShareResponse>(
-      `/api/share/${encodeURIComponent(token)}${qs ? `?${qs}` : ''}`,
+      `/api/share/${encodeURIComponent(token)}`,
       { headers },
       false,
     )
@@ -2223,6 +2234,7 @@ export function getHlsMasterUrl(
     maxStreamingBitrate?: number
     maxWidth?: number
     maxHeight?: number
+    videoCodec?: string
     abr?: boolean
   },
 ): string {
@@ -2233,6 +2245,7 @@ export function getHlsMasterUrl(
   if (options?.audioStreamIndex !== undefined) {
     q.set('AudioStreamIndex', String(options.audioStreamIndex))
   }
+  if (options?.videoCodec) q.set('VideoCodec', options.videoCodec)
   if (options?.abr) {
     q.set('abr', 'true')
   } else {
@@ -2251,7 +2264,7 @@ export function getHlsMasterUrl(
 export function getPhotoShareImageUrl(
   token: string,
   itemId: string,
-  options?: { maxWidth?: number; password?: string },
+  options?: { maxWidth?: number },
 ): string {
   if (!token || !itemId) return ''
   if (isDemoMode()) {
@@ -2259,7 +2272,6 @@ export function getPhotoShareImageUrl(
   }
   const q = new URLSearchParams()
   if (options?.maxWidth) q.set('maxWidth', String(options.maxWidth))
-  if (options?.password) q.set('password', options.password)
   const qs = q.toString()
   return `/api/share/${encodeURIComponent(token)}/image/${encodeURIComponent(itemId)}${qs ? `?${qs}` : ''}`
 }

@@ -173,6 +173,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const preloadAudioRef = useRef<HTMLAudioElement | null>(null)
   const crossfadeActiveForRef = useRef<string | null>(null)
+  const pendingHandoffTimeRef = useRef<number>(0)
   const webAudioGraphRef = useRef<{
     ctx: AudioContext
     compressor: DynamicsCompressorNode
@@ -200,31 +201,107 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
   const [normalizeVolume, setNormalizeVolumeState] = useState<boolean>(() =>
     loadStoredNormalizeVolume(),
   )
+  const normalizeVolumeRef = useRef<boolean>(normalizeVolume)
+  normalizeVolumeRef.current = normalizeVolume
   const [crossfadeSeconds, setCrossfadeSecondsState] = useState<CrossfadeDuration>(() =>
     loadStoredCrossfadeSeconds(),
   )
   const [playbackError, setPlaybackError] = useState<string | null>(null)
 
-  const setNormalizeVolume = useCallback((enabled: boolean) => {
-    setNormalizeVolumeState(enabled)
-    try {
-      window.localStorage.setItem(AUDIO_NORMALIZE_STORAGE_KEY, enabled ? '1' : '0')
-    } catch {
-      // ignore storage errors
-    }
-  }, [])
+  const applyWebAudioParams = useCallback(
+    (
+      graph: { ctx: AudioContext; compressor: DynamicsCompressorNode; gain: GainNode },
+      enabled: boolean,
+    ) => {
+      const now = graph.ctx.currentTime ?? 0
+      if (enabled) {
+        graph.compressor.threshold.setValueAtTime(-18, now)
+        graph.compressor.knee.setValueAtTime(12, now)
+        graph.compressor.ratio.setValueAtTime(4, now)
+        graph.compressor.attack.setValueAtTime(0.003, now)
+        graph.compressor.release.setValueAtTime(0.25, now)
+        graph.gain.gain.setValueAtTime(1.15, now)
+      } else {
+        graph.compressor.threshold.setValueAtTime(0, now)
+        graph.compressor.knee.setValueAtTime(0, now)
+        graph.compressor.ratio.setValueAtTime(1, now)
+        graph.gain.gain.setValueAtTime(1, now)
+      }
+    },
+    [],
+  )
 
-  const toggleNormalizeVolume = useCallback(() => {
-    setNormalizeVolumeState((prev) => {
-      const nextVal = !prev
+  const ensureWebAudioGraph = useCallback(
+    (enabled: boolean, allowCreate = true) => {
+      const audio = audioRef.current
+      if (!audio || typeof window === 'undefined') return
+      const AudioCtxCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+      if (!AudioCtxCtor) return
+
+      if (!enabled && !webAudioGraphRef.current) {
+        return
+      }
+
       try {
-        window.localStorage.setItem(AUDIO_NORMALIZE_STORAGE_KEY, nextVal ? '1' : '0')
+        let graph = webAudioGraphRef.current
+        if (!graph) {
+          if (!allowCreate) return
+          const ctx = new AudioCtxCtor()
+          if (
+            typeof ctx.createMediaElementSource !== 'function' ||
+            typeof ctx.createDynamicsCompressor !== 'function' ||
+            typeof ctx.createGain !== 'function'
+          ) {
+            return
+          }
+          const source = ctx.createMediaElementSource(audio)
+          const compressor = ctx.createDynamicsCompressor()
+          const gain = ctx.createGain()
+          source.connect(compressor)
+          compressor.connect(gain)
+          gain.connect(ctx.destination)
+          graph = { ctx, compressor, gain }
+          webAudioGraphRef.current = graph
+        }
+
+        applyWebAudioParams(graph, enabled)
+        if (graph.ctx.state === 'suspended') {
+          void graph.ctx.resume().catch(() => undefined)
+        }
+      } catch {
+        // Graceful fallback when Web Audio API is unavailable or restricted
+      }
+    },
+    [applyWebAudioParams],
+  )
+
+  const setNormalizeVolume = useCallback(
+    (enabled: boolean) => {
+      normalizeVolumeRef.current = enabled
+      setNormalizeVolumeState(enabled)
+      ensureWebAudioGraph(enabled, true)
+      try {
+        window.localStorage.setItem(AUDIO_NORMALIZE_STORAGE_KEY, enabled ? '1' : '0')
       } catch {
         // ignore storage errors
       }
-      return nextVal
-    })
-  }, [])
+    },
+    [ensureWebAudioGraph],
+  )
+
+  const toggleNormalizeVolume = useCallback(() => {
+    const nextVal = !normalizeVolumeRef.current
+    normalizeVolumeRef.current = nextVal
+    setNormalizeVolumeState(nextVal)
+    ensureWebAudioGraph(nextVal, true)
+    try {
+      window.localStorage.setItem(AUDIO_NORMALIZE_STORAGE_KEY, nextVal ? '1' : '0')
+    } catch {
+      // ignore storage errors
+    }
+  }, [ensureWebAudioGraph])
 
   const setCrossfadeSeconds = useCallback((sec: CrossfadeDuration) => {
     const valid: CrossfadeDuration = sec === 2 || sec === 4 || sec === 6 ? sec : 0
@@ -240,29 +317,35 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     setPlaybackError(null)
   }, [])
 
-  const triggerAudioPlay = useCallback((audio: HTMLAudioElement) => {
-    const seq = ++playSeqRef.current
-    const playPromise = audio.play()
-    if (playPromise && typeof playPromise.then === 'function') {
-      playPromise
-        .then(() => {
-          if (seq !== playSeqRef.current) return
-          setIsPlaying(true)
-          setPlaybackError(null)
-        })
-        .catch((err: unknown) => {
-          if (seq !== playSeqRef.current || isAbortError(err)) return
-          setIsPlaying(false)
-          const msg =
-            err instanceof Error && err.message
-              ? tRef.current('audio.playbackFailed', { message: err.message })
-              : tRef.current('audio.playbackBlockedOrFailed')
-          setPlaybackError(msg)
-        })
-    } else {
-      setIsPlaying(true)
-    }
-  }, [])
+  const triggerAudioPlay = useCallback(
+    (audio: HTMLAudioElement) => {
+      if (normalizeVolumeRef.current || webAudioGraphRef.current) {
+        ensureWebAudioGraph(normalizeVolumeRef.current, true)
+      }
+      const seq = ++playSeqRef.current
+      const playPromise = audio.play()
+      if (playPromise && typeof playPromise.then === 'function') {
+        playPromise
+          .then(() => {
+            if (seq !== playSeqRef.current) return
+            setIsPlaying(true)
+            setPlaybackError(null)
+          })
+          .catch((err: unknown) => {
+            if (seq !== playSeqRef.current || isAbortError(err)) return
+            setIsPlaying(false)
+            const msg =
+              err instanceof Error && err.message
+                ? tRef.current('audio.playbackFailed', { message: err.message })
+                : tRef.current('audio.playbackBlockedOrFailed')
+            setPlaybackError(msg)
+          })
+      } else {
+        setIsPlaying(true)
+      }
+    },
+    [ensureWebAudioGraph],
+  )
 
   // 用 ref 保存最新状态供原生 <audio> ended 事件与会话上报读取
   const stateRef = useRef({
@@ -274,6 +357,21 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     muted,
   })
   stateRef.current = { queue, currentIndex, repeatMode, shuffle, volume, muted }
+
+  const cancelCrossfade = useCallback((clearPendingHandoff = true) => {
+    const deck = preloadAudioRef.current
+    if (deck) {
+      deck.pause()
+    }
+    crossfadeActiveForRef.current = null
+    if (clearPendingHandoff) {
+      pendingHandoffTimeRef.current = 0
+    }
+    const audio = audioRef.current
+    if (audio) {
+      audio.volume = Math.max(0, Math.min(1, stateRef.current.volume))
+    }
+  }, [])
 
   const reportActiveStopped = useCallback(() => {
     const active = activeSessionRef.current
@@ -387,6 +485,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     if (!audio) return
 
     if (!currentTrackId) {
+      pendingHandoffTimeRef.current = 0
       reportActiveStopped()
       playSeqRef.current++
       audio.pause()
@@ -404,9 +503,19 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     }
 
     const streamUrl = getAudioStreamUrl(currentTrackId)
+    const handoffTime = pendingHandoffTimeRef.current
     audio.src = streamUrl
-    audio.currentTime = 0
-    setCurrentTime(0)
+    if (handoffTime > 0) {
+      try {
+        audio.currentTime = handoffTime
+      } catch {
+        // Will be applied in onLoadedMetadata once metadata is ready
+      }
+      setCurrentTime(handoffTime)
+    } else {
+      audio.currentTime = 0
+      setCurrentTime(0)
+    }
     setDuration(currentTrackFallbackDurationRef.current)
     setPlaybackError(null)
 
@@ -434,15 +543,27 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     return () => {
       reportActiveStopped()
+      if (webAudioGraphRef.current) {
+        const graph = webAudioGraphRef.current
+        webAudioGraphRef.current = null
+        if (typeof graph.ctx.close === 'function') {
+          void graph.ctx.close().catch(() => undefined)
+        }
+      }
     }
   }, [reportActiveStopped])
 
   // 同步音量与静音状态
   useEffect(() => {
     const audio = audioRef.current
-    if (!audio) return
-    audio.volume = Math.max(0, Math.min(1, volume))
-    audio.muted = muted
+    if (audio) {
+      audio.volume = Math.max(0, Math.min(1, volume))
+      audio.muted = muted
+    }
+    const deck = preloadAudioRef.current
+    if (deck) {
+      deck.muted = muted
+    }
   }, [volume, muted])
 
   const switchToTrackIndex = useCallback(
@@ -459,35 +580,46 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     [restartSameTrack],
   )
 
+  const advanceNext = useCallback(
+    (preserveHandoff: boolean) => {
+      if (!preserveHandoff) {
+        cancelCrossfade(true)
+      }
+      const { queue: q, currentIndex: idx, repeatMode: rep, shuffle: shuf } = stateRef.current
+      if (q.length === 0) return
+
+      if (shuf && q.length > 1) {
+        let randIdx = idx
+        for (let i = 0; i < 6 && randIdx === idx; i++) {
+          randIdx = Math.floor(Math.random() * q.length)
+        }
+        switchToTrackIndex(randIdx)
+        return
+      }
+
+      if (idx + 1 < q.length) {
+        switchToTrackIndex(idx + 1)
+      } else if (rep === 'all') {
+        switchToTrackIndex(0)
+      } else {
+        // 播放完最后一首且未开启循环：上报停止并暂停播放
+        reportActiveStopped()
+        const audio = audioRef.current
+        if (audio) {
+          audio.pause()
+        }
+        setIsPlaying(false)
+      }
+    },
+    [cancelCrossfade, reportActiveStopped, switchToTrackIndex],
+  )
+
   const next = useCallback(() => {
-    const { queue: q, currentIndex: idx, repeatMode: rep, shuffle: shuf } = stateRef.current
-    if (q.length === 0) return
-
-    if (shuf && q.length > 1) {
-      let randIdx = idx
-      for (let i = 0; i < 6 && randIdx === idx; i++) {
-        randIdx = Math.floor(Math.random() * q.length)
-      }
-      switchToTrackIndex(randIdx)
-      return
-    }
-
-    if (idx + 1 < q.length) {
-      switchToTrackIndex(idx + 1)
-    } else if (rep === 'all') {
-      switchToTrackIndex(0)
-    } else {
-      // 播放完最后一首且未开启循环：上报停止并暂停播放
-      reportActiveStopped()
-      const audio = audioRef.current
-      if (audio) {
-        audio.pause()
-      }
-      setIsPlaying(false)
-    }
-  }, [reportActiveStopped, switchToTrackIndex])
+    advanceNext(false)
+  }, [advanceNext])
 
   const prev = useCallback(() => {
+    cancelCrossfade(true)
     const { queue: q, currentIndex: idx, repeatMode: rep } = stateRef.current
     if (q.length === 0) return
     const audio = audioRef.current
@@ -506,7 +638,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
       setCurrentTime(0)
       reportActiveProgress('TimeUpdate')
     }
-  }, [reportActiveProgress, switchToTrackIndex])
+  }, [cancelCrossfade, reportActiveProgress, switchToTrackIndex])
 
   const playQueue = useCallback(
     (tracks: BaseItemDto[], startIndex = 0) => {
@@ -572,6 +704,9 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
       setIsPlaying(false)
       reportActiveProgress('Pause', true)
     } else {
+      if (normalizeVolumeRef.current || webAudioGraphRef.current) {
+        ensureWebAudioGraph(normalizeVolumeRef.current, true)
+      }
       const noSourceState =
         typeof HTMLMediaElement !== 'undefined' ? HTMLMediaElement.NETWORK_NO_SOURCE : 3
       if (audio.error || audio.networkState === noSourceState) {
@@ -587,10 +722,18 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
       }
       triggerAudioPlay(audio)
     }
-  }, [isPlaying, reportActiveProgress, reportActiveStart, retry, triggerAudioPlay])
+  }, [
+    ensureWebAudioGraph,
+    isPlaying,
+    reportActiveProgress,
+    reportActiveStart,
+    retry,
+    triggerAudioPlay,
+  ])
 
   const seek = useCallback(
     (sec: number) => {
+      cancelCrossfade(true)
       const audio = audioRef.current
       const safeSec = Math.max(0, sec)
       if (audio) {
@@ -606,7 +749,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
         reportActiveProgress('TimeUpdate')
       }
     },
-    [reportActiveProgress],
+    [cancelCrossfade, reportActiveProgress],
   )
 
   const setVolume = useCallback((vol: number) => {
@@ -635,9 +778,10 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
 
   const selectTrackAt = useCallback(
     (index: number) => {
+      cancelCrossfade(true)
       switchToTrackIndex(index)
     },
-    [switchToTrackIndex],
+    [cancelCrossfade, switchToTrackIndex],
   )
 
   const removeFromQueue = useCallback(
@@ -715,6 +859,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
 
   const close = useCallback(
     (clearStorage = true) => {
+      cancelCrossfade(true)
       reportActiveStopped()
       playSeqRef.current++
       const audio = audioRef.current
@@ -737,7 +882,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
         }
       }
     },
-    [reportActiveStopped],
+    [cancelCrossfade, reportActiveStopped],
   )
 
   const prevUserIdRef = useRef<string | null>(authUserId)
@@ -872,11 +1017,12 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     const { repeatMode: rep, queue: q, currentIndex: idx } = stateRef.current
     const curTrack = idx >= 0 && idx < q.length ? q[idx] : null
     if (rep === 'one' && curTrack) {
+      pendingHandoffTimeRef.current = 0
       restartSameTrack(curTrack.Id)
       return
     }
-    next()
-  }, [next, restartSameTrack])
+    advanceNext(true)
+  }, [advanceNext, restartSameTrack])
 
   // 订阅 WebSocket 远端控播指令 (Pause / Unpause / PlayPause / Stop / NextTrack / PreviousTrack / Seek)
   useEffect(() => {
@@ -959,61 +1105,12 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     seek,
   ])
 
-  // Loudness normalization via Web Audio DynamicsCompressorNode + GainNode (safe fallback)
+  // Sync Web Audio normalization parameters only after AudioContext was lazily created on a user gesture
   useEffect(() => {
-    const audio = audioRef.current
-    if (!audio || typeof window === 'undefined') return
-    const AudioCtxCtor =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-    if (!AudioCtxCtor) return
-
-    if (!normalizeVolume && !webAudioGraphRef.current) {
-      return
+    if (webAudioGraphRef.current) {
+      ensureWebAudioGraph(normalizeVolume, false)
     }
-
-    try {
-      let graph = webAudioGraphRef.current
-      if (!graph) {
-        const ctx = new AudioCtxCtor()
-        if (
-          typeof ctx.createMediaElementSource !== 'function' ||
-          typeof ctx.createDynamicsCompressor !== 'function' ||
-          typeof ctx.createGain !== 'function'
-        ) {
-          return
-        }
-        const source = ctx.createMediaElementSource(audio)
-        const compressor = ctx.createDynamicsCompressor()
-        const gain = ctx.createGain()
-        source.connect(compressor)
-        compressor.connect(gain)
-        gain.connect(ctx.destination)
-        graph = { ctx, compressor, gain }
-        webAudioGraphRef.current = graph
-      }
-
-      const now = graph.ctx.currentTime ?? 0
-      if (normalizeVolume) {
-        graph.compressor.threshold.setValueAtTime(-18, now)
-        graph.compressor.knee.setValueAtTime(12, now)
-        graph.compressor.ratio.setValueAtTime(4, now)
-        graph.compressor.attack.setValueAtTime(0.003, now)
-        graph.compressor.release.setValueAtTime(0.25, now)
-        graph.gain.gain.setValueAtTime(1.15, now)
-      } else {
-        graph.compressor.threshold.setValueAtTime(0, now)
-        graph.compressor.knee.setValueAtTime(0, now)
-        graph.compressor.ratio.setValueAtTime(1, now)
-        graph.gain.gain.setValueAtTime(1, now)
-      }
-      if (graph.ctx.state === 'suspended' && isPlaying) {
-        void graph.ctx.resume().catch(() => undefined)
-      }
-    } catch {
-      // Graceful fallback when Web Audio API is unavailable or restricted
-    }
-  }, [normalizeVolume, isPlaying])
+  }, [normalizeVolume, ensureWebAudioGraph])
 
   // Compute upcoming track for gapless preloading & crossfade deck
   const upcomingTrackId = useMemo(() => {
@@ -1123,6 +1220,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
       {children}
       <audio
         ref={audioRef}
+        crossOrigin="anonymous"
         preload="metadata"
         className="hidden"
         onTimeUpdate={(e) => {
@@ -1159,13 +1257,29 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
               const baseVol = Math.max(0, Math.min(1, volume))
               el.volume = Math.max(0, Math.min(1, baseVol * (1 - progress)))
               deck.volume = Math.max(0, Math.min(1, baseVol * progress))
+            } else if (remaining > crossfadeSeconds && crossfadeActiveForRef.current !== null) {
+              cancelCrossfade(true)
             }
+          } else if (crossfadeActiveForRef.current !== null) {
+            cancelCrossfade(true)
           }
         }}
         onLoadedMetadata={(e) => {
           const d = e.currentTarget.duration
           if (Number.isFinite(d) && d > 0) {
             setDuration(d)
+          }
+          if (pendingHandoffTimeRef.current > 0) {
+            const rawHandoff = pendingHandoffTimeRef.current
+            pendingHandoffTimeRef.current = 0
+            const clampedHandoff =
+              Number.isFinite(d) && d > 0 ? Math.min(rawHandoff, Math.max(0, d - 0.1)) : rawHandoff
+            try {
+              e.currentTarget.currentTime = clampedHandoff
+            } catch {
+              // ignore seek errors on unready media
+            }
+            setCurrentTime(clampedHandoff)
           }
         }}
         onDurationChange={(e) => {
@@ -1189,11 +1303,20 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
           setPlaybackError(tRef.current('audio.streamLoadFailed'))
         }}
         onEnded={() => {
+          const deck = preloadAudioRef.current
+          const handoffTime =
+            crossfadeActiveForRef.current === currentTrackId &&
+            deck &&
+            Number.isFinite(deck.currentTime) &&
+            deck.currentTime > 0
+              ? deck.currentTime
+              : 0
+          pendingHandoffTimeRef.current = handoffTime
           if (audioRef.current) {
             audioRef.current.volume = Math.max(0, Math.min(1, volume))
           }
-          if (preloadAudioRef.current) {
-            preloadAudioRef.current.pause()
+          if (deck) {
+            deck.pause()
           }
           crossfadeActiveForRef.current = null
           handleEnded()
@@ -1201,6 +1324,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
       />
       <audio
         ref={preloadAudioRef}
+        crossOrigin="anonymous"
         preload="auto"
         data-testid="audio-preload-deck"
         className="hidden"

@@ -183,6 +183,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		httpx.Error(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, corecloud.ErrInvalidConfig):
 		httpx.Error(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, corecloud.ErrSyncInProgress):
+		httpx.Error(w, http.StatusConflict, err.Error())
 	default:
 		httpx.Error(w, http.StatusBadGateway, err.Error())
 	}

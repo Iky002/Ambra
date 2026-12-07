@@ -26,6 +26,7 @@ const (
 
 	defaultHTTPTimeout    = 30 * time.Second
 	maxResponseBodyBytes  = 16 << 20 // 16 MiB
+	maxErrorBodyBytes     = 512
 	defaultAlistPerPage   = 100
 	maxAlistPages         = 500
 	webdavPropfindPayload = `<?xml version="1.0" encoding="utf-8"?>` +
@@ -152,7 +153,7 @@ func (c *Client) listWebDAV(ctx context.Context, cfg MountConfig, remotePath str
 		return nil, fmt.Errorf("read webdav response: %w", err)
 	}
 	if resp.StatusCode != http.StatusMultiStatus && resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("webdav propfind status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, fmt.Errorf("webdav propfind status %d: %s", resp.StatusCode, truncateErrorBody(body))
 	}
 
 	return parseWebDAVMultistatus(body, baseU, normPath)
@@ -201,12 +202,12 @@ func parseWebDAVMultistatus(body []byte, baseU *url.URL, requestedRelPath string
 			continue
 		}
 		resolvedU := baseU.ResolveReference(hrefU)
-
-		// Decode href path to compare against basePath and requestedRelPath.
-		decodedPath := hrefU.Path
-		if unescaped, uerr := url.PathUnescape(hrefU.Path); uerr == nil {
-			decodedPath = unescaped
+		if !sameURLOrigin(baseU.String(), resolvedU.String()) {
+			continue
 		}
+
+		// url.Parse already unescapes hrefU.Path; avoid double PathUnescape.
+		decodedPath := hrefU.Path
 		relPath := stripBasePathPrefix(decodedPath, basePath)
 
 		relClean := strings.TrimRight(relPath, "/")
@@ -368,7 +369,7 @@ func (c *Client) listAlist(ctx context.Context, cfg MountConfig, remotePath stri
 			return nil, fmt.Errorf("read alist response: %w", readErr)
 		}
 		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("alist list status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			return nil, fmt.Errorf("alist list status %d: %s", resp.StatusCode, truncateErrorBody(body))
 		}
 
 		var apiResp alistListResponse
@@ -376,7 +377,7 @@ func (c *Client) listAlist(ctx context.Context, cfg MountConfig, remotePath stri
 			return nil, fmt.Errorf("decode alist response: %w", err)
 		}
 		if apiResp.Code != 200 {
-			msg := strings.TrimSpace(apiResp.Message)
+			msg := truncateErrorBody([]byte(apiResp.Message))
 			if msg == "" {
 				msg = "unknown error"
 			}
@@ -392,8 +393,9 @@ func (c *Client) listAlist(ctx context.Context, cfg MountConfig, remotePath stri
 				entryPath = "/" + entryPath
 			}
 
-			rawURL := strings.TrimSpace(item.RawURL)
-			if rawURL == "" && !item.IsDir {
+			var rawURL string
+			if !item.IsDir {
+				// Prefer durable Alist/OpenList /d/<path>?sign=<sign> URL over ephemeral expiring item.RawURL.
 				rawURL = buildAlistDownloadURL(baseU, entryPath, item.Sign)
 			}
 
@@ -512,9 +514,19 @@ func sortRemoteEntries(entries []RemoteEntry) {
 	})
 }
 
+func truncateErrorBody(body []byte) string {
+	s := strings.TrimSpace(string(body))
+	if len(s) <= maxErrorBodyBytes {
+		return s
+	}
+	return s[:maxErrorBodyBytes] + "..."
+}
+
 var (
 	// ErrMountNotFound is returned when a requested mount ID does not exist.
 	ErrMountNotFound = errors.New("cloud mount not found")
 	// ErrInvalidConfig is returned when mount configuration fails validation.
 	ErrInvalidConfig = errors.New("invalid cloud mount config")
+	// ErrSyncInProgress is returned when a sync is already running for the requested mount.
+	ErrSyncInProgress = errors.New("cloud mount sync already in progress")
 )
