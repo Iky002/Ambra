@@ -21,6 +21,8 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/ambra-media/ambra/internal/api/handlers/audio"
+	bookshandler "github.com/ambra-media/ambra/internal/api/handlers/books"
+	casthandler "github.com/ambra-media/ambra/internal/api/handlers/cast"
 	"github.com/ambra-media/ambra/internal/api/handlers/catalog"
 	cloudsynchandler "github.com/ambra-media/ambra/internal/api/handlers/cloudsync"
 	"github.com/ambra-media/ambra/internal/api/handlers/collections"
@@ -39,6 +41,7 @@ import (
 	"github.com/ambra-media/ambra/internal/api/handlers/ops"
 	"github.com/ambra-media/ambra/internal/api/handlers/pluginadmin"
 	"github.com/ambra-media/ambra/internal/api/handlers/quickconnect"
+	"github.com/ambra-media/ambra/internal/api/handlers/requests"
 	"github.com/ambra-media/ambra/internal/api/handlers/streaming"
 	syncapi "github.com/ambra-media/ambra/internal/api/handlers/sync"
 	"github.com/ambra-media/ambra/internal/api/handlers/system"
@@ -50,6 +53,7 @@ import (
 	"github.com/ambra-media/ambra/internal/config"
 	"github.com/ambra-media/ambra/internal/core/auth"
 	"github.com/ambra-media/ambra/internal/core/budget"
+	corecast "github.com/ambra-media/ambra/internal/core/cast"
 	corecloud "github.com/ambra-media/ambra/internal/core/cloudsync"
 	"github.com/ambra-media/ambra/internal/core/dvr"
 	"github.com/ambra-media/ambra/internal/core/governance"
@@ -68,6 +72,7 @@ import (
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
 	"github.com/ambra-media/ambra/internal/plugins"
+	"github.com/ambra-media/ambra/internal/plugins/arr"
 	"github.com/ambra-media/ambra/internal/plugins/bangumi"
 	"github.com/ambra-media/ambra/internal/plugins/douban"
 	"github.com/ambra-media/ambra/internal/plugins/ext"
@@ -148,6 +153,8 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	registry.Register(strm.New(snap.EnableSTRM302))
 	traktPlugin := trakt.New()
 	registry.Register(traktPlugin)
+	arrPlugin := arr.New()
+	registry.Register(arrPlugin)
 	registry.Register(subtitles.NewOpenSubtitles())
 	registry.Register(subtitles.NewAssrt())
 	registry.Register(subtitles.NewZimuku())
@@ -343,6 +350,17 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 
 	pluginAdminH := pluginadmin.New(registry, store)
 	pluginAdminH.SetPluginsDir(pluginsDir)
+	pluginAdminH.SetOnMarketplaceInstalled(func(_ string) error {
+		if _, lErr := extLoader.LoadFromDir(pluginsDir, registry); lErr != nil {
+			slog.Warn("marketplace reload external HTTP plugins warning", "dir", pluginsDir, "error", lErr)
+		}
+		if wHost != nil {
+			if _, wErr := wHost.LoadFromDir(context.Background(), pluginsDir, registry); wErr != nil {
+				slog.Warn("marketplace reload WASM plugins warning", "dir", pluginsDir, "error", wErr)
+			}
+		}
+		return nil
+	})
 	pluginAdminH.SetOnConfigSavedWithIncoming(func(pluginID string, saved, incoming map[string]any) {
 		normSaved := make(map[string]any, len(saved))
 		for k, v := range saved {
@@ -731,11 +749,41 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	})
 
 	var compatExtSvc *compatext.Handler
+	requestsH := requests.New(store, libRepo, userRepo, arrPlugin, rankingsSvc, &requestNotifierAdapter{h: notifH})
+	requestsH.RegisterRoutes(mediaMux, requests.AuthFuncs{
+		RequireAuth:   authMW.RequireAuth,
+		RequireAdmin:  authMW.RequireAdmin,
+		UserIDFromCtx: userIDFromCtx,
+	})
+	bus.Subscribe(eventbus.EventLibraryChanged, func(c context.Context, _ eventbus.Event) {
+		go func() {
+			syncCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if _, err := requestsH.SyncAvailable(syncCtx); err != nil {
+				slog.Warn("auto-sync available media requests failed", "error", err)
+			}
+		}()
+	})
+
+	castMgr := corecast.NewManager()
+	casthandler.New(castMgr, libRepo, userRepo).RegisterRoutes(mediaMux, casthandler.AuthFuncs{
+		RequireAuth:   authMW.RequireAuth,
+		RequireAdmin:  authMW.RequireAdmin,
+		UserIDFromCtx: userIDFromCtx,
+	})
+
+	bookshandler.New(libRepo, userRepo, store).RegisterRoutes(mediaMux, bookshandler.AuthFuncs{
+		RequireAuth:   authMW.RequireAuth,
+		RequireAdmin:  authMW.RequireAdmin,
+		UserIDFromCtx: userIDFromCtx,
+	})
+
 	purgeUserArtifacts := func(c context.Context, userID string) {
 		notifH.PurgeUser(c, userID)
 		opsH.PurgeUser(c, userID)
 		syncH.PurgeUser(c, userID)
 		collectionsH.PurgeUser(c, userID)
+		_, _ = store.PurgeMediaRequestsByUser(c, userID)
 		if compatExtSvc != nil {
 			compatExtSvc.PurgeUser(c, userID)
 		}
@@ -1522,3 +1570,20 @@ func loadSavedTMDBBaseURLAndKey(ctx context.Context, userRepo *sqlite.UserRepo, 
 	return effBaseURL, savedKey
 }
 
+type requestNotifierAdapter struct {
+	h *notifications.Handler
+}
+
+func (a *requestNotifierAdapter) NotifyUser(ctx context.Context, userID, title, body, urlStr string) error {
+	if a == nil || a.h == nil {
+		return nil
+	}
+	return a.h.NotifyUser(ctx, userID, title, body, urlStr, "MediaRequest")
+}
+
+func (a *requestNotifierAdapter) NotifyAdmins(ctx context.Context, title, body, urlStr string) error {
+	if a == nil || a.h == nil {
+		return nil
+	}
+	return a.h.NotifyAdmin(ctx, title, body, urlStr, "MediaRequest")
+}

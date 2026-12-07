@@ -1,0 +1,532 @@
+package books
+
+import (
+	"archive/zip"
+	"bytes"
+	"errors"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func makeTinyPNG(t *testing.T, r, g, b uint8) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	c := color.RGBA{R: r, G: g, B: b, A: 255}
+	img.Set(0, 0, c)
+	img.Set(1, 0, c)
+	img.Set(0, 1, c)
+	img.Set(1, 1, c)
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func writeZipFixture(t *testing.T, dest string, files map[string][]byte) {
+	t.Helper()
+	f, err := os.Create(dest)
+	if err != nil {
+		t.Fatalf("create zip %s: %v", dest, err)
+	}
+	defer f.Close()
+	zw := zip.NewWriter(f)
+	for name, content := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create %s: %v", name, err)
+		}
+		if _, err := w.Write(content); err != nil {
+			t.Fatalf("zip write %s: %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+}
+
+func TestInspectAndReadEPUB_FullFeatures(t *testing.T) {
+	dir := t.TempDir()
+	epubPath := filepath.Join(dir, "dune_book.epub")
+	coverPNG := makeTinyPNG(t, 200, 120, 40)
+	figPNG := makeTinyPNG(t, 10, 20, 30)
+
+	containerXML := `<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`
+
+	contentOPF := `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Dune</dc:title>
+    <dc:creator>Frank Herbert</dc:creator>
+    <dc:description>&lt;p&gt;Desert planet Arrakis.&lt;/p&gt;</dc:description>
+    <dc:language>en</dc:language>
+    <meta name="cover" content="cover-img"/>
+  </metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="cover-img" href="images/cover.png" media-type="image/png"/>
+    <item id="fig1" href="images/fig 1.png" media-type="image/png"/>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch3" href="text/ch3.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="ch1"/>
+    <itemref idref="ch2"/>
+    <itemref idref="ch3"/>
+    <itemref idref="missing-id"/>
+  </spine>
+</package>`
+
+	navXHTML := `<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body>
+  <nav epub:type="toc">
+    <ol>
+      <li><a href="text/ch1.xhtml#top"><span>Book One: Dune</span></a></li>
+    </ol>
+  </nav>
+</body>
+</html>`
+
+	tocNCX := `<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <navMap>
+    <navPoint id="np1">
+      <navLabel><text>Book One NCX</text></navLabel>
+      <content src="text/ch1.xhtml"/>
+      <navPoint id="np2">
+        <navLabel><text>Book Two: Muad'Dib</text></navLabel>
+        <content src="text/ch2.xhtml#sec1"/>
+      </navPoint>
+    </navPoint>
+  </navMap>
+</ncx>`
+
+	ch1XHTML := `<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>Ch1</title><style>body { color: red; }</style></head>
+<body>
+  <h1 onclick="alert(1)" onmouseover='evil()' onload=bad()>Beginning</h1>
+  <script>alert('xss')</script>
+  <iframe src="https://evil.example"></iframe>
+  <object data="evil.swf"></object>
+  <embed src="evil.swf"/>
+  <form action="javascript:steal()"><input type="text"/></form>
+  <p>A beginning is the time for taking the most delicate care.</p>
+  <img src="../images/fig%201.png" alt="Figure"/>
+  <a href="javascript:alert(2)">Bad Link</a>
+  <a href="../images/cover.png">View Cover</a>
+  <a href="https://example.com/ref">External</a>
+  <svg><image xlink:href="../images/cover.png"/></svg>
+</body>
+</html>`
+
+	ch2XHTML := `<p>Plain body without html wrapper</p>`
+	ch3XHTML := `<html><body><p>Fallback chapter title</p></body></html>`
+
+	writeZipFixture(t, epubPath, map[string][]byte{
+		"META-INF/container.xml": []byte(containerXML),
+		"OEBPS/content.opf":      []byte(contentOPF),
+		"OEBPS/nav.xhtml":        []byte(navXHTML),
+		"OEBPS/toc.ncx":          []byte(tocNCX),
+		"OEBPS/images/cover.png": coverPNG,
+		"OEBPS/images/fig 1.png": figPNG,
+		"OEBPS/text/ch1.xhtml":   []byte(ch1XHTML),
+		"OEBPS/text/ch2.xhtml":   []byte(ch2XHTML),
+		"OEBPS/text/ch3.xhtml":   []byte(ch3XHTML),
+	})
+
+	meta, err := Inspect(epubPath)
+	if err != nil {
+		t.Fatalf("Inspect epub: %v", err)
+	}
+	if meta.Format != "epub" {
+		t.Fatalf("format = %q, want epub", meta.Format)
+	}
+	if meta.Title != "Dune" {
+		t.Fatalf("title = %q, want Dune", meta.Title)
+	}
+	if meta.Author != "Frank Herbert" {
+		t.Fatalf("author = %q, want Frank Herbert", meta.Author)
+	}
+	if meta.Overview != "Desert planet Arrakis." {
+		t.Fatalf("overview = %q", meta.Overview)
+	}
+	if meta.Language != "en" {
+		t.Fatalf("language = %q, want en", meta.Language)
+	}
+	if meta.PageCount != 3 || len(meta.Chapters) != 3 {
+		t.Fatalf("chapters len = %d, page_count = %d, want 3", len(meta.Chapters), meta.PageCount)
+	}
+	if meta.Chapters[0].Title != "Book One: Dune" {
+		t.Fatalf("ch0 title = %q, want Book One: Dune (EPUB3 nav)", meta.Chapters[0].Title)
+	}
+	if meta.Chapters[1].Title != "Book Two: Muad'Dib" {
+		t.Fatalf("ch1 title = %q, want Book Two: Muad'Dib (NCX)", meta.Chapters[1].Title)
+	}
+	if meta.Chapters[2].Title != "Chapter 3" {
+		t.Fatalf("ch2 title = %q, want Chapter 3 (fallback)", meta.Chapters[2].Title)
+	}
+	if !bytes.Equal(meta.CoverBytes, coverPNG) || meta.CoverExt != ".png" {
+		t.Fatalf("cover mismatch: len=%d ext=%q", len(meta.CoverBytes), meta.CoverExt)
+	}
+
+	title, sanitized, err := ReadChapterHTML(epubPath, 0, "/Books/book-1/Resource/")
+	if err != nil {
+		t.Fatalf("ReadChapterHTML(0): %v", err)
+	}
+	if title != "Book One: Dune" {
+		t.Fatalf("title = %q", title)
+	}
+	for _, forbidden := range []string{"<script", "<iframe", "<object", "<embed", "<form", "onclick=", "onmouseover=", "onload=", "javascript:"} {
+		if strings.Contains(strings.ToLower(sanitized), forbidden) {
+			t.Errorf("sanitized HTML still contains forbidden %q: %s", forbidden, sanitized)
+		}
+	}
+	if !strings.Contains(sanitized, `src="/Books/book-1/Resource/OEBPS/images/fig%201.png"`) {
+		t.Errorf("expected rewritten img src, got: %s", sanitized)
+	}
+	if !strings.Contains(sanitized, `href="/Books/book-1/Resource/OEBPS/images/cover.png"`) {
+		t.Errorf("expected rewritten image href, got: %s", sanitized)
+	}
+	if !strings.Contains(sanitized, `xlink:href="/Books/book-1/Resource/OEBPS/images/cover.png"`) {
+		t.Errorf("expected rewritten xlink:href, got: %s", sanitized)
+	}
+	if !strings.Contains(sanitized, `href="https://example.com/ref"`) {
+		t.Errorf("expected external href preserved, got: %s", sanitized)
+	}
+
+	// Chapter without <body> wrapper
+	_, ch2HTML, err := ReadChapterHTML(epubPath, 1, "/Books/book-1/Resource/")
+	if err != nil || !strings.Contains(ch2HTML, "Plain body") {
+		t.Fatalf("ReadChapterHTML(1) = %q, err=%v", ch2HTML, err)
+	}
+
+	// Out of range chapter
+	if _, _, err := ReadChapterHTML(epubPath, -1, "/"); !errors.Is(err, ErrChapterOutOfRange) {
+		t.Fatalf("expected ErrChapterOutOfRange for -1, got %v", err)
+	}
+	if _, _, err := ReadChapterHTML(epubPath, 99, "/"); !errors.Is(err, ErrChapterOutOfRange) {
+		t.Fatalf("expected ErrChapterOutOfRange for 99, got %v", err)
+	}
+
+	// ReadResource valid + traversal rejection
+	resData, ct, err := ReadResource(epubPath, "OEBPS/images/fig%201.png")
+	if err != nil {
+		t.Fatalf("ReadResource valid: %v", err)
+	}
+	if !bytes.Equal(resData, figPNG) || ct != "image/png" {
+		t.Fatalf("resource mismatch: len=%d ct=%q", len(resData), ct)
+	}
+	for _, badPath := range []string{"", "../secret", "OEBPS/../../etc/passwd", "OEBPS/%2e%2e/secret", "foo\\bar.png", "a\x00b"} {
+		if _, _, err := ReadResource(epubPath, badPath); !errors.Is(err, ErrInvalidPath) {
+			t.Errorf("ReadResource(%q) err = %v, want ErrInvalidPath", badPath, err)
+		}
+	}
+	if _, _, err := ReadResource(epubPath, "OEBPS/does-not-exist.png"); !errors.Is(err, ErrResourceNotFound) {
+		t.Fatalf("expected ErrResourceNotFound, got %v", err)
+	}
+}
+
+func TestInspectEPUB_CoverDetectionFallbacks(t *testing.T) {
+	dir := t.TempDir()
+	coverPNG := makeTinyPNG(t, 1, 2, 3)
+
+	// Case 1: properties="cover-image"
+	epub1 := filepath.Join(dir, "prop_cover.epub")
+	writeZipFixture(t, epub1, map[string][]byte{
+		"META-INF/container.xml": []byte(`<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>`),
+		"content.opf": []byte(`<package><metadata></metadata><manifest>
+			<item id="c" href="art.png" media-type="image/png" properties="cover-image"/>
+			<item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+		</manifest><spine><itemref idref="ch1"/></spine></package>`),
+		"art.png":   coverPNG,
+		"ch1.xhtml": []byte(`<body>hi</body>`),
+	})
+	m1, err := Inspect(epub1)
+	if err != nil {
+		t.Fatalf("Inspect prop_cover: %v", err)
+	}
+	if m1.Title != "prop cover" {
+		t.Fatalf("fallback title = %q, want 'prop cover'", m1.Title)
+	}
+	if !bytes.Equal(m1.CoverBytes, coverPNG) {
+		t.Fatalf("expected cover via properties=cover-image")
+	}
+
+	// Case 2: id contains "cover"
+	epub2 := filepath.Join(dir, "id_cover.epub")
+	writeZipFixture(t, epub2, map[string][]byte{
+		"META-INF/container.xml": []byte(`<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>`),
+		"content.opf": []byte(`<package><metadata></metadata><manifest>
+			<item id="book-cover-art" href="front.jpeg" media-type="image/jpeg"/>
+		</manifest><spine></spine></package>`),
+		"front.jpeg": []byte{0xFF, 0xD8, 0xFF, 0xE0},
+	})
+	m2, err := Inspect(epub2)
+	if err != nil {
+		t.Fatalf("Inspect id_cover: %v", err)
+	}
+	if len(m2.CoverBytes) != 4 || m2.CoverExt != ".jpg" {
+		t.Fatalf("expected cover via id heuristic, got len=%d ext=%q", len(m2.CoverBytes), m2.CoverExt)
+	}
+}
+
+func TestInspectAndReadCBZ(t *testing.T) {
+	dir := t.TempDir()
+	cbzPath := filepath.Join(dir, "One_Piece_Vol1.cbz")
+	p1 := makeTinyPNG(t, 1, 1, 1)
+	p2 := makeTinyPNG(t, 2, 2, 2)
+	p10 := makeTinyPNG(t, 10, 10, 10)
+
+	writeZipFixture(t, cbzPath, map[string][]byte{
+		"__MACOSX/page1.png": []byte("junk"),
+		".DS_Store":          []byte("junk"),
+		"notes.txt":          []byte("ignore"),
+		"page10.png":         p10,
+		"page2.png":          p2,
+		"page1.png":          p1,
+	})
+
+	meta, err := Inspect(cbzPath)
+	if err != nil {
+		t.Fatalf("Inspect cbz: %v", err)
+	}
+	if meta.Format != "cbz" || meta.Title != "One Piece Vol1" || meta.PageCount != 3 {
+		t.Fatalf("unexpected cbz meta: %+v", meta)
+	}
+	if !bytes.Equal(meta.CoverBytes, p1) || meta.CoverExt != ".png" {
+		t.Fatalf("expected page1.png as cover")
+	}
+
+	got0, ct0, err := ReadPage(cbzPath, 0)
+	if err != nil || !bytes.Equal(got0, p1) || ct0 != "image/png" {
+		t.Fatalf("ReadPage(0): ct=%q err=%v", ct0, err)
+	}
+	got1, _, err := ReadPage(cbzPath, 1)
+	if err != nil || !bytes.Equal(got1, p2) {
+		t.Fatalf("ReadPage(1) should be page2.png (natural sort before page10.png): err=%v", err)
+	}
+	got2, _, err := ReadPage(cbzPath, 2)
+	if err != nil || !bytes.Equal(got2, p10) {
+		t.Fatalf("ReadPage(2) should be page10.png: err=%v", err)
+	}
+	if _, _, err := ReadPage(cbzPath, -1); !errors.Is(err, ErrPageOutOfRange) {
+		t.Fatalf("expected ErrPageOutOfRange for -1, got %v", err)
+	}
+	if _, _, err := ReadPage(cbzPath, 3); !errors.Is(err, ErrPageOutOfRange) {
+		t.Fatalf("expected ErrPageOutOfRange for 3, got %v", err)
+	}
+}
+
+func TestInspectPDF(t *testing.T) {
+	dir := t.TempDir()
+
+	// Valid PDF with /Type /Pages /Count 5
+	pdf1 := filepath.Join(dir, "Go_Programming.pdf")
+	content1 := "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 5 >> endobj\n3 0 obj << /Type /Page >> endobj\n%%EOF\n"
+	if err := os.WriteFile(pdf1, []byte(content1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m1, err := Inspect(pdf1)
+	if err != nil {
+		t.Fatalf("Inspect pdf1: %v", err)
+	}
+	if m1.Format != "pdf" || m1.Title != "Go Programming" || m1.PageCount != 5 {
+		t.Fatalf("unexpected pdf1 meta: %+v", m1)
+	}
+
+	// Valid PDF without /Count, relying on /Type /Page counting
+	pdf2 := filepath.Join(dir, "Scanned.pdf")
+	content2 := "%PDF-1.7\n1 0 obj << /Type /Pages >> endobj\n2 0 obj << /Type /Page >> endobj\n3 0 obj << /Type /Page /Parent 1 0 R >> endobj\n"
+	if err := os.WriteFile(pdf2, []byte(content2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m2, err := Inspect(pdf2)
+	if err != nil {
+		t.Fatalf("Inspect pdf2: %v", err)
+	}
+	if m2.PageCount != 2 {
+		t.Fatalf("pdf2 page count = %d, want 2", m2.PageCount)
+	}
+
+	// Invalid PDF header
+	badPDF := filepath.Join(dir, "not_a_pdf.pdf")
+	if err := os.WriteFile(badPDF, []byte("hello world"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Inspect(badPDF); !errors.Is(err, ErrInvalidBook) {
+		t.Fatalf("expected ErrInvalidBook for bad PDF, got %v", err)
+	}
+
+	// Unsupported extension
+	if _, err := Inspect(filepath.Join(dir, "readme.txt")); !errors.Is(err, ErrUnsupportedFormat) {
+		t.Fatalf("expected ErrUnsupportedFormat, got %v", err)
+	}
+}
+
+func TestNaturalLessAndHelpers(t *testing.T) {
+	if !naturalLess("page2.jpg", "page10.jpg") {
+		t.Error("expected page2.jpg < page10.jpg")
+	}
+	if !naturalLess("ch1/p1.png", "ch1/p01.png") {
+		t.Error("expected p1.png < p01.png")
+	}
+	if naturalLess("page10.jpg", "page2.jpg") {
+		t.Error("expected !(page10.jpg < page2.jpg)")
+	}
+	if contentTypeForExt(".webp") != "image/webp" || contentTypeForExt(".woff2") != "font/woff2" || contentTypeForExt(".unknown") != "application/octet-stream" {
+		t.Error("unexpected contentTypeForExt result")
+	}
+	if extForImageMediaType("image/webp; charset=binary") != ".webp" || extForImageMediaType("text/plain") != "" {
+		t.Error("unexpected extForImageMediaType result")
+	}
+}
+
+func TestBookErrorPathsAndCoverage(t *testing.T) {
+	dir := t.TempDir()
+
+	// Missing files
+	if _, err := Inspect(filepath.Join(dir, "missing.pdf")); err == nil {
+		t.Error("expected error for missing pdf")
+	}
+	if _, err := Inspect(filepath.Join(dir, "missing.cbz")); !errors.Is(err, ErrInvalidBook) {
+		t.Errorf("expected ErrInvalidBook for missing cbz, got %v", err)
+	}
+	if _, _, err := ReadPage(filepath.Join(dir, "missing.cbz"), 0); !errors.Is(err, ErrInvalidBook) {
+		t.Errorf("expected ErrInvalidBook for ReadPage on missing cbz, got %v", err)
+	}
+	if _, err := Inspect(filepath.Join(dir, "missing.epub")); !errors.Is(err, ErrInvalidBook) {
+		t.Errorf("expected ErrInvalidBook for missing epub, got %v", err)
+	}
+	if _, _, err := ReadChapterHTML(filepath.Join(dir, "missing.epub"), 0, "/"); !errors.Is(err, ErrInvalidBook) {
+		t.Errorf("expected ErrInvalidBook for ReadChapterHTML on missing epub, got %v", err)
+	}
+	if _, _, err := ReadResource(filepath.Join(dir, "missing.epub"), "a.png"); !errors.Is(err, ErrInvalidBook) {
+		t.Errorf("expected ErrInvalidBook for ReadResource on missing epub, got %v", err)
+	}
+
+	// EPUB missing container.xml
+	noContainer := filepath.Join(dir, "no_container.epub")
+	writeZipFixture(t, noContainer, map[string][]byte{"a.txt": []byte("hi")})
+	if _, err := Inspect(noContainer); !errors.Is(err, ErrInvalidBook) {
+		t.Errorf("expected ErrInvalidBook for missing container.xml, got %v", err)
+	}
+
+	// EPUB invalid container XML
+	badContainer := filepath.Join(dir, "bad_container.epub")
+	writeZipFixture(t, badContainer, map[string][]byte{"META-INF/container.xml": []byte("<broken")})
+	if _, err := Inspect(badContainer); !errors.Is(err, ErrInvalidBook) {
+		t.Errorf("expected ErrInvalidBook for bad container XML, got %v", err)
+	}
+
+	// EPUB empty rootfile
+	emptyRoot := filepath.Join(dir, "empty_root.epub")
+	writeZipFixture(t, emptyRoot, map[string][]byte{"META-INF/container.xml": []byte("<container><rootfiles></rootfiles></container>")})
+	if _, err := Inspect(emptyRoot); !errors.Is(err, ErrInvalidBook) {
+		t.Errorf("expected ErrInvalidBook for empty rootfiles, got %v", err)
+	}
+
+	// EPUB missing OPF
+	missingOPF := filepath.Join(dir, "missing_opf.epub")
+	writeZipFixture(t, missingOPF, map[string][]byte{"META-INF/container.xml": []byte(`<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>`)})
+	if _, err := Inspect(missingOPF); !errors.Is(err, ErrInvalidBook) {
+		t.Errorf("expected ErrInvalidBook for missing OPF, got %v", err)
+	}
+
+	// EPUB invalid OPF XML
+	badOPF := filepath.Join(dir, "bad_opf.epub")
+	writeZipFixture(t, badOPF, map[string][]byte{
+		"META-INF/container.xml": []byte(`<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>`),
+		"content.opf":            []byte(`<package><broken`),
+	})
+	if _, err := Inspect(badOPF); !errors.Is(err, ErrInvalidBook) {
+		t.Errorf("expected ErrInvalidBook for bad OPF XML, got %v", err)
+	}
+
+	// EPUB with meta cover by href, NCX by media-type (no spine toc attr), nav without type="toc", and missing chapter file
+	metaHrefEPUB := filepath.Join(dir, "meta_href.epub")
+	writeZipFixture(t, metaHrefEPUB, map[string][]byte{
+		"META-INF/container.xml": []byte(`<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>`),
+		"content.opf": []byte(`<package><metadata><meta name="cover" content="c.jpeg"/></metadata>
+			<manifest>
+				<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+				<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+				<item id="img" href="c.jpeg" media-type="application/octet-stream"/>
+				<item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+				<item id="ch2" href="missing_ch.xhtml" media-type="application/xhtml+xml"/>
+			</manifest>
+			<spine><itemref idref="ch1"/><itemref idref="ch2"/></spine></package>`),
+		"nav.xhtml": []byte(`<html><body><nav><ol><li><a href="ch1.xhtml">Nav Ch1</a></li></ol></nav></body></html>`),
+		"toc.ncx":   []byte(`<ncx><navMap><navPoint><navLabel><text>NCX Ch2</text></navLabel><content src="missing_ch.xhtml"/></navPoint></navMap></ncx>`),
+		"c.jpeg":    []byte{0xFF, 0xD8, 0xFF},
+		"ch1.xhtml": []byte(`<body><a href="vbscript:evil()">x</a><img src="data:image/png;base64,AA=="/></body>`),
+	})
+	m, err := Inspect(metaHrefEPUB)
+	if err != nil {
+		t.Fatalf("Inspect meta_href: %v", err)
+	}
+	if m.CoverExt != ".jpg" || len(m.CoverBytes) != 3 {
+		t.Fatalf("expected cover via href match with .jpg ext, got ext=%q len=%d", m.CoverExt, len(m.CoverBytes))
+	}
+	if len(m.Chapters) != 2 || m.Chapters[0].Title != "Nav Ch1" || m.Chapters[1].Title != "NCX Ch2" {
+		t.Fatalf("unexpected chapters: %+v", m.Chapters)
+	}
+	_, html1, err := ReadChapterHTML(metaHrefEPUB, 0, "/res/")
+	if err != nil || strings.Contains(html1, "vbscript:") || !strings.Contains(html1, "data:image/png") {
+		t.Fatalf("unexpected ch1 html: %q err=%v", html1, err)
+	}
+	if _, _, err := ReadChapterHTML(metaHrefEPUB, 1, "/res/"); !errors.Is(err, ErrResourceNotFound) {
+		t.Fatalf("expected ErrResourceNotFound for missing chapter file, got %v", err)
+	}
+
+	// CBZ with directory entry and .jpeg cover + uppercase natural sort
+	cbzDir := filepath.Join(dir, "with_dir.cbz")
+	f, err := os.Create(cbzDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	_, _ = zw.Create("pages/")
+	w1, _ := zw.Create("pages/Page10.JPEG")
+	_, _ = w1.Write([]byte{0xFF, 0xD8, 0xFF, 0xE0})
+	w2, _ := zw.Create("pages/page2.jpeg")
+	_, _ = w2.Write([]byte{0xFF, 0xD8, 0xFF, 0xE1})
+	_ = zw.Close()
+	_ = f.Close()
+
+	cm, err := Inspect(cbzDir)
+	if err != nil || cm.PageCount != 2 || cm.CoverExt != ".jpg" {
+		t.Fatalf("unexpected cbz with_dir: %+v err=%v", cm, err)
+	}
+
+	// Exercise all contentTypeForExt, extForImageMediaType, cleanTitleFromFilename, naturalLess branches
+	exts := []string{".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".svg", ".css", ".xhtml", ".html", ".xml", ".woff", ".woff2", ".ttf", ".otf", ".pdf", ".epub", ".cbz", ".bin"}
+	for _, e := range exts {
+		if contentTypeForExt(e) == "" {
+			t.Errorf("empty content type for %s", e)
+		}
+	}
+	mts := []string{"image/jpeg", "image/png", "image/webp", "image/gif", "image/avif", "application/pdf"}
+	for _, mt := range mts {
+		_ = extForImageMediaType(mt)
+	}
+	if cleanTitleFromFilename("/tmp/.epub") != "Untitled" {
+		t.Errorf("expected Untitled, got %q", cleanTitleFromFilename("/tmp/.epub"))
+	}
+	if !naturalLess("A", "b") || !naturalLess("a", "ab") || naturalLess("a", "a") {
+		t.Error("unexpected naturalLess edge case")
+	}
+}

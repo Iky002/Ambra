@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
   Bookmark,
+  BookOpen,
   Building2,
   Check,
   CheckCircle2,
@@ -180,6 +181,35 @@ export function ItemDetailPage() {
   const isMusicAlbum = item?.Type === 'MusicAlbum'
   const isMusicArtist = item?.Type === 'MusicArtist'
   const isAudio = item?.Type === 'Audio'
+  const isBook = item?.Type === 'Book'
+  const isBoxSet = item?.Type === 'BoxSet'
+
+  const [missingEpisodesOpen, setMissingEpisodesOpen] = useState(false)
+  const [missingCollectionOpen, setMissingCollectionOpen] = useState(false)
+
+  const { data: missingEpisodesData } = useQuery({
+    queryKey: ['missingEpisodes', auth?.userId, item?.Id],
+    queryFn: () =>
+      api.getMissingEpisodes({ userId: auth?.userId, seriesId: item!.Id }).catch(() => ({
+        Items: [],
+        TotalRecordCount: 0,
+      })),
+    enabled: Boolean(id && item?.Id && isSeries),
+    staleTime: 60_000,
+  })
+  const missingEpisodes = missingEpisodesData?.Items || []
+
+  const { data: missingCollectionData } = useQuery({
+    queryKey: ['missingCollection', item?.Id, auth?.userId],
+    queryFn: () =>
+      api.getCollectionMissing(item!.Id, auth?.userId).catch(() => ({
+        Items: [],
+        TotalRecordCount: 0,
+      })),
+    enabled: Boolean(id && item?.Id && isBoxSet),
+    staleTime: 60_000,
+  })
+  const missingCollectionItems = missingCollectionData?.Items || []
 
   const { data: albumTracksData, isLoading: albumTracksLoading } = useQuery({
     queryKey: ['albumTracks', id, userId],
@@ -1140,6 +1170,16 @@ export function ItemDetailPage() {
                       <span>{t('collections.playAll')}</span>
                     </button>
                   ) : null
+                ) : isBook ? (
+                  <button
+                    type="button"
+                    data-testid="item-read-book-btn"
+                    onClick={() => navigate(`/book/${encodeURIComponent(item.Id)}`)}
+                    className="inline-flex items-center gap-2 rounded-xl bg-amber-500 px-6 py-3 text-sm font-semibold text-zinc-950 shadow-lg shadow-amber-500/25 transition-all duration-200 hover:-translate-y-0.5 hover:bg-amber-400 active:scale-[0.97]"
+                  >
+                    <BookOpen className="h-4 w-4" />
+                    <span>{t('bookReader.readNow')}</span>
+                  </button>
                 ) : isAudio ? (
                   <button
                     type="button"
@@ -1254,7 +1294,11 @@ export function ItemDetailPage() {
                   </button>
                 )}
 
-                {!isMusicAlbum && !isMusicArtist && !isAudio && (!isSeries || primarySeriesTarget) && (
+                {!isBook &&
+                  !isMusicAlbum &&
+                  !isMusicArtist &&
+                  !isAudio &&
+                  (!isSeries || primarySeriesTarget) && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1816,6 +1860,113 @@ export function ItemDetailPage() {
                     </div>
                   )
                 })}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* 剧集：缺失剧集提示与折叠列表 */}
+      {isSeries && missingEpisodes.length > 0 && (
+        <section
+          data-testid="missing-episodes-section"
+          className="mx-auto max-w-7xl px-4 pt-6 lg:px-8"
+        >
+          <div className="overflow-hidden rounded-2xl border border-amber-400/25 bg-amber-500/[0.06]">
+            <button
+              type="button"
+              data-testid="missing-episodes-toggle"
+              aria-expanded={missingEpisodesOpen}
+              onClick={() => setMissingEpisodesOpen((v) => !v)}
+              className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-amber-500/10"
+            >
+              <div className="flex items-center gap-2.5">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+                <span className="text-sm font-semibold text-amber-200">
+                  {t('detail.missingEpisodesTitle', { count: missingEpisodes.length })}
+                </span>
+              </div>
+              {missingEpisodesOpen ? (
+                <ChevronUp className="h-4 w-4 text-amber-300" />
+              ) : (
+                <ChevronDown className="h-4 w-4 text-amber-300" />
+              )}
+            </button>
+
+            {missingEpisodesOpen && (
+              <div
+                data-testid="missing-episodes-list"
+                className="divide-y divide-white/8 border-t border-amber-400/15 px-4 py-2"
+              >
+                {missingEpisodes.map((ep, idx) => {
+                  const code = formatEpisodeCode(ep)
+                  const display =
+                    ep.Name && ep.Name !== code ? `${code} · ${ep.Name}` : code
+                  return (
+                    <div
+                      key={ep.Id || `${code}-${idx}`}
+                      className="flex items-center justify-between gap-3 py-2 text-xs text-zinc-200"
+                    >
+                      <span className="font-medium">{display}</span>
+                      {ep.PremiereDate && (
+                        <span className="shrink-0 font-mono text-[11px] text-zinc-400">
+                          {ep.PremiereDate.slice(0, 10)}
+                        </span>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* 合集：缺失条目提示与折叠列表 */}
+      {isBoxSet && missingCollectionItems.length > 0 && (
+        <section
+          data-testid="missing-collection-section"
+          className="mx-auto max-w-7xl px-4 pt-6 lg:px-8"
+        >
+          <div className="overflow-hidden rounded-2xl border border-amber-400/25 bg-amber-500/[0.06]">
+            <button
+              type="button"
+              data-testid="missing-collection-toggle"
+              aria-expanded={missingCollectionOpen}
+              onClick={() => setMissingCollectionOpen((v) => !v)}
+              className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-amber-500/10"
+            >
+              <div className="flex items-center gap-2.5">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+                <span className="text-sm font-semibold text-amber-200">
+                  {t('detail.missingCollectionTitle', { count: missingCollectionItems.length })}
+                </span>
+              </div>
+              {missingCollectionOpen ? (
+                <ChevronUp className="h-4 w-4 text-amber-300" />
+              ) : (
+                <ChevronDown className="h-4 w-4 text-amber-300" />
+              )}
+            </button>
+
+            {missingCollectionOpen && (
+              <div
+                data-testid="missing-collection-list"
+                className="divide-y divide-white/8 border-t border-amber-400/15 px-4 py-2"
+              >
+                {missingCollectionItems.map((missing, idx) => (
+                  <div
+                    key={missing.Id || `${missing.Name}-${idx}`}
+                    className="flex items-center justify-between gap-3 py-2 text-xs text-zinc-200"
+                  >
+                    <span className="font-medium">{missing.Name}</span>
+                    {missing.ProductionYear && (
+                      <span className="shrink-0 font-mono text-[11px] text-zinc-400">
+                        {missing.ProductionYear}
+                      </span>
+                    )}
+                  </div>
+                ))}
               </div>
             )}
           </div>

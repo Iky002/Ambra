@@ -2,15 +2,23 @@ import { useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
+  CheckCircle2,
+  Download,
+  Globe,
   Loader2,
+  Plus,
   Puzzle,
   RefreshCw,
   RotateCcw,
+  Search,
+  ShieldAlert,
   SlidersHorizontal,
+  Store,
   Trash2,
+  Wifi,
 } from 'lucide-react'
 import { api, embyFetch } from '../../api/client'
-import type { PluginInfo } from '../../api/types'
+import type { MarketplaceCatalogPlugin, PluginInfo } from '../../api/types'
 import { QueryErrorState } from '../../components/QueryErrorState'
 import { useI18n } from '../../i18n/I18nContext'
 import { AdminModal, adminLabel, FeedbackBanner, ToggleSwitch } from './adminUtils'
@@ -315,6 +323,189 @@ export function PluginsTab() {
     queryKey: ['admin', 'plugins'],
     queryFn: () => api.getPlugins(),
   })
+
+  const L = (
+    key: string,
+    zh: string,
+    en: string,
+    vars?: Record<string, string | number>,
+  ) => adminLabel(t, locale, key, zh, en, vars)
+
+  const [activeView, setActiveView] = useState<'installed' | 'marketplace'>('installed')
+  const [arrTestingTarget, setArrTestingTarget] = useState<
+    'sonarr' | 'radarr' | 'qbittorrent' | null
+  >(null)
+  const [arrTestResults, setArrTestResults] = useState<
+    Partial<Record<'sonarr' | 'radarr' | 'qbittorrent', { ok: boolean; version?: string; error?: string }>>
+  >({})
+
+  const [repoName, setRepoName] = useState('')
+  const [repoUrl, setRepoUrl] = useState('')
+  const [addingRepo, setAddingRepo] = useState(false)
+  const [deletingRepoId, setDeletingRepoId] = useState<string | null>(null)
+  const [catalogSearch, setCatalogSearch] = useState('')
+
+  const [installTarget, setInstallTarget] = useState<MarketplaceCatalogPlugin | null>(null)
+  const [acceptPermissions, setAcceptPermissions] = useState(false)
+  const [installingPlugin, setInstallingPlugin] = useState(false)
+  const [installError, setInstallError] = useState<string | null>(null)
+
+  const repositoriesQuery = useQuery({
+    queryKey: ['admin', 'marketplaceRepositories'],
+    queryFn: () => api.getMarketplaceRepositories(),
+    enabled: activeView === 'marketplace',
+  })
+
+  const catalogQuery = useQuery({
+    queryKey: ['admin', 'marketplaceCatalog'],
+    queryFn: () => api.getMarketplaceCatalog(),
+    enabled: activeView === 'marketplace',
+  })
+
+  const handleTestArr = async (target: 'sonarr' | 'radarr' | 'qbittorrent') => {
+    setArrTestingTarget(target)
+    setFeedback(null)
+    try {
+      const res = await api.testArrConnection(target)
+      setArrTestResults((prev) => ({ ...prev, [target]: res }))
+      if (res.ok) {
+        setFeedback({
+          type: 'success',
+          message: L(
+            'admin.plugins.arrTestSuccess',
+            '{{target}} 连接正常{{version}}',
+            '{{target}} connected{{version}}',
+            {
+              target,
+              version: res.version ? ` (v${res.version.replace(/^v/i, '')})` : '',
+            },
+          ),
+        })
+      } else {
+        setFeedback({
+          type: 'error',
+          message: L(
+            'admin.plugins.arrTestFailed',
+            '{{target}} 连接失败：{{error}}',
+            '{{target}} connection failed: {{error}}',
+            { target, error: res.error || 'Unknown error' },
+          ),
+        })
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Connection failed'
+      setArrTestResults((prev) => ({ ...prev, [target]: { ok: false, error: msg } }))
+      setFeedback({
+        type: 'error',
+        message: L(
+          'admin.plugins.arrTestFailed',
+          '{{target}} 连接失败：{{error}}',
+          '{{target}} connection failed: {{error}}',
+          { target, error: msg },
+        ),
+      })
+    } finally {
+      setArrTestingTarget(null)
+    }
+  }
+
+  const handleAddRepository = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const trimmedUrl = repoUrl.trim()
+    if (!trimmedUrl) return
+    setAddingRepo(true)
+    setFeedback(null)
+    try {
+      await api.addMarketplaceRepository(repoName.trim() || trimmedUrl, trimmedUrl)
+      setRepoName('')
+      setRepoUrl('')
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['admin', 'marketplaceRepositories'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin', 'marketplaceCatalog'] }),
+      ])
+      setFeedback({
+        type: 'success',
+        message: L('admin.plugins.marketplace.repoAdded', '已添加插件仓库', 'Repository added'),
+      })
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : L('admin.plugins.marketplace.repoAddFailed', '添加仓库失败', 'Failed to add repository'),
+      })
+    } finally {
+      setAddingRepo(false)
+    }
+  }
+
+  const handleDeleteRepository = async (id: string) => {
+    setDeletingRepoId(id)
+    setFeedback(null)
+    try {
+      await api.deleteMarketplaceRepository(id)
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['admin', 'marketplaceRepositories'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin', 'marketplaceCatalog'] }),
+      ])
+      setFeedback({
+        type: 'success',
+        message: L('admin.plugins.marketplace.repoDeleted', '已移除插件仓库', 'Repository removed'),
+      })
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : L(
+                'admin.plugins.marketplace.repoDeleteFailed',
+                '移除仓库失败',
+                'Failed to remove repository',
+              ),
+      })
+    } finally {
+      setDeletingRepoId(null)
+    }
+  }
+
+  const handleConfirmInstall = async () => {
+    if (!installTarget || !acceptPermissions) return
+    setInstallingPlugin(true)
+    setInstallError(null)
+    setFeedback(null)
+    try {
+      await api.installMarketplacePlugin({
+        plugin_id: installTarget.id,
+        repository_id: installTarget.repository_id,
+        accept_permissions: true,
+      })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['admin', 'plugins'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin', 'marketplaceCatalog'] }),
+      ])
+      setFeedback({
+        type: 'success',
+        message: L(
+          'admin.plugins.marketplace.installSuccess',
+          '已安装插件「{{name}}」',
+          'Installed plugin "{{name}}"',
+          { name: installTarget.name },
+        ),
+      })
+      setInstallTarget(null)
+      setAcceptPermissions(false)
+    } catch (err) {
+      setInstallError(
+        err instanceof Error
+          ? err.message
+          : L('admin.plugins.marketplace.installFailed', '安装插件失败', 'Failed to install plugin'),
+      )
+    } finally {
+      setInstallingPlugin(false)
+    }
+  }
 
   const isTmdbPlugin = (p: PluginInfo | null) =>
     Boolean(p && `${p.Id} ${p.Name}`.toLowerCase().includes('tmdb'))
@@ -1045,14 +1236,56 @@ export function PluginsTab() {
           <p className="mt-1 text-xs text-zinc-400">{t('admin.plugins.subtitle')}</p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void refetch()}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:text-amber-300"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${isFetching ? 'animate-spin' : ''}`} />
-          <span>{t('admin.plugins.refreshList')}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1">
+            <button
+              type="button"
+              onClick={() => setActiveView('installed')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                activeView === 'installed'
+                  ? 'bg-amber-500 text-zinc-950 shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-100'
+              }`}
+            >
+              <Puzzle className="h-3.5 w-3.5" />
+              <span>{L('admin.plugins.tabInstalled', '已安装插件', 'Installed Plugins')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveView('marketplace')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                activeView === 'marketplace'
+                  ? 'bg-amber-500 text-zinc-950 shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-100'
+              }`}
+            >
+              <Store className="h-3.5 w-3.5" />
+              <span>{L('admin.plugins.tabMarketplace', '插件市场', 'Plugin Marketplace')}</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (activeView === 'installed') {
+                void refetch()
+              } else {
+                void repositoriesQuery.refetch()
+                void catalogQuery.refetch()
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:text-amber-300"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${
+                (activeView === 'installed' ? isFetching : catalogQuery.isFetching)
+                  ? 'animate-spin'
+                  : ''
+              }`}
+            />
+            <span>{t('admin.plugins.refreshList')}</span>
+          </button>
+        </div>
       </div>
 
       <FeedbackBanner
@@ -1061,7 +1294,244 @@ export function PluginsTab() {
         onClose={() => setFeedback(null)}
       />
 
-      {isLoading ? (
+      {activeView === 'marketplace' ? (
+        <div className="space-y-6">
+          {/* 仓库源管理 */}
+          <div className="rounded-2xl border border-white/8 bg-white/[0.03] p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <Globe className="h-4 w-4 text-amber-400" />
+                <span>
+                  {L('admin.plugins.marketplace.repositoriesTitle', '插件仓库源', 'Plugin Repositories')}
+                </span>
+              </h3>
+            </div>
+
+            <form onSubmit={handleAddRepository} className="grid gap-2.5 sm:grid-cols-[1fr_2fr_auto]">
+              <input
+                type="text"
+                value={repoName}
+                onChange={(e) => setRepoName(e.target.value)}
+                placeholder={L('admin.plugins.marketplace.repoNamePlaceholder', '仓库名称', 'Repository name')}
+                className="rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+              />
+              <input
+                type="url"
+                required
+                value={repoUrl}
+                onChange={(e) => setRepoUrl(e.target.value)}
+                placeholder={L(
+                  'admin.plugins.marketplace.repoUrlPlaceholder',
+                  'https://example.com/catalog.json',
+                  'https://example.com/catalog.json',
+                )}
+                className="rounded-xl border border-white/10 bg-black/40 px-3 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+              />
+              <button
+                type="submit"
+                disabled={addingRepo || !repoUrl.trim()}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-400 disabled:opacity-60"
+              >
+                {addingRepo ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Plus className="h-3.5 w-3.5" />
+                )}
+                <span>{L('admin.plugins.marketplace.addRepoBtn', '添加仓库', 'Add Repository')}</span>
+              </button>
+            </form>
+
+            {repositoriesQuery.isLoading ? (
+              <div className="flex h-16 items-center justify-center">
+                <Loader2 className="h-4 w-4 animate-spin text-amber-400" />
+              </div>
+            ) : (repositoriesQuery.data?.length ?? 0) === 0 ? (
+              <p className="text-xs text-zinc-500">
+                {L('admin.plugins.marketplace.noRepos', '暂未配置远程插件仓库', 'No repositories configured')}
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {(repositoriesQuery.data ?? []).map((repo) => (
+                  <div
+                    key={repo.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/8 bg-black/25 px-3 py-2"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-semibold text-zinc-200">{repo.name}</p>
+                      <p className="truncate font-mono text-[11px] text-zinc-500">{repo.url}</p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={deletingRepoId === repo.id}
+                      onClick={() => void handleDeleteRepository(repo.id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-red-500/25 bg-red-500/10 px-2.5 py-1 text-[11px] font-medium text-red-300 transition-colors hover:bg-red-500/20 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      <span>{L('admin.plugins.marketplace.removeRepoBtn', '移除', 'Remove')}</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 插件目录搜索与列表 */}
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h3 className="text-sm font-semibold text-zinc-100">
+                {L('admin.plugins.marketplace.catalogTitle', '可用插件目录', 'Available Plugins')}
+              </h3>
+              <div className="relative w-full sm:w-64">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
+                <input
+                  type="text"
+                  value={catalogSearch}
+                  onChange={(e) => setCatalogSearch(e.target.value)}
+                  placeholder={L(
+                    'admin.plugins.marketplace.searchPlaceholder',
+                    '搜索插件名称、作者或类型...',
+                    'Search plugins, authors, kinds...',
+                  )}
+                  className="w-full rounded-xl border border-white/10 bg-black/40 py-1.5 pl-8 pr-3 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                />
+              </div>
+            </div>
+
+            {catalogQuery.isLoading ? (
+              <div className="flex h-40 items-center justify-center rounded-2xl border border-white/8 bg-white/[0.02]">
+                <Loader2 className="h-6 w-6 animate-spin text-amber-400" />
+              </div>
+            ) : catalogQuery.isError ? (
+              <QueryErrorState
+                compact
+                title={L(
+                  'admin.plugins.marketplace.catalogLoadError',
+                  '无法加载插件市场目录',
+                  'Failed to load plugin marketplace catalog',
+                )}
+                error={catalogQuery.error}
+                onRetry={() => void catalogQuery.refetch()}
+              />
+            ) : (() => {
+              const q = catalogSearch.trim().toLowerCase()
+              const filteredCatalog = (catalogQuery.data?.plugins ?? []).filter((p) => {
+                if (!q) return true
+                const hay =
+                  `${p.name} ${p.id} ${p.description} ${p.author || ''} ${p.runtime} ${(p.kinds || []).join(' ')}`.toLowerCase()
+                return hay.includes(q)
+              })
+              if (filteredCatalog.length === 0) {
+                return (
+                  <div className="rounded-2xl border border-white/8 bg-white/[0.02] py-12 text-center text-xs text-zinc-500">
+                    {L('admin.plugins.marketplace.emptyCatalog', '未找到匹配的插件', 'No matching plugins found')}
+                  </div>
+                )
+              }
+              return (
+                <div className="grid gap-4 md:grid-cols-2">
+                  {filteredCatalog.map((item) => {
+                    const isWasm = item.runtime.toLowerCase() === 'wasm'
+                    return (
+                      <div
+                        key={`${item.repository_id || 'repo'}-${item.id}`}
+                        data-testid={`marketplace-plugin-card-${item.id}`}
+                        className="flex flex-col justify-between rounded-2xl border border-white/8 bg-white/[0.03] p-4 transition-colors hover:border-white/15"
+                      >
+                        <div>
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <h4 className="truncate text-sm font-semibold text-zinc-100">
+                                  {item.name}
+                                </h4>
+                                <span className="rounded bg-white/8 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+                                  v{item.version}
+                                </span>
+                                <span
+                                  className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                                    isWasm
+                                      ? 'bg-violet-500/15 text-violet-300 ring-1 ring-violet-500/30'
+                                      : 'bg-cyan-500/15 text-cyan-300 ring-1 ring-cyan-500/30'
+                                  }`}
+                                >
+                                  {item.runtime.toUpperCase()}
+                                </span>
+                              </div>
+                              <p className="mt-0.5 font-mono text-[11px] text-zinc-500">
+                                {item.id}
+                              </p>
+                            </div>
+
+                            {item.update_available ? (
+                              <span className="shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300 ring-1 ring-amber-500/30">
+                                {L('admin.plugins.marketplace.updateAvailable', '有可用更新', 'Update Available')}
+                              </span>
+                            ) : item.installed ? (
+                              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-500/30">
+                                <CheckCircle2 className="h-3 w-3" />
+                                {L('admin.plugins.marketplace.installedBadge', '已安装', 'Installed')}
+                              </span>
+                            ) : null}
+                          </div>
+
+                          <p className="mt-2.5 text-xs leading-relaxed text-zinc-400">
+                            {item.description}
+                          </p>
+
+                          <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                            {(item.kinds || []).map((k) => {
+                              const kKey = KIND_KEY_MAP[k.toLowerCase()]
+                              return (
+                                <span
+                                  key={k}
+                                  className="rounded-md bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-300"
+                                >
+                                  {kKey ? t(kKey) : k}
+                                </span>
+                              )
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-white/6 pt-3">
+                          <span className="text-[11px] text-zinc-500">
+                            {item.author
+                              ? t('admin.plugins.authorLabel', { author: item.author })
+                              : 'Community'}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={item.installed && !item.update_available}
+                            onClick={() => {
+                              setInstallTarget(item)
+                              setAcceptPermissions(false)
+                              setInstallError(null)
+                            }}
+                            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                              item.installed && !item.update_available
+                                ? 'border border-white/10 bg-white/[0.04] text-zinc-500 cursor-not-allowed'
+                                : 'bg-amber-500 text-zinc-950 hover:bg-amber-400'
+                            }`}
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            <span>
+                              {item.update_available
+                                ? L('admin.plugins.marketplace.upgradeBtn', '升级', 'Upgrade')
+                                : item.installed
+                                  ? L('admin.plugins.marketplace.installedBadge', '已安装', 'Installed')
+                                  : L('admin.plugins.marketplace.installBtn', '安装', 'Install')}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )
+            })()}
+          </div>
+        </div>
+      ) : isLoading ? (
         <div className="flex h-40 items-center justify-center rounded-2xl border border-white/8 bg-white/[0.02]">
           <Loader2 className="h-6 w-6 animate-spin text-amber-400" />
         </div>
@@ -1081,6 +1551,7 @@ export function PluginsTab() {
           {plugins.map((plugin) => {
             const isEnabled = plugin.Enabled !== false
             const isExternal = plugin.BuiltIn === false
+            const isArr = plugin.Id === 'arr'
             return (
               <div
                 key={plugin.Id}
@@ -1148,6 +1619,53 @@ export function PluginsTab() {
                       {t('admin.plugins.priorityBadge', { priority: plugin.Priority ?? 0 })}
                     </span>
                   </div>
+
+                  {isArr && (
+                    <div className="mt-3 space-y-2 rounded-xl border border-white/8 bg-black/25 p-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {(
+                          [
+                            { id: 'sonarr', label: L('admin.plugins.testSonarr', '测试 Sonarr', 'Test Sonarr') },
+                            { id: 'radarr', label: L('admin.plugins.testRadarr', '测试 Radarr', 'Test Radarr') },
+                            {
+                              id: 'qbittorrent',
+                              label: L('admin.plugins.testQbittorrent', '测试 qBittorrent', 'Test qBittorrent'),
+                            },
+                          ] as const
+                        ).map((svc) => {
+                          const testing = arrTestingTarget === svc.id
+                          const result = arrTestResults[svc.id]
+                          return (
+                            <button
+                              key={svc.id}
+                              type="button"
+                              disabled={arrTestingTarget !== null}
+                              onClick={() => void handleTestArr(svc.id)}
+                              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-60 ${
+                                result?.ok
+                                  ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300'
+                                  : result && !result.ok
+                                    ? 'border-red-500/35 bg-red-500/12 text-red-300'
+                                    : 'border-white/10 bg-white/[0.04] text-zinc-200 hover:border-amber-400/40 hover:text-amber-300'
+                              }`}
+                            >
+                              {testing ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Wifi className="h-3 w-3" />
+                              )}
+                              <span>{svc.label}</span>
+                              {result?.ok && result.version && (
+                                <span className="font-mono text-[10px] opacity-85">
+                                  v{result.version.replace(/^v/i, '')}
+                                </span>
+                              )}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-white/6 pt-3">
@@ -2044,6 +2562,132 @@ export function PluginsTab() {
             </button>
           </div>
         </div>
+      </AdminModal>
+
+      {/* 插件市场安装安全确认弹窗 */}
+      <AdminModal
+        open={Boolean(installTarget)}
+        title={L(
+          'admin.plugins.marketplace.installModalTitle',
+          '插件安全与权限确认',
+          'Confirm Plugin Security & Permissions',
+        )}
+        subtitle={
+          installTarget
+            ? `${installTarget.name} v${installTarget.version} (${installTarget.runtime.toUpperCase()})`
+            : undefined
+        }
+        maxWidthClass="max-w-lg"
+        onClose={() => {
+          if (!installingPlugin) {
+            setInstallTarget(null)
+            setAcceptPermissions(false)
+            setInstallError(null)
+          }
+        }}
+      >
+        {installTarget && (
+          <div className="space-y-4">
+            <FeedbackBanner
+              message={installError ?? undefined}
+              type="error"
+              onClose={() => setInstallError(null)}
+            />
+
+            <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-200">
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              <p className="leading-relaxed">
+                {L(
+                  'admin.plugins.marketplace.securityNotice',
+                  '请核对下方 SHA-256 校验值与插件声明的权限列表，仅从您信任的仓库安装外部插件。',
+                  'Verify the SHA-256 checksum and declared permissions below before installing third-party plugins.',
+                )}
+              </p>
+            </div>
+
+            <div>
+              <p className="mb-1.5 text-xs font-medium text-zinc-400">
+                {L('admin.plugins.marketplace.sha256Label', 'SHA-256 校验值', 'SHA-256 Checksum')}
+              </p>
+              <code
+                data-testid="marketplace-install-sha256"
+                className="block break-all rounded-xl border border-white/10 bg-black/40 px-3 py-2 font-mono text-[11px] text-zinc-200"
+              >
+                {installTarget.sha256}
+              </code>
+            </div>
+
+            <div>
+              <p className="mb-1.5 text-xs font-medium text-zinc-400">
+                {L('admin.plugins.marketplace.permissionsLabel', '声明的权限列表', 'Declared Permissions')}
+              </p>
+              {installTarget.permissions && installTarget.permissions.length > 0 ? (
+                <ul
+                  data-testid="marketplace-install-permissions"
+                  className="space-y-1.5 rounded-xl border border-white/10 bg-black/30 p-3"
+                >
+                  {installTarget.permissions.map((perm) => (
+                    <li
+                      key={perm}
+                      className="flex items-center gap-2 font-mono text-xs text-zinc-200"
+                    >
+                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400" />
+                      <span>{perm}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-xs text-zinc-400">
+                  {L('admin.plugins.marketplace.noPermissions', '未申请额外权限', 'No special permissions declared')}
+                </p>
+              )}
+            </div>
+
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-3 text-xs text-zinc-200">
+              <input
+                type="checkbox"
+                checked={acceptPermissions}
+                onChange={(e) => setAcceptPermissions(e.target.checked)}
+                className="mt-0.5 h-4 w-4 rounded border-white/20 bg-black/50 accent-amber-500"
+              />
+              <span>
+                {L(
+                  'admin.plugins.marketplace.acceptPermissionsCheckbox',
+                  '我已核对校验值并接受上述权限声明',
+                  'I accept these permissions',
+                )}
+              </span>
+            </label>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={installingPlugin}
+                onClick={() => {
+                  setInstallTarget(null)
+                  setAcceptPermissions(false)
+                  setInstallError(null)
+                }}
+                className="rounded-xl border border-white/10 px-4 py-2 text-xs font-medium text-zinc-300 hover:bg-white/5 disabled:opacity-50"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={!acceptPermissions || installingPlugin}
+                onClick={() => void handleConfirmInstall()}
+                className="inline-flex items-center gap-2 rounded-xl bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {installingPlugin && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>
+                  {installTarget.update_available
+                    ? L('admin.plugins.marketplace.confirmUpgradeBtn', '确认升级', 'Confirm Upgrade')
+                    : L('admin.plugins.marketplace.confirmInstallBtn', '确认安装', 'Confirm Install')}
+                </span>
+              </button>
+            </div>
+          </div>
+        )}
       </AdminModal>
     </div>
   )

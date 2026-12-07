@@ -6,8 +6,15 @@ import type {
   BackupInfoResponse,
   BackupRestoreResult,
   BaseItemDto,
+  BookEpubPageResponse,
+  BookManifest,
+  BookProgress,
+  CastDevice,
+  CastPlaybackStatus,
   CloudMountBrowseEntry,
   CloudMountConfig,
+  DiscoverEntry,
+  DiscoverResponse,
   EncodingFfmpegOptions,
   ItemImageInfo,
   LibraryScanProgress,
@@ -19,6 +26,13 @@ import type {
   LiveTvSeriesTimerInfo,
   LiveTvTimerInfo,
   LiveTvTunerHostInfo,
+  MarketplaceCatalogPlugin,
+  MarketplaceCatalogResponse,
+  MarketplaceRepository,
+  MediaRequest,
+  MediaRequestListResponse,
+  MediaRequestStatus,
+  MediaRequestSummary,
   NotificationItem,
   NotificationResult,
   NotificationsSummary,
@@ -376,6 +390,210 @@ function createInitialDemoPhotoShares(): DemoPhotoShareRecord[] {
 let demoCloudMounts: CloudMountConfig[] = createInitialDemoCloudMounts()
 let demoSmartPlaylists: SmartPlaylist[] = createInitialDemoSmartPlaylists()
 let demoPhotoShares: DemoPhotoShareRecord[] = createInitialDemoPhotoShares()
+
+function ensureDemoArrPlugin(): void {
+  if (!store.plugins.some((p) => p.Id === 'arr')) {
+    store.plugins.push({
+      Id: 'arr',
+      Name: 'Arr Automation (Sonarr / Radarr / qBittorrent)',
+      Version: '1.0.0',
+      Description:
+        '默认关闭；配置 Sonarr / Radarr / qBittorrent 后，管理员审批通过的求片请求可自动下发下载。',
+      Author: 'Ambra Team',
+      BuiltIn: true,
+      Enabled: false,
+      Priority: 50,
+      Kinds: ['notifier'],
+      Status: 'Disabled',
+    })
+  }
+  if (!store.pluginConfigs.has('arr')) {
+    store.pluginConfigs.set('arr', {
+      enabled: false,
+      priority: 50,
+      sonarr_url: 'http://127.0.0.1:8989',
+      radarr_url: 'http://127.0.0.1:7878',
+      qbittorrent_url: 'http://127.0.0.1:8080',
+    })
+  }
+}
+ensureDemoArrPlugin()
+
+function createInitialDemoMediaRequests(): MediaRequest[] {
+  const nowSec = Math.floor(Date.now() / 1000)
+  const firstMovie = Array.from(store.items.values()).find((it) => it.Type === 'Movie')
+  return [
+    {
+      id: 'req-demo-1',
+      user_id: 'user-demo-admin',
+      username: 'admin',
+      media_type: 'movie',
+      title: '沙丘2',
+      original_title: 'Dune: Part Two',
+      year: 2024,
+      tmdb_id: '693134',
+      imdb_id: 'tt15239678',
+      overview: '保罗·厄崔迪与弗雷曼人联手，踏上向阴谋毁灭其家族的敌人复仇的征程。',
+      note: '希望能有 4K HDR 杜比全景声版本',
+      status: 'pending',
+      created_at: nowSec - 7200,
+      updated_at: nowSec - 7200,
+    },
+    {
+      id: 'req-demo-2',
+      user_id: 'user-demo-member',
+      username: 'member',
+      media_type: 'tv',
+      title: '幕府将军',
+      original_title: 'Shōgun',
+      year: 2024,
+      tmdb_id: '126308',
+      overview: '1600 年日本关原之战前夕，英国领航员与大名吉井虎永的命运交织。',
+      note: '需要中英双语字幕',
+      status: 'processing',
+      dispatch_target: 'sonarr',
+      reviewed_by: 'user-demo-admin',
+      reviewed_at: nowSec - 3600,
+      created_at: nowSec - 14400,
+      updated_at: nowSec - 3600,
+    },
+    {
+      id: 'req-demo-3',
+      user_id: 'user-demo-admin',
+      username: 'admin',
+      media_type: 'movie',
+      title: firstMovie?.Name || '星际穿越',
+      original_title: firstMovie?.OriginalTitle || 'Interstellar',
+      year: firstMovie?.ProductionYear || 2014,
+      tmdb_id: '157336',
+      status: 'available',
+      dispatch_target: 'radarr',
+      reviewed_by: 'user-demo-admin',
+      reviewed_at: nowSec - 86400,
+      available_item_id: firstMovie?.Id || 'movie-1',
+      created_at: nowSec - 172800,
+      updated_at: nowSec - 43200,
+    },
+  ]
+}
+
+function createInitialDemoMarketplaceRepos(): MarketplaceRepository[] {
+  return [
+    {
+      id: 'repo-ambra-official',
+      name: 'Ambra Official Repository',
+      url: 'https://plugins.ambra.dev/catalog.json',
+      enabled: true,
+    },
+    {
+      id: 'repo-community-cn',
+      name: 'Ambra Community CN',
+      url: 'https://community.ambra.dev/cn/catalog.json',
+      enabled: true,
+    },
+  ]
+}
+
+function createInitialDemoMarketplaceCatalog(): MarketplaceCatalogPlugin[] {
+  return [
+    {
+      id: 'ambra.wasm.anilist',
+      name: 'AniList Metadata Scraper',
+      version: '1.2.0',
+      description: '通过 WASM 沙箱安全拉取 AniList 动画元数据、标签与角色海报。',
+      author: 'Ambra Community',
+      runtime: 'wasm',
+      kinds: ['metadata', 'image'],
+      permissions: ['net:https://graphql.anilist.co', 'storage:plugin-config'],
+      download_url: 'https://plugins.ambra.dev/wasm/anilist-1.2.0.wasm',
+      sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      homepage: 'https://github.com/ambra-plugins/anilist',
+      min_ambra_version: '0.19.0',
+      repository_id: 'repo-ambra-official',
+      repository_name: 'Ambra Official Repository',
+      installed: false,
+      update_available: false,
+    },
+    {
+      id: 'ambra.http.danmaku',
+      name: 'Danmaku彈幕聚合服务',
+      version: '2.1.0',
+      description: '聚合 Bilibili / 弹弹play 弹幕源，为剧集与番剧提供实时弹幕流。',
+      author: 'Ambra CN Guild',
+      runtime: 'http',
+      kinds: ['subtitle'],
+      permissions: ['net:https://api.dandanplay.net', 'read:library-metadata'],
+      download_url: 'https://community.ambra.dev/cn/danmaku-2.1.0.tar.gz',
+      sha256: '8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4',
+      homepage: 'https://github.com/ambra-plugins/danmaku',
+      min_ambra_version: '0.19.0',
+      repository_id: 'repo-community-cn',
+      repository_name: 'Ambra Community CN',
+      installed: false,
+      update_available: false,
+    },
+    {
+      id: 'ambra.wasm.intro-skipper',
+      name: 'Intro & Credits Chapter Detector',
+      version: '1.4.2',
+      description: '基于音频指纹自动标记剧集片头与片尾章节，支持一键跳过。',
+      author: 'Ambra Labs',
+      runtime: 'wasm',
+      kinds: ['metadata'],
+      permissions: ['read:media-streams', 'write:chapters'],
+      download_url: 'https://plugins.ambra.dev/wasm/intro-skipper-1.4.2.wasm',
+      sha256: '2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae',
+      min_ambra_version: '0.19.0',
+      repository_id: 'repo-ambra-official',
+      repository_name: 'Ambra Official Repository',
+      installed: false,
+      update_available: false,
+    },
+  ]
+}
+
+function createInitialDemoCastDevices(): CastDevice[] {
+  const nowSec = Math.floor(Date.now() / 1000)
+  return [
+    {
+      id: 'cast-living-room-tv',
+      name: '客厅 Apple TV / DLNA',
+      manufacturer: 'Sony',
+      model: 'BRAVIA XR-65A95L',
+      host: '192.168.1.88',
+      description_url: 'http://192.168.1.88:52323/dmr.xml',
+      av_transport_url: 'http://192.168.1.88:52323/upnp/control/AVTransport',
+      rendering_control_url: 'http://192.168.1.88:52323/upnp/control/RenderingControl',
+      manual: false,
+      last_seen: nowSec,
+    },
+  ]
+}
+
+let demoMediaRequests: MediaRequest[] = createInitialDemoMediaRequests()
+let demoMarketplaceRepos: MarketplaceRepository[] = createInitialDemoMarketplaceRepos()
+let demoMarketplaceCatalog: MarketplaceCatalogPlugin[] = createInitialDemoMarketplaceCatalog()
+let demoCastDevices: CastDevice[] = createInitialDemoCastDevices()
+let demoCastStatusById = new Map<string, CastPlaybackStatus>()
+let demoBookProgressById = new Map<string, BookProgress>()
+
+function computeDemoRequestSummary(list: MediaRequest[]): MediaRequestSummary {
+  const summary: MediaRequestSummary = {
+    pending: 0,
+    approved: 0,
+    processing: 0,
+    available: 0,
+    declined: 0,
+    failed: 0,
+    total: list.length,
+  }
+  for (const r of list) {
+    if (r.status in summary) {
+      summary[r.status] += 1
+    }
+  }
+  return summary
+}
 
 function evaluateDemoSmartPlaylistItems(rules: SmartPlaylistRules): BaseItemDto[] {
   const mediaTypes = new Set((rules.MediaTypes || []).map((m) => m.toLowerCase()))
@@ -1220,7 +1438,7 @@ function createInitialDemoNotifications(): DemoNotificationRecord[] {
     {
       Id: 'notif-demo-01',
       Date: new Date(now - 15 * 60_000).toISOString(),
-      Name: '欢迎体验 Ambra v0.18.1',
+      Name: '欢迎体验 Ambra v0.19.0',
       Description: '已上线应用内通知中心、家长控制分级过滤与 Quick Connect 设备授权码登录。',
       Level: 'Normal',
       readByUsers: new Set(),
@@ -1353,14 +1571,14 @@ interface DemoOidcConfigState {
 
 function createInitialDemoUpdateInfo(): DemoUpdateInfoState {
   return {
-    CurrentVersion: 'v0.18.1',
-    LatestVersion: 'v0.18.1',
+    CurrentVersion: 'v0.19.0',
+    LatestVersion: 'v0.19.0',
     UpdateAvailable: true,
     IgnoredVersion: '',
     ReleaseNotes:
-      '### Ambra v0.18.1\n- Admin Update Checker & Playback Reports\n- TOTP 2FA, Invite Links & OIDC SSO\n- Mobile Player Gestures, Photo Lightbox & 2D EPG Guide',
-    ReleaseUrl: 'https://github.com/Iky002/Ambra/releases/tag/v0.18.1',
-    AssetUrl: 'https://github.com/Iky002/Ambra/releases/download/v0.18.1/ambra-linux-amd64.tar.gz',
+      '### Ambra v0.19.0\n- Admin Update Checker & Playback Reports\n- TOTP 2FA, Invite Links & OIDC SSO\n- Mobile Player Gestures, Photo Lightbox & 2D EPG Guide',
+    ReleaseUrl: 'https://github.com/Iky002/Ambra/releases/tag/v0.19.0',
+    AssetUrl: 'https://github.com/Iky002/Ambra/releases/download/v0.19.0/ambra-linux-amd64.tar.gz',
     DeploymentType: 'docker',
     PublishedAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
     CheckedAt: new Date().toISOString(),
@@ -1443,6 +1661,13 @@ export function resetDemoStore(): void {
   demoCloudMounts = createInitialDemoCloudMounts()
   demoSmartPlaylists = createInitialDemoSmartPlaylists()
   demoPhotoShares = createInitialDemoPhotoShares()
+  ensureDemoArrPlugin()
+  demoMediaRequests = createInitialDemoMediaRequests()
+  demoMarketplaceRepos = createInitialDemoMarketplaceRepos()
+  demoMarketplaceCatalog = createInitialDemoMarketplaceCatalog()
+  demoCastDevices = createInitialDemoCastDevices()
+  demoCastStatusById = new Map<string, CastPlaybackStatus>()
+  demoBookProgressById = new Map<string, BookProgress>()
 }
 
 export function getDemoImageUrl(
@@ -3988,7 +4213,7 @@ export async function demoFetch<T>(
           UserId: sessionUserId,
           UserName: caller.user?.Name || sessionUserId,
           Client: 'Ambra Web',
-          ApplicationVersion: '0.18.1',
+          ApplicationVersion: '0.19.0',
           DeviceName: 'Web Browser (Demo)',
           DeviceId: `dev-web-${sessionUserId}`,
           LastActivityDate: new Date().toISOString(),
@@ -7359,7 +7584,7 @@ export async function demoFetch<T>(
       DeviceId: 'dev-demo-web-01',
       DeviceName: 'Ambra Web Demo',
       AppName: 'Ambra Web',
-      AppVersion: '0.18.1',
+      AppVersion: '0.19.0',
       DateAdded: new Date().toISOString(),
     }
     demoQuickConnectSessions.set(secret, session)
@@ -8254,6 +8479,658 @@ export async function demoFetch<T>(
     const id = decodeURIComponent(cloudMountDeleteMatch[1])
     demoCloudMounts = demoCloudMounts.filter((m) => m.id !== id)
     return undefined as T
+  }
+
+  // ==================== v0.19.0: Media Requests, Discovery & Missing ====================
+
+  if (pathname === '/emby/Requests' && method === 'GET') {
+    const mine = qs.get('mine') === 'true'
+    const statusFilter = (qs.get('status') || '').trim().toLowerCase()
+    const limit = Number(qs.get('limit') || 0)
+    const offset = Math.max(0, Number(qs.get('offset') || 0))
+
+    const scoped =
+      mine || !caller.isAdmin
+        ? demoMediaRequests.filter((r) => r.user_id === caller.userId)
+        : demoMediaRequests
+    const summary = computeDemoRequestSummary(scoped)
+    const filtered =
+      statusFilter && statusFilter !== 'all'
+        ? scoped.filter((r) => r.status === statusFilter)
+        : scoped
+    const paged =
+      limit > 0 ? filtered.slice(offset, offset + limit) : filtered.slice(offset)
+
+    const resp: MediaRequestListResponse = {
+      requests: paged.map((r) => ({ ...r })),
+      total: filtered.length,
+      summary,
+    }
+    return resp as T
+  }
+
+  if (pathname === '/emby/Requests' && method === 'POST') {
+    const body = parseJsonBody(options)
+    const title = typeof body.title === 'string' ? body.title.trim() : ''
+    if (!title) throw new ApiError(400, '请填写片名')
+    const mediaType = body.media_type === 'tv' ? 'tv' : 'movie'
+    const nowSec = Math.floor(Date.now() / 1000)
+    const callerUser = store.users.find((u) => u.user.Id === caller.userId)?.user
+    const created: MediaRequest = {
+      id: `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      user_id: caller.userId,
+      username: callerUser?.Name || caller.userId,
+      media_type: mediaType,
+      title,
+      original_title:
+        typeof body.original_title === 'string' && body.original_title.trim()
+          ? body.original_title.trim()
+          : undefined,
+      year:
+        typeof body.year === 'number' && Number.isFinite(body.year) && body.year > 0
+          ? Math.round(body.year)
+          : undefined,
+      tmdb_id:
+        typeof body.tmdb_id === 'string' && body.tmdb_id.trim() ? body.tmdb_id.trim() : undefined,
+      tvdb_id:
+        typeof body.tvdb_id === 'string' && body.tvdb_id.trim() ? body.tvdb_id.trim() : undefined,
+      imdb_id:
+        typeof body.imdb_id === 'string' && body.imdb_id.trim() ? body.imdb_id.trim() : undefined,
+      douban_id:
+        typeof body.douban_id === 'string' && body.douban_id.trim()
+          ? body.douban_id.trim()
+          : undefined,
+      poster_url:
+        typeof body.poster_url === 'string' && body.poster_url.trim()
+          ? body.poster_url.trim()
+          : undefined,
+      overview:
+        typeof body.overview === 'string' && body.overview.trim()
+          ? body.overview.trim()
+          : undefined,
+      note: typeof body.note === 'string' && body.note.trim() ? body.note.trim() : undefined,
+      status: 'pending',
+      created_at: nowSec,
+      updated_at: nowSec,
+    }
+    demoMediaRequests = [created, ...demoMediaRequests]
+    pushActivity(`提交了求片请求「${created.title}」`, 'MediaRequestCreated', undefined, caller.userId)
+    return { request: { ...created } } as T
+  }
+
+  if (pathname === '/emby/Requests/SyncAvailable' && method === 'POST') {
+    requireDemoAdmin(caller)
+    const nowSec = Math.floor(Date.now() / 1000)
+    const allItems = Array.from(store.items.values())
+    let updated = 0
+    for (const req of demoMediaRequests) {
+      if (req.status === 'available' || req.status === 'declined') continue
+      const match = allItems.find(
+        (it) =>
+          (it.Type === 'Movie' || it.Type === 'Series') &&
+          (it.Name.toLowerCase() === req.title.toLowerCase() ||
+            (req.original_title &&
+              it.OriginalTitle?.toLowerCase() === req.original_title.toLowerCase())),
+      )
+      if (match) {
+        req.status = 'available'
+        req.available_item_id = match.Id
+        req.updated_at = nowSec
+        updated += 1
+      }
+    }
+    return { updated } as T
+  }
+
+  if (pathname === '/emby/Requests/Arr/Test' && method === 'POST') {
+    requireDemoAdmin(caller)
+    const body = parseJsonBody(options)
+    const target = typeof body.target === 'string' ? body.target.toLowerCase() : ''
+    if (target === 'sonarr') {
+      return { ok: true, version: '4.0.9.2244' } as T
+    }
+    if (target === 'radarr') {
+      return { ok: true, version: '5.14.0.9383' } as T
+    }
+    if (target === 'qbittorrent') {
+      return { ok: true, version: 'v4.6.7' } as T
+    }
+    return { ok: false, error: `不支持的目标服务: ${target || 'unknown'}` } as T
+  }
+
+  const reqApproveMatch = pathname.match(/^\/emby\/Requests\/([^/]+)\/Approve$/)
+  if (reqApproveMatch && method === 'POST') {
+    requireDemoAdmin(caller)
+    const id = decodeURIComponent(reqApproveMatch[1])
+    const found = demoMediaRequests.find((r) => r.id === id)
+    if (!found) throw new ApiError(404, '求片记录不存在')
+    const nowSec = Math.floor(Date.now() / 1000)
+    const arrPlugin = store.plugins.find((p) => p.Id === 'arr')
+    if (arrPlugin?.Enabled) {
+      found.status = 'processing'
+      found.dispatch_target = found.media_type === 'tv' ? 'sonarr' : 'radarr'
+    } else {
+      found.status = 'approved'
+    }
+    found.dispatch_error = undefined
+    found.reviewed_by = caller.userId
+    found.reviewed_at = nowSec
+    found.updated_at = nowSec
+    return { request: { ...found } } as T
+  }
+
+  const reqDeclineMatch = pathname.match(/^\/emby\/Requests\/([^/]+)\/Decline$/)
+  if (reqDeclineMatch && method === 'POST') {
+    requireDemoAdmin(caller)
+    const id = decodeURIComponent(reqDeclineMatch[1])
+    const found = demoMediaRequests.find((r) => r.id === id)
+    if (!found) throw new ApiError(404, '求片记录不存在')
+    const body = parseJsonBody(options)
+    const nowSec = Math.floor(Date.now() / 1000)
+    found.status = 'declined'
+    found.dispatch_error =
+      typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : undefined
+    found.reviewed_by = caller.userId
+    found.reviewed_at = nowSec
+    found.updated_at = nowSec
+    return { request: { ...found } } as T
+  }
+
+  const reqAvailableMatch = pathname.match(/^\/emby\/Requests\/([^/]+)\/Available$/)
+  if (reqAvailableMatch && method === 'POST') {
+    requireDemoAdmin(caller)
+    const id = decodeURIComponent(reqAvailableMatch[1])
+    const found = demoMediaRequests.find((r) => r.id === id)
+    if (!found) throw new ApiError(404, '求片记录不存在')
+    const body = parseJsonBody(options)
+    const nowSec = Math.floor(Date.now() / 1000)
+    const fallbackItem = Array.from(store.items.values()).find((it) =>
+      found.media_type === 'tv' ? it.Type === 'Series' : it.Type === 'Movie',
+    )
+    found.status = 'available'
+    found.available_item_id =
+      typeof body.item_id === 'string' && body.item_id.trim()
+        ? body.item_id.trim()
+        : found.available_item_id || fallbackItem?.Id
+    found.dispatch_error = undefined
+    found.updated_at = nowSec
+    return { request: { ...found } } as T
+  }
+
+  const reqSingleMatch = pathname.match(/^\/emby\/Requests\/([^/]+)$/)
+  if (reqSingleMatch && method === 'DELETE') {
+    const id = decodeURIComponent(reqSingleMatch[1])
+    const idx = demoMediaRequests.findIndex((r) => r.id === id)
+    if (idx < 0) throw new ApiError(404, '求片记录不存在')
+    const target = demoMediaRequests[idx]
+    if (!caller.isAdmin && (target.user_id !== caller.userId || target.status !== 'pending')) {
+      throw new ApiError(403, '仅允许取消自己待审核的求片请求')
+    }
+    demoMediaRequests.splice(idx, 1)
+    return undefined as T
+  }
+
+  if (pathname === '/emby/Discover' && method === 'GET') {
+    const sourceParam = (qs.get('source') || 'all').trim().toLowerCase()
+    const queryParam = (qs.get('q') || '').trim().toLowerCase()
+    const mediaTypeParam = (qs.get('media_type') || 'all').trim().toLowerCase()
+
+    const firstMovie = Array.from(store.items.values()).find((it) => it.Type === 'Movie')
+    const firstSeries = Array.from(store.items.values()).find((it) => it.Type === 'Series')
+
+    const baseEntries: DiscoverEntry[] = [
+      {
+        rank: 1,
+        title: firstMovie?.Name || '星际穿越',
+        original_title: firstMovie?.OriginalTitle || 'Interstellar',
+        year: firstMovie?.ProductionYear || 2014,
+        rating: firstMovie?.CommunityRating || 9.4,
+        media_type: 'movie',
+        overview:
+          firstMovie?.Overview || '一队探险家利用他们针对虫洞的新发现，超越人类对于太空旅行的极限。',
+        poster_url: firstMovie ? getDemoImageUrl(firstMovie.Id, 'Primary') : undefined,
+        tmdb_id: '157336',
+        imdb_id: 'tt0816692',
+        source: 'tmdb',
+        in_library: true,
+        library_item_id: firstMovie?.Id || 'movie-1',
+      },
+      {
+        rank: 2,
+        title: '沙丘2',
+        original_title: 'Dune: Part Two',
+        year: 2024,
+        rating: 8.5,
+        media_type: 'movie',
+        overview: '保罗·厄崔迪与弗雷曼人联手，踏上向阴谋毁灭其家族的敌人复仇的征程。',
+        tmdb_id: '693134',
+        imdb_id: 'tt15239678',
+        source: 'tmdb',
+        in_library: false,
+      },
+      {
+        rank: 3,
+        title: '幕府将军',
+        original_title: 'Shōgun',
+        year: 2024,
+        rating: 8.7,
+        media_type: 'tv',
+        overview: '1600 年日本关原之战前夕，英国领航员与大名吉井虎永的命运交织。',
+        tmdb_id: '126308',
+        source: 'tmdb',
+        in_library: false,
+      },
+      {
+        rank: 4,
+        title: '人生切割术',
+        original_title: 'Severance',
+        year: 2022,
+        rating: 8.9,
+        media_type: 'tv',
+        overview: '一家科技公司的员工接受了记忆分离手术，将工作记忆与私人生活彻底隔绝。',
+        tmdb_id: '95396',
+        source: 'tmdb',
+        in_library: false,
+      },
+      {
+        rank: 5,
+        title: firstSeries?.Name || '繁花',
+        original_title: firstSeries?.OriginalTitle || 'Blossoms Shanghai',
+        year: firstSeries?.ProductionYear || 2023,
+        rating: firstSeries?.CommunityRating || 8.7,
+        media_type: 'tv',
+        overview: firstSeries?.Overview || '九十年代的上海黄河路，阿宝在时代浪潮中书写传奇。',
+        poster_url: firstSeries ? getDemoImageUrl(firstSeries.Id, 'Primary') : undefined,
+        douban_id: '34874432',
+        source: 'douban',
+        in_library: true,
+        library_item_id: firstSeries?.Id || 'series-1',
+      },
+      {
+        rank: 6,
+        title: '好东西',
+        original_title: 'Her Story',
+        year: 2024,
+        rating: 9.1,
+        media_type: 'movie',
+        overview: '爱逞强的单亲妈妈王铁梅带小孩搬到新家，结识了清醒恋爱脑的邻居小叶。',
+        douban_id: '36154853',
+        source: 'douban',
+        in_library: false,
+      },
+      {
+        rank: 7,
+        title: '山花烂漫时',
+        original_title: 'She and Her Girls',
+        year: 2024,
+        rating: 9.6,
+        media_type: 'tv',
+        overview: '根据张桂梅校长真实事迹改编，讲述华坪女子高级中学的动人故事。',
+        douban_id: '35372417',
+        source: 'douban',
+        in_library: false,
+      },
+    ]
+
+    const enriched = baseEntries.map((entry) => {
+      if (entry.in_library) return entry
+      const existingReq = demoMediaRequests.find(
+        (r) =>
+          (entry.tmdb_id && r.tmdb_id === entry.tmdb_id) ||
+          (entry.douban_id && r.douban_id === entry.douban_id) ||
+          r.title.toLowerCase() === entry.title.toLowerCase(),
+      )
+      if (existingReq) {
+        return {
+          ...entry,
+          request_status: existingReq.status as MediaRequestStatus,
+          request_id: existingReq.id,
+        }
+      }
+      return entry
+    })
+
+    const filtered = enriched.filter((entry) => {
+      if (sourceParam && sourceParam !== 'all' && entry.source !== sourceParam) return false
+      if (mediaTypeParam && mediaTypeParam !== 'all' && entry.media_type !== mediaTypeParam) {
+        return false
+      }
+      if (queryParam) {
+        const hay = `${entry.title} ${entry.original_title || ''} ${entry.overview || ''}`.toLowerCase()
+        if (!hay.includes(queryParam)) return false
+      }
+      return true
+    })
+
+    const resp: DiscoverResponse = {
+      entries: filtered,
+      source: sourceParam || 'all',
+      total: filtered.length,
+    }
+    return resp as T
+  }
+
+  if (pathname === '/emby/Shows/Missing' && method === 'GET') {
+    const seriesIdFilter = qs.get('SeriesId') || ''
+    const startIndex = Math.max(0, Number(qs.get('StartIndex') || 0))
+    const limit = Number(qs.get('Limit') || 50)
+    const firstSeries = Array.from(store.items.values()).find((it) => it.Type === 'Series')
+    const missingEpisodes: BaseItemDto[] = [
+      {
+        Id: 'missing-ep-1',
+        Name: '第 9 集：未归档的尾声',
+        Type: 'Episode',
+        MediaType: 'Video',
+        LocationType: 'Virtual',
+        SeriesId: firstSeries?.Id || 'series-1',
+        SeriesName: firstSeries?.Name || '演示剧集',
+        ParentIndexNumber: 1,
+        IndexNumber: 9,
+        PremiereDate: '2025-03-15T00:00:00Z',
+        Overview: '该剧集已在 TMDB 收录播出，但本地媒体库尚未入库。',
+      },
+      {
+        Id: 'missing-ep-2',
+        Name: '第 10 集：大结局',
+        Type: 'Episode',
+        MediaType: 'Video',
+        LocationType: 'Virtual',
+        SeriesId: firstSeries?.Id || 'series-1',
+        SeriesName: firstSeries?.Name || '演示剧集',
+        ParentIndexNumber: 1,
+        IndexNumber: 10,
+        PremiereDate: '2025-03-22T00:00:00Z',
+        Overview: '季终集，本地媒体库尚未入库。',
+      },
+    ]
+    const filtered = seriesIdFilter
+      ? missingEpisodes.filter((ep) => ep.SeriesId === seriesIdFilter)
+      : missingEpisodes
+    const paged = limit > 0 ? filtered.slice(startIndex, startIndex + limit) : filtered.slice(startIndex)
+    return { Items: paged, TotalRecordCount: filtered.length } as T
+  }
+
+  const collectionMissingMatch = pathname.match(/^\/emby\/Collections\/([^/]+)\/Missing$/)
+  if (collectionMissingMatch && method === 'GET') {
+    const missingItems: BaseItemDto[] = [
+      {
+        Id: 'missing-col-movie-1',
+        Name: '沙丘2',
+        OriginalTitle: 'Dune: Part Two',
+        Type: 'Movie',
+        MediaType: 'Video',
+        LocationType: 'Virtual',
+        ProductionYear: 2024,
+        ProviderIds: { Tmdb: '693134' },
+        Overview: '该合集成员尚未入库。',
+      },
+    ]
+    return { Items: missingItems, TotalRecordCount: missingItems.length } as T
+  }
+
+  // ==================== v0.19.0: Remote Plugin Marketplace ====================
+
+  if (pathname === '/emby/Plugins/Marketplace/Repositories' && method === 'GET') {
+    requireDemoAdmin(caller)
+    return { repositories: demoMarketplaceRepos.map((r) => ({ ...r })) } as T
+  }
+
+  if (pathname === '/emby/Plugins/Marketplace/Repositories' && method === 'POST') {
+    requireDemoAdmin(caller)
+    const body = parseJsonBody(options)
+    const url = typeof body.url === 'string' ? body.url.trim() : ''
+    if (!url) throw new ApiError(400, '请输入仓库 URL')
+    const name =
+      typeof body.name === 'string' && body.name.trim() ? body.name.trim() : 'Custom Repository'
+    const repo: MarketplaceRepository = {
+      id: `repo-${Date.now().toString(36)}`,
+      name,
+      url,
+      enabled: true,
+    }
+    demoMarketplaceRepos = [...demoMarketplaceRepos, repo]
+    return { repository: { ...repo } } as T
+  }
+
+  const marketplaceRepoDeleteMatch = pathname.match(
+    /^\/emby\/Plugins\/Marketplace\/Repositories\/([^/]+)$/,
+  )
+  if (marketplaceRepoDeleteMatch && method === 'DELETE') {
+    requireDemoAdmin(caller)
+    const id = decodeURIComponent(marketplaceRepoDeleteMatch[1])
+    demoMarketplaceRepos = demoMarketplaceRepos.filter((r) => r.id !== id)
+    return undefined as T
+  }
+
+  if (pathname === '/emby/Plugins/Marketplace/Catalog' && method === 'GET') {
+    requireDemoAdmin(caller)
+    const activeRepoIds = new Set(demoMarketplaceRepos.map((r) => r.id))
+    const plugins = demoMarketplaceCatalog
+      .filter((p) => !p.repository_id || activeRepoIds.has(p.repository_id))
+      .map((p) => {
+        const installedPlugin = store.plugins.find((sp) => sp.Id === p.id)
+        const installed = Boolean(installedPlugin)
+        const installedVersion = installedPlugin?.Version
+        const updateAvailable = Boolean(
+          installed && installedVersion && installedVersion !== p.version,
+        )
+        return {
+          ...p,
+          installed,
+          installed_version: installedVersion,
+          update_available: updateAvailable,
+        }
+      })
+    const resp: MarketplaceCatalogResponse = {
+      plugins,
+      repositories: demoMarketplaceRepos.map((r) => ({ ...r })),
+    }
+    return resp as T
+  }
+
+  if (pathname === '/emby/Plugins/Marketplace/Install' && method === 'POST') {
+    requireDemoAdmin(caller)
+    const body = parseJsonBody(options)
+    if (body.accept_permissions !== true) {
+      throw new ApiError(400, '必须确认并接受插件权限后方可安装')
+    }
+    const pluginId = typeof body.plugin_id === 'string' ? body.plugin_id.trim() : ''
+    const catalogEntry = demoMarketplaceCatalog.find((p) => p.id === pluginId)
+    if (!catalogEntry) throw new ApiError(404, '插件市场中未找到该插件')
+
+    const existingIdx = store.plugins.findIndex((p) => p.Id === catalogEntry.id)
+    const nextPluginInfo = {
+      Id: catalogEntry.id,
+      Name: catalogEntry.name,
+      Version: catalogEntry.version,
+      Description: catalogEntry.description,
+      Author: catalogEntry.author || 'Community',
+      BuiltIn: false,
+      Enabled: true,
+      Priority: 50,
+      Kinds: [...catalogEntry.kinds],
+      Status: 'Active',
+    }
+    if (existingIdx >= 0) {
+      store.plugins[existingIdx] = nextPluginInfo
+    } else {
+      store.plugins.push(nextPluginInfo)
+    }
+    if (!store.pluginConfigs.has(catalogEntry.id)) {
+      store.pluginConfigs.set(catalogEntry.id, { enabled: true, priority: 50 })
+    }
+    pushActivity(`从插件市场安装了「${catalogEntry.name}」`, 'PluginInstalled', undefined, caller.userId)
+
+    return {
+      status: 'installed',
+      plugin: {
+        ...catalogEntry,
+        installed: true,
+        installed_version: catalogEntry.version,
+        update_available: false,
+      },
+    } as T
+  }
+
+  // ==================== v0.19.0: DLNA PlayTo Casting ====================
+
+  if (pathname === '/emby/Cast/Devices' && method === 'GET') {
+    return { devices: demoCastDevices.map((d) => ({ ...d })) } as T
+  }
+
+  if (pathname === '/emby/Cast/Discover' && method === 'POST') {
+    const nowSec = Math.floor(Date.now() / 1000)
+    demoCastDevices = demoCastDevices.map((d) => ({ ...d, last_seen: nowSec }))
+    return { devices: demoCastDevices.map((d) => ({ ...d })) } as T
+  }
+
+  if (pathname === '/emby/Cast/Devices/Manual' && method === 'POST') {
+    const body = parseJsonBody(options)
+    const descUrl = typeof body.description_url === 'string' ? body.description_url.trim() : ''
+    if (!descUrl) throw new ApiError(400, '请输入 DLNA 设备描述 URL')
+    let host = '192.168.1.99'
+    try {
+      host = new URL(descUrl).hostname || host
+    } catch {
+      // ignore invalid url host parse
+    }
+    const device: CastDevice = {
+      id: `cast-manual-${Date.now().toString(36)}`,
+      name: `手动 DLNA 设备 (${host})`,
+      manufacturer: 'Generic UPnP',
+      model: 'MediaRenderer',
+      host,
+      description_url: descUrl,
+      av_transport_url: descUrl.replace(/\/[^/]*$/, '/upnp/control/AVTransport'),
+      manual: true,
+      last_seen: Math.floor(Date.now() / 1000),
+    }
+    demoCastDevices = [...demoCastDevices, device]
+    return { device: { ...device } } as T
+  }
+
+  const castStatusMatch = pathname.match(/^\/emby\/Cast\/Devices\/([^/]+)\/Status$/)
+  if (castStatusMatch && method === 'GET') {
+    const id = decodeURIComponent(castStatusMatch[1])
+    const existing = demoCastStatusById.get(id) || {
+      device_id: id,
+      state: 'STOPPED',
+      position_seconds: 0,
+      duration_seconds: 0,
+    }
+    return { ...existing } as T
+  }
+
+  const castDeleteMatch = pathname.match(/^\/emby\/Cast\/Devices\/([^/]+)$/)
+  if (castDeleteMatch && method === 'DELETE') {
+    const id = decodeURIComponent(castDeleteMatch[1])
+    demoCastDevices = demoCastDevices.filter((d) => d.id !== id)
+    demoCastStatusById.delete(id)
+    return undefined as T
+  }
+
+  if (pathname === '/emby/Cast/Play' && method === 'POST') {
+    const body = parseJsonBody(options)
+    const deviceId = typeof body.device_id === 'string' ? body.device_id : ''
+    const itemId = typeof body.item_id === 'string' ? body.item_id : ''
+    const startTicks = Number(body.start_position_ticks || 0)
+    demoCastStatusById.set(deviceId, {
+      device_id: deviceId,
+      state: 'PLAYING',
+      position_seconds: Math.floor(startTicks / 10_000_000),
+      duration_seconds: 7200,
+      current_uri: `/emby/Videos/${encodeURIComponent(itemId)}/stream`,
+    })
+    return { status: 'playing', device_id: deviceId, item_id: itemId } as T
+  }
+
+  if (pathname === '/emby/Cast/Control' && method === 'POST') {
+    const body = parseJsonBody(options)
+    const deviceId = typeof body.device_id === 'string' ? body.device_id : ''
+    const command = typeof body.command === 'string' ? body.command : ''
+    const current = demoCastStatusById.get(deviceId) || {
+      device_id: deviceId,
+      state: 'STOPPED',
+      position_seconds: 0,
+      duration_seconds: 7200,
+    }
+    if (command === 'play') current.state = 'PLAYING'
+    else if (command === 'pause') current.state = 'PAUSED_PLAYBACK'
+    else if (command === 'stop') {
+      current.state = 'STOPPED'
+      current.position_seconds = 0
+    } else if (command === 'seek' && typeof body.position_seconds === 'number') {
+      current.position_seconds = Math.max(0, Math.floor(body.position_seconds))
+    }
+    demoCastStatusById.set(deviceId, current)
+    return { status: 'ok' } as T
+  }
+
+  // ==================== v0.19.0: Books / Comics / PDF Reader ====================
+
+  const bookManifestMatch = pathname.match(/^\/emby\/Books\/([^/]+)\/Manifest$/)
+  if (bookManifestMatch && method === 'GET') {
+    const bookId = decodeURIComponent(bookManifestMatch[1])
+    const item = store.items.get(bookId)
+    const manifest: BookManifest = {
+      id: bookId,
+      title: item?.Name || 'Ambra 电子书示例',
+      author: item?.AlbumArtist || 'Ambra Press',
+      overview: item?.Overview || '这是一个用于演示 EPUB 章节阅读与进度保存的示例电子书。',
+      format: 'epub',
+      page_count: 3,
+      chapters: [
+        { index: 0, title: '第一章：启程' },
+        { index: 1, title: '第二章：星海漫游' },
+        { index: 2, title: '第三章：归航' },
+      ],
+      progress: demoBookProgressById.get(bookId) || {
+        location: 'chapter-0',
+        page_index: 0,
+        percent: 0,
+      },
+    }
+    return manifest as T
+  }
+
+  const bookPageMatch = pathname.match(/^\/emby\/Books\/([^/]+)\/Page\/(\d+)$/)
+  if (bookPageMatch && method === 'GET') {
+    const index = Number(bookPageMatch[2])
+    const chapters = [
+      {
+        title: '第一章：启程',
+        html: '<h2>第一章：启程</h2><p>在漫长的冬夜之后，信号塔终于收到了来自远方星域的第一束回波。</p>',
+      },
+      {
+        title: '第二章：星海漫游',
+        html: '<h2>第二章：星海漫游</h2><p>飞船穿过尘埃星云，舷窗外映出琥珀色的光晕。</p>',
+      },
+      {
+        title: '第三章：归航',
+        html: '<h2>第三章：归航</h2><p>一切数据都已归档，媒体库在静谧中继续运转。</p>',
+      },
+    ]
+    const ch = chapters[index] || chapters[0]
+    const resp: BookEpubPageResponse = {
+      index,
+      title: ch.title,
+      html: ch.html,
+    }
+    return resp as T
+  }
+
+  const bookProgressMatch = pathname.match(/^\/emby\/Books\/([^/]+)\/Progress$/)
+  if (bookProgressMatch && method === 'POST') {
+    const bookId = decodeURIComponent(bookProgressMatch[1])
+    const body = parseJsonBody(options)
+    const progress: BookProgress = {
+      location: typeof body.location === 'string' ? body.location : `chapter-${Number(body.page_index || 0)}`,
+      page_index: Math.max(0, Number(body.page_index || 0)),
+      percent: Math.min(100, Math.max(0, Number(body.percent || 0))),
+      updated_at: Math.floor(Date.now() / 1000),
+    }
+    demoBookProgressById.set(bookId, progress)
+    return { progress } as T
   }
 
   throw new ApiError(404, `[Demo Mock] 未实现的端点: ${method} ${pathname}`)

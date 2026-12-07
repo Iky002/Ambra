@@ -11,6 +11,7 @@ import { WebSocketProvider } from './context/WebSocketContext'
 import { isDemoMode } from './demo/demoMode'
 import { I18nProvider, useI18n } from './i18n/I18nContext'
 import { AdminPage } from './pages/AdminPage'
+import { BookReaderPage } from './pages/BookReaderPage'
 import { CollectionsPage } from './pages/CollectionsPage'
 import { FavoritesPage } from './pages/FavoritesPage'
 import { HomePage } from './pages/HomePage'
@@ -23,6 +24,7 @@ import { PersonDetailPage } from './pages/PersonDetailPage'
 import { PhotoSharePage } from './pages/PhotoSharePage'
 import { PlayerPage } from './pages/PlayerPage'
 import { ProfilePage } from './pages/ProfilePage'
+import { RequestsPage } from './pages/RequestsPage'
 import { SearchPage } from './pages/SearchPage'
 import { SetupWizardPage } from './pages/SetupWizardPage'
 import { TrendingPage } from './pages/TrendingPage'
@@ -152,6 +154,14 @@ function AppRoutes() {
         }
       />
       <Route
+        path="/book/:id"
+        element={
+          <RequireAuth needsSetup={needsSetup} setupLoading={waitingSetupStatus}>
+            <BookReaderPage />
+          </RequireAuth>
+        }
+      />
+      <Route
         path="/"
         element={
           <RequireAuth needsSetup={needsSetup} setupLoading={waitingSetupStatus}>
@@ -161,6 +171,7 @@ function AppRoutes() {
       >
         <Route index element={<HomePage />} />
         <Route path="trending" element={<TrendingPage />} />
+        <Route path="requests" element={<RequestsPage />} />
         <Route path="collections" element={<CollectionsPage />} />
         <Route path="collections/:id" element={<CollectionsPage />} />
         <Route path="person/:id" element={<PersonDetailPage />} />

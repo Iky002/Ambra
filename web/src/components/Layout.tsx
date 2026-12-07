@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  BookOpen,
   ChevronLeft,
   ChevronRight,
   Clapperboard,
@@ -9,6 +10,7 @@ import {
   FolderHeart,
   Heart,
   Home,
+  Inbox,
   Keyboard,
   Library,
   LogOut,
@@ -42,6 +44,7 @@ function libraryIcon(view: BaseItemDto) {
   if (ct === 'movies') return Film
   if (ct === 'tvshows') return Tv
   if (ct === 'music') return Music
+  if (ct === 'books' || ct === 'audiobooks') return BookOpen
   return Clapperboard
 }
 
@@ -209,6 +212,10 @@ export function Layout() {
           <NavLink to="/trending" className={navLinkClass} title={t('nav.trending')}>
             <Flame className="h-4 w-4 shrink-0" />
             {!collapsed && <span>{t('nav.trending')}</span>}
+          </NavLink>
+          <NavLink to="/requests" className={navLinkClass} title={t('nav.requests')}>
+            <Inbox className="h-4 w-4 shrink-0" />
+            {!collapsed && <span>{t('nav.requests')}</span>}
           </NavLink>
           <NavLink to="/collections" className={navLinkClass} title={t('nav.collections')}>
             <Library className="h-4 w-4 shrink-0" />

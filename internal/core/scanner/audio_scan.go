@@ -37,21 +37,24 @@ func (s *Scanner) indexAudio(
 		}
 	}
 
+	isAudioBook := IsAudioBookFile(mediaPath) || isAudioBookLibrary(lib)
 	parsed := ParseAudioPath(root, mediaPath)
 
 	var artistRec *sqlite.ItemRecord
-	if parsed.Artist != "" {
-		artistRec, err = s.ensureMusicArtist(ctx, lib, parsed, artistCache)
-		if err != nil {
-			return false, nil, err
-		}
-	}
-
 	var albumRec *sqlite.ItemRecord
-	if parsed.Album != "" {
-		albumRec, err = s.ensureMusicAlbum(ctx, lib, artistRec, parsed, albumCache)
-		if err != nil {
-			return false, nil, err
+	if !isAudioBook {
+		if parsed.Artist != "" {
+			artistRec, err = s.ensureMusicArtist(ctx, lib, parsed, artistCache)
+			if err != nil {
+				return false, nil, err
+			}
+		}
+
+		if parsed.Album != "" {
+			albumRec, err = s.ensureMusicAlbum(ctx, lib, artistRec, parsed, albumCache)
+			if err != nil {
+				return false, nil, err
+			}
 		}
 	}
 
@@ -98,11 +101,16 @@ func (s *Scanner) indexAudio(
 		sortName = fmt.Sprintf("%02d-%04d-%s", parsed.DiscNumber, parsed.TrackNumber, strings.ToLower(title))
 	}
 
+	itemType := "Audio"
+	if isAudioBook {
+		itemType = "AudioBook"
+	}
+
 	rec := &sqlite.ItemRecord{
 		ID:        itemID,
 		LibraryID: lib.ID,
 		ParentID:  parentID,
-		Type:      "Audio",
+		Type:      itemType,
 		MediaType: "Audio",
 		IsFolder:  false,
 		Name:      title,
@@ -168,7 +176,7 @@ func (s *Scanner) indexAudio(
 		task = &enrichTask{
 			ItemID:      rec.ID,
 			LibraryID:   lib.ID,
-			ItemType:    "Audio",
+			ItemType:    itemType,
 			MediaPath:   mediaPath,
 			Size:        size,
 			Mtime:       mtime,
@@ -411,7 +419,7 @@ func defaultAudioCodecForContainer(container string) string {
 		return "mp3"
 	case "flac":
 		return "flac"
-	case "m4a", "aac":
+	case "m4a", "m4b", "aac":
 		return "aac"
 	case "ogg":
 		return "vorbis"

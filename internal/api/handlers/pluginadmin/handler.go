@@ -19,6 +19,7 @@ import (
 
 	"github.com/ambra-media/ambra/internal/api/httpx"
 	"github.com/ambra-media/ambra/internal/plugins"
+	"github.com/ambra-media/ambra/internal/plugins/marketplace"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
 
@@ -50,6 +51,9 @@ type Handler struct {
 	configs                   map[string]map[string]any
 	onConfigSaved             func(pluginID string, saved map[string]any)
 	onConfigSavedWithIncoming func(pluginID string, saved, incoming map[string]any)
+	marketplaceClient         *marketplace.Client
+	marketplaceRepos          []marketplace.Repository
+	onMarketplaceInstalled    func(pluginDir string) error
 }
 
 // New constructs a plugin administration handler.
@@ -252,6 +256,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, auth AuthFuncs) {
 	handleAdmin("DELETE /Plugins/{Id}", h.handleDeletePlugin)
 	handleAdmin("POST /Plugins/{Id}/Delete", h.handleDeletePlugin)
 	handleAdmin("POST /Plugins/{Id}/Uninstall", h.handleDeletePlugin)
+	h.registerMarketplaceRoutes(handleAdmin)
 }
 
 func (h *Handler) handleGetConfiguration(w http.ResponseWriter, r *http.Request) {

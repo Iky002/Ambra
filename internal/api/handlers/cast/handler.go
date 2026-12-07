@@ -1,0 +1,372 @@
+package cast
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/ambra-media/ambra/internal/api/httpx"
+	"github.com/ambra-media/ambra/internal/api/middleware"
+	corecast "github.com/ambra-media/ambra/internal/core/cast"
+	"github.com/ambra-media/ambra/internal/store/sqlite"
+)
+
+const defaultDiscoverTimeout = 2 * time.Second
+
+// AuthFuncs decouples route registration from the concrete middleware package.
+type AuthFuncs struct {
+	RequireAuth   func(http.Handler) http.Handler
+	RequireAdmin  func(http.Handler) http.Handler
+	UserIDFromCtx func(context.Context) string
+}
+
+// StreamURLBuilder builds the direct stream URL delivered to a DLNA MediaRenderer.
+type StreamURLBuilder func(r *http.Request, item *sqlite.ItemRecord, token string) string
+
+// Handler exposes HTTP endpoints for DLNA PlayTo device discovery and playback control.
+type Handler struct {
+	mgr            *corecast.Manager
+	repo           *sqlite.LibraryRepo
+	users          *sqlite.UserRepo
+	auth           AuthFuncs
+	BuildStreamURL StreamURLBuilder
+}
+
+// New constructs a DLNA PlayTo HTTP handler.
+func New(mgr *corecast.Manager, repo *sqlite.LibraryRepo, users *sqlite.UserRepo) *Handler {
+	if mgr == nil {
+		mgr = corecast.NewManager()
+	}
+	return &Handler{
+		mgr:   mgr,
+		repo:  repo,
+		users: users,
+	}
+}
+
+// RegisterRoutes registers all authenticated /Cast/* routes on mux.
+func (h *Handler) RegisterRoutes(mux *http.ServeMux, auth AuthFuncs) {
+	h.auth = auth
+	wrapAuth := auth.RequireAuth
+	if wrapAuth == nil {
+		wrapAuth = passthrough
+	}
+
+	mux.Handle("GET /Cast/Devices", wrapAuth(http.HandlerFunc(h.handleListDevices)))
+	mux.Handle("POST /Cast/Discover", wrapAuth(http.HandlerFunc(h.handleDiscover)))
+	mux.Handle("POST /Cast/Devices/Manual", wrapAuth(http.HandlerFunc(h.handleAddManualDevice)))
+	mux.Handle("DELETE /Cast/Devices/{Id}", wrapAuth(http.HandlerFunc(h.handleDeleteDevice)))
+	mux.Handle("POST /Cast/Play", wrapAuth(http.HandlerFunc(h.handlePlay)))
+	mux.Handle("POST /Cast/Control", wrapAuth(http.HandlerFunc(h.handleControl)))
+	mux.Handle("GET /Cast/Devices/{Id}/Status", wrapAuth(http.HandlerFunc(h.handleDeviceStatus)))
+}
+
+func passthrough(next http.Handler) http.Handler {
+	return next
+}
+
+func (h *Handler) handleListDevices(w http.ResponseWriter, _ *http.Request) {
+	httpx.JSON(w, http.StatusOK, map[string]any{
+		"devices": h.mgr.Devices(),
+	})
+}
+
+func (h *Handler) handleDiscover(w http.ResponseWriter, r *http.Request) {
+	devices, err := h.mgr.Discover(r.Context(), defaultDiscoverTimeout)
+	if err != nil {
+		httpx.Error(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{
+		"devices": devices,
+	})
+}
+
+func (h *Handler) handleAddManualDevice(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		DescriptionURL string `json:"description_url"`
+	}
+	if err := httpx.DecodeJSONLimit(r, &body, 0); err != nil {
+		httpx.Error(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	descURL := strings.TrimSpace(body.DescriptionURL)
+	if descURL == "" {
+		httpx.Error(w, http.StatusBadRequest, "description_url is required")
+		return
+	}
+
+	dev, err := h.mgr.AddManualDevice(r.Context(), descURL)
+	if err != nil {
+		if errors.Is(err, corecast.ErrInvalidDeviceURL) || errors.Is(err, corecast.ErrUnsupportedMedia) {
+			httpx.Error(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		httpx.Error(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	httpx.JSON(w, http.StatusCreated, map[string]any{
+		"device": dev,
+	})
+}
+
+func (h *Handler) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("Id"))
+	if id == "" {
+		httpx.Error(w, http.StatusBadRequest, "device id is required")
+		return
+	}
+	if !h.mgr.RemoveDevice(id) {
+		httpx.Error(w, http.StatusNotFound, "device not found")
+		return
+	}
+	httpx.NoContent(w)
+}
+
+func (h *Handler) handlePlay(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		DeviceID           string `json:"device_id"`
+		ItemID             string `json:"item_id"`
+		StartPositionTicks int64  `json:"start_position_ticks"`
+	}
+	if err := httpx.DecodeJSONLimit(r, &body, 0); err != nil {
+		httpx.Error(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	deviceID := strings.TrimSpace(body.DeviceID)
+	itemID := strings.TrimSpace(body.ItemID)
+	if deviceID == "" || itemID == "" {
+		httpx.Error(w, http.StatusBadRequest, "device_id and item_id are required")
+		return
+	}
+	if _, ok := h.mgr.GetDevice(deviceID); !ok {
+		httpx.Error(w, http.StatusNotFound, "device not found")
+		return
+	}
+	if h.repo == nil {
+		httpx.Error(w, http.StatusInternalServerError, "library repository is not configured")
+		return
+	}
+
+	item, err := h.repo.GetItemRecordByID(r.Context(), itemID)
+	if err != nil {
+		if errors.Is(err, sqlite.ErrNotFound) {
+			httpx.Error(w, http.StatusNotFound, "item not found")
+			return
+		}
+		httpx.Error(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if !h.canUserAccessItem(r, item) {
+		httpx.Error(w, http.StatusForbidden, "access to item denied by user policy")
+		return
+	}
+
+	token := h.extractToken(r)
+	streamURL := h.buildStreamURL(r, item, token)
+	meta := corecast.MediaMetadata{
+		Title:       item.Name,
+		Artist:      strings.Join(item.Extra.Artists, ", "),
+		Album:       item.Extra.Album,
+		ContentType: inferContentType(item),
+		MediaType:   item.MediaType,
+	}
+
+	if err := h.mgr.SetAVTransportURI(r.Context(), deviceID, streamURL, meta); err != nil {
+		httpx.Error(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if err := h.mgr.Play(r.Context(), deviceID); err != nil {
+		httpx.Error(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if body.StartPositionTicks > 0 {
+		posSec := float64(body.StartPositionTicks) / 1e7
+		if err := h.mgr.Seek(r.Context(), deviceID, posSec); err != nil {
+			httpx.Error(w, http.StatusBadGateway, err.Error())
+			return
+		}
+	}
+
+	httpx.JSON(w, http.StatusOK, map[string]any{
+		"status":    "playing",
+		"device_id": deviceID,
+		"item_id":   item.ID,
+	})
+}
+
+func (h *Handler) handleControl(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		DeviceID        string  `json:"device_id"`
+		Command         string  `json:"command"`
+		PositionSeconds float64 `json:"position_seconds"`
+		Volume          int     `json:"volume"`
+	}
+	if err := httpx.DecodeJSONLimit(r, &body, 0); err != nil {
+		httpx.Error(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	deviceID := strings.TrimSpace(body.DeviceID)
+	cmd := strings.ToLower(strings.TrimSpace(body.Command))
+	if deviceID == "" || cmd == "" {
+		httpx.Error(w, http.StatusBadRequest, "device_id and command are required")
+		return
+	}
+	if _, ok := h.mgr.GetDevice(deviceID); !ok {
+		httpx.Error(w, http.StatusNotFound, "device not found")
+		return
+	}
+
+	var err error
+	switch cmd {
+	case "play":
+		err = h.mgr.Play(r.Context(), deviceID)
+	case "pause":
+		err = h.mgr.Pause(r.Context(), deviceID)
+	case "stop":
+		err = h.mgr.Stop(r.Context(), deviceID)
+	case "seek":
+		err = h.mgr.Seek(r.Context(), deviceID, body.PositionSeconds)
+	case "volume":
+		err = h.mgr.SetVolume(r.Context(), deviceID, body.Volume)
+	default:
+		httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("unsupported command %q", body.Command))
+		return
+	}
+	if err != nil {
+		if errors.Is(err, corecast.ErrNoVolumeControl) {
+			httpx.Error(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		httpx.Error(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{
+		"status": "ok",
+	})
+}
+
+func (h *Handler) handleDeviceStatus(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("Id"))
+	if id == "" {
+		httpx.Error(w, http.StatusBadRequest, "device id is required")
+		return
+	}
+	status, err := h.mgr.GetStatus(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, corecast.ErrDeviceNotFound) {
+			httpx.Error(w, http.StatusNotFound, "device not found")
+			return
+		}
+		httpx.Error(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	httpx.JSON(w, http.StatusOK, status)
+}
+
+func (h *Handler) canUserAccessItem(r *http.Request, item *sqlite.ItemRecord) bool {
+	if item == nil {
+		return false
+	}
+	ctx := r.Context()
+
+	var user *sqlite.UserRecord
+	if ac, ok := middleware.AuthFromContext(ctx); ok && ac != nil {
+		if ac.IsAdmin() {
+			return true
+		}
+		user = ac.User
+	}
+
+	if user == nil && h.auth.UserIDFromCtx != nil && h.users != nil {
+		if uid := strings.TrimSpace(h.auth.UserIDFromCtx(ctx)); uid != "" {
+			if u, err := h.users.GetUserByID(ctx, uid); err == nil && u != nil {
+				user = u
+			}
+		}
+	}
+
+	if user != nil && h.users != nil {
+		if fresh, err := h.users.GetUserByID(ctx, user.ID); err == nil && fresh != nil {
+			user = fresh
+		}
+	}
+
+	if user == nil {
+		// If no auth middleware/user repo is configured in unit tests with passthrough, allow only when users repo is nil.
+		return h.users == nil
+	}
+	if user.IsAdmin || user.Policy.IsAdministrator {
+		return true
+	}
+	if item.LibraryID != "" && !h.repo.CanUserAccessLibrary(ctx, user.Policy, item.LibraryID) {
+		return false
+	}
+	blocked, err := h.repo.IsItemBlockedByPolicy(ctx, item, user.Policy)
+	return err == nil && !blocked
+}
+
+func (h *Handler) extractToken(r *http.Request) string {
+	if ac, ok := middleware.AuthFromContext(r.Context()); ok && ac != nil && ac.Token != "" {
+		return ac.Token
+	}
+	info := middleware.ExtractClientInfo(r)
+	return info.Token
+}
+
+func (h *Handler) buildStreamURL(r *http.Request, item *sqlite.ItemRecord, token string) string {
+	if h.BuildStreamURL != nil {
+		return h.BuildStreamURL(r, item, token)
+	}
+	scheme := "http"
+	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+		scheme = "https"
+	}
+	host := r.Host
+	if host == "" {
+		host = "localhost:8096"
+	}
+	endpoint := "Videos"
+	if strings.EqualFold(item.MediaType, "Audio") || strings.EqualFold(item.Type, "Audio") {
+		endpoint = "Audio"
+	}
+	q := url.Values{}
+	q.Set("static", "true")
+	if token != "" {
+		q.Set("api_key", token)
+	}
+	return fmt.Sprintf("%s://%s/%s/%s/stream?%s", scheme, host, endpoint, url.PathEscape(item.ID), q.Encode())
+}
+
+func inferContentType(item *sqlite.ItemRecord) string {
+	c := strings.ToLower(strings.TrimSpace(item.Container))
+	switch c {
+	case "mp4", "m4v":
+		return "video/mp4"
+	case "mkv":
+		return "video/x-matroska"
+	case "webm":
+		return "video/webm"
+	case "ts", "m2ts":
+		return "video/mp2t"
+	case "mp3":
+		return "audio/mpeg"
+	case "flac":
+		return "audio/flac"
+	case "m4a", "aac":
+		return "audio/mp4"
+	case "ogg", "opus":
+		return "audio/ogg"
+	case "wav":
+		return "audio/wav"
+	}
+	if strings.EqualFold(item.MediaType, "Audio") || strings.EqualFold(item.Type, "Audio") {
+		return "audio/mpeg"
+	}
+	return "video/mp4"
+}

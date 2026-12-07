@@ -1,0 +1,233 @@
+package pluginadmin
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ambra-media/ambra/internal/plugins"
+	"github.com/ambra-media/ambra/internal/plugins/marketplace"
+	"github.com/ambra-media/ambra/internal/plugins/tmdb"
+	"github.com/ambra-media/ambra/internal/store/sqlite"
+)
+
+func TestMarketplaceEndpointsLifecycleAndSecurity(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := sqlite.Open(filepath.Join(tmp, "marketplace.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	wasmBytes := []byte{0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00}
+	wasmSum := sha256.Sum256(wasmBytes)
+	wasmHex := hex.EncodeToString(wasmSum[:])
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/index.json":
+			_ = json.NewEncoder(w).Encode(marketplace.MarketplaceIndex{
+				Name: "Community",
+				Plugins: []marketplace.CatalogPlugin{
+					{
+						ID:          "community.meta",
+						Name:        "Community Meta",
+						Version:     "1.0.0",
+						Description: "Test wasm plugin",
+						Runtime:     "wasm",
+						Kinds:       []string{"metadata"},
+						Permissions: []string{"network:api.example.com"},
+						DownloadURL: srvURL + "/community.wasm",
+						SHA256:      wasmHex,
+					},
+					{
+						ID:          "community.badhash",
+						Name:        "Bad Hash",
+						Version:     "1.0.0",
+						Runtime:     "wasm",
+						DownloadURL: srvURL + "/community.wasm",
+						SHA256:      strings.Repeat("a", 64),
+					},
+				},
+			})
+		case "/community.wasm":
+			_, _ = w.Write(wasmBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	reg := plugins.NewRegistry()
+	reg.Register(tmdb.New("", "en-US"))
+
+	pluginsDir := filepath.Join(tmp, "plugins")
+	h := New(reg, store)
+	h.SetPluginsDir(pluginsDir)
+	h.SetMarketplaceClient(marketplace.NewClient(marketplace.Options{
+		HTTPClient:        srv.Client(),
+		AllowInsecureHTTP: true,
+		AllowPrivateLAN:   true,
+	}))
+
+	var installedCallbackDir string
+	h.SetOnMarketplaceInstalled(func(pluginDir string) error {
+		installedCallbackDir = pluginDir
+		return nil
+	})
+
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, AuthFuncs{})
+
+	// 1. Initially empty repositories
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/Plugins/Marketplace/Repositories", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET Repositories status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Add repository validation errors
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/Plugins/Marketplace/Repositories", strings.NewReader(`{bad`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for bad json, got %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/Plugins/Marketplace/Repositories", strings.NewReader(`{"name":"","url":"`+srvURL+`/index.json"}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty name, got %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/Plugins/Marketplace/Repositories", strings.NewReader(`{"name":"SSRF","url":"http://169.254.169.254/index.json"}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for SSRF url, got %d", rec.Code)
+	}
+
+	// 3. Add valid repository
+	addBody, _ := json.Marshal(map[string]any{"name": "Community", "url": srvURL + "/index.json"})
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/Plugins/Marketplace/Repositories", bytes.NewReader(addBody)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST Repositories status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var addResp struct {
+		Repository marketplace.Repository `json:"repository"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &addResp)
+	if addResp.Repository.ID == "" || !addResp.Repository.Enabled {
+		t.Fatalf("unexpected repo response: %+v", addResp.Repository)
+	}
+
+	// Duplicate URL returns 409
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/Plugins/Marketplace/Repositories", bytes.NewReader(addBody)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for duplicate repo, got %d", rec.Code)
+	}
+
+	// 4. Fetch Catalog
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/Plugins/Marketplace/Catalog", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET Catalog status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var catResp struct {
+		Plugins      []marketplace.CatalogPlugin `json:"plugins"`
+		Repositories []marketplace.Repository    `json:"repositories"`
+		Errors       []string                    `json:"errors"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &catResp)
+	if len(catResp.Plugins) != 2 || len(catResp.Repositories) != 1 || len(catResp.Errors) != 0 {
+		t.Fatalf("unexpected catalog response: %+v", catResp)
+	}
+
+	// 5. Install validation & security checks
+	for _, tc := range []struct {
+		name string
+		body string
+		want int
+	}{
+		{"invalid-json", `{bad`, http.StatusBadRequest},
+		{"bad-id", `{"plugin_id":"../evil"}`, http.StatusBadRequest},
+		{"builtin-id", `{"plugin_id":"ambra.builtin.tmdb","accept_permissions":true}`, http.StatusForbidden},
+		{"missing-repo", `{"plugin_id":"community.meta","repository_id":"nope","accept_permissions":true}`, http.StatusNotFound},
+		{"missing-plugin", `{"plugin_id":"does.not.exist","accept_permissions":true}`, http.StatusNotFound},
+		{"permissions-not-accepted", `{"plugin_id":"community.meta","accept_permissions":false}`, http.StatusBadRequest},
+		{"sha256-mismatch", `{"plugin_id":"community.badhash","accept_permissions":true}`, http.StatusBadRequest},
+	} {
+		rec = httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/Plugins/Marketplace/Install", strings.NewReader(tc.body)))
+		if rec.Code != tc.want {
+			t.Fatalf("%s: expected status %d, got %d body=%s", tc.name, tc.want, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 6. Successful install
+	instBody, _ := json.Marshal(map[string]any{
+		"plugin_id":          "community.meta",
+		"repository_id":      addResp.Repository.ID,
+		"accept_permissions": true,
+	})
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/Plugins/Marketplace/Install", bytes.NewReader(instBody)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST Install status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if installedCallbackDir != filepath.Join(pluginsDir, "community.meta") {
+		t.Fatalf("expected callback dir %q, got %q", filepath.Join(pluginsDir, "community.meta"), installedCallbackDir)
+	}
+	if _, err := os.Stat(filepath.Join(installedCallbackDir, "manifest.json")); err != nil {
+		t.Fatalf("expected manifest.json installed: %v", err)
+	}
+
+	// 7. Callback error returns 500
+	h.SetOnMarketplaceInstalled(func(string) error { return errors.New("reload failed") })
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/Plugins/Marketplace/Install", bytes.NewReader(instBody)))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when callback fails, got %d", rec.Code)
+	}
+	h.SetOnMarketplaceInstalled(nil)
+
+	// 8. Delete repository (204, then 404)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/Plugins/Marketplace/Repositories/"+addResp.Repository.ID, nil))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE Repository status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/Plugins/Marketplace/Repositories/"+addResp.Repository.ID, nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 deleting missing repo, got %d", rec.Code)
+	}
+
+	// 9. Unconfigured pluginsDir returns 500
+	hNoDir := New(reg, nil)
+	hNoDir.SetMarketplaceClient(marketplace.NewClient(marketplace.Options{
+		HTTPClient:        srv.Client(),
+		AllowInsecureHTTP: true,
+		AllowPrivateLAN:   true,
+	}))
+	mux2 := http.NewServeMux()
+	hNoDir.RegisterRoutes(mux2, AuthFuncs{})
+	rec = httptest.NewRecorder()
+	mux2.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/Plugins/Marketplace/Repositories", bytes.NewReader(addBody)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("in-memory repo add failed: %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	mux2.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/Plugins/Marketplace/Install", strings.NewReader(`{"plugin_id":"community.meta","accept_permissions":true}`)))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when pluginsDir unset, got %d", rec.Code)
+	}
+}

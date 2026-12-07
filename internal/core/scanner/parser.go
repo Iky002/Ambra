@@ -31,6 +31,7 @@ var (
 		".mp3":  true,
 		".flac": true,
 		".m4a":  true,
+		".m4b":  true,
 		".aac":  true,
 		".ogg":  true,
 		".opus": true,
@@ -39,6 +40,12 @@ var (
 		".alac": true,
 		".ape":  true,
 		".dsf":  true,
+	}
+
+	bookExtensions = map[string]bool{
+		".epub": true,
+		".cbz":  true,
+		".pdf":  true,
 	}
 
 	subtitleExtensions = map[string]string{
@@ -97,6 +104,16 @@ func IsVideoFile(path string) bool {
 // IsAudioFile reports whether the file extension is a supported audio format.
 func IsAudioFile(path string) bool {
 	return audioExtensions[strings.ToLower(filepath.Ext(path))]
+}
+
+// IsAudioBookFile reports whether the file extension is a dedicated audiobook format (.m4b).
+func IsAudioBookFile(path string) bool {
+	return strings.EqualFold(filepath.Ext(path), ".m4b")
+}
+
+// IsBookFile reports whether the file extension is a supported eBook, comic, or PDF format.
+func IsBookFile(path string) bool {
+	return bookExtensions[strings.ToLower(filepath.Ext(path))]
 }
 
 // IsStrmFile reports whether the file is a .strm file.

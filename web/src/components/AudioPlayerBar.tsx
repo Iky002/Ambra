@@ -4,12 +4,16 @@ import {
   AlertCircle,
   ArrowDown,
   ArrowUp,
+  Bookmark,
   FileText,
+  Gauge,
   ListMusic,
   Loader2,
+  Moon,
   Music,
   Pause,
   Play,
+  Plus,
   Repeat,
   Repeat1,
   RotateCw,
@@ -25,8 +29,14 @@ import {
 import { Link } from 'react-router-dom'
 import { api, getFallbackImageUrl, getImageUrl } from '../api/client'
 import type { AudioLyricsResponse, BaseItemDto } from '../api/types'
-import { useAudioPlayer, type CrossfadeDuration } from '../context/AudioPlayerContext'
+import {
+  AUDIO_PLAYBACK_RATES,
+  useAudioPlayer,
+  type CrossfadeDuration,
+  type SleepTimerMode,
+} from '../context/AudioPlayerContext'
 import { useI18n } from '../i18n/I18nContext'
+import { CastButton } from './CastButton'
 
 export interface ParsedLyricLine {
   timeSec: number | null
@@ -177,6 +187,10 @@ export function AudioPlayerBar() {
     shuffle,
     normalizeVolume,
     crossfadeSeconds,
+    playbackRate,
+    sleepTimerMode,
+    sleepTimerRemainingSec,
+    bookmarks,
     playbackError,
     togglePlay,
     next,
@@ -188,6 +202,10 @@ export function AudioPlayerBar() {
     toggleShuffle,
     toggleNormalizeVolume,
     setCrossfadeSeconds,
+    setPlaybackRate,
+    setSleepTimer,
+    addBookmark,
+    removeBookmark,
     selectTrackAt,
     removeFromQueue,
     moveQueueItem,
@@ -199,8 +217,21 @@ export function AudioPlayerBar() {
   const [queueOpen, setQueueOpen] = useState(false)
   const [lyricsOpen, setLyricsOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [speedOpen, setSpeedOpen] = useState(false)
+  const [sleepOpen, setSleepOpen] = useState(false)
+  const [chaptersOpen, setChaptersOpen] = useState(false)
+  const [bookmarkLabel, setBookmarkLabel] = useState('')
   const [coverFailed, setCoverFailed] = useState(false)
   const activeLyricRef = useRef<HTMLButtonElement | null>(null)
+
+  const closeAllPanels = () => {
+    setQueueOpen(false)
+    setLyricsOpen(false)
+    setSettingsOpen(false)
+    setSpeedOpen(false)
+    setSleepOpen(false)
+    setChaptersOpen(false)
+  }
 
   useEffect(() => {
     setCoverFailed(false)
@@ -504,6 +535,254 @@ export function AudioPlayerBar() {
         </div>
       )}
 
+      {/* 倍速选择弹层 */}
+      {speedOpen && (
+        <div
+          data-testid="audio-speed-popover"
+          className="fixed bottom-24 right-4 z-50 w-56 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-white/12 bg-[#11111a]/98 p-3 shadow-2xl backdrop-blur-2xl"
+        >
+          <div className="mb-2.5 flex items-center justify-between border-b border-white/8 pb-2">
+            <div className="flex items-center gap-2">
+              <Gauge className="h-4 w-4 text-amber-400" />
+              <span className="text-xs font-semibold text-zinc-100">
+                {t('audioBar.playbackSpeed')}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSpeedOpen(false)}
+              aria-label={t('common.close')}
+              className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="grid grid-cols-3 gap-1.5">
+            {AUDIO_PLAYBACK_RATES.map((rate) => {
+              const active = playbackRate === rate
+              return (
+                <button
+                  key={rate}
+                  type="button"
+                  data-testid={`audio-speed-option-${rate}`}
+                  aria-pressed={active}
+                  onClick={() => {
+                    setPlaybackRate(rate)
+                    setSpeedOpen(false)
+                  }}
+                  className={`rounded-lg px-2 py-1.5 text-xs font-medium transition-colors ${
+                    active
+                      ? 'bg-amber-500 font-semibold text-zinc-950'
+                      : 'border border-white/10 bg-white/[0.04] text-zinc-200 hover:bg-white/10'
+                  }`}
+                >
+                  {rate}x
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* 睡眠定时弹层 */}
+      {sleepOpen && (
+        <div
+          data-testid="audio-sleep-timer-popover"
+          className="fixed bottom-24 right-4 z-50 w-64 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-white/12 bg-[#11111a]/98 p-3 shadow-2xl backdrop-blur-2xl"
+        >
+          <div className="mb-2.5 flex items-center justify-between border-b border-white/8 pb-2">
+            <div className="flex items-center gap-2">
+              <Moon className="h-4 w-4 text-amber-400" />
+              <span className="text-xs font-semibold text-zinc-100">
+                {t('audioBar.sleepTimer')}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSleepOpen(false)}
+              aria-label={t('common.close')}
+              className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="space-y-1">
+            {(
+              [
+                { value: 'off' as SleepTimerMode, label: t('audioBar.sleepOff') },
+                { value: 15 as SleepTimerMode, label: t('audioBar.sleepMinutes', { min: 15 }) },
+                { value: 30 as SleepTimerMode, label: t('audioBar.sleepMinutes', { min: 30 }) },
+                { value: 45 as SleepTimerMode, label: t('audioBar.sleepMinutes', { min: 45 }) },
+                { value: 60 as SleepTimerMode, label: t('audioBar.sleepMinutes', { min: 60 }) },
+              ] as Array<{ value: SleepTimerMode; label: string }>
+            )
+              .concat(
+                (currentTrack.Chapters?.length ?? 0) > 0
+                  ? [{ value: 'chapter' as SleepTimerMode, label: t('audioBar.sleepEndOfChapter') }]
+                  : [],
+              )
+              .map((opt) => {
+                const active = sleepTimerMode === opt.value
+                return (
+                  <button
+                    key={String(opt.value)}
+                    type="button"
+                    data-testid={`audio-sleep-option-${opt.value}`}
+                    aria-pressed={active}
+                    onClick={() => {
+                      setSleepTimer(opt.value)
+                      setSleepOpen(false)
+                    }}
+                    className={`flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left text-xs transition-colors ${
+                      active
+                        ? 'bg-amber-500/20 font-semibold text-amber-300'
+                        : 'text-zinc-200 hover:bg-white/8'
+                    }`}
+                  >
+                    <span>{opt.label}</span>
+                    {active && sleepTimerRemainingSec !== null && (
+                      <span className="font-mono text-[11px] text-amber-300">
+                        {formatAudioTime(sleepTimerRemainingSec)}
+                      </span>
+                    )}
+                  </button>
+                )
+              })}
+          </div>
+        </div>
+      )}
+
+      {/* 章节与书签弹层 */}
+      {chaptersOpen && (
+        <div
+          data-testid="audio-chapters-popover"
+          className="fixed bottom-24 right-4 z-50 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-white/12 bg-[#11111a]/98 shadow-2xl backdrop-blur-2xl sm:w-96"
+        >
+          <div className="flex items-center justify-between border-b border-white/8 px-4 py-3">
+            <div className="flex items-center gap-2">
+              <Bookmark className="h-4 w-4 text-amber-400" />
+              <span className="text-sm font-semibold text-zinc-100">
+                {t('audioBar.chaptersAndBookmarks')}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setChaptersOpen(false)}
+              aria-label={t('common.close')}
+              className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-100"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="max-h-80 space-y-3 overflow-y-auto p-3">
+            {/* Chapters list */}
+            {currentTrack.Chapters && currentTrack.Chapters.length > 0 && (
+              <div className="space-y-1">
+                <p className="px-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  {t('audioBar.chaptersCount', { count: currentTrack.Chapters.length })}
+                </p>
+                {currentTrack.Chapters.map((ch, idx) => {
+                  const startSec = ch.StartPositionTicks / 10_000_000
+                  const nextCh = currentTrack.Chapters?.[idx + 1]
+                  const nextSec = nextCh ? nextCh.StartPositionTicks / 10_000_000 : Infinity
+                  const isActive = currentTime >= startSec - 0.25 && currentTime < nextSec
+                  return (
+                    <button
+                      key={`${ch.StartPositionTicks}-${idx}`}
+                      type="button"
+                      data-testid={`audio-chapter-item-${idx}`}
+                      onClick={() => seek(startSec)}
+                      className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition-colors ${
+                        isActive
+                          ? 'bg-amber-500/20 font-semibold text-amber-300'
+                          : 'text-zinc-200 hover:bg-white/8'
+                      }`}
+                    >
+                      <span className="truncate">
+                        {ch.Name || t('audioBar.chapterFallback', { index: idx + 1 })}
+                      </span>
+                      <span className="shrink-0 font-mono text-[11px] text-zinc-400">
+                        {formatAudioTime(startSec)}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+
+            {/* Bookmarks section */}
+            <div className="space-y-2 border-t border-white/8 pt-2.5">
+              <p className="px-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                {t('audioBar.bookmarksCount', { count: bookmarks.length })}
+              </p>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  addBookmark(bookmarkLabel)
+                  setBookmarkLabel('')
+                }}
+                className="flex items-center gap-1.5"
+              >
+                <input
+                  type="text"
+                  data-testid="audio-bookmark-label-input"
+                  value={bookmarkLabel}
+                  onChange={(e) => setBookmarkLabel(e.target.value)}
+                  placeholder={t('audioBar.bookmarkPlaceholder')}
+                  className="min-w-0 flex-1 rounded-lg border border-white/15 bg-black/40 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-amber-400/60 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  data-testid="audio-add-bookmark-btn"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>{t('audioBar.addBookmark')}</span>
+                </button>
+              </form>
+
+              {bookmarks.length === 0 ? (
+                <p className="py-2 text-center text-xs text-zinc-500">
+                  {t('audioBar.noBookmarks')}
+                </p>
+              ) : (
+                <div className="space-y-1">
+                  {bookmarks.map((bm) => (
+                    <div
+                      key={bm.id}
+                      data-testid={`audio-bookmark-item-${bm.id}`}
+                      className="flex items-center gap-2 rounded-xl border border-white/8 bg-white/[0.03] px-2.5 py-1.5"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => seek(bm.positionSec)}
+                        className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left text-xs text-zinc-200 hover:text-amber-300"
+                      >
+                        <span className="truncate">{bm.label}</span>
+                        <span className="shrink-0 font-mono text-[11px] text-amber-400">
+                          {formatAudioTime(bm.positionSec)}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`audio-bookmark-delete-${bm.id}`}
+                        onClick={() => removeBookmark(bm.id)}
+                        aria-label={t('audioBar.deleteBookmark')}
+                        className="rounded-md p-1 text-zinc-500 hover:bg-red-500/15 hover:text-red-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 音频播放错误提示条 */}
       {playbackError && (
         <div
@@ -657,23 +936,90 @@ export function AudioPlayerBar() {
           </div>
         </div>
 
-        {/* 右侧：歌词、播放队列、音量与关闭 */}
-        <div className="flex items-center gap-1.5 lg:w-72 lg:justify-end">
+        {/* 右侧：倍速、定时、章节/书签、投屏、歌词、播放队列、设置、音量与关闭 */}
+        <div className="flex items-center gap-1 lg:justify-end">
+          <button
+            type="button"
+            data-testid="audio-speed-btn"
+            onClick={() => {
+              const nextOpen = !speedOpen
+              closeAllPanels()
+              setSpeedOpen(nextOpen)
+            }}
+            aria-label={t('audioBar.playbackSpeed')}
+            title={t('audioBar.playbackSpeed')}
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1.5 font-mono text-xs font-medium transition-colors ${
+              speedOpen || playbackRate !== 1
+                ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40'
+                : 'text-zinc-300 hover:bg-white/8 hover:text-white'
+            }`}
+          >
+            <span>{playbackRate}x</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="audio-sleep-timer-btn"
+            onClick={() => {
+              const nextOpen = !sleepOpen
+              closeAllPanels()
+              setSleepOpen(nextOpen)
+            }}
+            aria-label={t('audioBar.sleepTimer')}
+            title={t('audioBar.sleepTimer')}
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium transition-colors ${
+              sleepOpen || sleepTimerMode !== 'off'
+                ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40'
+                : 'text-zinc-300 hover:bg-white/8 hover:text-white'
+            }`}
+          >
+            <Moon className="h-3.5 w-3.5" />
+            {sleepTimerMode !== 'off' && sleepTimerRemainingSec !== null && (
+              <span
+                data-testid="audio-sleep-timer-badge"
+                className="font-mono text-[11px] tabular-nums"
+              >
+                {formatAudioTime(sleepTimerRemainingSec)}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            data-testid="audio-chapters-btn"
+            onClick={() => {
+              const nextOpen = !chaptersOpen
+              closeAllPanels()
+              setChaptersOpen(nextOpen)
+            }}
+            aria-label={t('audioBar.chaptersAndBookmarks')}
+            title={t('audioBar.chaptersAndBookmarks')}
+            className={`inline-flex items-center gap-1 rounded-lg p-1.5 text-xs font-medium transition-colors ${
+              chaptersOpen || bookmarks.length > 0
+                ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40'
+                : 'text-zinc-300 hover:bg-white/8 hover:text-white'
+            }`}
+          >
+            <Bookmark className="h-3.5 w-3.5" />
+          </button>
+
+          <CastButton
+            itemId={currentTrack.Id}
+            itemName={currentTrack.Name}
+            currentPositionTicks={Math.floor(currentTime * 10_000_000)}
+            compact
+          />
+
           <button
             type="button"
             onClick={() => {
-              setLyricsOpen((v) => {
-                const nextOpen = !v
-                if (nextOpen) {
-                  setQueueOpen(false)
-                  setSettingsOpen(false)
-                }
-                return nextOpen
-              })
+              const nextOpen = !lyricsOpen
+              closeAllPanels()
+              setLyricsOpen(nextOpen)
             }}
             aria-label={t('audioBar.syncedLyrics')}
             title={t('audioBar.syncedLyrics')}
-            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium transition-colors ${
               lyricsOpen
                 ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40'
                 : 'text-zinc-300 hover:bg-white/8 hover:text-white'
@@ -686,18 +1032,13 @@ export function AudioPlayerBar() {
           <button
             type="button"
             onClick={() => {
-              setQueueOpen((v) => {
-                const nextOpen = !v
-                if (nextOpen) {
-                  setLyricsOpen(false)
-                  setSettingsOpen(false)
-                }
-                return nextOpen
-              })
+              const nextOpen = !queueOpen
+              closeAllPanels()
+              setQueueOpen(nextOpen)
             }}
             aria-label={t('audioBar.queue')}
             title={t('audioBar.queue')}
-            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium transition-colors ${
               queueOpen
                 ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40'
                 : 'text-zinc-300 hover:bg-white/8 hover:text-white'
@@ -711,14 +1052,9 @@ export function AudioPlayerBar() {
             type="button"
             data-testid="audio-settings-btn"
             onClick={() => {
-              setSettingsOpen((v) => {
-                const nextOpen = !v
-                if (nextOpen) {
-                  setLyricsOpen(false)
-                  setQueueOpen(false)
-                }
-                return nextOpen
-              })
+              const nextOpen = !settingsOpen
+              closeAllPanels()
+              setSettingsOpen(nextOpen)
             }}
             aria-label={t('audioBar.audioSettingsTitle')}
             title={t('audioBar.audioSettingsTitle')}

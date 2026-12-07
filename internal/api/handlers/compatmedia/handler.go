@@ -327,7 +327,7 @@ func (h *Handler) BuildRouter(auth AuthFuncs) http.Handler {
 	r.Get("/Providers/Subtitles/Subtitles/{Id}", adminFn(h.handleProviderSubtitleDownload))
 
 	// --- /Shows (3 routes) ---
-	r.Get("/Shows/Missing", authFn(h.handleEmptyQueryResult))
+	r.Get("/Shows/Missing", authFn(h.handleShowsMissing))
 	r.Get("/Shows/Upcoming", authFn(h.handleShowsUpcoming))
 	r.Get("/Shows/{Id}/Similar", authFn(h.handleSimilar))
 

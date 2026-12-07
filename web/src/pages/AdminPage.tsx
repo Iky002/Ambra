@@ -7,6 +7,7 @@ import {
   CalendarClock,
   FolderOpen,
   HeartPulse,
+  Inbox,
   Key,
   Puzzle,
   Radio,
@@ -29,6 +30,7 @@ import { MetadataTab } from './admin/MetadataTab'
 import { MigrationTab } from './admin/MigrationTab'
 import { PluginsTab } from './admin/PluginsTab'
 import { ReportsTab } from './admin/ReportsTab'
+import { RequestsTab } from './admin/RequestsTab'
 import { SettingsTab } from './admin/SettingsTab'
 import { TasksLogsTab } from './admin/TasksLogsTab'
 import { UsersTab } from './admin/UsersTab'
@@ -83,6 +85,12 @@ const ADMIN_TABS = [
     labelKey: 'admin.tabPlugins',
     descKey: 'admin.tabPluginsDesc',
     icon: Puzzle,
+  },
+  {
+    path: 'requests',
+    labelKey: 'admin.tabRequests',
+    descKey: 'admin.tabRequestsDesc',
+    icon: Inbox,
   },
   {
     path: 'tasks',
@@ -317,6 +325,7 @@ export function AdminPage() {
               <Route path="metadata" element={<MetadataTab />} />
               <Route path="devices" element={<DevicesKeysTab />} />
               <Route path="plugins" element={<PluginsTab />} />
+              <Route path="requests" element={<RequestsTab />} />
               <Route path="tasks" element={<TasksLogsTab />} />
               <Route path="livetv" element={<LiveTvTab />} />
               <Route path="webhooks" element={<WebhooksTab />} />
