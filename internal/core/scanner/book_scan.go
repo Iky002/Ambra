@@ -124,8 +124,11 @@ func (s *Scanner) saveBookCoverImage(ctx context.Context, itemID string, coverBy
 		return false
 	}
 	ext := strings.ToLower(strings.TrimSpace(coverExt))
-	if ext == "" || !strings.HasPrefix(ext, ".") {
+	if ext == ".jpeg" {
 		ext = ".jpg"
+	}
+	if !books.IsAllowedCoverExt(ext) {
+		return false
 	}
 
 	destPath := filepath.Join(s.imageStorageDir(), itemID, "primary"+ext)

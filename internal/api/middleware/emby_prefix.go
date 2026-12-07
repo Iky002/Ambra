@@ -466,6 +466,9 @@ func isDynamicSegment(parts []string, idx int) bool {
 		return false
 	}
 	p1 := strings.ToLower(parts[1])
+	if p1 == "books" && (idx == 2 || (idx >= 4 && strings.EqualFold(parts[3], "resource"))) {
+		return true
+	}
 	switch idx {
 	case 2:
 		switch p1 {

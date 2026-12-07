@@ -14,6 +14,8 @@ const (
 	MaxEPUBResourceBytes = 16 << 20 // 16 MiB
 	// MaxCBZPageBytes caps single CBZ page image reads.
 	MaxCBZPageBytes = 32 << 20 // 32 MiB
+	// MaxZipEntries caps the number of entries in an EPUB or CBZ archive to prevent zip-entry bombs.
+	MaxZipEntries = 10000
 )
 
 var (
@@ -32,6 +34,11 @@ var (
 	// ErrResourceTooLarge indicates an embedded entry exceeds the safety read limit.
 	ErrResourceTooLarge = errors.New("books: resource exceeds maximum allowed size")
 )
+
+// InspectOptions configures metadata extraction behavior.
+type InspectOptions struct {
+	IncludeCover bool
+}
 
 // ChapterInfo describes a single chapter/spine entry within a book.
 type ChapterInfo struct {
@@ -71,11 +78,22 @@ func DetectFormat(filePath string) string {
 // Inspect extracts metadata, chapter/page structure, and optional cover image
 // from an EPUB, CBZ, or PDF file at filePath.
 func Inspect(filePath string) (*BookMetadata, error) {
+	return InspectWithOptions(filePath, InspectOptions{IncludeCover: true})
+}
+
+// InspectWithoutCover extracts metadata and chapter/page structure without
+// decompressing cover image bytes.
+func InspectWithoutCover(filePath string) (*BookMetadata, error) {
+	return InspectWithOptions(filePath, InspectOptions{IncludeCover: false})
+}
+
+// InspectWithOptions extracts metadata and chapter/page structure according to opts.
+func InspectWithOptions(filePath string, opts InspectOptions) (*BookMetadata, error) {
 	switch DetectFormat(filePath) {
 	case "epub":
-		return inspectEPUB(filePath)
+		return inspectEPUB(filePath, opts.IncludeCover)
 	case "cbz":
-		return inspectCBZ(filePath)
+		return inspectCBZ(filePath, opts.IncludeCover)
 	case "pdf":
 		return inspectPDF(filePath)
 	default:
@@ -115,6 +133,8 @@ func contentTypeForExt(ext string) string {
 		return "application/xhtml+xml; charset=utf-8"
 	case ".xml", ".opf", ".ncx":
 		return "application/xml; charset=utf-8"
+	case ".js", ".mjs":
+		return "application/javascript; charset=utf-8"
 	case ".woff":
 		return "font/woff"
 	case ".woff2":
@@ -155,6 +175,37 @@ func extForImageMediaType(mediaType string) string {
 func isComicImageExt(ext string) bool {
 	switch strings.ToLower(strings.TrimSpace(ext)) {
 	case ".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsAllowedCoverExt reports whether ext is a safe raster image extension for book covers.
+func IsAllowedCoverExt(ext string) bool {
+	return isComicImageExt(ext)
+}
+
+// IsAllowedResourceExt reports whether ext is permitted to be served by /Books/{Id}/Resource/*.
+func IsAllowedResourceExt(ext string) bool {
+	switch strings.ToLower(strings.TrimSpace(ext)) {
+	case ".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif",
+		".woff", ".woff2", ".ttf", ".otf",
+		".css":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsAllowedResourceContentType reports whether ct is a non-active MIME type permitted
+// to be served by /Books/{Id}/Resource/* (raster images, fonts, and CSS only).
+func IsAllowedResourceContentType(ct string) bool {
+	mt := strings.ToLower(strings.TrimSpace(strings.Split(ct, ";")[0]))
+	switch mt {
+	case "image/jpeg", "image/png", "image/webp", "image/gif", "image/avif",
+		"font/woff", "font/woff2", "font/ttf", "font/otf",
+		"text/css":
 		return true
 	default:
 		return false

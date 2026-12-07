@@ -149,4 +149,26 @@ describe('admin RequestsTab', () => {
       expect(deleteSpy).toHaveBeenCalledWith('req-a')
     })
   })
+
+  it('renders pagination controls when total > 50 and resets page on filter change', async () => {
+    const getSpy = vi.spyOn(api, 'getMediaRequests').mockResolvedValue({
+      ...ADMIN_REQUESTS_RESPONSE,
+      total: 85,
+    })
+
+    renderRequestsTab()
+
+    expect(await screen.findByTestId('requests-pagination')).toBeInTheDocument()
+    const nextBtn = screen.getByTestId('requests-next-page') as HTMLButtonElement
+    fireEvent.click(nextBtn)
+
+    await waitFor(() => {
+      expect(getSpy).toHaveBeenCalledWith({ status: undefined, limit: 50, offset: 50 })
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: /待审核|Pending/i }))
+    await waitFor(() => {
+      expect(getSpy).toHaveBeenCalledWith({ status: 'pending', limit: 50, offset: 0 })
+    })
+  })
 })

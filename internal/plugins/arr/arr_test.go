@@ -49,11 +49,17 @@ func TestConfigureValidationAndCoercion(t *testing.T) {
 		t.Fatalf("nil config should succeed: %v", err)
 	}
 
-	// Reject non-http(s) URLs and empty hosts.
+	// Reject non-http(s) URLs, empty hosts, query/fragment, and SSRF metadata/link-local/unspecified/multicast addresses.
 	badCases := []map[string]any{
-		{"SonarrUrl": "ftp://sonarr.local:8989"},
+		{"SonarrUrl": "ftp://192.168.1.10:8989"},
 		{"RadarrUrl": "http://"},
 		{"QBittorrentUrl": "javascript:alert(1)"},
+		{"SonarrUrl": "http://192.168.1.10:8989/?apikey=leak"},
+		{"RadarrUrl": "http://192.168.1.11:7878?"},
+		{"QBittorrentUrl": "http://192.168.1.12:8080/#frag"},
+		{"SonarrUrl": "http://169.254.169.254"},
+		{"RadarrUrl": "http://0.0.0.0:7878"},
+		{"QBittorrentUrl": "http://224.0.0.1:8080"},
 	}
 	for _, tc := range badCases {
 		if err := p.Configure(tc); err == nil {
@@ -65,15 +71,15 @@ func TestConfigureValidationAndCoercion(t *testing.T) {
 	err := p.Configure(map[string]any{
 		"Enabled":                "true",
 		"AutoApprove":            1,
-		"SonarrUrl":              "http://sonarr.local:8989/",
+		"SonarrUrl":              "http://192.168.1.10:8989/",
 		"SonarrApiKey":           "sonarr-secret",
 		"SonarrRootFolder":       "/tv",
 		"SonarrQualityProfileId": float64(4),
-		"RadarrUrl":              "https://radarr.local:7878///",
+		"RadarrUrl":              "https://192.168.1.11:7878///",
 		"RadarrApiKey":           "radarr-secret",
 		"RadarrRootFolder":       "/movies",
 		"RadarrQualityProfileId": json.Number("3"),
-		"QBittorrentUrl":         "http://qb.local:8080/",
+		"QBittorrentUrl":         "http://127.0.0.1:8080/",
 		"QBittorrentUsername":    "admin",
 		"QBittorrentPassword":    "pass123",
 		"QBittorrentCategory":    "requests",
@@ -89,7 +95,7 @@ func TestConfigureValidationAndCoercion(t *testing.T) {
 		t.Fatal("expected all services configured")
 	}
 	cfg := p.Config()
-	if cfg["SonarrUrl"] != "http://sonarr.local:8989" || cfg["RadarrUrl"] != "https://radarr.local:7878" {
+	if cfg["SonarrUrl"] != "http://192.168.1.10:8989" || cfg["RadarrUrl"] != "https://192.168.1.11:7878" {
 		t.Fatalf("expected trailing slashes trimmed: %+v", cfg)
 	}
 	if cfg["SonarrQualityProfileId"] != 4 || cfg["RadarrQualityProfileId"] != 3 {
@@ -420,3 +426,67 @@ func TestEdgeCasesAndMalformedResponses(t *testing.T) {
 	}
 }
 
+func TestSafeHTTPClientStripsCredentialsOnCrossOriginRedirect(t *testing.T) {
+	var leakedAPIKey string
+	var leakedCookie string
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leakedAPIKey = r.Header.Get("X-Api-Key")
+		leakedCookie = r.Header.Get("Cookie")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"version":"5.0.0"}`))
+	}))
+	defer targetSrv.Close()
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v3/system/status":
+			http.Redirect(w, r, targetSrv.URL+"/api/v3/system/status", http.StatusFound)
+		case "/api/v2/auth/login":
+			http.SetCookie(w, &http.Cookie{Name: "SID", Value: "secret-sid"})
+			_, _ = w.Write([]byte("Ok."))
+		case "/api/v2/app/version":
+			http.Redirect(w, r, targetSrv.URL+"/api/v2/app/version", http.StatusFound)
+		default:
+			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data", http.StatusFound)
+		}
+	}))
+	defer redirectSrv.Close()
+
+	p := New()
+	if err := p.Configure(map[string]any{
+		"Enabled":             true,
+		"RadarrUrl":           redirectSrv.URL,
+		"RadarrApiKey":        "top-secret-radarr-key",
+		"QBittorrentUrl":      redirectSrv.URL,
+		"QBittorrentUsername": "admin",
+		"QBittorrentPassword": "pw",
+	}); err != nil {
+		t.Fatalf("configure failed: %v", err)
+	}
+
+	// Radarr redirect to another port (different origin) must strip X-Api-Key.
+	if _, err := p.TestConnection(context.Background(), "radarr"); err != nil {
+		t.Fatalf("radarr redirect request failed: %v", err)
+	}
+	if leakedAPIKey != "" {
+		t.Fatalf("expected X-Api-Key stripped on cross-origin redirect, got %q", leakedAPIKey)
+	}
+
+	// qBittorrent redirect to another port (different origin) must strip Cookie.
+	if _, err := p.TestConnection(context.Background(), "qbittorrent"); err != nil {
+		t.Fatalf("qbittorrent redirect request failed: %v", err)
+	}
+	if leakedCookie != "" {
+		t.Fatalf("expected Cookie stripped on cross-origin redirect, got %q", leakedCookie)
+	}
+
+	// Redirect to cloud metadata IP must be blocked.
+	metaRedirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data", http.StatusFound)
+	}))
+	defer metaRedirectSrv.Close()
+	_ = p.Configure(map[string]any{"SonarrUrl": metaRedirectSrv.URL, "SonarrApiKey": "k"})
+	if _, err := p.TestConnection(context.Background(), "sonarr"); err == nil {
+		t.Fatal("expected redirect to 169.254.169.254 to be blocked")
+	}
+}

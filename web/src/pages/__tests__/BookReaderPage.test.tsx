@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { api } from '../../api/client'
+import { api, saveAuth } from '../../api/client'
 import type { BookManifest } from '../../api/types'
 import { I18nProvider } from '../../i18n/I18nContext'
 import { BookReaderPage } from '../BookReaderPage'
@@ -36,7 +36,16 @@ describe('BookReaderPage', () => {
     localStorage.clear()
   })
 
-  it('renders EPUB reader, restores saved progress, switches theme & font size, navigates chapters, and auto-saves progress', async () => {
+  it('renders EPUB reader, rewrites embedded resource URLs with auth token, restores saved progress, switches theme & font size, navigates chapters, and auto-saves 0..1 percent', async () => {
+    saveAuth({
+      accessToken: 'secret-token-123',
+      userId: 'user-1',
+      serverId: 'srv-1',
+      userName: 'reader',
+      isAdmin: false,
+      deviceId: 'dev-1',
+    })
+
     const manifest: BookManifest = {
       id: 'epub-1',
       title: 'The Three-Body Problem',
@@ -51,7 +60,7 @@ describe('BookReaderPage', () => {
       progress: {
         location: 'ch1.xhtml',
         page_index: 1,
-        percent: 50,
+        percent: 0.5,
       },
     }
 
@@ -59,10 +68,10 @@ describe('BookReaderPage', () => {
     const epubPageSpy = vi.spyOn(api, 'getBookEpubPage').mockImplementation(async (_id, idx) => ({
       index: idx,
       title: manifest.chapters[idx].title,
-      html: `<p>Content for chapter ${idx}</p>`,
+      html: `<p>Content for chapter ${idx}</p><img data-testid="epub-img" src="/Books/epub-1/Resource/images/fig${idx}.png?size=lg" /><a data-testid="epub-res-link" href="/Books/epub-1/Resource/notes.html">Notes</a><img data-testid="ext-img" src="https://example.com/Books/epub-1/Resource/ext.png" />`,
     }))
     const saveProgressSpy = vi.spyOn(api, 'saveBookProgress').mockResolvedValue({
-      progress: { location: 'ch2.xhtml', page_index: 2, percent: 100 },
+      progress: { location: 'ch2.xhtml', page_index: 2, percent: 1 },
     })
 
     renderBookReader('epub-1')
@@ -72,6 +81,19 @@ describe('BookReaderPage', () => {
       expect(screen.getByTestId('epub-content').textContent).toContain('Content for chapter 1')
     })
     expect(epubPageSpy).toHaveBeenCalledWith('epub-1', 1)
+    expect(screen.getByTestId('book-progress-badge').textContent).toContain('50%')
+
+    // Embedded /Books/.../Resource/... URLs should include api_key auth token while preserving query params
+    const epubImg = screen.getByTestId('epub-img') as HTMLImageElement
+    expect(epubImg.getAttribute('src')).toBe(
+      '/Books/epub-1/Resource/images/fig1.png?size=lg&api_key=secret-token-123',
+    )
+    const epubLink = screen.getByTestId('epub-res-link') as HTMLAnchorElement
+    expect(epubLink.getAttribute('href')).toBe(
+      '/Books/epub-1/Resource/notes.html?api_key=secret-token-123',
+    )
+    const extImg = screen.getByTestId('ext-img') as HTMLImageElement
+    expect(extImg.getAttribute('src')).toBe('https://example.com/Books/epub-1/Resource/ext.png')
 
     // Switch theme to sepia
     fireEvent.click(screen.getByTestId('book-theme-sepia'))
@@ -90,12 +112,12 @@ describe('BookReaderPage', () => {
       expect(screen.getByTestId('epub-content').textContent).toContain('Content for chapter 2')
     })
 
-    // Auto-save should be triggered for chapter 2
+    // Auto-save should be triggered for chapter 2 with 0..1 percent
     await waitFor(() => {
       expect(saveProgressSpy).toHaveBeenCalledWith('epub-1', {
         location: 'ch2.xhtml',
         page_index: 2,
-        percent: 100,
+        percent: 1,
       })
     })
 
@@ -116,13 +138,13 @@ describe('BookReaderPage', () => {
       progress: {
         location: 'page:2',
         page_index: 2,
-        percent: 50,
+        percent: 0.5,
       },
     }
 
     vi.spyOn(api, 'getBookManifest').mockResolvedValue(manifest)
     const saveProgressSpy = vi.spyOn(api, 'saveBookProgress').mockResolvedValue({
-      progress: { location: 'page:3', page_index: 3, percent: 75 },
+      progress: { location: 'page:3', page_index: 3, percent: 0.75 },
     })
 
     renderBookReader('cbz-1')
@@ -152,7 +174,7 @@ describe('BookReaderPage', () => {
       expect(saveProgressSpy).toHaveBeenCalledWith('cbz-1', {
         location: 'page:3',
         page_index: 3,
-        percent: 75,
+        percent: 0.75,
       })
     })
   })
@@ -168,7 +190,7 @@ describe('BookReaderPage', () => {
 
     vi.spyOn(api, 'getBookManifest').mockResolvedValue(manifest)
     const saveProgressSpy = vi.spyOn(api, 'saveBookProgress').mockResolvedValue({
-      progress: { location: 'page:4', page_index: 4, percent: 21 },
+      progress: { location: 'page:4', page_index: 4, percent: 0.2 },
     })
 
     renderBookReader('pdf-1')
@@ -189,7 +211,7 @@ describe('BookReaderPage', () => {
       expect(saveProgressSpy).toHaveBeenCalledWith('pdf-1', {
         location: 'page:4',
         page_index: 4,
-        percent: 21,
+        percent: 0.2,
       })
     })
   })

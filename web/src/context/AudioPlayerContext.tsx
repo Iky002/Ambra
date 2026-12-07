@@ -470,7 +470,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
 
   const cancelCrossfade = useCallback((clearPendingHandoff = true) => {
     const deck = preloadAudioRef.current
-    if (deck) {
+    if (deck && (!deck.paused || crossfadeActiveForRef.current !== null)) {
       deck.pause()
     }
     crossfadeActiveForRef.current = null
@@ -784,6 +784,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
   )
 
   const pause = useCallback(() => {
+    cancelCrossfade(true)
     playSeqRef.current++
     const audio = audioRef.current
     if (audio) {
@@ -791,7 +792,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     }
     setIsPlaying(false)
     reportActiveProgress('Pause', true)
-  }, [reportActiveProgress])
+  }, [cancelCrossfade, reportActiveProgress])
 
   const retry = useCallback(() => {
     const audio = audioRef.current
@@ -809,6 +810,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     const audio = audioRef.current
     if (!audio || stateRef.current.currentIndex < 0) return
     if (isPlaying) {
+      cancelCrossfade(true)
       playSeqRef.current++
       audio.pause()
       setIsPlaying(false)
@@ -833,6 +835,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
       triggerAudioPlay(audio)
     }
   }, [
+    cancelCrossfade,
     ensureWebAudioGraph,
     isPlaying,
     reportActiveProgress,
@@ -1343,17 +1346,22 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     if (sleepTimerMode === 'off' || sleepTimerMode === 'chapter') return
     const timer = window.setInterval(() => {
       setSleepTimerRemainingSec((prev) => {
-        if (prev === null) return null
-        if (prev <= 1) {
-          pause()
-          setSleepTimerMode('off')
-          return null
-        }
+        if (prev === null || prev <= 0) return prev
         return prev - 1
       })
     }, 1000)
     return () => window.clearInterval(timer)
-  }, [sleepTimerMode, pause])
+  }, [sleepTimerMode])
+
+  // Trigger pause cleanly when numeric sleep timer reaches 0 (no side effects in state updater)
+  useEffect(() => {
+    if (sleepTimerMode === 'off' || sleepTimerMode === 'chapter') return
+    if (sleepTimerRemainingSec === 0) {
+      pause()
+      setSleepTimerMode('off')
+      setSleepTimerRemainingSec(null)
+    }
+  }, [sleepTimerMode, sleepTimerRemainingSec, pause])
 
   // Periodic sync for end-of-chapter sleep timer
   useEffect(() => {
@@ -1548,6 +1556,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
           const deck = preloadAudioRef.current
           if (
             crossfadeSeconds > 0 &&
+            sleepTimerMode !== 'chapter' &&
             deck &&
             upcomingTrackId &&
             currentTrackId &&
@@ -1562,6 +1571,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
                 deck.muted = muted
                 deck.volume = 0
                 deck.currentTime = 0
+                deck.playbackRate = playbackRateRef.current
                 const p = deck.play()
                 if (p && typeof p.catch === 'function') {
                   p.catch(() => undefined)

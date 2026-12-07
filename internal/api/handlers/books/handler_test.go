@@ -155,6 +155,9 @@ func setupBookTestEnv(t *testing.T) *bookTestEnv {
 		</manifest><spine><itemref idref="ch1"/></spine></package>`),
 		"OEBPS/nav.xhtml":      []byte(`<html><body><nav epub:type="toc"><ol><li><a href="text/ch1.xhtml">Chapter One</a></li></ol></nav></body></html>`),
 		"OEBPS/images/map.png": coverPNG,
+		"OEBPS/styles/book.css": []byte(`body { font-family: serif; }`),
+		"OEBPS/evil.svg":       []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`),
+		"OEBPS/evil.js":        []byte(`alert(1);`),
 		"OEBPS/text/ch1.xhtml": []byte(`<html><body><script>evil()</script><p onclick="x()">Hello Arrakis</p><img src="../images/map.png"/></body></html>`),
 	})
 
@@ -291,13 +294,31 @@ func TestBookManifestPageResourceFileAndProgress(t *testing.T) {
 		t.Fatalf("expected 400 for non-numeric page index, got %d", rr.Code)
 	}
 
-	// 3. EPUB Resource streaming + traversal rejection
+	// 3. EPUB Resource streaming + MIME allowlist + traversal rejection
 	rr = env.doReq(http.MethodGet, wantSrc, env.normalUser.ID, "")
 	if rr.Code != http.StatusOK || rr.Header().Get("Content-Type") != "image/png" || !bytes.Equal(rr.Body.Bytes(), env.coverPNG) {
 		t.Fatalf("resource response: code=%d ct=%q len=%d", rr.Code, rr.Header().Get("Content-Type"), rr.Body.Len())
 	}
 	if rr.Header().Get("Cache-Control") != "private, max-age=3600" {
 		t.Fatalf("unexpected Cache-Control: %q", rr.Header().Get("Cache-Control"))
+	}
+	if rr.Header().Get("X-Content-Type-Options") != "nosniff" || rr.Header().Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+		t.Fatalf("missing resource security headers: nosniff=%q csp=%q", rr.Header().Get("X-Content-Type-Options"), rr.Header().Get("Content-Security-Policy"))
+	}
+	// CSS resource is allowed
+	if rr := env.doReq(http.MethodGet, "/Books/"+env.epubItem.ID+"/Resource/OEBPS/styles/book.css", env.normalUser.ID, ""); rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 for CSS resource, got %d", rr.Code)
+	}
+	// Active content resources (.xhtml, .opf, .svg, .js) MUST be rejected with 403
+	for _, blockedRes := range []string{
+		"OEBPS/text/ch1.xhtml",
+		"OEBPS/content.opf",
+		"OEBPS/evil.svg",
+		"OEBPS/evil.js",
+	} {
+		if rr := env.doReq(http.MethodGet, "/Books/"+env.epubItem.ID+"/Resource/"+blockedRes, env.normalUser.ID, ""); rr.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for active resource %q, got %d", blockedRes, rr.Code)
+		}
 	}
 	if rr := env.doReq(http.MethodGet, "/Books/"+env.epubItem.ID+"/Resource/OEBPS/%2e%2e/secret", env.normalUser.ID, ""); rr.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for path traversal resource, got %d", rr.Code)
@@ -314,11 +335,14 @@ func TestBookManifestPageResourceFileAndProgress(t *testing.T) {
 	if rr.Code != http.StatusOK || rr.Header().Get("Content-Type") != "image/png" || !bytes.Equal(rr.Body.Bytes(), env.page2PNG) {
 		t.Fatalf("CBZ page 1: code=%d ct=%q len=%d", rr.Code, rr.Header().Get("Content-Type"), rr.Body.Len())
 	}
+	if rr.Header().Get("X-Content-Type-Options") != "nosniff" || rr.Header().Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+		t.Fatalf("missing CBZ page security headers: nosniff=%q csp=%q", rr.Header().Get("X-Content-Type-Options"), rr.Header().Get("Content-Security-Policy"))
+	}
 	if rr := env.doReq(http.MethodGet, "/Books/"+env.cbzItem.ID+"/Page/5", env.normalUser.ID, ""); rr.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for out-of-range CBZ page, got %d", rr.Code)
 	}
 
-	// 5. PDF Page rejected (400), File streamed (200)
+	// 5. PDF Page rejected (400), inline PDF File streamed (200) even without EnableContentDownloading
 	if rr := env.doReq(http.MethodGet, "/Books/"+env.pdfItem.ID+"/Page/0", env.normalUser.ID, ""); rr.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for PDF /Page/0, got %d", rr.Code)
 	}
@@ -326,16 +350,36 @@ func TestBookManifestPageResourceFileAndProgress(t *testing.T) {
 	if rr.Code != http.StatusOK || rr.Header().Get("Content-Type") != "application/pdf" || !strings.Contains(rr.Header().Get("Content-Disposition"), "inline") {
 		t.Fatalf("PDF file: code=%d ct=%q disp=%q", rr.Code, rr.Header().Get("Content-Type"), rr.Header().Get("Content-Disposition"))
 	}
+	if rr.Header().Get("X-Content-Type-Options") != "nosniff" || rr.Header().Get("Content-Security-Policy") != "default-src 'none'; frame-ancestors 'self'" {
+		t.Fatalf("unexpected PDF security headers: nosniff=%q csp=%q", rr.Header().Get("X-Content-Type-Options"), rr.Header().Get("Content-Security-Policy"))
+	}
 	if !strings.HasPrefix(rr.Body.String(), "%PDF-1.4") {
 		t.Fatalf("unexpected PDF file body: %q", rr.Body.String())
 	}
 
-	// EPUB & CBZ File content types
-	if rr := env.doReq(http.MethodGet, "/Books/"+env.epubItem.ID+"/File", env.normalUser.ID, ""); rr.Code != http.StatusOK || rr.Header().Get("Content-Type") != "application/epub+zip" {
-		t.Fatalf("EPUB file: code=%d ct=%q", rr.Code, rr.Header().Get("Content-Type"))
+	// Non-admin without EnableContentDownloading rejected for EPUB/CBZ/download=1
+	if rr := env.doReq(http.MethodGet, "/Books/"+env.pdfItem.ID+"/File?download=1", env.normalUser.ID, ""); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for PDF ?download=1 without EnableContentDownloading, got %d", rr.Code)
 	}
-	if rr := env.doReq(http.MethodGet, "/Books/"+env.cbzItem.ID+"/File", env.normalUser.ID, ""); rr.Code != http.StatusOK || rr.Header().Get("Content-Type") != "application/vnd.comicbook+zip" {
+	if rr := env.doReq(http.MethodGet, "/Books/"+env.epubItem.ID+"/File", env.normalUser.ID, ""); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for EPUB /File without EnableContentDownloading, got %d", rr.Code)
+	}
+	if rr := env.doReq(http.MethodGet, "/Books/"+env.cbzItem.ID+"/File", env.normalUser.ID, ""); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for CBZ /File without EnableContentDownloading, got %d", rr.Code)
+	}
+
+	// Admin allowed to download EPUB, CBZ, and PDF?download=1 with sandbox CSP
+	rr = env.doReq(http.MethodGet, "/Books/"+env.epubItem.ID+"/File", env.adminUser.ID, "")
+	if rr.Code != http.StatusOK || rr.Header().Get("Content-Type") != "application/epub+zip" || rr.Header().Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+		t.Fatalf("EPUB file: code=%d ct=%q csp=%q", rr.Code, rr.Header().Get("Content-Type"), rr.Header().Get("Content-Security-Policy"))
+	}
+	rr = env.doReq(http.MethodGet, "/Books/"+env.cbzItem.ID+"/File", env.adminUser.ID, "")
+	if rr.Code != http.StatusOK || rr.Header().Get("Content-Type") != "application/vnd.comicbook+zip" {
 		t.Fatalf("CBZ file: code=%d ct=%q", rr.Code, rr.Header().Get("Content-Type"))
+	}
+	rr = env.doReq(http.MethodGet, "/Books/"+env.pdfItem.ID+"/File?download=1", env.adminUser.ID, "")
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Header().Get("Content-Disposition"), "attachment") || rr.Header().Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+		t.Fatalf("PDF ?download=1: code=%d disp=%q csp=%q", rr.Code, rr.Header().Get("Content-Disposition"), rr.Header().Get("Content-Security-Policy"))
 	}
 
 	// 6. Progress POST -> persisted in Manifest & user_item_data
@@ -499,8 +543,9 @@ func TestBookHandlerEdgeCasesAndCoverage(t *testing.T) {
 		t.Fatalf("expected 404 for directory path, got %d", rr.Code)
 	}
 
-	// 4. Corrupted EPUB & unsupported format
-	badPath := filepath.Join(t.TempDir(), "corrupt.epub")
+	// 4. Corrupted EPUB & unsupported format (inside library root)
+	booksDir := filepath.Dir(env.epubItem.Path)
+	badPath := filepath.Join(booksDir, "corrupt.epub")
 	_ = os.WriteFile(badPath, []byte("not-a-zip"), 0o644)
 	badItem := &sqlite.ItemRecord{
 		ID: guid.New(), LibraryID: env.lib.ID, ParentID: env.lib.ID,
@@ -513,7 +558,7 @@ func TestBookHandlerEdgeCasesAndCoverage(t *testing.T) {
 		t.Fatalf("expected 400 for corrupt epub manifest, got %d", rr.Code)
 	}
 
-	txtPath := filepath.Join(t.TempDir(), "note.txt")
+	txtPath := filepath.Join(booksDir, "note.txt")
 	_ = os.WriteFile(txtPath, []byte("hello"), 0o644)
 	txtItem := &sqlite.ItemRecord{
 		ID: guid.New(), LibraryID: env.lib.ID, ParentID: env.lib.ID,
@@ -641,5 +686,106 @@ func TestBookHandlerAdditionalCoverage(t *testing.T) {
 	// loadProgress when store is nil -> nil
 	if p := New(env.repo, nil, nil).loadProgress(ctx, env.normalUser.ID, env.cbzItem.ID); p != nil {
 		t.Fatalf("expected nil progress when store is nil")
+	}
+}
+
+func TestBookSecurityHardeningAndPurgeUser(t *testing.T) {
+	env := setupBookTestEnv(t)
+	ctx := context.Background()
+	booksDir := filepath.Dir(env.epubItem.Path)
+
+	// 1. Symlink escape outside library root -> 403 Forbidden
+	outsideDir := t.TempDir()
+	outsideSecret := filepath.Join(outsideDir, "secret.pdf")
+	if err := os.WriteFile(outsideSecret, []byte("%PDF-1.4\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symlinkPath := filepath.Join(booksDir, "escape.pdf")
+	if err := os.Symlink(outsideSecret, symlinkPath); err != nil {
+		t.Fatal(err)
+	}
+	escapeItem := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: env.lib.ID, ParentID: env.lib.ID,
+		Type: "Book", MediaType: "Book", Name: "Escape", SortName: "escape",
+		Container: "pdf", Path: symlinkPath, Etag: "esc1",
+	}
+	if err := env.repo.UpsertItem(ctx, escapeItem); err != nil {
+		t.Fatal(err)
+	}
+	if rr := env.doReq(http.MethodGet, "/Books/"+escapeItem.ID+"/File", env.adminUser.ID, ""); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for symlink escape outside library root, got %d", rr.Code)
+	}
+	if rr := env.doReq(http.MethodGet, "/Books/"+escapeItem.ID+"/Manifest", env.adminUser.ID, ""); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for symlink escape on Manifest, got %d", rr.Code)
+	}
+
+	// 2. Non-admin WITH EnableContentDownloading: true is allowed to download EPUB, CBZ, and PDF?download=1
+	dlUser := &sqlite.UserRecord{
+		ID:           guid.New(),
+		Name:         "downloader",
+		PasswordHash: "hash",
+		Policy:       dto.UserPolicy{EnableAllFolders: true, EnableContentDownloading: true},
+	}
+	if err := env.users.CreateUser(ctx, dlUser); err != nil {
+		t.Fatal(err)
+	}
+	if rr := env.doReq(http.MethodGet, "/Books/"+env.epubItem.ID+"/File", dlUser.ID, ""); rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 for EnableContentDownloading user on EPUB /File, got %d", rr.Code)
+	}
+	if rr := env.doReq(http.MethodGet, "/Books/"+env.pdfItem.ID+"/File?download=true", dlUser.ID, ""); rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 for EnableContentDownloading user on PDF ?download=true, got %d", rr.Code)
+	}
+
+	// 3. Progress percent 0..100 compatibility normalization + >100 clamping
+	rr := env.doReq(http.MethodPost, "/Books/"+env.epubItem.ID+"/Progress", env.normalUser.ID, `{"location":"ch1:50","page_index":0,"percent":50}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("POST percent=50 status = %d", rr.Code)
+	}
+	var progWrap struct {
+		Progress BookProgress `json:"progress"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &progWrap); err != nil {
+		t.Fatal(err)
+	}
+	if progWrap.Progress.Percent != 0.5 {
+		t.Fatalf("expected percent=50 normalized to 0.5, got %v", progWrap.Progress.Percent)
+	}
+
+	rr = env.doReq(http.MethodPost, "/Books/"+env.epubItem.ID+"/Progress", env.normalUser.ID, `{"location":"ch1:150","page_index":0,"percent":150}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("POST percent=150 status = %d", rr.Code)
+	}
+	progWrap = struct {
+		Progress BookProgress `json:"progress"`
+	}{}
+	_ = json.Unmarshal(rr.Body.Bytes(), &progWrap)
+	if progWrap.Progress.Percent != 1 {
+		t.Fatalf("expected percent=150 clamped to 1, got %v", progWrap.Progress.Percent)
+	}
+
+	// 4. PurgeUser deletes only the target user's book_progress rows
+	_ = env.doReq(http.MethodPost, "/Books/"+env.cbzItem.ID+"/Progress", env.normalUser.ID, `{"location":"p1","page_index":1,"percent":0.5}`)
+	_ = env.doReq(http.MethodPost, "/Books/"+env.epubItem.ID+"/Progress", dlUser.ID, `{"location":"p0","page_index":0,"percent":0.25}`)
+
+	env.handler.PurgeUser(ctx, env.normalUser.ID)
+	if p := env.handler.loadProgress(ctx, env.normalUser.ID, env.epubItem.ID); p != nil {
+		t.Fatalf("expected normalUser epub progress purged, got %+v", p)
+	}
+	if p := env.handler.loadProgress(ctx, env.normalUser.ID, env.cbzItem.ID); p != nil {
+		t.Fatalf("expected normalUser cbz progress purged, got %+v", p)
+	}
+	if p := env.handler.loadProgress(ctx, dlUser.ID, env.epubItem.ID); p == nil {
+		t.Fatalf("expected dlUser progress preserved after purging normalUser")
+	}
+	// PurgeUser with nil store / empty userID is a safe no-op
+	New(nil, nil, nil).PurgeUser(ctx, env.normalUser.ID)
+	env.handler.PurgeUser(ctx, "")
+
+	// 5. Manifest cache hit on repeated requests
+	if rr := env.doReq(http.MethodGet, "/Books/"+env.epubItem.ID+"/Manifest", env.adminUser.ID, ""); rr.Code != http.StatusOK {
+		t.Fatalf("first manifest status = %d", rr.Code)
+	}
+	if rr := env.doReq(http.MethodGet, "/Books/"+env.epubItem.ID+"/Manifest", env.adminUser.ID, ""); rr.Code != http.StatusOK {
+		t.Fatalf("cached manifest status = %d", rr.Code)
 	}
 }

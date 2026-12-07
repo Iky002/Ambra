@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   ExternalLink,
   Film,
@@ -23,6 +25,7 @@ import { QueryErrorState } from '../../components/QueryErrorState'
 import { useI18n } from '../../i18n/I18nContext'
 import { AdminModal, adminLabel, FeedbackBanner } from './adminUtils'
 
+const PAGE_SIZE = 50
 type StatusFilter = 'all' | MediaRequestStatus
 
 const STATUS_FILTERS: Array<{
@@ -68,6 +71,7 @@ export function RequestsTab() {
   ) => adminLabel(t, locale, key, zh, en, vars)
 
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
+  const [page, setPage] = useState(0)
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
     null,
   )
@@ -76,10 +80,12 @@ export function RequestsTab() {
   const [busyId, setBusyId] = useState<string | null>(null)
 
   const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
-    queryKey: ['admin', 'mediaRequests', statusFilter],
+    queryKey: ['admin', 'mediaRequests', statusFilter, page],
     queryFn: () =>
       api.getMediaRequests({
         status: statusFilter === 'all' ? undefined : statusFilter,
+        limit: PAGE_SIZE,
+        offset: page * PAGE_SIZE,
       }),
   })
 
@@ -242,6 +248,8 @@ export function RequestsTab() {
   }
 
   const requests = data?.requests ?? []
+  const total = data?.total ?? requests.length
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
   const summary = data?.summary
 
   const kpiCards = [
@@ -337,7 +345,10 @@ export function RequestsTab() {
             <button
               key={f.value}
               type="button"
-              onClick={() => setStatusFilter(f.value)}
+              onClick={() => {
+                setStatusFilter(f.value)
+                setPage(0)
+              }}
               className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
                 active
                   ? 'bg-amber-500 text-zinc-950 shadow-sm'
@@ -511,6 +522,43 @@ export function RequestsTab() {
               </div>
             )
           })}
+        </div>
+      )}
+
+      {total > PAGE_SIZE && (
+        <div
+          data-testid="requests-pagination"
+          className="flex items-center justify-between gap-3 rounded-2xl border border-white/8 bg-white/[0.02] px-4 py-3 text-xs text-zinc-400"
+        >
+          <span>
+            {L('requests.paginationSummary', '第 {{page}} / {{totalPages}} 页（共 {{total}} 条）', 'Page {{page}} of {{totalPages}} ({{total}} total)', {
+              page: page + 1,
+              totalPages,
+              total,
+            })}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              data-testid="requests-prev-page"
+              disabled={page <= 0 || isFetching}
+              onClick={() => setPage((p) => Math.max(0, p - 1))}
+              className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10 disabled:opacity-40"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+              <span>{L('requests.prevPage', '上一页', 'Prev')}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="requests-next-page"
+              disabled={page + 1 >= totalPages || isFetching}
+              onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+              className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10 disabled:opacity-40"
+            >
+              <span>{L('requests.nextPage', '下一页', 'Next')}</span>
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
       )}
 

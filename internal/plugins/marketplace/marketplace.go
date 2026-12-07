@@ -356,7 +356,7 @@ func (c *Client) Install(ctx context.Context, plugin CatalogPlugin, pluginsDir s
 		}
 	}()
 
-	if err := unpackPackage(payload, plugin, stageDir); err != nil {
+	if err := unpackPackage(payload, plugin, stageDir, acceptPermissions); err != nil {
 		return "", err
 	}
 
@@ -399,7 +399,7 @@ func (c *Client) downloadAndVerify(ctx context.Context, downloadURL, expectedSHA
 	return data, nil
 }
 
-func unpackPackage(data []byte, plugin CatalogPlugin, stageDir string) error {
+func unpackPackage(data []byte, plugin CatalogPlugin, stageDir string, acceptPermissions bool) error {
 	ext := strings.ToLower(path.Ext(urlPath(plugin.DownloadURL)))
 
 	switch {
@@ -407,13 +407,13 @@ func unpackPackage(data []byte, plugin CatalogPlugin, stageDir string) error {
 		if err := extractZipSafe(data, stageDir); err != nil {
 			return err
 		}
-		return ensureManifest(stageDir, plugin, "")
+		return ensureManifest(stageDir, plugin, "", acceptPermissions)
 	case isWasmPayload(data) || ext == ".wasm":
 		wasmName := "plugin.wasm"
 		if err := os.WriteFile(filepath.Join(stageDir, wasmName), data, 0o644); err != nil {
 			return fmt.Errorf("marketplace: write wasm file: %w", err)
 		}
-		return ensureManifest(stageDir, plugin, wasmName)
+		return ensureManifest(stageDir, plugin, wasmName, acceptPermissions)
 	case ext == ".json" || bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")):
 		var m map[string]any
 		if err := json.Unmarshal(data, &m); err != nil {
@@ -422,7 +422,7 @@ func unpackPackage(data []byte, plugin CatalogPlugin, stageDir string) error {
 		if err := os.WriteFile(filepath.Join(stageDir, "manifest.json"), data, 0o644); err != nil {
 			return fmt.Errorf("marketplace: write manifest file: %w", err)
 		}
-		return ensureManifest(stageDir, plugin, "")
+		return ensureManifest(stageDir, plugin, "", acceptPermissions)
 	default:
 		return fmt.Errorf("%w: unsupported package format", ErrUnsafeArchive)
 	}
@@ -517,7 +517,38 @@ func extractZipSafe(data []byte, stageDir string) error {
 	return nil
 }
 
-func ensureManifest(stageDir string, plugin CatalogPlugin, wasmFile string) error {
+func hasNonEmptyManifestValue(v any) bool {
+	switch val := v.(type) {
+	case string:
+		return strings.TrimSpace(val) != ""
+	case []any:
+		for _, item := range val {
+			if item != nil && strings.TrimSpace(fmt.Sprint(item)) != "" {
+				return true
+			}
+		}
+	case []string:
+		for _, item := range val {
+			if strings.TrimSpace(item) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func manifestStringField(m map[string]any, key string) string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return strings.TrimSpace(fmt.Sprint(v))
+}
+
+func ensureManifest(stageDir string, plugin CatalogPlugin, wasmFile string, acceptPermissions bool) error {
 	manifestPath := filepath.Join(stageDir, "manifest.json")
 	m := make(map[string]any)
 	if raw, err := os.ReadFile(manifestPath); err == nil {
@@ -526,39 +557,79 @@ func ensureManifest(stageDir string, plugin CatalogPlugin, wasmFile string) erro
 		}
 	}
 
-	m["Id"] = plugin.ID
-	m["BuiltIn"] = false
-	if _, ok := m["Name"]; !ok || strings.TrimSpace(fmt.Sprint(m["Name"])) == "" {
-		if plugin.Name != "" {
-			m["Name"] = plugin.Name
-		} else {
-			m["Name"] = plugin.ID
+	// Inspect bundle manifest for network-capable fields (AllowedHosts / Endpoint) case-insensitively.
+	for k, v := range m {
+		if (strings.EqualFold(k, "AllowedHosts") || strings.EqualFold(k, "Endpoint")) && hasNonEmptyManifestValue(v) {
+			if !acceptPermissions {
+				return fmt.Errorf("%w: bundle manifest declares network access (%s)", ErrPermissionsRequired, k)
+			}
 		}
 	}
-	if _, ok := m["Version"]; !ok || strings.TrimSpace(fmt.Sprint(m["Version"])) == "" {
+
+	// Preserve non-security canonical values before stripping all case-insensitive colliding keys.
+	existingName := manifestStringField(m, "Name")
+	existingVersion := manifestStringField(m, "Version")
+	existingDesc := manifestStringField(m, "Description")
+	existingAuthor := manifestStringField(m, "Author")
+	existingWasm := manifestStringField(m, "WasmFile")
+	existingKinds, hasKinds := m["Kinds"]
+	existingEnabled, hasEnabled := m["Enabled"]
+
+	// Remove all case-insensitive colliding keys to prevent Go encoding/json case-variant shadowing.
+	for k := range m {
+		switch strings.ToLower(k) {
+		case "id", "builtin", "permissions", "name", "version", "description", "author", "wasmfile", "kinds", "enabled":
+			delete(m, k)
+		}
+	}
+
+	m["Id"] = plugin.ID
+	m["BuiltIn"] = false
+
+	perms := make([]string, len(plugin.Permissions))
+	copy(perms, plugin.Permissions)
+	m["Permissions"] = perms
+
+	switch {
+	case existingName != "":
+		m["Name"] = existingName
+	case plugin.Name != "":
+		m["Name"] = plugin.Name
+	default:
+		m["Name"] = plugin.ID
+	}
+
+	if existingVersion != "" {
+		m["Version"] = existingVersion
+	} else {
 		m["Version"] = plugin.Version
 	}
-	if _, ok := m["Description"]; !ok && plugin.Description != "" {
+	if existingDesc != "" {
+		m["Description"] = existingDesc
+	} else if plugin.Description != "" {
 		m["Description"] = plugin.Description
 	}
-	if _, ok := m["Author"]; !ok && plugin.Author != "" {
+	if existingAuthor != "" {
+		m["Author"] = existingAuthor
+	} else if plugin.Author != "" {
 		m["Author"] = plugin.Author
 	}
-	if _, ok := m["Enabled"]; !ok {
+	if hasEnabled {
+		m["Enabled"] = existingEnabled
+	} else {
 		m["Enabled"] = true
 	}
-	if _, ok := m["Kinds"]; !ok && len(plugin.Kinds) > 0 {
+	if hasKinds && existingKinds != nil {
+		m["Kinds"] = existingKinds
+	} else if len(plugin.Kinds) > 0 {
 		m["Kinds"] = plugin.Kinds
-	}
-	if len(plugin.Permissions) > 0 {
-		m["Permissions"] = plugin.Permissions
 	}
 	if wasmFile != "" {
 		m["WasmFile"] = wasmFile
-	} else if _, ok := m["WasmFile"]; !ok {
-		if found := findFirstWasmFile(stageDir); found != "" {
-			m["WasmFile"] = found
-		}
+	} else if existingWasm != "" {
+		m["WasmFile"] = existingWasm
+	} else if found := findFirstWasmFile(stageDir); found != "" {
+		m["WasmFile"] = found
 	}
 
 	out, err := json.MarshalIndent(m, "", "  ")

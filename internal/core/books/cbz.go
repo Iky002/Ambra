@@ -10,14 +10,17 @@ import (
 	"strings"
 )
 
-func inspectCBZ(filePath string) (*BookMetadata, error) {
+func inspectCBZ(filePath string, includeCover bool) (*BookMetadata, error) {
 	zr, err := zip.OpenReader(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidBook, err)
 	}
 	defer zr.Close()
 
-	entries := listCBZImageEntries(zr.File)
+	entries, err := listCBZImageEntries(zr.File)
+	if err != nil {
+		return nil, err
+	}
 	meta := &BookMetadata{
 		Format:    "cbz",
 		Title:     cleanTitleFromFilename(filePath),
@@ -25,7 +28,7 @@ func inspectCBZ(filePath string) (*BookMetadata, error) {
 		Chapters:  []ChapterInfo{},
 	}
 
-	if len(entries) > 0 {
+	if includeCover && len(entries) > 0 {
 		coverData, err := readZipFileCapped(entries[0], MaxCoverBytes)
 		if err == nil && len(coverData) > 0 {
 			meta.CoverBytes = coverData
@@ -54,7 +57,10 @@ func ReadPage(filePath string, index int) ([]byte, string, error) {
 	}
 	defer zr.Close()
 
-	entries := listCBZImageEntries(zr.File)
+	entries, err := listCBZImageEntries(zr.File)
+	if err != nil {
+		return nil, "", err
+	}
 	if index >= len(entries) {
 		return nil, "", ErrPageOutOfRange
 	}
@@ -71,7 +77,10 @@ func ReadPage(filePath string, index int) ([]byte, string, error) {
 	return data, ct, nil
 }
 
-func listCBZImageEntries(files []*zip.File) []*zip.File {
+func listCBZImageEntries(files []*zip.File) ([]*zip.File, error) {
+	if len(files) > MaxZipEntries {
+		return nil, fmt.Errorf("%w: archive exceeds %d entries", ErrInvalidBook, MaxZipEntries)
+	}
 	var out []*zip.File
 	for _, f := range files {
 		if f.FileInfo().IsDir() {
@@ -88,7 +97,7 @@ func listCBZImageEntries(files []*zip.File) []*zip.File {
 	sort.Slice(out, func(i, j int) bool {
 		return naturalLess(out[i].Name, out[j].Name)
 	})
-	return out
+	return out, nil
 }
 
 func shouldSkipArchiveEntry(name string) bool {

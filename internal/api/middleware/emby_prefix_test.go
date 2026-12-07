@@ -230,3 +230,27 @@ func TestEmbyPrefixDynamicSubtitlesWebhooksPartiesAndTasks(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbyPrefixPreservesBooksResourcePathCase(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /Books/{Id}/Resource/{Path...}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(r.PathValue("Id") + "|" + r.PathValue("Path")))
+	})
+	handler := EmbyPrefixAndCase(mux)
+
+	cases := []struct {
+		reqPath string
+		want    string
+	}{
+		{"/Books/abc123/Resource/OEBPS/images/cover.jpg", "abc123|OEBPS/images/cover.jpg"},
+		{"/emby/Books/movies/Resource/OEBPS/images/media/css/style.css", "movies|OEBPS/images/media/css/style.css"},
+		{"/Books/users/Resource/images/Thumb/page1.png", "users|images/Thumb/page1.png"},
+	}
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.reqPath, nil))
+		if rec.Code != http.StatusOK || rec.Body.String() != tc.want {
+			t.Errorf("GET %s: got status=%d body=%q, want 200 %q", tc.reqPath, rec.Code, rec.Body.String(), tc.want)
+		}
+	}
+}

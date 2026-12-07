@@ -22,8 +22,58 @@ import {
   X,
 } from 'lucide-react'
 import { useNavigate, useParams } from 'react-router-dom'
-import { api, getBookFileUrl, getBookPageImageUrl } from '../api/client'
+import {
+  api,
+  getBookFileUrl,
+  getBookPageImageUrl,
+  isSameOriginUrl,
+  resolveApiUrl,
+} from '../api/client'
+import type { BookManifest } from '../api/types'
+import { isDemoMode } from '../demo/demoMode'
 import { useI18n } from '../i18n/I18nContext'
+
+function rewriteEpubResourceUrls(html: string): string {
+  if (!html || isDemoMode()) return html
+  return html.replace(
+    /\b(src|href)\s*=\s*(["'])([^"']+)\2/gi,
+    (match, attr: string, quote: string, rawUrl: string) => {
+      const trimmed = rawUrl.trim().replace(/&amp;/g, '&')
+      let pathname = ''
+      if (trimmed.startsWith('/')) {
+        if (trimmed.startsWith('//')) return match
+        pathname = trimmed.split(/[?#]/)[0]
+      } else if (/^https?:\/\//i.test(trimmed)) {
+        if (!isSameOriginUrl(trimmed)) return match
+        try {
+          pathname = new URL(trimmed).pathname
+        } catch {
+          return match
+        }
+      } else {
+        return match
+      }
+      if (!/^\/(?:emby\/)?Books\/[^/]+\/Resource\//i.test(pathname)) {
+        return match
+      }
+      const resolved = resolveApiUrl(trimmed)
+      return `${attr}=${quote}${resolved}${quote}`
+    },
+  )
+}
+
+function computeBookPercent(
+  format: BookManifest['format'],
+  targetIndex: number,
+  totalCount: number,
+): number {
+  if (format === 'pdf') {
+    return totalCount > 0 ? Math.min(1, Math.max(0, targetIndex / totalCount)) : 0
+  }
+  if (totalCount <= 0) return 0
+  if (totalCount === 1) return 1
+  return Math.min(1, Math.max(0, targetIndex / (totalCount - 1)))
+}
 
 type EpubTheme = 'dark' | 'sepia' | 'light'
 type CbzViewMode = 'single' | 'double' | 'webtoon'
@@ -148,12 +198,7 @@ export function BookReaderPage() {
       const saveKey = `${id}:${targetIndex}`
       if (!force && lastSavedKeyRef.current === saveKey) return
       lastSavedKeyRef.current = saveKey
-      const percent =
-        totalCount > 1
-          ? Math.round((targetIndex / (totalCount - 1)) * 100)
-          : totalCount === 1
-            ? 100
-            : 0
+      const percent = computeBookPercent(manifest.format, targetIndex, totalCount)
       const location =
         manifest.format === 'epub'
           ? manifest.chapters?.[targetIndex]?.href || `chapter:${targetIndex}`
@@ -162,7 +207,7 @@ export function BookReaderPage() {
         .saveBookProgress(id, {
           location,
           page_index: targetIndex,
-          percent: Math.max(0, Math.min(100, percent)),
+          percent,
         })
         .then(() => {
           if (force) {
@@ -244,12 +289,13 @@ export function BookReaderPage() {
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [manifest, cbzViewMode, goPrev, goNext])
 
-  const progressPercent =
-    totalCount > 1
-      ? Math.round((pageIndex / (totalCount - 1)) * 100)
-      : totalCount === 1
-        ? 100
-        : 0
+  const progressPercent = manifest
+    ? Math.round(computeBookPercent(manifest.format, pageIndex, totalCount) * 100)
+    : 0
+  const epubHtml = useMemo(
+    () => (epubPage?.html ? rewriteEpubResourceUrls(epubPage.html) : ''),
+    [epubPage?.html],
+  )
 
   if (manifestLoading) {
     return (
@@ -640,7 +686,7 @@ export function BookReaderPage() {
                 )}
                 <div
                   className="space-y-4 break-words [&>p]:mb-4"
-                  dangerouslySetInnerHTML={{ __html: epubPage.html }}
+                  dangerouslySetInnerHTML={{ __html: epubHtml }}
                 />
               </article>
             )}

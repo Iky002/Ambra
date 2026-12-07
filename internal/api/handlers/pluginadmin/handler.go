@@ -347,10 +347,13 @@ func (h *Handler) handleUpdateConfiguration(w http.ResponseWriter, r *http.Reque
 	if exporter, hasDefaults := p.(plugins.DefaultConfigExporter); hasDefaults {
 		baselinePrev = seedDefaultURLHostKeys(exporter.DefaultConfig(), prev)
 	}
-	hostChanged := configURLHostChanged(baselinePrev, incoming)
+	clearAll, changedPrefixes := changedURLHostPrefixes(baselinePrev, incoming)
+	hostChanged := clearAll || len(changedPrefixes) > 0
 	var clearedSensitiveKeys []string
-	if hostChanged {
+	if clearAll {
 		prevForMerge, clearedSensitiveKeys = stripSensitiveKeys(prev)
+	} else if len(changedPrefixes) > 0 {
+		prevForMerge, clearedSensitiveKeys = stripSensitiveKeysForPrefixes(prev, changedPrefixes)
 	}
 	merged := mergePluginConfig(prevForMerge, incoming)
 	if filter, ok := p.(plugins.ServerConfigFilter); ok {
@@ -839,14 +842,34 @@ func seedDefaultURLHostKeys(defaults, prev map[string]any) map[string]any {
 	return out
 }
 
-func configURLHostChanged(prev, incoming map[string]any) bool {
+func serviceURLKeyPrefix(k string) (string, bool) {
+	norm := normalizeConfigKeyLookup(k)
+	switch norm {
+	case "baseurl", "endpoint", "apiurl", "serverurl", "url", "host", "apihost", "basehost", "endpointurl":
+		return "", true
+	}
+	for _, suffix := range []string{"endpointurl", "serverurl", "baseurl", "apiurl", "apihost", "basehost", "endpoint", "url", "host"} {
+		if strings.HasSuffix(norm, suffix) {
+			prefix := strings.TrimSuffix(norm, suffix)
+			if prefix != "" {
+				return prefix, false
+			}
+			return "", true
+		}
+	}
+	return "", true
+}
+
+func changedURLHostPrefixes(prev, incoming map[string]any) (bool, map[string]bool) {
 	if len(incoming) == 0 {
-		return false
+		return false, nil
 	}
 	prevByNorm := make(map[string]any, len(prev))
 	for k, v := range prev {
 		prevByNorm[normalizeConfigKeyLookup(k)] = v
 	}
+	clearAll := false
+	var prefixes map[string]bool
 	for k, v := range incoming {
 		norm := normalizeConfigKeyLookup(k)
 		prevVal, hasPrev := prevByNorm[norm]
@@ -856,7 +879,7 @@ func configURLHostChanged(prev, incoming map[string]any) bool {
 				subPrev, _ = prevVal.(map[string]any)
 			}
 			if configURLHostChanged(subPrev, subIn) {
-				return true
+				clearAll = true
 			}
 			continue
 		}
@@ -870,15 +893,88 @@ func configURLHostChanged(prev, incoming map[string]any) bool {
 			oldHost = extractURLHostLower(prevVal)
 			oldScheme = extractURLSchemeLower(prevVal)
 		}
-		if newHost != oldHost {
-			return true
+		changed := newHost != oldHost
+		if !changed {
+			newScheme := extractURLSchemeLower(v)
+			if oldScheme == "https" && newScheme != "" && newScheme != "https" {
+				changed = true
+			}
 		}
-		newScheme := extractURLSchemeLower(v)
-		if oldScheme == "https" && newScheme != "" && newScheme != "https" {
+		if changed {
+			pfx, generic := serviceURLKeyPrefix(k)
+			if generic || pfx == "" {
+				clearAll = true
+			} else {
+				if prefixes == nil {
+					prefixes = make(map[string]bool)
+				}
+				prefixes[pfx] = true
+			}
+		}
+	}
+	return clearAll, prefixes
+}
+
+func configURLHostChanged(prev, incoming map[string]any) bool {
+	clearAll, prefixes := changedURLHostPrefixes(prev, incoming)
+	return clearAll || len(prefixes) > 0
+}
+
+func keyMatchesServicePrefix(k string, prefixes map[string]bool) bool {
+	norm := normalizeConfigKeyLookup(k)
+	for pfx := range prefixes {
+		if pfx != "" && strings.HasPrefix(norm, pfx) {
 			return true
 		}
 	}
 	return false
+}
+
+func stripSensitiveKeysForPrefixes(src map[string]any, prefixes map[string]bool) (map[string]any, []string) {
+	out := make(map[string]any, len(src))
+	var cleared []string
+	for k, v := range src {
+		if isSensitiveConfigKey(k) && keyMatchesServicePrefix(k, prefixes) {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				cleared = append(cleared, k)
+			}
+			continue
+		}
+		if sub, ok := v.(map[string]any); ok {
+			cleanedSub, subCleared := stripSensitiveKeysForPrefixes(sub, prefixes)
+			cleared = append(cleared, subCleared...)
+			out[k] = cleanedSub
+			continue
+		}
+		if arr, ok := v.([]any); ok {
+			cleanedArr, arrCleared := stripSensitiveSliceForPrefixes(arr, prefixes)
+			cleared = append(cleared, arrCleared...)
+			out[k] = cleanedArr
+			continue
+		}
+		out[k] = cloneValue(v)
+	}
+	return out, cleared
+}
+
+func stripSensitiveSliceForPrefixes(src []any, prefixes map[string]bool) ([]any, []string) {
+	out := make([]any, len(src))
+	var cleared []string
+	for i, elem := range src {
+		switch val := elem.(type) {
+		case map[string]any:
+			cleanedMap, mapCleared := stripSensitiveKeysForPrefixes(val, prefixes)
+			cleared = append(cleared, mapCleared...)
+			out[i] = cleanedMap
+		case []any:
+			cleanedSub, subCleared := stripSensitiveSliceForPrefixes(val, prefixes)
+			cleared = append(cleared, subCleared...)
+			out[i] = cleanedSub
+		default:
+			out[i] = cloneValue(elem)
+		}
+	}
+	return out, cleared
 }
 
 func stripSensitiveKeys(src map[string]any) (map[string]any, []string) {

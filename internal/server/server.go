@@ -121,6 +121,8 @@ type Server struct {
 	ssdpClosed       bool
 	dvrCancel        context.CancelFunc
 	dvrDone          chan struct{}
+	reqSyncCancel    context.CancelFunc
+	reqSyncDone      chan struct{}
 	stopTrakt        func()
 	opsHandler       *ops.Handler
 	notifHandler     *notifications.Handler
@@ -755,14 +757,37 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		RequireAdmin:  authMW.RequireAdmin,
 		UserIDFromCtx: userIDFromCtx,
 	})
-	bus.Subscribe(eventbus.EventLibraryChanged, func(c context.Context, _ eventbus.Event) {
-		go func() {
-			syncCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if _, err := requestsH.SyncAvailable(syncCtx); err != nil {
-				slog.Warn("auto-sync available media requests failed", "error", err)
+	reqSyncCtx, reqSyncCancel := context.WithCancel(ctx)
+	reqSyncDone := make(chan struct{})
+	reqSyncCh := make(chan struct{}, 1)
+	go func() {
+		defer close(reqSyncDone)
+		for {
+			select {
+			case <-reqSyncCtx.Done():
+				return
+			case <-reqSyncCh:
+				// Coalesce burst EventLibraryChanged events before syncing.
+				debounce := time.NewTimer(500 * time.Millisecond)
+				select {
+				case <-reqSyncCtx.Done():
+					debounce.Stop()
+					return
+				case <-debounce.C:
+				}
+				syncCtx, cancel := context.WithTimeout(reqSyncCtx, 30*time.Second)
+				if _, err := requestsH.SyncAvailable(syncCtx); err != nil && reqSyncCtx.Err() == nil {
+					slog.Warn("auto-sync available media requests failed", "error", err)
+				}
+				cancel()
 			}
-		}()
+		}
+	}()
+	bus.Subscribe(eventbus.EventLibraryChanged, func(_ context.Context, _ eventbus.Event) {
+		select {
+		case reqSyncCh <- struct{}{}:
+		default:
+		}
 	})
 
 	castMgr := corecast.NewManager()
@@ -772,7 +797,8 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		UserIDFromCtx: userIDFromCtx,
 	})
 
-	bookshandler.New(libRepo, userRepo, store).RegisterRoutes(mediaMux, bookshandler.AuthFuncs{
+	booksH := bookshandler.New(libRepo, userRepo, store)
+	booksH.RegisterRoutes(mediaMux, bookshandler.AuthFuncs{
 		RequireAuth:   authMW.RequireAuth,
 		RequireAdmin:  authMW.RequireAdmin,
 		UserIDFromCtx: userIDFromCtx,
@@ -783,6 +809,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		opsH.PurgeUser(c, userID)
 		syncH.PurgeUser(c, userID)
 		collectionsH.PurgeUser(c, userID)
+		booksH.PurgeUser(c, userID)
 		_, _ = store.PurgeMediaRequestsByUser(c, userID)
 		if compatExtSvc != nil {
 			compatExtSvc.PurgeUser(c, userID)
@@ -1007,6 +1034,8 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		ssdpCtx:          dvrCtx,
 		dvrCancel:        dvrCancel,
 		dvrDone:          dvrDone,
+		reqSyncCancel:    reqSyncCancel,
+		reqSyncDone:      reqSyncDone,
 		stopTrakt:        stopTrakt,
 		opsHandler:       opsH,
 		notifHandler:     notifH,
@@ -1221,6 +1250,12 @@ func (s *Server) Close() error {
 	}
 	if s.dvrDone != nil {
 		<-s.dvrDone
+	}
+	if s.reqSyncCancel != nil {
+		s.reqSyncCancel()
+	}
+	if s.reqSyncDone != nil {
+		<-s.reqSyncDone
 	}
 	if s.DVR != nil {
 		_ = s.DVR.Close()
