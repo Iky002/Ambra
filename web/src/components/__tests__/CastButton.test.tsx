@@ -190,4 +190,60 @@ describe('CastButton', () => {
     fireEvent.click(screen.getByTestId('cast-chromecast-btn'))
     expect(requestSession).toHaveBeenCalledTimes(1)
   })
+
+  it('preserves activeItemName across itemId changes and clears activeDevice when status polling fails with 404', async () => {
+    const secondDevice: CastDevice = {
+      ...MOCK_DEVICE,
+      id: 'dlna-tv-2',
+      name: 'Bedroom TV',
+      host: '192.168.1.51',
+    }
+    vi.spyOn(api, 'getCastDevices').mockResolvedValue([MOCK_DEVICE, secondDevice])
+    vi.spyOn(api, 'castPlayItem').mockResolvedValue({
+      status: 'ok',
+      device_id: 'dlna-tv-1',
+      item_id: 'track-1',
+    })
+    const statusSpy = vi
+      .spyOn(api, 'getCastDeviceStatus')
+      .mockImplementation(async (deviceId) => {
+        if (deviceId === 'dlna-tv-2') {
+          throw Object.assign(new Error('Device not found'), { status: 404 })
+        }
+        return MOCK_STATUS
+      })
+
+    const { rerender } = render(
+      <I18nProvider initialLocale="en-US">
+        <CastButton itemId="track-1" itemName="First Track" />
+      </I18nProvider>,
+    )
+
+    fireEvent.click(screen.getByTestId('cast-button'))
+    await waitFor(() => {
+      expect(screen.getByTestId('cast-device-dlna-tv-1')).toBeTruthy()
+    })
+
+    fireEvent.click(screen.getByTestId('cast-device-dlna-tv-1'))
+    await waitFor(() => {
+      expect(screen.getByTestId('cast-remote-strip')).toBeTruthy()
+      expect(screen.getByTestId('cast-active-item-name').textContent).toBe('First Track')
+    })
+
+    // Changing itemId/itemName while mounted should still display what is actually casting
+    rerender(
+      <I18nProvider initialLocale="en-US">
+        <CastButton itemId="track-2" itemName="Second Track" />
+      </I18nProvider>,
+    )
+    expect(screen.getByTestId('cast-active-item-name').textContent).toBe('First Track')
+
+    // Casting to a device whose status endpoint returns 404 clears activeDevice cleanly
+    fireEvent.click(screen.getByTestId('cast-device-dlna-tv-2'))
+    await waitFor(() => {
+      expect(statusSpy).toHaveBeenCalledWith('dlna-tv-2')
+      expect(screen.queryByTestId('cast-remote-strip')).toBeNull()
+      expect(screen.queryByTestId('cast-active-indicator')).toBeNull()
+    })
+  })
 })

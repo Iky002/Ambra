@@ -304,6 +304,67 @@ func (s *Store) UpdateMediaRequest(ctx context.Context, req *MediaRequest) error
 	return nil
 }
 
+// UpdateMediaRequestIfStatus atomically updates mutable fields of an existing media request
+// only if its current status is in allowedStatuses. Returns (true, nil) when updated, or
+// (false, nil) when no matching row was in an allowed status.
+func (s *Store) UpdateMediaRequestIfStatus(ctx context.Context, req *MediaRequest, allowedStatuses []string) (bool, error) {
+	if req == nil {
+		return false, errors.New("media request is nil")
+	}
+	if err := s.EnsureMediaRequestsSchema(ctx); err != nil {
+		return false, err
+	}
+	normID := guid.Normalize(req.ID)
+	if normID == "" {
+		return false, nil
+	}
+	placeholders := make([]string, 0, len(allowedStatuses))
+	statusArgs := make([]any, 0, len(allowedStatuses))
+	for _, st := range allowedStatuses {
+		if norm := strings.ToLower(strings.TrimSpace(st)); norm != "" {
+			placeholders = append(placeholders, "?")
+			statusArgs = append(statusArgs, norm)
+		}
+	}
+	if len(placeholders) == 0 {
+		return false, nil
+	}
+
+	req.ID = normID
+	req.UpdatedAt = time.Now().Unix()
+
+	args := make([]any, 0, 18+len(statusArgs))
+	args = append(args,
+		req.Title, req.OriginalTitle, req.Year,
+		req.TMDBID, req.TVDBID, req.IMDbID, req.DoubanID,
+		req.PosterURL, req.Overview, req.Note,
+		req.Status, req.DispatchTarget, req.DispatchError,
+		req.ReviewedBy, req.ReviewedAt, req.AvailableItemID,
+		req.UpdatedAt, req.ID,
+	)
+	args = append(args, statusArgs...)
+
+	res, err := s.Writer.ExecContext(ctx, `
+		UPDATE media_requests
+		SET title = ?, original_title = ?, year = ?,
+		    tmdb_id = ?, tvdb_id = ?, imdb_id = ?, douban_id = ?,
+		    poster_url = ?, overview = ?, note = ?,
+		    status = ?, dispatch_target = ?, dispatch_error = ?,
+		    reviewed_by = ?, reviewed_at = ?, available_item_id = ?,
+		    updated_at = ?
+		WHERE id = ? AND status IN (`+strings.Join(placeholders, ",")+`)`,
+		args...,
+	)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
 // DeleteMediaRequest removes a media request by ID.
 func (s *Store) DeleteMediaRequest(ctx context.Context, id string) error {
 	if err := s.EnsureMediaRequestsSchema(ctx); err != nil {
@@ -325,6 +386,32 @@ func (s *Store) DeleteMediaRequest(ctx context.Context, id string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// DeletePendingMediaRequest atomically deletes a media request only if it belongs to userID
+// and is still in the 'pending' status.
+func (s *Store) DeletePendingMediaRequest(ctx context.Context, id, userID string) (bool, error) {
+	if err := s.EnsureMediaRequestsSchema(ctx); err != nil {
+		return false, err
+	}
+	normID := guid.Normalize(id)
+	normUID := guid.Normalize(userID)
+	if normID == "" || normUID == "" {
+		return false, nil
+	}
+	res, err := s.Writer.ExecContext(
+		ctx,
+		`DELETE FROM media_requests WHERE id = ? AND user_id = ? AND status = ?`,
+		normID, normUID, RequestStatusPending,
+	)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
 }
 
 // FindActiveDuplicateRequest searches for an existing pending/approved/processing request

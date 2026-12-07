@@ -136,7 +136,7 @@ func TestCastHandlersEndToEndAndPolicyEnforcement(t *testing.T) {
 			case strings.HasSuffix(act, "#GetTransportInfo"):
 				_, _ = w.Write([]byte(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetTransportInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><CurrentTransportState>PAUSED_PLAYBACK</CurrentTransportState></u:GetTransportInfoResponse></s:Body></s:Envelope>`))
 			case strings.HasSuffix(act, "#GetPositionInfo"):
-				_, _ = w.Write([]byte(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><TrackDuration>00:10:00</TrackDuration><RelTime>00:01:30</RelTime><TrackURI>http://example.local/stream</TrackURI></u:GetPositionInfoResponse></s:Body></s:Envelope>`))
+				_, _ = w.Write([]byte(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><TrackDuration>00:10:00</TrackDuration><RelTime>00:01:30</RelTime><TrackURI>http://example.local/Videos/1/stream?static=true&amp;api_key=super-secret-token#frag</TrackURI></u:GetPositionInfoResponse></s:Body></s:Envelope>`))
 			default:
 				_, _ = w.Write([]byte(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><ok/></s:Body></s:Envelope>`))
 			}
@@ -146,17 +146,61 @@ func TestCastHandlersEndToEndAndPolicyEnforcement(t *testing.T) {
 	}))
 	defer dlnaSrv.Close()
 
-	mgr := corecast.NewManager()
+	mgr := corecast.NewManagerWithOptions(corecast.Options{AllowLoopback: true})
 	mgr.SetHTTPClient(dlnaSrv.Client())
 	mgr.SetSSDPAddr("127.0.0.1:1")
 
 	h := New(mgr, libRepo, userRepo)
 	mux := http.NewServeMux()
-	h.RegisterRoutes(mux, AuthFuncs{})
+	requireAdminMW := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ac, ok := middleware.AuthFromContext(r.Context())
+			if !ok || ac == nil || !ac.IsAdmin() {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+	h.RegisterRoutes(mux, AuthFuncs{
+		RequireAdmin: requireAdminMW,
+	})
 
 	withUser := func(req *http.Request, u *sqlite.UserRecord, token string) *http.Request {
 		ac := &middleware.AuthContext{User: u, Token: token}
 		return req.WithContext(middleware.WithAuthContext(req.Context(), ac))
+	}
+
+	// Additional users: bob (normal user) and noPlayUser (EnableMediaPlayback=false), plus non-playable Book item
+	bob := &sqlite.UserRecord{
+		ID:     guid.New(),
+		Name:   "bob",
+		Policy: sqlite.DefaultUserPolicy(false),
+		Config: sqlite.DefaultUserConfig(),
+	}
+	noPlayUser := &sqlite.UserRecord{
+		ID:     guid.New(),
+		Name:   "noplay",
+		Policy: sqlite.DefaultUserPolicy(false),
+		Config: sqlite.DefaultUserConfig(),
+	}
+	noPlayUser.Policy.EnableMediaPlayback = false
+	if err := userRepo.CreateUser(ctx, bob); err != nil {
+		t.Fatal(err)
+	}
+	if err := userRepo.CreateUser(ctx, noPlayUser); err != nil {
+		t.Fatal(err)
+	}
+	bookItem := &sqlite.ItemRecord{
+		ID:        guid.New(),
+		LibraryID: libAllowed.ID,
+		Type:      "Book",
+		MediaType: "Book",
+		Name:      "Some Book",
+		Path:      "/movies/book.epub",
+	}
+	if err := libRepo.UpsertItem(ctx, bookItem); err != nil {
+		t.Fatal(err)
 	}
 
 	// 1. List devices initially empty
@@ -173,7 +217,20 @@ func TestCastHandlersEndToEndAndPolicyEnforcement(t *testing.T) {
 		t.Fatalf("POST /Cast/Discover status=%d", rec.Code)
 	}
 
-	// 3. Manual device add: SSRF rejected (400), empty rejected (400), valid succeeds (201)
+	// 3. Admin-only manual device add & delete: non-admin gets 403
+	addBody, _ := json.Marshal(map[string]any{"description_url": dlnaSrv.URL + "/desc.xml"})
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, withUser(httptest.NewRequest(http.MethodPost, "/Cast/Devices/Manual", bytes.NewReader(addBody)), alice, "alice-tok"))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin POST /Cast/Devices/Manual, got %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, withUser(httptest.NewRequest(http.MethodDelete, "/Cast/Devices/test-tv-1", nil), alice, "alice-tok"))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin DELETE /Cast/Devices/{Id}, got %d", rec.Code)
+	}
+
+	// Manual device add validation (admin): SSRF rejected (400), empty rejected (400), valid succeeds (201)
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, withUser(httptest.NewRequest(http.MethodPost, "/Cast/Devices/Manual", strings.NewReader(`{"description_url":"http://169.254.169.254/latest"}`)), adminUser, "tok1"))
 	if rec.Code != http.StatusBadRequest {
@@ -190,7 +247,6 @@ func TestCastHandlersEndToEndAndPolicyEnforcement(t *testing.T) {
 		t.Fatalf("expected 400 for bad json, got %d", rec.Code)
 	}
 
-	addBody, _ := json.Marshal(map[string]any{"description_url": dlnaSrv.URL + "/desc.xml"})
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, withUser(httptest.NewRequest(http.MethodPost, "/Cast/Devices/Manual", bytes.NewReader(addBody)), adminUser, "tok1"))
 	if rec.Code != http.StatusCreated {
@@ -205,7 +261,7 @@ func TestCastHandlersEndToEndAndPolicyEnforcement(t *testing.T) {
 		t.Fatalf("expected device id test-tv-1, got %q", devID)
 	}
 
-	// 4. POST /Cast/Play denied for alice on restricted library item
+	// 4. POST /Cast/Play denied for alice on restricted library item (403)
 	playDenied, _ := json.Marshal(map[string]any{"device_id": devID, "item_id": movieRestricted.ID})
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, withUser(httptest.NewRequest(http.MethodPost, "/Cast/Play", bytes.NewReader(playDenied)), alice, "alice-tok"))
@@ -213,7 +269,23 @@ func TestCastHandlersEndToEndAndPolicyEnforcement(t *testing.T) {
 		t.Fatalf("expected 403 for restricted item, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 5. POST /Cast/Play allowed for alice on allowed movie with start_position_ticks
+	// 4b. POST /Cast/Play denied for EnableMediaPlayback=false user (403)
+	playNoPolicy, _ := json.Marshal(map[string]any{"device_id": devID, "item_id": movieAllowed.ID})
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, withUser(httptest.NewRequest(http.MethodPost, "/Cast/Play", bytes.NewReader(playNoPolicy)), noPlayUser, "noplay-tok"))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for EnableMediaPlayback=false user, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4c. POST /Cast/Play rejected for non-playable item type Book (400)
+	playBook, _ := json.Marshal(map[string]any{"device_id": devID, "item_id": bookItem.ID})
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, withUser(httptest.NewRequest(http.MethodPost, "/Cast/Play", bytes.NewReader(playBook)), alice, "alice-tok"))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-playable Book item, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 5. POST /Cast/Play allowed for alice on allowed movie with start_position_ticks -> alice becomes active owner
 	playOK, _ := json.Marshal(map[string]any{
 		"device_id":            devID,
 		"item_id":              movieAllowed.ID,
@@ -229,6 +301,45 @@ func TestCastHandlersEndToEndAndPolicyEnforcement(t *testing.T) {
 	mu.Unlock()
 	if !strings.Contains(uriPayload, "/Videos/"+movieAllowed.ID+"/stream") || !strings.Contains(uriPayload, "api_key=alice-tok") {
 		t.Fatalf("unexpected stream URL in SetAVTransportURI: %s", uriPayload)
+	}
+
+	// 5b. Cross-user ownership enforcement: bob gets 403 on Control & Status while alice is active owner
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, withUser(httptest.NewRequest(http.MethodPost, "/Cast/Control", strings.NewReader(`{"device_id":"`+devID+`","command":"pause"}`)), bob, "bob-tok"))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-user POST /Cast/Control, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, withUser(httptest.NewRequest(http.MethodGet, "/Cast/Devices/"+devID+"/Status", nil), bob, "bob-tok"))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-user GET /Cast/Devices/{Id}/Status, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Alice (active owner) can check status and CurrentURI MUST have api_key stripped!
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, withUser(httptest.NewRequest(http.MethodGet, "/Cast/Devices/"+devID+"/Status", nil), alice, "alice-tok"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for owner GET Status, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "api_key") || strings.Contains(rec.Body.String(), "super-secret-token") {
+		t.Fatalf("CurrentURI leaked api_key in status JSON: %s", rec.Body.String())
+	}
+	var aliceStatus corecast.PlaybackStatus
+	_ = json.Unmarshal(rec.Body.Bytes(), &aliceStatus)
+	if aliceStatus.CurrentURI != "http://example.local/Videos/1/stream" {
+		t.Fatalf("expected sanitized CurrentURI without query/fragment, got %q", aliceStatus.CurrentURI)
+	}
+
+	// Alice stops playback -> clears active owner -> bob can now query status
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, withUser(httptest.NewRequest(http.MethodPost, "/Cast/Control", strings.NewReader(`{"device_id":"`+devID+`","command":"stop"}`)), alice, "alice-tok"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for owner stop, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, withUser(httptest.NewRequest(http.MethodGet, "/Cast/Devices/"+devID+"/Status", nil), bob, "bob-tok"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for bob GET Status after owner stopped, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
 	// Audio play as admin
@@ -262,7 +373,7 @@ func TestCastHandlersEndToEndAndPolicyEnforcement(t *testing.T) {
 		t.Fatalf("expected 400 for empty play body, got %d", rec.Code)
 	}
 
-	// 6. POST /Cast/Control for all commands
+	// 6. POST /Cast/Control for all commands (admin always allowed)
 	for _, cmd := range []string{
 		`{"device_id":"` + devID + `","command":"play"}`,
 		`{"device_id":"` + devID + `","command":"pause"}`,
@@ -321,6 +432,7 @@ func TestCastHandlersEndToEndAndPolicyEnforcement(t *testing.T) {
 func TestCastHandlerHelpersAndErrorPaths(t *testing.T) {
 	// New(nil, nil, nil) initializes default manager
 	hNil := New(nil, nil, nil)
+	hNil.mgr.SetAllowLoopbackForTest(true)
 	mux := http.NewServeMux()
 	hNil.RegisterRoutes(mux, AuthFuncs{})
 
@@ -393,7 +505,7 @@ func TestCastHandlerHelpersAndErrorPaths(t *testing.T) {
 		t.Fatalf("expected 502 for 404 description url, got %d", rec.Code)
 	}
 
-	// Helper unit checks: inferContentType, buildStreamURL (HTTPS + custom builder), extractToken, canUserAccessItem(nil)
+	// Helper unit checks: inferContentType, buildStreamURL (HTTPS + custom builder), extractToken, canUserAccessItem(nil), sanitizeCurrentURI
 	for container, want := range map[string]string{
 		"mp4": "video/mp4", "mkv": "video/x-matroska", "webm": "video/webm", "ts": "video/mp2t",
 		"mp3": "audio/mpeg", "flac": "audio/flac", "m4a": "audio/mp4", "ogg": "audio/ogg", "wav": "audio/wav",
@@ -407,6 +519,12 @@ func TestCastHandlerHelpersAndErrorPaths(t *testing.T) {
 	}
 	if got := inferContentType(&sqlite.ItemRecord{}); got != "video/mp4" {
 		t.Fatalf("expected video/mp4 fallback, got %q", got)
+	}
+	if got := sanitizeCurrentURI(""); got != "" {
+		t.Fatalf("expected empty sanitizeCurrentURI, got %q", got)
+	}
+	if got := sanitizeCurrentURI("://bad?api_key=secret"); got != "://bad" {
+		t.Fatalf("expected fallback stripped query, got %q", got)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/Cast/Play?api_key=qtok", nil)

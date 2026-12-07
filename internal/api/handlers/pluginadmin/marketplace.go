@@ -7,12 +7,24 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ambra-media/ambra/internal/api/httpx"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/plugins/marketplace"
 )
+
+var handlerInstallMu sync.Map // map[*Handler]*sync.Mutex
+
+func (h *Handler) installMutex() *sync.Mutex {
+	if v, ok := handlerInstallMu.Load(h); ok {
+		return v.(*sync.Mutex)
+	}
+	mu := &sync.Mutex{}
+	actual, _ := handlerInstallMu.LoadOrStore(h, mu)
+	return actual.(*sync.Mutex)
+}
 
 // SetMarketplaceClient overrides the marketplace client (e.g. for tests using httptest).
 func (h *Handler) SetMarketplaceClient(c *marketplace.Client) {
@@ -271,6 +283,10 @@ func (h *Handler) handleInstallMarketplacePlugin(w http.ResponseWriter, r *http.
 	for _, repo := range repos {
 		if repoID != "" {
 			if repo.ID == repoID {
+				if !repo.Enabled {
+					httpx.Error(w, http.StatusBadRequest, "repository is disabled")
+					return
+				}
 				targetRepos = append(targetRepos, repo)
 			}
 		} else if repo.Enabled {
@@ -306,6 +322,10 @@ func (h *Handler) handleInstallMarketplacePlugin(w http.ResponseWriter, r *http.
 		httpx.Error(w, http.StatusNotFound, "plugin not found in marketplace catalog")
 		return
 	}
+
+	installMu := h.installMutex()
+	installMu.Lock()
+	defer installMu.Unlock()
 
 	installedDir, err := client.Install(r.Context(), *selected, pluginsDir, h.registry, body.AcceptPermissions)
 	if err != nil {

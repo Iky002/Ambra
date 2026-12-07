@@ -1,6 +1,7 @@
 package compatmedia
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -19,7 +20,6 @@ import (
 const (
 	maxMissingGapsPerSeason     = 200
 	maxMissingGapsPerCollection = 200
-	maxEpisodesForMissingScan   = 5000
 )
 
 func (h *Handler) handleShowsMissing(w http.ResponseWriter, r *http.Request) {
@@ -34,25 +34,71 @@ func (h *Handler) handleShowsMissing(w http.ResponseWriter, r *http.Request) {
 	startIndex := max(0, q.Int("StartIndex", 0))
 	limit := clampCompatLimit(q.Int("Limit", 50), 50, 500)
 
-	episodes, _, err := h.repo.QueryItems(r.Context(), sqlite.ItemFilter{
-		ServerID:          h.serverID(),
-		UserID:            userID,
-		ParentID:          q.Get("ParentId"),
-		SeriesID:          q.Get("SeriesId"),
-		AllowedLibraryIDs: allowed,
-		MaxParentalRating: pol.MaxParentalRating,
-		BlockedTags:       pol.BlockedTags,
-		BlockUnratedItems: pol.BlockUnratedItems,
-		AllowedTags:       pol.AllowedTags,
-		Recursive:         true,
-		IncludeItemTypes:  []string{"Episode"},
-		Limit:             maxEpisodesForMissingScan,
-	})
+	if allowed != nil && len(allowed) == 0 {
+		httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{
+			Items:            []dto.BaseItemDto{},
+			TotalRecordCount: 0,
+		})
+		return
+	}
+	if h.store == nil || h.store.Reader == nil {
+		httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{
+			Items:            []dto.BaseItemDto{},
+			TotalRecordCount: 0,
+		})
+		return
+	}
+
+	conds := []string{
+		"i.type = 'Episode'",
+		"i.extra_type = ''",
+		"i.series_id != ''",
+		"i.parent_index_number > 0",
+		"i.index_number > 0",
+	}
+	var args []any
+
+	if parentID := guid.Normalize(q.Get("ParentId")); parentID != "" {
+		conds = append(conds, "(i.library_id = ? OR i.series_id = ? OR i.season_id = ? OR i.parent_id = ?)")
+		args = append(args, parentID, parentID, parentID, parentID)
+	}
+	if seriesID := guid.Normalize(q.Get("SeriesId")); seriesID != "" {
+		conds = append(conds, "i.series_id = ?")
+		args = append(args, seriesID)
+	}
+	if len(allowed) > 0 {
+		ph := make([]string, len(allowed))
+		for i, lid := range allowed {
+			ph[i] = "?"
+			args = append(args, guid.Normalize(lid))
+		}
+		conds = append(conds, fmt.Sprintf("i.library_id IN (%s)", strings.Join(ph, ",")))
+	}
+
+	query := `
+		SELECT
+			i.id,
+			COALESCE(i.library_id, ''),
+			COALESCE(i.parent_id, ''),
+			COALESCE(i.series_id, ''),
+			COALESCE(NULLIF(json_extract(i.extra_json, '$.series_name'), ''), s.name, ''),
+			COALESCE(i.season_id, ''),
+			i.parent_index_number,
+			i.index_number,
+			COALESCE(i.official_rating, ''),
+			COALESCE(i.extra_json, '')
+		FROM items i
+		LEFT JOIN items s ON s.id = i.series_id
+		WHERE ` + strings.Join(conds, " AND ") + `
+		ORDER BY i.series_id ASC, i.parent_index_number ASC, i.index_number ASC`
+
+	rows, err := h.store.Reader.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		slog.Error("compatmedia: failed to query episodes for missing scan", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
+	defer rows.Close()
 
 	type seasonKey struct {
 		seriesID  string
@@ -67,37 +113,74 @@ func (h *Handler) handleShowsMissing(w http.ResponseWriter, r *http.Request) {
 		present    map[int]bool
 	}
 
+	needsPolicyCheck := hasPolicyItemRestriction(pol) && h.repo != nil
 	groups := make(map[seasonKey]*seasonGroup)
-	for _, ep := range episodes {
-		if ep.SeriesId == "" || ep.ParentIndexNumber == nil || *ep.ParentIndexNumber <= 0 {
-			continue
+	for rows.Next() {
+		var (
+			epID, libID, parentID, seriesID, seriesName, seasonID, officialRating, extraJSON string
+			seasonNum, epNum                                                                 int
+		)
+		if scanErr := rows.Scan(
+			&epID, &libID, &parentID, &seriesID, &seriesName, &seasonID,
+			&seasonNum, &epNum, &officialRating, &extraJSON,
+		); scanErr != nil {
+			slog.Error("compatmedia: failed to scan episode for missing scan", "error", scanErr)
+			httpx.Error(w, http.StatusInternalServerError, "internal server error")
+			return
 		}
-		if ep.IndexNumber == nil || *ep.IndexNumber <= 0 {
-			continue
+		if needsPolicyCheck {
+			var extra sqlite.ItemExtra
+			if extraJSON != "" {
+				_ = json.Unmarshal([]byte(extraJSON), &extra)
+			}
+			rec := &sqlite.ItemRecord{
+				ID:             epID,
+				LibraryID:      libID,
+				ParentID:       parentID,
+				SeriesID:       seriesID,
+				SeasonID:       seasonID,
+				Type:           "Episode",
+				OfficialRating: officialRating,
+				Extra:          extra,
+			}
+			blocked, bErr := h.repo.IsItemBlockedByPolicy(r.Context(), rec, pol)
+			if bErr != nil {
+				slog.Error("compatmedia: failed to verify episode parental policy", "item_id", epID, "error", bErr)
+				httpx.Error(w, http.StatusInternalServerError, "failed to verify item access")
+				return
+			}
+			if blocked {
+				continue
+			}
 		}
-		key := seasonKey{seriesID: ep.SeriesId, seasonNum: *ep.ParentIndexNumber}
+
+		key := seasonKey{seriesID: seriesID, seasonNum: seasonNum}
 		g, ok := groups[key]
 		if !ok {
 			g = &seasonGroup{
-				seriesID:   ep.SeriesId,
-				seriesName: ep.SeriesName,
-				seasonID:   ep.SeasonId,
-				seasonNum:  *ep.ParentIndexNumber,
+				seriesID:   seriesID,
+				seriesName: seriesName,
+				seasonID:   seasonID,
+				seasonNum:  seasonNum,
 				present:    make(map[int]bool),
 			}
 			groups[key] = g
 		}
-		if g.seriesName == "" && ep.SeriesName != "" {
-			g.seriesName = ep.SeriesName
+		if g.seriesName == "" && seriesName != "" {
+			g.seriesName = seriesName
 		}
-		if g.seasonID == "" && ep.SeasonId != "" {
-			g.seasonID = ep.SeasonId
+		if g.seasonID == "" && seasonID != "" {
+			g.seasonID = seasonID
 		}
-		idx := *ep.IndexNumber
-		g.present[idx] = true
-		if idx > g.maxIndex {
-			g.maxIndex = idx
+		g.present[epNum] = true
+		if epNum > g.maxIndex {
+			g.maxIndex = epNum
 		}
+	}
+	if err := rows.Err(); err != nil {
+		slog.Error("compatmedia: episode missing scan rows error", "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "internal server error")
+		return
 	}
 
 	ordered := make([]*seasonGroup, 0, len(groups))
@@ -215,7 +298,9 @@ func (h *Handler) handleCollectionMissing(w http.ResponseWriter, r *http.Request
 			ORDER BY ic.position ASC`,
 			containerID,
 		)
-		if qErr == nil {
+		if qErr != nil {
+			slog.Warn("compatmedia: failed to query orphaned collection items", "container_id", containerID, "error", qErr)
+		} else {
 			for rows.Next() {
 				var missingID string
 				var pos int
@@ -267,6 +352,32 @@ func (h *Handler) handleCollectionMissing(w http.ResponseWriter, r *http.Request
 			if idx > maxIndex {
 				maxIndex = idx
 			}
+		}
+	}
+
+	// Also mark all existing (unfiltered) IndexNumbers in the collection as present
+	// so policy-hidden items are NOT falsely reported as missing "Part N".
+	if maxIndex > 1 && h.store != nil && h.store.Reader != nil {
+		idxRows, idxErr := h.store.Reader.QueryContext(r.Context(), `
+			SELECT DISTINCT i.index_number
+			FROM item_collections ic
+			JOIN items i ON i.id = ic.item_id
+			WHERE ic.container_id = ?
+			  AND i.extra_type = ''
+			  AND i.index_number IS NOT NULL
+			  AND i.index_number > 0`,
+			containerID,
+		)
+		if idxErr != nil {
+			slog.Warn("compatmedia: failed to query unfiltered collection index numbers", "container_id", containerID, "error", idxErr)
+		} else {
+			for idxRows.Next() {
+				var idxNum int
+				if scanErr := idxRows.Scan(&idxNum); scanErr == nil && idxNum > 0 {
+					present[idxNum] = true
+				}
+			}
+			_ = idxRows.Close()
 		}
 	}
 

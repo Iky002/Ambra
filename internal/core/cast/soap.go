@@ -150,7 +150,7 @@ func (m *Manager) GetStatus(ctx context.Context, deviceID string) (PlaybackStatu
 }
 
 func (m *Manager) sendSOAP(ctx context.Context, controlURL, serviceType, action, innerXML string) ([]byte, error) {
-	if err := ValidateDeviceURL(controlURL); err != nil {
+	if err := m.validateDeviceURL(controlURL); err != nil {
 		return nil, err
 	}
 	envelope := fmt.Sprintf(

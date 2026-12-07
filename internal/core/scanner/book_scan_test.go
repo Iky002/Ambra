@@ -339,3 +339,34 @@ func TestScanMoviesLibraryIgnoresBooksAndMusicScansM4BAsAudioBook(t *testing.T) 
 		t.Fatalf("expected AudioBook in music library for .m4b, got rec=%+v err=%v", m4bRec, err)
 	}
 }
+
+func TestSaveBookCoverImageExtensionAllowlist(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := sqlite.Open(filepath.Join(tmp, "cover_ext.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	repo := sqlite.NewLibraryRepo(st)
+	cfg := config.Default(filepath.Join(tmp, "data"))
+	sc := New(repo, plugins.NewRegistry(), eventbus.New(), cfg)
+
+	pngBytes := makeBookTestPNG(t)
+
+	// Disallowed extensions (.svg, .html, .exe, empty) must be rejected
+	for _, badExt := range []string{".svg", ".html", ".xhtml", ".exe", "", "jpg"} {
+		if sc.saveBookCoverImage(ctx, "item-bad", pngBytes, badExt) {
+			t.Errorf("expected saveBookCoverImage to reject ext %q", badExt)
+		}
+	}
+
+	// .jpeg should normalize to .jpg and succeed
+	if !sc.saveBookCoverImage(ctx, "item-jpeg", pngBytes, ".jpeg") {
+		t.Fatalf("expected saveBookCoverImage to accept .jpeg")
+	}
+	if _, err := os.Stat(filepath.Join(sc.imageStorageDir(), "item-jpeg", "primary.jpg")); err != nil {
+		t.Fatalf("expected primary.jpg written for .jpeg cover: %v", err)
+	}
+}

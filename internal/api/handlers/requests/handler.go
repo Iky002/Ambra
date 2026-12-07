@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
+	"github.com/ambra-media/ambra/internal/api/dto"
 	"github.com/ambra-media/ambra/internal/api/httpx"
 	"github.com/ambra-media/ambra/internal/api/middleware"
 	"github.com/ambra-media/ambra/internal/core/rankings"
@@ -21,8 +24,16 @@ import (
 )
 
 const (
-	defaultListLimit = 50
-	maxListLimit     = 200
+	defaultListLimit  = 50
+	maxListLimit      = 200
+	maxTitleLen       = 300
+	maxNoteLen        = 1000
+	maxReasonLen      = 1000
+	maxOverviewLen    = 4000
+	maxExternalIDLen  = 64
+	maxPosterURLLen   = 2048
+	minValidMediaYear = 1888
+	maxValidMediaYear = 2100
 )
 
 // AuthFuncs decouples route registration from the concrete middleware package.
@@ -47,6 +58,8 @@ type Handler struct {
 	rankingsSvc *rankings.Service
 	notifier    Notifier
 	auth        AuthFuncs
+	syncMu      sync.Mutex
+	createMu    sync.Mutex
 }
 
 // New constructs a Media Requests & Discovery HTTP handler.
@@ -99,6 +112,7 @@ type callerInfo struct {
 	userID   string
 	username string
 	isAdmin  bool
+	policy   *dto.UserPolicy
 }
 
 func (h *Handler) resolveCaller(r *http.Request) (callerInfo, bool) {
@@ -109,6 +123,8 @@ func (h *Handler) resolveCaller(r *http.Request) (callerInfo, bool) {
 		}
 		if ac.User != nil {
 			ci.username = ac.User.Name
+			pol := ac.User.Policy
+			ci.policy = &pol
 		}
 		if ci.userID == "" && ac.IsAPIKey {
 			ci.userID = "apikey"
@@ -124,12 +140,58 @@ func (h *Handler) resolveCaller(r *http.Request) (callerInfo, bool) {
 				if u, err := h.users.GetUserByID(r.Context(), uid); err == nil && u != nil {
 					ci.username = u.Name
 					ci.isAdmin = u.IsAdmin || u.Policy.IsAdministrator
+					pol := u.Policy
+					ci.policy = &pol
 				}
 			}
 			return ci, true
 		}
 	}
 	return callerInfo{}, false
+}
+
+func (h *Handler) resolveCallerPolicy(ctx context.Context, caller callerInfo) *dto.UserPolicy {
+	if caller.isAdmin {
+		return nil
+	}
+	if h.users != nil && caller.userID != "" {
+		if u, err := h.users.GetUserByID(ctx, caller.userID); err == nil && u != nil {
+			if u.IsAdmin || u.Policy.IsAdministrator {
+				return nil
+			}
+			pol := u.Policy
+			return &pol
+		}
+	}
+	if caller.policy != nil {
+		if caller.policy.IsAdministrator {
+			return nil
+		}
+		pol := *caller.policy
+		return &pol
+	}
+	return &dto.UserPolicy{EnableAllFolders: false}
+}
+
+func isValidPosterURL(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	if len(raw) > maxPosterURLLen {
+		return false
+	}
+	if strings.ContainsAny(raw, "\r\n") {
+		return false
+	}
+	if strings.HasPrefix(raw, "/") {
+		return !strings.HasPrefix(raw, "//")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	return (scheme == "http" || scheme == "https") && strings.TrimSpace(u.Host) != ""
 }
 
 func (h *Handler) handleListRequests(w http.ResponseWriter, r *http.Request) {
@@ -220,6 +282,10 @@ func (h *Handler) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "title is required")
 		return
 	}
+	if len(title) > maxTitleLen {
+		httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("title must be at most %d characters", maxTitleLen))
+		return
+	}
 	mediaType := strings.ToLower(strings.TrimSpace(body.MediaType))
 	if mediaType != "movie" && mediaType != "tv" {
 		httpx.Error(w, http.StatusBadRequest, "media_type must be movie or tv")
@@ -227,13 +293,40 @@ func (h *Handler) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	origTitle := strings.TrimSpace(body.OriginalTitle)
+	if len(origTitle) > maxTitleLen {
+		httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("original_title must be at most %d characters", maxTitleLen))
+		return
+	}
+	if body.Year != 0 && (body.Year < minValidMediaYear || body.Year > maxValidMediaYear) {
+		httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("year must be 0 or between %d and %d", minValidMediaYear, maxValidMediaYear))
+		return
+	}
 	tmdbID := strings.TrimSpace(body.TMDBID)
 	tvdbID := strings.TrimSpace(body.TVDBID)
 	imdbID := strings.TrimSpace(body.IMDbID)
 	doubanID := strings.TrimSpace(body.DoubanID)
+	if len(tmdbID) > maxExternalIDLen || len(tvdbID) > maxExternalIDLen || len(imdbID) > maxExternalIDLen || len(doubanID) > maxExternalIDLen {
+		httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("external IDs must be at most %d characters", maxExternalIDLen))
+		return
+	}
+	posterURL := strings.TrimSpace(body.PosterURL)
+	if !isValidPosterURL(posterURL) {
+		httpx.Error(w, http.StatusBadRequest, "invalid poster_url")
+		return
+	}
+	overview := strings.TrimSpace(body.Overview)
+	if len(overview) > maxOverviewLen {
+		httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("overview must be at most %d characters", maxOverviewLen))
+		return
+	}
+	note := strings.TrimSpace(body.Note)
+	if len(note) > maxNoteLen {
+		httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("note must be at most %d characters", maxNoteLen))
+		return
+	}
 
-	// Check if already in library.
-	idx, err := h.buildLibraryIndex(r.Context())
+	// Check if already in library (scoped to caller's allowed libraries & parental policy).
+	idx, err := h.buildLibraryIndexForPolicy(r.Context(), h.resolveCallerPolicy(r.Context(), caller))
 	if err != nil {
 		slog.Error("requests: library index lookup failed", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "failed to check library")
@@ -243,21 +336,6 @@ func (h *Handler) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		httpx.JSON(w, http.StatusConflict, map[string]any{
 			"error":   "already in library",
 			"item_id": itemID,
-		})
-		return
-	}
-
-	// Check duplicate active request.
-	dup, err := h.store.FindActiveDuplicateRequest(r.Context(), mediaType, tmdbID, tvdbID, imdbID, doubanID, title, body.Year)
-	if err != nil {
-		slog.Error("requests: duplicate check failed", "error", err)
-		httpx.Error(w, http.StatusInternalServerError, "failed to check duplicate request")
-		return
-	}
-	if dup != nil {
-		httpx.JSON(w, http.StatusConflict, map[string]any{
-			"error":      "request already exists",
-			"request_id": dup.ID,
 		})
 		return
 	}
@@ -275,9 +353,9 @@ func (h *Handler) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		TVDBID:        tvdbID,
 		IMDbID:        imdbID,
 		DoubanID:      doubanID,
-		PosterURL:     strings.TrimSpace(body.PosterURL),
-		Overview:      strings.TrimSpace(body.Overview),
-		Note:          strings.TrimSpace(body.Note),
+		PosterURL:     posterURL,
+		Overview:      overview,
+		Note:          note,
 		Status:        sqlite.RequestStatusPending,
 		CreatedAt:     now,
 		UpdatedAt:     now,
@@ -287,21 +365,52 @@ func (h *Handler) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 	if autoApprove {
 		req.Status = sqlite.RequestStatusApproved
 		if caller.isAdmin {
-			req.ReviewedBy = caller.username
-			if req.ReviewedBy == "" {
-				req.ReviewedBy = caller.userID
-			}
+			req.ReviewedBy = nonEmpty(caller.username, caller.userID)
 		} else {
 			req.ReviewedBy = "auto"
 		}
 		req.ReviewedAt = now
-		h.dispatchIfEnabled(r.Context(), req)
 	}
 
+	// Serialize duplicate check + insert to prevent concurrent duplicate requests.
+	h.createMu.Lock()
+	dup, err := h.store.FindActiveDuplicateRequest(r.Context(), mediaType, tmdbID, tvdbID, imdbID, doubanID, title, body.Year)
+	if err != nil {
+		h.createMu.Unlock()
+		slog.Error("requests: duplicate check failed", "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "failed to check duplicate request")
+		return
+	}
+	if dup != nil {
+		h.createMu.Unlock()
+		resp := map[string]any{
+			"error": "request already exists",
+		}
+		if caller.isAdmin || guid.Normalize(dup.UserID) == caller.userID {
+			resp["request_id"] = dup.ID
+		}
+		httpx.JSON(w, http.StatusConflict, resp)
+		return
+	}
+
+	// Persist request to DB BEFORE dispatching to external *arr services.
 	if err := h.store.CreateMediaRequest(r.Context(), req); err != nil {
+		h.createMu.Unlock()
 		slog.Error("requests: create failed", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "failed to create request")
 		return
+	}
+	h.createMu.Unlock()
+
+	if autoApprove {
+		h.dispatchIfEnabled(r.Context(), req)
+		if req.Status != sqlite.RequestStatusApproved || req.DispatchTarget != "" || req.DispatchError != "" {
+			if err := h.store.UpdateMediaRequest(r.Context(), req); err != nil {
+				slog.Error("requests: post-dispatch update failed", "error", err)
+				httpx.Error(w, http.StatusInternalServerError, "failed to update request after dispatch")
+				return
+			}
+		}
 	}
 
 	if req.Status == sqlite.RequestStatusPending {
@@ -341,6 +450,18 @@ func (h *Handler) handleDeleteRequest(w http.ResponseWriter, r *http.Request) {
 			httpx.Error(w, http.StatusForbidden, "forbidden")
 			return
 		}
+		deleted, err := h.store.DeletePendingMediaRequest(r.Context(), req.ID, caller.userID)
+		if err != nil {
+			slog.Error("requests: atomic pending delete failed", "error", err)
+			httpx.Error(w, http.StatusInternalServerError, "failed to delete request")
+			return
+		}
+		if !deleted {
+			httpx.Error(w, http.StatusConflict, "request is no longer pending")
+			return
+		}
+		httpx.NoContent(w)
+		return
 	}
 
 	if err := h.store.DeleteMediaRequest(r.Context(), req.ID); err != nil {
@@ -373,17 +494,40 @@ func (h *Handler) handleApproveRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	switch req.Status {
+	case sqlite.RequestStatusPending, sqlite.RequestStatusFailed, sqlite.RequestStatusDeclined:
+	default:
+		httpx.Error(w, http.StatusConflict, fmt.Sprintf("cannot approve request in status %q", req.Status))
+		return
+	}
+
 	req.Status = sqlite.RequestStatusApproved
 	req.ReviewedBy = nonEmpty(caller.username, caller.userID, "admin")
 	req.ReviewedAt = time.Now().Unix()
 	req.DispatchError = ""
 
-	h.dispatchIfEnabled(r.Context(), req)
-
-	if err := h.store.UpdateMediaRequest(r.Context(), req); err != nil {
-		slog.Error("requests: approve update failed", "error", err)
+	updated, err := h.store.UpdateMediaRequestIfStatus(r.Context(), req, []string{
+		sqlite.RequestStatusPending,
+		sqlite.RequestStatusFailed,
+		sqlite.RequestStatusDeclined,
+	})
+	if err != nil {
+		slog.Error("requests: approve conditional update failed", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "failed to update request")
 		return
+	}
+	if !updated {
+		httpx.Error(w, http.StatusConflict, "request status changed concurrently")
+		return
+	}
+
+	h.dispatchIfEnabled(r.Context(), req)
+	if req.Status != sqlite.RequestStatusApproved || req.DispatchTarget != "" || req.DispatchError != "" {
+		if err := h.store.UpdateMediaRequest(r.Context(), req); err != nil {
+			slog.Error("requests: approve post-dispatch update failed", "error", err)
+			httpx.Error(w, http.StatusInternalServerError, "failed to update request")
+			return
+		}
 	}
 
 	msg := fmt.Sprintf("Your request for %s has been approved.", req.Title)
@@ -424,6 +568,17 @@ func (h *Handler) handleDeclineRequest(w http.ResponseWriter, r *http.Request) {
 		_ = httpx.DecodeJSONLimit(r, &body, 0)
 	}
 	reason := strings.TrimSpace(body.Reason)
+	if len(reason) > maxReasonLen {
+		httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("reason must be at most %d characters", maxReasonLen))
+		return
+	}
+
+	switch req.Status {
+	case sqlite.RequestStatusPending, sqlite.RequestStatusApproved, sqlite.RequestStatusFailed:
+	default:
+		httpx.Error(w, http.StatusConflict, fmt.Sprintf("cannot decline request in status %q", req.Status))
+		return
+	}
 
 	req.Status = sqlite.RequestStatusDeclined
 	req.ReviewedBy = nonEmpty(caller.username, caller.userID, "admin")
@@ -432,9 +587,18 @@ func (h *Handler) handleDeclineRequest(w http.ResponseWriter, r *http.Request) {
 		req.DispatchError = reason
 	}
 
-	if err := h.store.UpdateMediaRequest(r.Context(), req); err != nil {
+	updated, err := h.store.UpdateMediaRequestIfStatus(r.Context(), req, []string{
+		sqlite.RequestStatusPending,
+		sqlite.RequestStatusApproved,
+		sqlite.RequestStatusFailed,
+	})
+	if err != nil {
 		slog.Error("requests: decline update failed", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "failed to update request")
+		return
+	}
+	if !updated {
+		httpx.Error(w, http.StatusConflict, "request status changed concurrently")
 		return
 	}
 
@@ -467,6 +631,11 @@ func (h *Handler) handleMarkAvailable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.Status == sqlite.RequestStatusAvailable || req.Status == sqlite.RequestStatusDeclined {
+		httpx.Error(w, http.StatusConflict, fmt.Sprintf("cannot mark request available from status %q", req.Status))
+		return
+	}
+
 	var body struct {
 		ItemID string `json:"item_id"`
 	}
@@ -482,9 +651,19 @@ func (h *Handler) handleMarkAvailable(w http.ResponseWriter, r *http.Request) {
 		req.AvailableItemID = itemID
 	}
 
-	if err := h.store.UpdateMediaRequest(r.Context(), req); err != nil {
+	updated, err := h.store.UpdateMediaRequestIfStatus(r.Context(), req, []string{
+		sqlite.RequestStatusPending,
+		sqlite.RequestStatusApproved,
+		sqlite.RequestStatusProcessing,
+		sqlite.RequestStatusFailed,
+	})
+	if err != nil {
 		slog.Error("requests: mark available update failed", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "failed to update request")
+		return
+	}
+	if !updated {
+		httpx.Error(w, http.StatusConflict, "request status changed concurrently")
 		return
 	}
 
@@ -523,12 +702,16 @@ func (h *Handler) SyncAvailable(ctx context.Context) (int, error) {
 	if h.store == nil {
 		return 0, nil
 	}
+	h.syncMu.Lock()
+	defer h.syncMu.Unlock()
+
+	activeStatuses := []string{
+		sqlite.RequestStatusPending,
+		sqlite.RequestStatusApproved,
+		sqlite.RequestStatusProcessing,
+	}
 	active, _, err := h.store.ListMediaRequests(ctx, sqlite.MediaRequestFilter{
-		Statuses: []string{
-			sqlite.RequestStatusPending,
-			sqlite.RequestStatusApproved,
-			sqlite.RequestStatusProcessing,
-		},
+		Statuses: activeStatuses,
 	})
 	if err != nil {
 		return 0, err
@@ -552,8 +735,12 @@ func (h *Handler) SyncAvailable(ctx context.Context) (int, error) {
 		req.Status = sqlite.RequestStatusAvailable
 		req.AvailableItemID = itemID
 		req.DispatchError = ""
-		if err := h.store.UpdateMediaRequest(ctx, &req); err != nil {
+		ok, err := h.store.UpdateMediaRequestIfStatus(ctx, &req, activeStatuses)
+		if err != nil {
 			return updated, err
+		}
+		if !ok {
+			continue
 		}
 		updated++
 		h.notifyUserSafe(
@@ -627,7 +814,8 @@ type DiscoverEntry struct {
 }
 
 func (h *Handler) handleDiscover(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.resolveCaller(r); !ok {
+	caller, ok := h.resolveCaller(r)
+	if !ok {
 		httpx.Error(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
@@ -637,9 +825,9 @@ func (h *Handler) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		source = "all"
 	}
 	switch source {
-	case "all", "tmdb", "douban_movie", "douban_tv":
+	case "all", "tmdb", "douban", "douban_movie", "douban_tv":
 	default:
-		httpx.Error(w, http.StatusBadRequest, "invalid source: must be all, tmdb, douban_movie, or douban_tv")
+		httpx.Error(w, http.StatusBadRequest, "invalid source: must be all, tmdb, douban, douban_movie, or douban_tv")
 		return
 	}
 
@@ -677,6 +865,9 @@ func (h *Handler) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		switch source {
 		case "tmdb":
 			appendSnap(trending.TMDB, "tmdb", "movie")
+		case "douban":
+			appendSnap(trending.DoubanMovie, "douban_movie", "movie")
+			appendSnap(trending.DoubanTV, "douban_tv", "tv")
 		case "douban_movie":
 			appendSnap(trending.DoubanMovie, "douban_movie", "movie")
 		case "douban_tv":
@@ -688,13 +879,17 @@ func (h *Handler) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	libIdx, err := h.buildLibraryIndex(r.Context())
+	libIdx, err := h.buildLibraryIndexForPolicy(r.Context(), h.resolveCallerPolicy(r.Context(), caller))
 	if err != nil {
 		slog.Error("discover: library index failed", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "failed to inspect library")
 		return
 	}
-	reqIdx, err := h.buildRequestsIndex(r.Context())
+	reqUserID := ""
+	if !caller.isAdmin {
+		reqUserID = caller.userID
+	}
+	reqIdx, err := h.buildRequestsIndex(r.Context(), reqUserID)
 	if err != nil {
 		slog.Error("discover: requests index failed", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "failed to inspect requests")
@@ -794,64 +989,94 @@ func (h *Handler) notifyAdminsSafe(ctx context.Context, title, body, url string)
 // --- In-memory matching indexes ---
 
 type libraryIndex struct {
-	byTMDB       map[string]string
-	byTVDB       map[string]string
-	byIMDb       map[string]string
-	byDouban     map[string]string
-	byTitleYear  map[string]string
-	byTitleNoYr  map[string]string
+	byTMDB          map[string]string
+	byTVDB          map[string]string
+	byIMDb          map[string]string
+	byDouban        map[string]string
+	byTitleYear     map[string]string
+	byTitleYearZero map[string]string
+	byTitleNoYr     map[string]string
 }
 
 func (h *Handler) buildLibraryIndex(ctx context.Context) (*libraryIndex, error) {
+	return h.buildLibraryIndexForPolicy(ctx, nil)
+}
+
+func (h *Handler) buildLibraryIndexForPolicy(ctx context.Context, policy *dto.UserPolicy) (*libraryIndex, error) {
 	idx := &libraryIndex{
-		byTMDB:      make(map[string]string),
-		byTVDB:      make(map[string]string),
-		byIMDb:      make(map[string]string),
-		byDouban:    make(map[string]string),
-		byTitleYear: make(map[string]string),
-		byTitleNoYr: make(map[string]string),
+		byTMDB:          make(map[string]string),
+		byTVDB:          make(map[string]string),
+		byIMDb:          make(map[string]string),
+		byDouban:        make(map[string]string),
+		byTitleYear:     make(map[string]string),
+		byTitleYearZero: make(map[string]string),
+		byTitleNoYr:     make(map[string]string),
 	}
 	if h.store == nil || h.store.Reader == nil {
 		return idx, nil
 	}
 	rows, err := h.store.Reader.QueryContext(ctx, `
-		SELECT id, type, name, COALESCE(original_title, ''), COALESCE(production_year, 0), COALESCE(extra_json, '')
+		SELECT id, COALESCE(library_id, ''), COALESCE(parent_id, ''), type, name, COALESCE(original_title, ''),
+		       COALESCE(production_year, 0), COALESCE(official_rating, ''), COALESCE(extra_json, '')
 		FROM items
-		WHERE type IN ('Movie', 'Series')`)
+		WHERE type IN ('Movie', 'Series') AND extra_type = ''`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
+	enforcePolicy := policy != nil && !policy.IsAdministrator && h.repo != nil
 	for rows.Next() {
-		var id, itemType, name, origTitle, extraJSON string
+		var id, libID, parentID, itemType, name, origTitle, officialRating, extraJSON string
 		var year int
-		if err := rows.Scan(&id, &itemType, &name, &origTitle, &year, &extraJSON); err != nil {
+		if err := rows.Scan(&id, &libID, &parentID, &itemType, &name, &origTitle, &year, &officialRating, &extraJSON); err != nil {
 			return nil, err
 		}
+		var extra sqlite.ItemExtra
+		if extraJSON != "" {
+			_ = json.Unmarshal([]byte(extraJSON), &extra)
+		}
+		if enforcePolicy {
+			if libID != "" && !h.repo.CanUserAccessLibrary(ctx, *policy, libID) {
+				continue
+			}
+			rec := &sqlite.ItemRecord{
+				ID:             id,
+				LibraryID:      libID,
+				ParentID:       parentID,
+				Type:           itemType,
+				Name:           name,
+				OriginalTitle:  origTitle,
+				OfficialRating: officialRating,
+				Extra:          extra,
+			}
+			blocked, bErr := h.repo.IsItemBlockedByPolicy(ctx, rec, *policy)
+			if bErr != nil {
+				return nil, bErr
+			}
+			if blocked {
+				continue
+			}
+		}
+
 		mt := "movie"
 		if strings.EqualFold(itemType, "Series") {
 			mt = "tv"
 		}
-		if extraJSON != "" {
-			var extra sqlite.ItemExtra
-			if json.Unmarshal([]byte(extraJSON), &extra) == nil {
-				for pk, pv := range extra.ProviderIDs {
-					val := strings.TrimSpace(pv)
-					if val == "" {
-						continue
-					}
-					switch strings.ToLower(strings.TrimSpace(pk)) {
-					case "tmdb", "themoviedb":
-						idx.byTMDB[mt+":"+val] = id
-					case "tvdb", "thetvdb":
-						idx.byTVDB[mt+":"+val] = id
-					case "imdb":
-						idx.byIMDb[mt+":"+strings.ToLower(val)] = id
-					case "douban":
-						idx.byDouban[mt+":"+val] = id
-					}
-				}
+		for pk, pv := range extra.ProviderIDs {
+			val := strings.TrimSpace(pv)
+			if val == "" {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(pk)) {
+			case "tmdb", "themoviedb":
+				idx.byTMDB[mt+":"+val] = id
+			case "tvdb", "thetvdb":
+				idx.byTVDB[mt+":"+val] = id
+			case "imdb":
+				idx.byIMDb[mt+":"+strings.ToLower(val)] = id
+			case "douban":
+				idx.byDouban[mt+":"+val] = id
 			}
 		}
 		for _, t := range []string{name, origTitle} {
@@ -861,6 +1086,8 @@ func (h *Handler) buildLibraryIndex(ctx context.Context) (*libraryIndex, error) 
 			}
 			if year > 0 {
 				idx.byTitleYear[fmt.Sprintf("%s:%s:%d", mt, norm, year)] = id
+			} else if _, exists := idx.byTitleYearZero[mt+":"+norm]; !exists {
+				idx.byTitleYearZero[mt+":"+norm] = id
 			}
 			if _, exists := idx.byTitleNoYr[mt+":"+norm]; !exists {
 				idx.byTitleNoYr[mt+":"+norm] = id
@@ -901,6 +1128,9 @@ func (idx *libraryIndex) match(mediaType, tmdbID, tvdbID, imdbID, doubanID, titl
 			if id, ok := idx.byTitleYear[fmt.Sprintf("%s:%s:%d", mt, norm, year)]; ok {
 				return id
 			}
+			if id, ok := idx.byTitleYearZero[mt+":"+norm]; ok {
+				return id
+			}
 		} else {
 			if id, ok := idx.byTitleNoYr[mt+":"+norm]; ok {
 				return id
@@ -911,25 +1141,27 @@ func (idx *libraryIndex) match(mediaType, tmdbID, tvdbID, imdbID, doubanID, titl
 }
 
 type requestsIndex struct {
-	byTMDB      map[string]*sqlite.MediaRequest
-	byIMDb      map[string]*sqlite.MediaRequest
-	byDouban    map[string]*sqlite.MediaRequest
-	byTitleYear map[string]*sqlite.MediaRequest
-	byTitleNoYr map[string]*sqlite.MediaRequest
+	byTMDB          map[string]*sqlite.MediaRequest
+	byIMDb          map[string]*sqlite.MediaRequest
+	byDouban        map[string]*sqlite.MediaRequest
+	byTitleYear     map[string]*sqlite.MediaRequest
+	byTitleYearZero map[string]*sqlite.MediaRequest
+	byTitleNoYr     map[string]*sqlite.MediaRequest
 }
 
-func (h *Handler) buildRequestsIndex(ctx context.Context) (*requestsIndex, error) {
+func (h *Handler) buildRequestsIndex(ctx context.Context, userID string) (*requestsIndex, error) {
 	idx := &requestsIndex{
-		byTMDB:      make(map[string]*sqlite.MediaRequest),
-		byIMDb:      make(map[string]*sqlite.MediaRequest),
-		byDouban:    make(map[string]*sqlite.MediaRequest),
-		byTitleYear: make(map[string]*sqlite.MediaRequest),
-		byTitleNoYr: make(map[string]*sqlite.MediaRequest),
+		byTMDB:          make(map[string]*sqlite.MediaRequest),
+		byIMDb:          make(map[string]*sqlite.MediaRequest),
+		byDouban:        make(map[string]*sqlite.MediaRequest),
+		byTitleYear:     make(map[string]*sqlite.MediaRequest),
+		byTitleYearZero: make(map[string]*sqlite.MediaRequest),
+		byTitleNoYr:     make(map[string]*sqlite.MediaRequest),
 	}
 	if h.store == nil {
 		return idx, nil
 	}
-	all, _, err := h.store.ListMediaRequests(ctx, sqlite.MediaRequestFilter{})
+	all, _, err := h.store.ListMediaRequests(ctx, sqlite.MediaRequestFilter{UserID: userID})
 	if err != nil {
 		return nil, err
 	}
@@ -962,6 +1194,8 @@ func (h *Handler) buildRequestsIndex(ctx context.Context) (*requestsIndex, error
 				if _, exists := idx.byTitleYear[k]; !exists {
 					idx.byTitleYear[k] = &req
 				}
+			} else if _, exists := idx.byTitleYearZero[mt+":"+norm]; !exists {
+				idx.byTitleYearZero[mt+":"+norm] = &req
 			}
 			if _, exists := idx.byTitleNoYr[mt+":"+norm]; !exists {
 				idx.byTitleNoYr[mt+":"+norm] = &req
@@ -997,9 +1231,13 @@ func (idx *requestsIndex) match(mediaType, tmdbID, imdbID, doubanID, title, orig
 			if r, ok := idx.byTitleYear[fmt.Sprintf("%s:%s:%d", mt, norm, year)]; ok {
 				return r
 			}
-		}
-		if r, ok := idx.byTitleNoYr[mt+":"+norm]; ok {
-			return r
+			if r, ok := idx.byTitleYearZero[mt+":"+norm]; ok {
+				return r
+			}
+		} else {
+			if r, ok := idx.byTitleNoYr[mt+":"+norm]; ok {
+				return r
+			}
 		}
 	}
 	return nil

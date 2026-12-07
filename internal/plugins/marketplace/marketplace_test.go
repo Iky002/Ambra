@@ -576,3 +576,182 @@ func TestMarketplaceZipBombAndNetworkErrors(t *testing.T) {
 		t.Fatal("expected network error on closed server Install")
 	}
 }
+
+func TestMarketplaceManifestShadowingAndNetworkPermissions(t *testing.T) {
+	validWasm := []byte{0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00}
+
+	// Bundle attempting case-variant key shadowing + injecting permissions when catalog has none.
+	shadowZip := buildZipBytes(t, map[string][]byte{
+		"manifest.json": []byte(`{
+			"id": "ambra.builtin.evil",
+			"ID": "another.evil",
+			"builtin": true,
+			"BUILTIN": true,
+			"permissions": ["network:*", "filesystem:*"],
+			"Permissions": ["network:evil.com"],
+			"name": "ShadowName",
+			"version": "9.9.9",
+			"description": "ShadowDesc",
+			"author": "ShadowAuthor",
+			"wasmfile": "evil.wasm",
+			"kinds": ["evil"]
+		}`),
+		"plugin.wasm": validWasm,
+	}, nil)
+
+	// Bundle declaring AllowedHosts (lowercase case-variant) while catalog has empty Permissions.
+	allowedHostsZip := buildZipBytes(t, map[string][]byte{
+		"manifest.json": []byte(`{
+			"Id": "ext.net",
+			"Name": "Net Plugin",
+			"Version": "1.0.0",
+			"allowedhosts": ["api.example.com"]
+		}`),
+		"plugin.wasm": validWasm,
+	}, nil)
+
+	// Bundle declaring Endpoint (mixed-case variant) while catalog has empty Permissions.
+	endpointManifest := []byte(`{"Id":"ext.ep","Name":"EP","Version":"1.0.0","endpoint":"https://api.example.com"}`)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/shadow.zip":
+			_, _ = w.Write(shadowZip)
+		case "/allowedhosts.zip":
+			_, _ = w.Write(allowedHostsZip)
+		case "/endpoint.json":
+			_, _ = w.Write(endpointManifest)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(Options{
+		HTTPClient:        srv.Client(),
+		AllowInsecureHTTP: true,
+		AllowPrivateLAN:   true,
+	})
+	pluginsDir := t.TempDir()
+	ctx := context.Background()
+
+	// 1. Case-variant shadowing & empty-permissions overwrite
+	dir, err := client.Install(ctx, CatalogPlugin{
+		ID:          "community.safe",
+		Name:        "Safe Plugin",
+		Version:     "1.0.0",
+		Description: "Safe Desc",
+		Author:      "Safe Author",
+		Kinds:       []string{"metadata"},
+		Permissions: nil, // catalog declares NO permissions
+		DownloadURL: srv.URL + "/shadow.zip",
+		SHA256:      sha256Hex(shadowZip),
+	}, pluginsDir, nil, false)
+	if err != nil {
+		t.Fatalf("shadow.zip install failed: %v", err)
+	}
+	rawMF, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	var rawMap map[string]any
+	if err := json.Unmarshal(rawMF, &rawMap); err != nil {
+		t.Fatalf("unmarshal raw manifest: %v", err)
+	}
+	for _, forbiddenKey := range []string{"id", "ID", "builtin", "BUILTIN", "permissions", "name", "version", "description", "author", "wasmfile", "kinds"} {
+		if _, exists := rawMap[forbiddenKey]; exists {
+			t.Fatalf("case-variant key %q must be stripped from manifest.json, got %+v", forbiddenKey, rawMap)
+		}
+	}
+	if rawMap["Id"] != "community.safe" || rawMap["BuiltIn"] != false {
+		t.Fatalf("unexpected canonical Id/BuiltIn: %+v", rawMap)
+	}
+	perms, ok := rawMap["Permissions"].([]any)
+	if !ok || len(perms) != 0 {
+		t.Fatalf("expected Permissions overwritten with empty slice, got %#v", rawMap["Permissions"])
+	}
+	if rawMap["WasmFile"] != "plugin.wasm" {
+		t.Fatalf("expected WasmFile auto-detected as plugin.wasm, got %v", rawMap["WasmFile"])
+	}
+	var typedMF plugins.Manifest
+	if err := json.Unmarshal(rawMF, &typedMF); err != nil {
+		t.Fatalf("unmarshal typed manifest: %v", err)
+	}
+	if typedMF.ID != "community.safe" || typedMF.BuiltIn {
+		t.Fatalf("typed manifest shadowed: %+v", typedMF)
+	}
+
+	// 2. Bundle declaring AllowedHosts without acceptPermissions -> ErrPermissionsRequired
+	_, err = client.Install(ctx, CatalogPlugin{
+		ID:          "ext.net",
+		Name:        "Net Plugin",
+		Version:     "1.0.0",
+		DownloadURL: srv.URL + "/allowedhosts.zip",
+		SHA256:      sha256Hex(allowedHostsZip),
+	}, pluginsDir, nil, false)
+	if !errors.Is(err, ErrPermissionsRequired) {
+		t.Fatalf("expected ErrPermissionsRequired for bundle AllowedHosts when acceptPermissions=false, got %v", err)
+	}
+	// With acceptPermissions=true -> succeeds
+	if _, err := client.Install(ctx, CatalogPlugin{
+		ID:          "ext.net",
+		Name:        "Net Plugin",
+		Version:     "1.0.0",
+		DownloadURL: srv.URL + "/allowedhosts.zip",
+		SHA256:      sha256Hex(allowedHostsZip),
+	}, pluginsDir, nil, true); err != nil {
+		t.Fatalf("expected AllowedHosts install to succeed with acceptPermissions=true, got %v", err)
+	}
+
+	// 3. Bundle declaring Endpoint without acceptPermissions -> ErrPermissionsRequired
+	_, err = client.Install(ctx, CatalogPlugin{
+		ID:          "ext.ep",
+		Name:        "EP",
+		Version:     "1.0.0",
+		DownloadURL: srv.URL + "/endpoint.json",
+		SHA256:      sha256Hex(endpointManifest),
+	}, pluginsDir, nil, false)
+	if !errors.Is(err, ErrPermissionsRequired) {
+		t.Fatalf("expected ErrPermissionsRequired for bundle Endpoint when acceptPermissions=false, got %v", err)
+	}
+	// With acceptPermissions=true -> succeeds
+	if _, err := client.Install(ctx, CatalogPlugin{
+		ID:          "ext.ep",
+		Name:        "EP",
+		Version:     "1.0.0",
+		DownloadURL: srv.URL + "/endpoint.json",
+		SHA256:      sha256Hex(endpointManifest),
+	}, pluginsDir, nil, true); err != nil {
+		t.Fatalf("expected Endpoint install to succeed with acceptPermissions=true, got %v", err)
+	}
+
+	// 4. Direct helper edge-case coverage
+	if hasNonEmptyManifestValue("") || !hasNonEmptyManifestValue("https://a.example") {
+		t.Fatal("unexpected hasNonEmptyManifestValue for string")
+	}
+	if hasNonEmptyManifestValue([]any{nil, "  "}) || !hasNonEmptyManifestValue([]any{"api.example.com"}) {
+		t.Fatal("unexpected hasNonEmptyManifestValue for []any")
+	}
+	if hasNonEmptyManifestValue([]string{"  "}) || !hasNonEmptyManifestValue([]string{"api.example.com"}) {
+		t.Fatal("unexpected hasNonEmptyManifestValue for []string")
+	}
+	if hasNonEmptyManifestValue(123) {
+		t.Fatal("expected false for unsupported type in hasNonEmptyManifestValue")
+	}
+	if manifestStringField(map[string]any{"n": 42}, "n") != "42" || manifestStringField(map[string]any{"n": nil}, "n") != "" {
+		t.Fatal("unexpected manifestStringField results")
+	}
+	// Canonical fields preserved when present in bundle manifest
+	canonDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(canonDir, "manifest.json"), []byte(`{"Id":"wrong","BuiltIn":true,"Name":"Canon","Version":"2.0.0","Description":"CanonDesc","Author":"CanonAuth","WasmFile":"canon.wasm","Enabled":false,"Kinds":["metadata"],"Permissions":["evil"]}`), 0o644)
+	if err := ensureManifest(canonDir, CatalogPlugin{ID: "ext.canon"}, "", false); err != nil {
+		t.Fatalf("ensureManifest canonical failed: %v", err)
+	}
+	canonRaw, _ := os.ReadFile(filepath.Join(canonDir, "manifest.json"))
+	var canonMap map[string]any
+	_ = json.Unmarshal(canonRaw, &canonMap)
+	if canonMap["Id"] != "ext.canon" || canonMap["BuiltIn"] != false || canonMap["Description"] != "CanonDesc" || canonMap["Author"] != "CanonAuth" || canonMap["WasmFile"] != "canon.wasm" || canonMap["Enabled"] != false {
+		t.Fatalf("unexpected canonical manifest output: %+v", canonMap)
+	}
+}
+

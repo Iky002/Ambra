@@ -221,3 +221,83 @@ func TestMediaRequestsListDuplicatesCountsAndPurge(t *testing.T) {
 		t.Fatalf("expected 0 remaining for u1, got %+v err=%v", u1After, err)
 	}
 }
+
+func TestMediaRequestsConditionalUpdateAndAtomicDelete(t *testing.T) {
+	st := openTestRequestsStore(t)
+	ctx := context.Background()
+
+	req := &MediaRequest{
+		UserID:    "user-a",
+		Username:  "alice",
+		MediaType: "movie",
+		Title:     "Arrival",
+		Year:      2016,
+		Status:    RequestStatusPending,
+	}
+	if err := st.CreateMediaRequest(ctx, req); err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+
+	// Nil / empty edge cases for UpdateMediaRequestIfStatus.
+	if _, err := st.UpdateMediaRequestIfStatus(ctx, nil, []string{RequestStatusPending}); err == nil {
+		t.Fatal("expected error for nil request")
+	}
+	if ok, err := st.UpdateMediaRequestIfStatus(ctx, &MediaRequest{ID: ""}, []string{RequestStatusPending}); err != nil || ok {
+		t.Fatalf("expected (false, nil) for empty ID, got (%v, %v)", ok, err)
+	}
+	if ok, err := st.UpdateMediaRequestIfStatus(ctx, req, nil); err != nil || ok {
+		t.Fatalf("expected (false, nil) for empty allowedStatuses, got (%v, %v)", ok, err)
+	}
+
+	// Wrong allowed status -> false, row untouched.
+	reqCopy := *req
+	reqCopy.Status = RequestStatusAvailable
+	ok, err := st.UpdateMediaRequestIfStatus(ctx, &reqCopy, []string{RequestStatusApproved, RequestStatusProcessing})
+	if err != nil || ok {
+		t.Fatalf("expected conditional update to fail for non-matching status, got ok=%v err=%v", ok, err)
+	}
+
+	// Matching allowed status -> true.
+	ok, err = st.UpdateMediaRequestIfStatus(ctx, &reqCopy, []string{RequestStatusPending, RequestStatusApproved})
+	if err != nil || !ok {
+		t.Fatalf("expected conditional update to succeed, got ok=%v err=%v", ok, err)
+	}
+
+	// Second identical update should now return false (already available).
+	ok, err = st.UpdateMediaRequestIfStatus(ctx, &reqCopy, []string{RequestStatusPending, RequestStatusApproved})
+	if err != nil || ok {
+		t.Fatalf("expected second conditional update to return false, got ok=%v err=%v", ok, err)
+	}
+
+	// DeletePendingMediaRequest: empty args -> false.
+	if del, err := st.DeletePendingMediaRequest(ctx, "", "user-a"); err != nil || del {
+		t.Fatalf("expected (false, nil) for empty id, got (%v, %v)", del, err)
+	}
+	// Non-pending request -> false.
+	if del, err := st.DeletePendingMediaRequest(ctx, req.ID, "user-a"); err != nil || del {
+		t.Fatalf("expected (false, nil) for non-pending request, got (%v, %v)", del, err)
+	}
+
+	// Pending request: wrong user -> false; right user -> true.
+	req2 := &MediaRequest{
+		UserID:    "user-a",
+		Username:  "alice",
+		MediaType: "tv",
+		Title:     "Severance",
+		Year:      2022,
+		Status:    RequestStatusPending,
+	}
+	if err := st.CreateMediaRequest(ctx, req2); err != nil {
+		t.Fatalf("create req2: %v", err)
+	}
+	if del, err := st.DeletePendingMediaRequest(ctx, req2.ID, "user-b"); err != nil || del {
+		t.Fatalf("expected false for wrong user, got (%v, %v)", del, err)
+	}
+	if del, err := st.DeletePendingMediaRequest(ctx, req2.ID, "user-a"); err != nil || !del {
+		t.Fatalf("expected true for owner of pending request, got (%v, %v)", del, err)
+	}
+	if _, err := st.GetMediaRequest(ctx, req2.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after atomic delete, got %v", err)
+	}
+}
+

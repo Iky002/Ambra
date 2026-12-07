@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ambra-media/ambra/internal/api/httpx"
@@ -34,6 +35,9 @@ type Handler struct {
 	users          *sqlite.UserRepo
 	auth           AuthFuncs
 	BuildStreamURL StreamURLBuilder
+
+	ownerMu      sync.RWMutex
+	activeOwners map[string]string // deviceID -> userID
 }
 
 // New constructs a DLNA PlayTo HTTP handler.
@@ -42,9 +46,10 @@ func New(mgr *corecast.Manager, repo *sqlite.LibraryRepo, users *sqlite.UserRepo
 		mgr = corecast.NewManager()
 	}
 	return &Handler{
-		mgr:   mgr,
-		repo:  repo,
-		users: users,
+		mgr:          mgr,
+		repo:         repo,
+		users:        users,
+		activeOwners: make(map[string]string),
 	}
 }
 
@@ -55,11 +60,15 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, auth AuthFuncs) {
 	if wrapAuth == nil {
 		wrapAuth = passthrough
 	}
+	wrapAdmin := auth.RequireAdmin
+	if wrapAdmin == nil {
+		wrapAdmin = wrapAuth
+	}
 
 	mux.Handle("GET /Cast/Devices", wrapAuth(http.HandlerFunc(h.handleListDevices)))
 	mux.Handle("POST /Cast/Discover", wrapAuth(http.HandlerFunc(h.handleDiscover)))
-	mux.Handle("POST /Cast/Devices/Manual", wrapAuth(http.HandlerFunc(h.handleAddManualDevice)))
-	mux.Handle("DELETE /Cast/Devices/{Id}", wrapAuth(http.HandlerFunc(h.handleDeleteDevice)))
+	mux.Handle("POST /Cast/Devices/Manual", wrapAdmin(http.HandlerFunc(h.handleAddManualDevice)))
+	mux.Handle("DELETE /Cast/Devices/{Id}", wrapAdmin(http.HandlerFunc(h.handleDeleteDevice)))
 	mux.Handle("POST /Cast/Play", wrapAuth(http.HandlerFunc(h.handlePlay)))
 	mux.Handle("POST /Cast/Control", wrapAuth(http.HandlerFunc(h.handleControl)))
 	mux.Handle("GET /Cast/Devices/{Id}/Status", wrapAuth(http.HandlerFunc(h.handleDeviceStatus)))
@@ -67,6 +76,57 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, auth AuthFuncs) {
 
 func passthrough(next http.Handler) http.Handler {
 	return next
+}
+
+func (h *Handler) setActiveOwner(deviceID, userID string) {
+	h.ownerMu.Lock()
+	if h.activeOwners == nil {
+		h.activeOwners = make(map[string]string)
+	}
+	h.activeOwners[deviceID] = userID
+	h.ownerMu.Unlock()
+}
+
+func (h *Handler) clearActiveOwner(deviceID string) {
+	h.ownerMu.Lock()
+	delete(h.activeOwners, deviceID)
+	h.ownerMu.Unlock()
+}
+
+func (h *Handler) callerIdentity(r *http.Request) (userID string, isAdmin bool) {
+	ctx := r.Context()
+	if ac, ok := middleware.AuthFromContext(ctx); ok && ac != nil {
+		isAdmin = ac.IsAdmin()
+		if ac.User != nil {
+			userID = strings.TrimSpace(ac.User.ID)
+			if ac.User.IsAdmin || ac.User.Policy.IsAdministrator {
+				isAdmin = true
+			}
+		}
+	}
+	if userID == "" && h.auth.UserIDFromCtx != nil {
+		userID = strings.TrimSpace(h.auth.UserIDFromCtx(ctx))
+	}
+	if userID != "" && !isAdmin && h.users != nil {
+		if u, err := h.users.GetUserByID(ctx, userID); err == nil && u != nil && (u.IsAdmin || u.Policy.IsAdministrator) {
+			isAdmin = true
+		}
+	}
+	return userID, isAdmin
+}
+
+func (h *Handler) canControlDevice(r *http.Request, deviceID string) bool {
+	h.ownerMu.RLock()
+	owner := h.activeOwners[deviceID]
+	h.ownerMu.RUnlock()
+	if owner == "" {
+		return true
+	}
+	uid, isAdmin := h.callerIdentity(r)
+	if isAdmin {
+		return true
+	}
+	return uid != "" && uid == owner
 }
 
 func (h *Handler) handleListDevices(w http.ResponseWriter, _ *http.Request) {
@@ -124,7 +184,17 @@ func (h *Handler) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusNotFound, "device not found")
 		return
 	}
+	h.clearActiveOwner(id)
 	httpx.NoContent(w)
+}
+
+func isPlayableCastItemType(itemType string) bool {
+	switch strings.ToLower(strings.TrimSpace(itemType)) {
+	case "movie", "episode", "video", "musicvideo", "audio", "audiobook", "tvchannel", "recording":
+		return true
+	default:
+		return false
+	}
 }
 
 func (h *Handler) handlePlay(w http.ResponseWriter, r *http.Request) {
@@ -166,6 +236,10 @@ func (h *Handler) handlePlay(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusForbidden, "access to item denied by user policy")
 		return
 	}
+	if !isPlayableCastItemType(item.Type) {
+		httpx.Error(w, http.StatusBadRequest, "item type is not playable via DLNA cast")
+		return
+	}
 
 	token := h.extractToken(r)
 	streamURL := h.buildStreamURL(r, item, token)
@@ -191,6 +265,10 @@ func (h *Handler) handlePlay(w http.ResponseWriter, r *http.Request) {
 			httpx.Error(w, http.StatusBadGateway, err.Error())
 			return
 		}
+	}
+
+	if uid, _ := h.callerIdentity(r); uid != "" {
+		h.setActiveOwner(deviceID, uid)
 	}
 
 	httpx.JSON(w, http.StatusOK, map[string]any{
@@ -221,6 +299,10 @@ func (h *Handler) handleControl(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusNotFound, "device not found")
 		return
 	}
+	if !h.canControlDevice(r, deviceID) {
+		httpx.Error(w, http.StatusForbidden, "device is currently controlled by another user")
+		return
+	}
 
 	var err error
 	switch cmd {
@@ -246,15 +328,43 @@ func (h *Handler) handleControl(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	if cmd == "stop" {
+		h.clearActiveOwner(deviceID)
+	}
 	httpx.JSON(w, http.StatusOK, map[string]any{
 		"status": "ok",
 	})
+}
+
+func sanitizeCurrentURI(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		if idx := strings.IndexByte(s, '?'); idx >= 0 {
+			return s[:idx]
+		}
+		return s
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
 }
 
 func (h *Handler) handleDeviceStatus(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("Id"))
 	if id == "" {
 		httpx.Error(w, http.StatusBadRequest, "device id is required")
+		return
+	}
+	if _, ok := h.mgr.GetDevice(id); !ok {
+		httpx.Error(w, http.StatusNotFound, "device not found")
+		return
+	}
+	if !h.canControlDevice(r, id) {
+		httpx.Error(w, http.StatusForbidden, "device is currently controlled by another user")
 		return
 	}
 	status, err := h.mgr.GetStatus(r.Context(), id)
@@ -266,6 +376,7 @@ func (h *Handler) handleDeviceStatus(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	status.CurrentURI = sanitizeCurrentURI(status.CurrentURI)
 	httpx.JSON(w, http.StatusOK, status)
 }
 
@@ -303,6 +414,9 @@ func (h *Handler) canUserAccessItem(r *http.Request, item *sqlite.ItemRecord) bo
 	}
 	if user.IsAdmin || user.Policy.IsAdministrator {
 		return true
+	}
+	if !user.Policy.EnableMediaPlayback {
+		return false
 	}
 	if item.LibraryID != "" && !h.repo.CanUserAccessLibrary(ctx, user.Policy, item.LibraryID) {
 		return false

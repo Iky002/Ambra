@@ -201,8 +201,8 @@ func TestInspectAndReadEPUB_FullFeatures(t *testing.T) {
 	if !strings.Contains(sanitized, `href="/Books/book-1/Resource/OEBPS/images/cover.png"`) {
 		t.Errorf("expected rewritten image href, got: %s", sanitized)
 	}
-	if !strings.Contains(sanitized, `xlink:href="/Books/book-1/Resource/OEBPS/images/cover.png"`) {
-		t.Errorf("expected rewritten xlink:href, got: %s", sanitized)
+	if strings.Contains(strings.ToLower(sanitized), "<svg") || strings.Contains(strings.ToLower(sanitized), "xlink:href") {
+		t.Errorf("expected svg subtree to be dropped, got: %s", sanitized)
 	}
 	if !strings.Contains(sanitized, `href="https://example.com/ref"`) {
 		t.Errorf("expected external href preserved, got: %s", sanitized)
@@ -528,5 +528,244 @@ func TestBookErrorPathsAndCoverage(t *testing.T) {
 	}
 	if !naturalLess("A", "b") || !naturalLess("a", "ab") || naturalLess("a", "a") {
 		t.Error("unexpected naturalLess edge case")
+	}
+}
+
+func TestSanitizeEPUBHTML_XSSBypassesAndAllowlist(t *testing.T) {
+	prefix := "/Books/b1/Resource/"
+	cases := []struct {
+		name      string
+		input     string
+		mustHave  []string
+		forbidden []string
+	}{
+		{
+			name:      "no space before onerror",
+			input:     `<img src="x.png"onerror="alert(1)">`,
+			mustHave:  []string{`<img src="/Books/b1/Resource/ch/x.png">`},
+			forbidden: []string{"onerror", "alert"},
+		},
+		{
+			name:      "slash separator onerror",
+			input:     `<img/onerror=alert(1)>`,
+			mustHave:  []string{`<img>`},
+			forbidden: []string{"onerror", "alert"},
+		},
+		{
+			name:      "svg slash onload",
+			input:     `<svg/onload=alert(1)><p>after</p>`,
+			forbidden: []string{"svg", "onload", "alert"},
+		},
+		{
+			name:      "unquoted javascript href",
+			input:     `<a href=javascript:alert(1)>click</a>`,
+			mustHave:  []string{`<a>click</a>`},
+			forbidden: []string{"javascript", "alert"},
+		},
+		{
+			name:      "gt inside quoted title with onclick",
+			input:     `<p title=">" onclick="alert(1)" style="color:red">hello</p>`,
+			mustHave:  []string{`<p title="&gt;">hello</p>`},
+			forbidden: []string{"onclick", "alert", "style"},
+		},
+		{
+			name:      "svg data uri blocked",
+			input:     `<img src="data:image/svg+xml;base64,PHN2Zz4=" alt="bad">`,
+			mustHave:  []string{`<img alt="bad">`},
+			forbidden: []string{"data:image/svg", "src="},
+		},
+		{
+			name:      "html data uri blocked",
+			input:     `<img src="data:text/html,<script>alert(1)</script>">`,
+			mustHave:  []string{`<img>`},
+			forbidden: []string{"data:text/html", "script", "alert"},
+		},
+		{
+			name:      "safe raster data uri preserved",
+			input:     `<img src="data:image/webp;base64,AA==" width="10" height="20" alt="ok">`,
+			mustHave:  []string{`src="data:image/webp;base64,AA=="`, `width="10"`, `height="20"`, `alt="ok"`},
+			forbidden: []string{},
+		},
+		{
+			name:      "nested scr<script>ipt",
+			input:     `<scr<script>ipt>alert(1)</script>`,
+			forbidden: []string{"<script", "</script"},
+		},
+		{
+			name:      "nested dangerous containers",
+			input:     `<script>var x="<script>inner</script>";</script><style>body{}</style><math><mtext>m</mtext></math><template><p>t</p></template><textarea>ta</textarea><title>tt</title><head><meta/></head><noscript>ns</noscript><applet>ap</applet><p>safe</p>`,
+			mustHave:  []string{`<p>safe</p>`},
+			forbidden: []string{"script", "style", "math", "template", "textarea", "title", "head", "noscript", "applet", "inner"},
+		},
+		{
+			name:      "comments doctype pi cdata and stray lt",
+			input:     `<!DOCTYPE html><?xml version="1.0"?><!-- secret --><![CDATA[cdata]]><p>a < b > c</p>`,
+			mustHave:  []string{`<p>a &lt; b &gt; c</p>`},
+			forbidden: []string{"DOCTYPE", "xml", "secret", "cdata"},
+		},
+		{
+			name:      "unclosed comment and cdata",
+			input:     `<p>ok</p><!-- unclosed`,
+			mustHave:  []string{`<p>ok</p>`},
+			forbidden: []string{"unclosed"},
+		},
+		{
+			name:      "unclosed cdata",
+			input:     `<p>ok</p><![CDATA[unclosed`,
+			mustHave:  []string{`<p>ok</p>`},
+			forbidden: []string{"unclosed"},
+		},
+		{
+			name:      "backtick attrs table colspan rowspan and allowed links",
+			input:     `<table id="t1" id="dup"><tr class='r1'><td colspan="2" rowspan=` + "`3`" + ` data-x="drop"><a href="#sec1">anchor</a><a href="mailto:a@b.c">mail</a><a href="/Books/b1/Resource/a.png">res</a><a href="//evil.com">proto</a><a href="">empty</a><a href="chapter2.xhtml">rel</a></td></tr></table>`,
+			mustHave:  []string{`<table id="t1">`, `<tr class="r1">`, `<td colspan="2" rowspan="3">`, `href="#sec1"`, `href="mailto:a@b.c"`, `href="/Books/b1/Resource/a.png"`},
+			forbidden: []string{"data-x", "evil.com", "chapter2.xhtml", "dup"},
+		},
+		{
+			name:      "img external, rewritten, protocol-relative, void closing tag, and unknown tag",
+			input:     `<font><img src="https://example.com/a.png"/><img src="/Books/b1/Resource/b.png"/><img src="//evil.com/c.png"/><img src=""/><img src="../../../etc/passwd"/></img></br><br/></font>`,
+			mustHave:  []string{`src="https://example.com/a.png"`, `src="/Books/b1/Resource/b.png"`, `<br>`},
+			forbidden: []string{"<font", "</font", "evil.com", "etc/passwd", "</img>", "</br>"},
+		},
+		{
+			name:      "boolean and malformed attrs",
+			input:     `<p id = "x" dir = 'ltr' lang = en = stray-eq></p>`,
+			mustHave:  []string{`id="x"`, `dir="ltr"`, `lang="en"`},
+			forbidden: []string{"stray-eq"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sanitizeAndRewriteEPUBHTML(tc.input, "ch", prefix)
+			for _, want := range tc.mustHave {
+				if !strings.Contains(got, want) {
+					t.Errorf("got %q, missing expected %q", got, want)
+				}
+			}
+			lower := strings.ToLower(got)
+			for _, bad := range tc.forbidden {
+				if strings.Contains(lower, strings.ToLower(bad)) {
+					t.Errorf("got %q, unexpectedly contains %q", got, bad)
+				}
+			}
+		})
+	}
+
+	// Empty prefix drops relative img src
+	if got := sanitizeAndRewriteEPUBHTML(`<img src="local.png">`, "ch", ""); got != "<img>" {
+		t.Errorf("expected relative img src dropped when prefix is empty, got %q", got)
+	}
+}
+
+func TestInspectWithoutCoverAndCoverAllowlist(t *testing.T) {
+	dir := t.TempDir()
+	coverPNG := makeTinyPNG(t, 1, 2, 3)
+
+	// Valid EPUB with PNG cover -> InspectWithoutCover skips cover
+	epubPNG := filepath.Join(dir, "with_png.epub")
+	writeZipFixture(t, epubPNG, map[string][]byte{
+		"META-INF/container.xml": []byte(`<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>`),
+		"content.opf": []byte(`<package><metadata><meta name="cover" content="c"/></metadata><manifest>
+			<item id="c" href="cover.png" media-type="image/png"/>
+			<item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+		</manifest><spine><itemref idref="ch1"/></spine></package>`),
+		"cover.png": coverPNG,
+		"ch1.xhtml": []byte(`<body>hi</body>`),
+	})
+	mNoCover, err := InspectWithoutCover(epubPNG)
+	if err != nil {
+		t.Fatalf("InspectWithoutCover epub: %v", err)
+	}
+	if len(mNoCover.CoverBytes) != 0 || mNoCover.CoverExt != "" {
+		t.Fatalf("expected no cover bytes from InspectWithoutCover, got len=%d ext=%q", len(mNoCover.CoverBytes), mNoCover.CoverExt)
+	}
+
+	// CBZ InspectWithoutCover skips cover
+	cbzPath := filepath.Join(dir, "comic.cbz")
+	writeZipFixture(t, cbzPath, map[string][]byte{"p1.png": coverPNG})
+	cNoCover, err := InspectWithoutCover(cbzPath)
+	if err != nil {
+		t.Fatalf("InspectWithoutCover cbz: %v", err)
+	}
+	if cNoCover.PageCount != 1 || len(cNoCover.CoverBytes) != 0 {
+		t.Fatalf("expected cbz page_count=1 and no cover bytes, got %+v", cNoCover)
+	}
+
+	// EPUB with SVG cover -> cover MUST be dropped
+	epubSVG := filepath.Join(dir, "svg_cover.epub")
+	writeZipFixture(t, epubSVG, map[string][]byte{
+		"META-INF/container.xml": []byte(`<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>`),
+		"content.opf": []byte(`<package><metadata><meta name="cover" content="c"/></metadata><manifest>
+			<item id="c" href="cover.svg" media-type="image/svg+xml"/>
+		</manifest><spine></spine></package>`),
+		"cover.svg": []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`),
+	})
+	mSVG, err := Inspect(epubSVG)
+	if err != nil {
+		t.Fatalf("Inspect svg_cover: %v", err)
+	}
+	if len(mSVG.CoverBytes) != 0 || mSVG.CoverExt != "" {
+		t.Fatalf("expected SVG cover to be dropped, got len=%d ext=%q", len(mSVG.CoverBytes), mSVG.CoverExt)
+	}
+
+	// Resource & cover allowlist helpers
+	if !IsAllowedCoverExt(".jpg") || !IsAllowedCoverExt(".avif") || IsAllowedCoverExt(".svg") || IsAllowedCoverExt(".html") {
+		t.Error("unexpected IsAllowedCoverExt result")
+	}
+	if !IsAllowedResourceExt(".png") || !IsAllowedResourceExt(".woff2") || !IsAllowedResourceExt(".css") ||
+		IsAllowedResourceExt(".svg") || IsAllowedResourceExt(".html") || IsAllowedResourceExt(".xhtml") || IsAllowedResourceExt(".js") {
+		t.Error("unexpected IsAllowedResourceExt result")
+	}
+	if !IsAllowedResourceContentType("image/png") || !IsAllowedResourceContentType("text/css; charset=utf-8") || !IsAllowedResourceContentType("font/woff2") ||
+		IsAllowedResourceContentType("image/svg+xml") || IsAllowedResourceContentType("application/xhtml+xml; charset=utf-8") || IsAllowedResourceContentType("application/javascript") {
+		t.Error("unexpected IsAllowedResourceContentType result")
+	}
+	if contentTypeForExt(".js") != "application/javascript; charset=utf-8" {
+		t.Errorf("unexpected contentTypeForExt(.js): %q", contentTypeForExt(".js"))
+	}
+}
+
+func TestMaxZipEntriesCap(t *testing.T) {
+	// Test listCBZImageEntries directly with MaxZipEntries+1 dummy entries
+	many := make([]*zip.File, MaxZipEntries+1)
+	if _, err := listCBZImageEntries(many); !errors.Is(err, ErrInvalidBook) {
+		t.Fatalf("expected ErrInvalidBook for >MaxZipEntries CBZ entries, got %v", err)
+	}
+
+	// Build a zip with MaxZipEntries+1 empty entries to test EPUB openAndParseEPUB, ReadResource, and CBZ Inspect/ReadPage
+	dir := t.TempDir()
+	bombEPUB := filepath.Join(dir, "bomb.epub")
+	f, err := os.Create(bombEPUB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	for i := 0; i <= MaxZipEntries; i++ {
+		if _, err := zw.Create("f" + string(rune('a'+(i%26))) + "/" + string(rune('0'+(i%10))) + "/" + filepath.Base(dir) + "/" + strings.Repeat("x", 1) + "_" + string(rune(33+(i%90))) + "_" + strings.TrimSpace(filepath.Ext("a.txt"))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	if _, err := Inspect(bombEPUB); !errors.Is(err, ErrInvalidBook) {
+		t.Fatalf("expected ErrInvalidBook for EPUB with >MaxZipEntries, got %v", err)
+	}
+	if _, _, err := ReadResource(bombEPUB, "a.png"); !errors.Is(err, ErrInvalidBook) {
+		t.Fatalf("expected ErrInvalidBook for ReadResource with >MaxZipEntries, got %v", err)
+	}
+
+	bombCBZ := filepath.Join(dir, "bomb.cbz")
+	if err := os.Link(bombEPUB, bombCBZ); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Inspect(bombCBZ); !errors.Is(err, ErrInvalidBook) {
+		t.Fatalf("expected ErrInvalidBook for CBZ Inspect with >MaxZipEntries, got %v", err)
+	}
+	if _, _, err := ReadPage(bombCBZ, 0); !errors.Is(err, ErrInvalidBook) {
+		t.Fatalf("expected ErrInvalidBook for CBZ ReadPage with >MaxZipEntries, got %v", err)
 	}
 }

@@ -17,7 +17,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react'
-import { api } from '../api/client'
+import { api, ApiError } from '../api/client'
 import type { CastDevice, CastPlaybackStatus } from '../api/types'
 import { useI18n } from '../i18n/I18nContext'
 
@@ -77,11 +77,20 @@ export function CastButton({
   const [manualUrl, setManualUrl] = useState('')
   const [addingManual, setAddingManual] = useState(false)
   const [activeDevice, setActiveDevice] = useState<CastDevice | null>(null)
+  const [activeItemId, setActiveItemId] = useState<string | null>(null)
+  const [activeItemName, setActiveItemName] = useState<string | null>(null)
   const [castStatus, setCastStatus] = useState<CastPlaybackStatus | null>(null)
   const [castVolume, setCastVolume] = useState<number>(80)
   const [busyDeviceId, setBusyDeviceId] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [chromecastMsg, setChromecastMsg] = useState<string | null>(null)
+
+  const clearActiveCast = useCallback(() => {
+    setActiveDevice(null)
+    setActiveItemId(null)
+    setActiveItemName(null)
+    setCastStatus(null)
+  }, [])
 
   const airplaySupported = Boolean(
     videoElement &&
@@ -91,12 +100,7 @@ export function CastButton({
   const chromeCastApi =
     typeof window !== 'undefined' ? (window as ChromeCastWindow).chrome?.cast : undefined
   const chromeCastAvailable = Boolean(chromeCastApi?.isAvailable)
-  const presentationApiAvailable = Boolean(
-    typeof navigator !== 'undefined' &&
-      'presentation' in navigator &&
-      (navigator as Navigator & { presentation?: unknown }).presentation,
-  )
-  const chromecastSupported = chromeCastAvailable || presentationApiAvailable
+  const chromecastSupported = chromeCastAvailable
 
   const loadDevices = useCallback(async () => {
     setLoadingDevices(true)
@@ -151,8 +155,17 @@ export function CastButton({
         if (!cancelled) {
           setCastStatus(status)
         }
-      } catch {
-        // Ignore transient polling errors
+      } catch (err) {
+        if (cancelled) return
+        const status =
+          err instanceof ApiError
+            ? err.status
+            : typeof err === 'object' && err !== null && 'status' in err
+              ? Number((err as { status?: unknown }).status)
+              : undefined
+        if (status === 404 || status === 403) {
+          clearActiveCast()
+        }
       }
     }
     void poll()
@@ -163,7 +176,7 @@ export function CastButton({
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [activeDevice])
+  }, [activeDevice, clearActiveCast])
 
   const handleDiscover = async () => {
     setScanning(true)
@@ -209,8 +222,7 @@ export function CastButton({
       await api.deleteCastDevice(deviceId)
       setDevices((prev) => prev.filter((d) => d.id !== deviceId))
       if (activeDevice?.id === deviceId) {
-        setActiveDevice(null)
-        setCastStatus(null)
+        clearActiveCast()
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : t('cast.deleteFailed'))
@@ -224,6 +236,8 @@ export function CastButton({
     try {
       await api.castPlayItem(device.id, itemId, currentPositionTicks)
       setActiveDevice(device)
+      setActiveItemId(itemId)
+      setActiveItemName(itemName ?? null)
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : t('cast.playFailed'))
     } finally {
@@ -244,8 +258,7 @@ export function CastButton({
         ...extra,
       })
       if (command === 'stop') {
-        setActiveDevice(null)
-        setCastStatus(null)
+        clearActiveCast()
       } else {
         const status = await api.getCastDeviceStatus(activeDevice.id).catch(() => null)
         if (status) setCastStatus(status)
@@ -284,7 +297,9 @@ export function CastButton({
   }
 
   const isPausedState = castStatus?.state === 'PAUSED_PLAYBACK' || castStatus?.state === 'STOPPED'
-  const currentPosSec = castStatus?.position_seconds ?? Math.floor(currentPositionTicks / 10_000_000)
+  const currentPosSec =
+    castStatus?.position_seconds ??
+    (activeItemId === itemId ? Math.floor(currentPositionTicks / 10_000_000) : 0)
 
   return (
     <div ref={containerRef} className={`relative ${className}`}>
@@ -359,8 +374,10 @@ export function CastButton({
                     <p className="truncate text-xs font-semibold text-amber-300">
                       {t('cast.castingTo', { name: activeDevice.name })}
                     </p>
-                    {itemName && (
-                      <p className="truncate text-[11px] text-zinc-300">{itemName}</p>
+                    {(activeItemName || activeItemId) && (
+                      <p data-testid="cast-active-item-name" className="truncate text-[11px] text-zinc-300">
+                        {activeItemName || activeItemId}
+                      </p>
                     )}
                   </div>
                   <span className="shrink-0 rounded-md bg-black/30 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">

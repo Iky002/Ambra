@@ -10,9 +10,11 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ambra-media/ambra/internal/api/dto"
@@ -22,6 +24,8 @@ import (
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
+
+const maxManifestCacheEntries = 512
 
 // AuthFuncs decouples route registration from the concrete middleware package.
 type AuthFuncs struct {
@@ -63,20 +67,39 @@ type progressUpdateRequest struct {
 	Percent   float64 `json:"percent"`
 }
 
+type cachedBookManifest struct {
+	size  int64
+	mtime int64
+	meta  *corebooks.BookMetadata
+}
+
+type resolvedBook struct {
+	rec      *sqlite.ItemRecord
+	info     os.FileInfo
+	bookPath string
+	userID   string
+	policy   *dto.UserPolicy
+	isAdmin  bool
+}
+
 // Handler serves eBook, comic, and PDF reader endpoints.
 type Handler struct {
 	repo  *sqlite.LibraryRepo
 	users *sqlite.UserRepo
 	store *sqlite.Store
 	auth  AuthFuncs
+
+	manifestMu    sync.RWMutex
+	manifestCache map[string]cachedBookManifest
 }
 
 // New constructs a Book Reader API handler.
 func New(repo *sqlite.LibraryRepo, users *sqlite.UserRepo, store *sqlite.Store) *Handler {
 	return &Handler{
-		repo:  repo,
-		users: users,
-		store: store,
+		repo:          repo,
+		users:         users,
+		store:         store,
+		manifestCache: make(map[string]cachedBookManifest),
 	}
 }
 
@@ -93,6 +116,19 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, auth AuthFuncs) {
 	mux.Handle("GET /Books/{Id}/Resource/{Path...}", wrapAuth(http.HandlerFunc(h.handleResource)))
 	mux.Handle("GET /Books/{Id}/File", wrapAuth(http.HandlerFunc(h.handleFile)))
 	mux.Handle("POST /Books/{Id}/Progress", wrapAuth(http.HandlerFunc(h.handleProgress)))
+}
+
+// PurgeUser deletes all persisted book reading progress rows for userID.
+func (h *Handler) PurgeUser(ctx context.Context, userID string) {
+	if h.store == nil || h.store.Writer == nil || strings.TrimSpace(userID) == "" {
+		return
+	}
+	uid := guid.Normalize(userID)
+	_, _ = h.store.Writer.ExecContext(
+		ctx,
+		`DELETE FROM server_config WHERE key LIKE 'book_progress:' || ? || ':%'`,
+		uid,
+	)
 }
 
 func passthrough(next http.Handler) http.Handler {
@@ -136,33 +172,33 @@ func (h *Handler) callerInfo(r *http.Request) (userID string, policy *dto.UserPo
 	return "", nil, false
 }
 
-func (h *Handler) resolveBookItem(w http.ResponseWriter, r *http.Request) (*sqlite.ItemRecord, os.FileInfo, string, bool) {
+func (h *Handler) resolveBookItem(w http.ResponseWriter, r *http.Request) (*resolvedBook, bool) {
 	if h.repo == nil {
 		httpx.Error(w, http.StatusServiceUnavailable, "library repository unavailable")
-		return nil, nil, "", false
+		return nil, false
 	}
 
 	rawID := strings.TrimSpace(r.PathValue("Id"))
 	if rawID == "" {
 		httpx.Error(w, http.StatusBadRequest, "book id is required")
-		return nil, nil, "", false
+		return nil, false
 	}
 	itemID := guid.Normalize(rawID)
 
 	userID, pol, isAdmin := h.callerInfo(r)
 	if !isAdmin && h.users != nil && userID == "" {
 		httpx.Error(w, http.StatusUnauthorized, "authentication required")
-		return nil, nil, "", false
+		return nil, false
 	}
 
 	rec, err := h.repo.GetItemRecordByID(r.Context(), itemID)
 	if errors.Is(err, sqlite.ErrNotFound) || rec == nil {
 		httpx.Error(w, http.StatusNotFound, "book not found")
-		return nil, nil, "", false
+		return nil, false
 	}
 	if err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "failed to load book")
-		return nil, nil, "", false
+		return nil, false
 	}
 
 	if !isAdmin {
@@ -170,7 +206,7 @@ func (h *Handler) resolveBookItem(w http.ResponseWriter, r *http.Request) (*sqli
 			u, uErr := h.users.GetUserByID(r.Context(), userID)
 			if uErr != nil || u == nil {
 				httpx.Error(w, http.StatusForbidden, "access denied")
-				return nil, nil, "", false
+				return nil, false
 			}
 			if !u.IsAdmin && !u.Policy.IsAdministrator {
 				cp := u.Policy
@@ -182,42 +218,116 @@ func (h *Handler) resolveBookItem(w http.ResponseWriter, r *http.Request) (*sqli
 		if !isAdmin && pol != nil {
 			if rec.LibraryID != "" && !h.repo.CanUserAccessLibrary(r.Context(), *pol, rec.LibraryID) {
 				httpx.Error(w, http.StatusForbidden, "access denied")
-				return nil, nil, "", false
+				return nil, false
 			}
 			blocked, polErr := h.repo.IsItemBlockedByPolicy(r.Context(), rec, *pol)
 			if polErr != nil || blocked {
 				httpx.Error(w, http.StatusForbidden, "access denied")
-				return nil, nil, "", false
+				return nil, false
 			}
 		}
 	}
 
 	if !strings.EqualFold(rec.Type, "Book") {
 		httpx.Error(w, http.StatusBadRequest, "item is not a book")
-		return nil, nil, "", false
+		return nil, false
 	}
 
 	bookPath := strings.TrimSpace(rec.Path)
 	if bookPath == "" {
 		httpx.Error(w, http.StatusNotFound, "book file not found")
-		return nil, nil, "", false
+		return nil, false
 	}
 	info, err := os.Stat(bookPath)
 	if err != nil || info.IsDir() || !info.Mode().IsRegular() {
 		httpx.Error(w, http.StatusNotFound, "book file not found on disk")
-		return nil, nil, "", false
+		return nil, false
 	}
 
-	return rec, info, userID, true
+	resolvedPath, err := filepath.EvalSymlinks(bookPath)
+	if err != nil {
+		httpx.Error(w, http.StatusNotFound, "book file not found on disk")
+		return nil, false
+	}
+	if rec.LibraryID != "" {
+		if lib, libErr := h.repo.GetLibrary(r.Context(), rec.LibraryID); libErr == nil && lib != nil && len(lib.Paths) > 0 {
+			if !isWithinLibraryPaths(resolvedPath, lib.Paths) {
+				httpx.Error(w, http.StatusForbidden, "book path escapes library root")
+				return nil, false
+			}
+		}
+	}
+
+	return &resolvedBook{
+		rec:      rec,
+		info:     info,
+		bookPath: resolvedPath,
+		userID:   userID,
+		policy:   pol,
+		isAdmin:  isAdmin,
+	}, true
+}
+
+func isWithinLibraryPaths(resolvedBookPath string, libPaths []string) bool {
+	cleanBook := filepath.Clean(resolvedBookPath)
+	for _, root := range libPaths {
+		root = strings.TrimSpace(root)
+		if root == "" {
+			continue
+		}
+		resolvedRoot, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			resolvedRoot = filepath.Clean(root)
+		}
+		rel, err := filepath.Rel(resolvedRoot, cleanBook)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Handler) inspectCachedManifest(itemID, bookPath string, info os.FileInfo) (*corebooks.BookMetadata, error) {
+	size := info.Size()
+	mtime := info.ModTime().UnixNano()
+
+	h.manifestMu.RLock()
+	if entry, ok := h.manifestCache[itemID]; ok && entry.size == size && entry.mtime == mtime && entry.meta != nil {
+		h.manifestMu.RUnlock()
+		return entry.meta, nil
+	}
+	h.manifestMu.RUnlock()
+
+	meta, err := corebooks.InspectWithOptions(bookPath, corebooks.InspectOptions{IncludeCover: false})
+	if err != nil {
+		return nil, err
+	}
+
+	h.manifestMu.Lock()
+	if h.manifestCache == nil {
+		h.manifestCache = make(map[string]cachedBookManifest)
+	}
+	if len(h.manifestCache) >= maxManifestCacheEntries {
+		clear(h.manifestCache)
+	}
+	h.manifestCache[itemID] = cachedBookManifest{
+		size:  size,
+		mtime: mtime,
+		meta:  meta,
+	}
+	h.manifestMu.Unlock()
+
+	return meta, nil
 }
 
 func (h *Handler) handleManifest(w http.ResponseWriter, r *http.Request) {
-	rec, _, userID, ok := h.resolveBookItem(w, r)
+	rb, ok := h.resolveBookItem(w, r)
 	if !ok {
 		return
 	}
+	rec := rb.rec
 
-	meta, err := corebooks.Inspect(rec.Path)
+	meta, err := h.inspectCachedManifest(rec.ID, rb.bookPath, rb.info)
 	if err != nil {
 		writeBookError(w, err)
 		return
@@ -241,8 +351,8 @@ func (h *Handler) handleManifest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var prog *BookProgress
-	if userID != "" {
-		prog = h.loadProgress(r.Context(), userID, rec.ID)
+	if rb.userID != "" {
+		prog = h.loadProgress(r.Context(), rb.userID, rec.ID)
 	}
 
 	httpx.JSON(w, http.StatusOK, ManifestResponse{
@@ -258,10 +368,11 @@ func (h *Handler) handleManifest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handlePage(w http.ResponseWriter, r *http.Request) {
-	rec, _, _, ok := h.resolveBookItem(w, r)
+	rb, ok := h.resolveBookItem(w, r)
 	if !ok {
 		return
 	}
+	rec := rb.rec
 
 	idxStr := strings.TrimSpace(r.PathValue("Index"))
 	idx, err := strconv.Atoi(idxStr)
@@ -273,11 +384,13 @@ func (h *Handler) handlePage(w http.ResponseWriter, r *http.Request) {
 	format := detectBookFormat(rec)
 	switch format {
 	case "cbz":
-		data, ct, err := corebooks.ReadPage(rec.Path, idx)
+		data, ct, err := corebooks.ReadPage(rb.bookPath, idx)
 		if err != nil {
 			writeBookError(w, err)
 			return
 		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 		w.Header().Set("Content-Type", ct)
 		w.Header().Set("Cache-Control", "private, max-age=3600")
 		w.WriteHeader(http.StatusOK)
@@ -285,7 +398,7 @@ func (h *Handler) handlePage(w http.ResponseWriter, r *http.Request) {
 
 	case "epub":
 		prefix := fmt.Sprintf("/Books/%s/Resource/", rec.ID)
-		title, sanitizedHTML, err := corebooks.ReadChapterHTML(rec.Path, idx, prefix)
+		title, sanitizedHTML, err := corebooks.ReadChapterHTML(rb.bookPath, idx, prefix)
 		if err != nil {
 			writeBookError(w, err)
 			return
@@ -305,10 +418,11 @@ func (h *Handler) handlePage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleResource(w http.ResponseWriter, r *http.Request) {
-	rec, _, _, ok := h.resolveBookItem(w, r)
+	rb, ok := h.resolveBookItem(w, r)
 	if !ok {
 		return
 	}
+	rec := rb.rec
 
 	if detectBookFormat(rec) != "epub" {
 		httpx.Error(w, http.StatusBadRequest, "embedded resources are only supported for epub books")
@@ -321,12 +435,19 @@ func (h *Handler) handleResource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	data, ct, err := corebooks.ReadResource(rec.Path, relPath)
+	data, ct, err := corebooks.ReadResource(rb.bookPath, relPath)
 	if err != nil {
 		writeBookError(w, err)
 		return
 	}
 
+	if !corebooks.IsAllowedResourceExt(path.Ext(relPath)) || !corebooks.IsAllowedResourceContentType(ct) {
+		httpx.Error(w, http.StatusForbidden, "resource media type is not allowed")
+		return
+	}
+
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	w.WriteHeader(http.StatusOK)
@@ -334,32 +455,55 @@ func (h *Handler) handleResource(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleFile(w http.ResponseWriter, r *http.Request) {
-	rec, info, _, ok := h.resolveBookItem(w, r)
+	rb, ok := h.resolveBookItem(w, r)
 	if !ok {
 		return
 	}
+	rec := rb.rec
 
-	f, err := os.Open(rec.Path)
+	format := detectBookFormat(rec)
+	downloadParam := strings.TrimSpace(r.URL.Query().Get("download"))
+	downloadRequested := downloadParam == "1" || strings.EqualFold(downloadParam, "true")
+
+	if !rb.isAdmin && (format == "epub" || format == "cbz" || downloadRequested) {
+		if rb.policy == nil || !rb.policy.EnableContentDownloading {
+			httpx.Error(w, http.StatusForbidden, "content downloading is disabled")
+			return
+		}
+	}
+
+	f, err := os.Open(rb.bookPath)
 	if err != nil {
 		httpx.Error(w, http.StatusNotFound, "book file not found")
 		return
 	}
 	defer f.Close()
 
-	format := detectBookFormat(rec)
 	ct := contentTypeForBookFormat(format)
 	filename := sanitizeDispositionFilename(filepath.Base(rec.Path))
+	dispType := "inline"
+	if downloadRequested {
+		dispType = "attachment"
+	}
 
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if format == "pdf" && !downloadRequested {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'self'")
+	} else {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	}
 	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": filename}))
-	http.ServeContent(w, r, filename, info.ModTime(), f)
+	w.Header().Set("Content-Disposition", mime.FormatMediaType(dispType, map[string]string{"filename": filename}))
+	http.ServeContent(w, r, filename, rb.info.ModTime(), f)
 }
 
 func (h *Handler) handleProgress(w http.ResponseWriter, r *http.Request) {
-	rec, _, userID, ok := h.resolveBookItem(w, r)
+	rb, ok := h.resolveBookItem(w, r)
 	if !ok {
 		return
 	}
+	rec := rb.rec
+	userID := rb.userID
 	if userID == "" {
 		httpx.Error(w, http.StatusUnauthorized, "authentication required")
 		return
@@ -380,6 +524,9 @@ func (h *Handler) handleProgress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pct := req.Percent
+	if pct > 1 && pct <= 100 {
+		pct = pct / 100.0
+	}
 	if pct < 0 {
 		pct = 0
 	}

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ambra-media/ambra/internal/pkg/netutil"
 	"github.com/ambra-media/ambra/internal/plugins"
 )
 
@@ -69,7 +70,7 @@ func New() *Plugin {
 			RadarrQualityProfileId: defaultQualityProfile,
 			QBittorrentCategory:    defaultQBitCategory,
 		},
-		client: &http.Client{Timeout: defaultTimeout},
+		client: netutil.NewSafeHTTPClient(defaultTimeout, true),
 	}
 }
 
@@ -88,7 +89,7 @@ func (p *Plugin) snapshot() (Config, *http.Client) {
 	defer p.mu.RUnlock()
 	c := p.client
 	if c == nil {
-		c = &http.Client{Timeout: defaultTimeout}
+		c = netutil.NewSafeHTTPClient(defaultTimeout, true)
 	}
 	return p.cfg, c
 }
@@ -580,6 +581,12 @@ func validateServiceURL(raw string) (string, error) {
 	}
 	if strings.TrimSpace(u.Host) == "" {
 		return "", errors.New("url host must not be empty")
+	}
+	if u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("url must not contain query or fragment")
+	}
+	if err := netutil.ValidateRemoteURL(trimmed, true); err != nil {
+		return "", err
 	}
 	return strings.TrimRight(u.String(), "/"), nil
 }

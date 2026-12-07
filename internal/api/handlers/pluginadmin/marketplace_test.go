@@ -11,7 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ambra-media/ambra/internal/plugins"
 	"github.com/ambra-media/ambra/internal/plugins/marketplace"
@@ -231,3 +234,145 @@ func TestMarketplaceEndpointsLifecycleAndSecurity(t *testing.T) {
 		t.Fatalf("expected 500 when pluginsDir unset, got %d", rec.Code)
 	}
 }
+
+func TestMarketplaceDisabledRepoAndConcurrentInstallSerialization(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := sqlite.Open(filepath.Join(tmp, "marketplace_sec.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	wasmBytes := []byte{0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00}
+	wasmSum := sha256.Sum256(wasmBytes)
+	wasmHex := hex.EncodeToString(wasmSum[:])
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/enabled.json", "/disabled.json":
+			_ = json.NewEncoder(w).Encode(marketplace.MarketplaceIndex{
+				Name: "Repo",
+				Plugins: []marketplace.CatalogPlugin{
+					{
+						ID:          "community.concurrent",
+						Name:        "Concurrent Plugin",
+						Version:     "1.0.0",
+						Runtime:     "wasm",
+						DownloadURL: srvURL + "/plugin.wasm",
+						SHA256:      wasmHex,
+					},
+				},
+			})
+		case "/plugin.wasm":
+			_, _ = w.Write(wasmBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	reg := plugins.NewRegistry()
+	h := New(reg, store)
+	h.SetPluginsDir(filepath.Join(tmp, "plugins"))
+	h.SetMarketplaceClient(marketplace.NewClient(marketplace.Options{
+		HTTPClient:        srv.Client(),
+		AllowInsecureHTTP: true,
+		AllowPrivateLAN:   true,
+	}))
+
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, AuthFuncs{})
+
+	// 1. Add disabled repository -> install targeting its repository_id MUST fail with 400 Bad Request
+	disabledBody, _ := json.Marshal(map[string]any{
+		"name":    "Disabled Repo",
+		"url":     srvURL + "/disabled.json",
+		"enabled": false,
+	})
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/Plugins/Marketplace/Repositories", bytes.NewReader(disabledBody)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("add disabled repo failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var disabledResp struct {
+		Repository marketplace.Repository `json:"repository"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &disabledResp)
+	if disabledResp.Repository.Enabled {
+		t.Fatal("expected repository to be disabled")
+	}
+
+	instDisabled, _ := json.Marshal(map[string]any{
+		"plugin_id":          "community.concurrent",
+		"repository_id":      disabledResp.Repository.ID,
+		"accept_permissions": true,
+	})
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/Plugins/Marketplace/Install", bytes.NewReader(instDisabled)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for disabled repository install, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Add enabled repository and fire concurrent installs -> must be strictly serialized
+	enabledBody, _ := json.Marshal(map[string]any{
+		"name":    "Enabled Repo",
+		"url":     srvURL + "/enabled.json",
+		"enabled": true,
+	})
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/Plugins/Marketplace/Repositories", bytes.NewReader(enabledBody)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("add enabled repo failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var enabledResp struct {
+		Repository marketplace.Repository `json:"repository"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &enabledResp)
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	h.SetOnMarketplaceInstalled(func(_ string) error {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+		inFlight.Add(-1)
+		return nil
+	})
+
+	instEnabled, _ := json.Marshal(map[string]any{
+		"plugin_id":          "community.concurrent",
+		"repository_id":      enabledResp.Repository.ID,
+		"accept_permissions": true,
+	})
+
+	const workers = 5
+	var wg sync.WaitGroup
+	errs := make(chan int, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := httptest.NewRecorder()
+			mux.ServeHTTP(r, httptest.NewRequest(http.MethodPost, "/Plugins/Marketplace/Install", bytes.NewReader(instEnabled)))
+			if r.Code != http.StatusOK {
+				errs <- r.Code
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for code := range errs {
+		t.Fatalf("concurrent install failed with status %d", code)
+	}
+	if got := maxInFlight.Load(); got != 1 {
+		t.Fatalf("expected installs to be serialized (maxInFlight=1), got %d", got)
+	}
+}
+

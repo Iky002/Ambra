@@ -181,4 +181,99 @@ describe('Audiobook enhancements (speed, sleep timer, chapters & bookmarks, cast
     expect(screen.getByTestId('ctx-bookmarks-count').textContent).toBe('0')
     expect(localStorage.getItem('ambra_audio_bookmarks_v1_audiobook-1')).toBeNull()
   })
+
+  it('disables crossfade when sleepTimerMode is chapter and applies playbackRate to preload deck on crossfade', async () => {
+    const secondTrack: BaseItemDto = {
+      ...AUDIOBOOK,
+      Id: 'audiobook-2',
+      Name: 'Dune Messiah',
+    }
+
+    function CrossfadeHarness() {
+      const { playQueue, setCrossfadeSeconds, setPlaybackRate, setSleepTimer, pause } =
+        useAudioPlayer()
+      return (
+        <div>
+          <button
+            type="button"
+            data-testid="start-two-tracks"
+            onClick={() => playQueue([AUDIOBOOK, secondTrack], 0)}
+          >
+            Start Queue
+          </button>
+          <button
+            type="button"
+            data-testid="enable-crossfade"
+            onClick={() => setCrossfadeSeconds(4)}
+          >
+            Crossfade 4s
+          </button>
+          <button type="button" data-testid="set-rate-1.5" onClick={() => setPlaybackRate(1.5)}>
+            Rate 1.5x
+          </button>
+          <button
+            type="button"
+            data-testid="set-chapter-sleep"
+            onClick={() => setSleepTimer('chapter')}
+          >
+            Chapter Sleep
+          </button>
+          <button type="button" data-testid="clear-sleep" onClick={() => setSleepTimer('off')}>
+            Clear Sleep
+          </button>
+          <button type="button" data-testid="pause-btn" onClick={() => pause()}>
+            Pause
+          </button>
+        </div>
+      )
+    }
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <I18nProvider initialLocale="en-US">
+          <AuthProvider>
+            <WebSocketProvider>
+              <AudioPlayerProvider>
+                <MemoryRouter>
+                  <CrossfadeHarness />
+                </MemoryRouter>
+              </AudioPlayerProvider>
+            </WebSocketProvider>
+          </AuthProvider>
+        </I18nProvider>
+      </QueryClientProvider>,
+    )
+
+    fireEvent.click(screen.getByTestId('start-two-tracks'))
+    await act(async () => {
+      await Promise.resolve()
+    })
+    fireEvent.click(screen.getByTestId('enable-crossfade'))
+    fireEvent.click(screen.getByTestId('set-rate-1.5'))
+
+    const audios = document.querySelectorAll('audio')
+    const mainAudio = audios[0] as HTMLAudioElement
+    const preloadDeck = screen.getByTestId('audio-preload-deck') as HTMLAudioElement
+    Object.defineProperty(mainAudio, 'duration', { value: 100, configurable: true })
+
+    // With sleepTimerMode === 'chapter', crossfade must NOT trigger near track end
+    fireEvent.click(screen.getByTestId('set-chapter-sleep'))
+    const deckPlaySpy = vi.fn().mockResolvedValue(undefined)
+    preloadDeck.play = deckPlaySpy
+    Object.defineProperty(mainAudio, 'currentTime', { value: 98, configurable: true, writable: true })
+    fireEvent.timeUpdate(mainAudio)
+    expect(deckPlaySpy).not.toHaveBeenCalled()
+
+    // Clear sleep timer: crossfade should trigger and apply playbackRate = 1.5 to preload deck
+    fireEvent.click(screen.getByTestId('clear-sleep'))
+    preloadDeck.playbackRate = 1
+    fireEvent.timeUpdate(mainAudio)
+    expect(deckPlaySpy).toHaveBeenCalledTimes(1)
+    expect(preloadDeck.playbackRate).toBe(1.5)
+
+    // Pausing mid-crossfade restores main audio volume cleanly
+    fireEvent.click(screen.getByTestId('pause-btn'))
+    expect(mainAudio.volume).toBeCloseTo(0.85, 2)
+  })
 })

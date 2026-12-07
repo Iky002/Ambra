@@ -96,7 +96,7 @@ describe('RequestsPage', () => {
     expect(await screen.findByText('沙丘2')).toBeInTheDocument()
     expect(screen.getByText('星际穿越')).toBeInTheDocument()
 
-    expect(getSpy).toHaveBeenCalledWith({ mine: true, status: undefined })
+    expect(getSpy).toHaveBeenCalledWith({ mine: true, status: undefined, limit: 50, offset: 0 })
 
     const watchLink = screen.getByRole('link', { name: /前往观看|View in Library/i })
     expect(watchLink).toHaveAttribute('href', '/item/item-interstellar')
@@ -110,7 +110,33 @@ describe('RequestsPage', () => {
     const pendingPill = screen.getByRole('button', { name: /待审核|Pending/i })
     fireEvent.click(pendingPill)
     await waitFor(() => {
-      expect(getSpy).toHaveBeenCalledWith({ mine: true, status: 'pending' })
+      expect(getSpy).toHaveBeenCalledWith({ mine: true, status: 'pending', limit: 50, offset: 0 })
+    })
+  })
+
+  it('renders pagination controls when total > 50 and resets page on filter change', async () => {
+    const getSpy = vi.spyOn(api, 'getMediaRequests').mockResolvedValue({
+      ...MOCK_RESPONSE,
+      total: 120,
+    })
+
+    renderRequestsPage()
+
+    expect(await screen.findByTestId('requests-pagination')).toBeInTheDocument()
+    const prevBtn = screen.getByTestId('requests-prev-page') as HTMLButtonElement
+    const nextBtn = screen.getByTestId('requests-next-page') as HTMLButtonElement
+    expect(prevBtn.disabled).toBe(true)
+    expect(nextBtn.disabled).toBe(false)
+
+    fireEvent.click(nextBtn)
+    await waitFor(() => {
+      expect(getSpy).toHaveBeenCalledWith({ mine: true, status: undefined, limit: 50, offset: 50 })
+    })
+
+    // Changing status filter resets offset back to 0
+    fireEvent.click(screen.getByRole('button', { name: /待审核|Pending/i }))
+    await waitFor(() => {
+      expect(getSpy).toHaveBeenCalledWith({ mine: true, status: 'pending', limit: 50, offset: 0 })
     })
   })
 

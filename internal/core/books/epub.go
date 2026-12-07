@@ -82,6 +82,9 @@ type parsedEPUB struct {
 }
 
 func openAndParseEPUB(zr *zip.ReadCloser) (*parsedEPUB, error) {
+	if len(zr.File) > MaxZipEntries {
+		return nil, fmt.Errorf("%w: archive exceeds %d entries", ErrInvalidBook, MaxZipEntries)
+	}
 	fileIndex := make(map[string]*zip.File, len(zr.File))
 	for _, f := range zr.File {
 		norm := normalizeZipEntryPath(f.Name)
@@ -175,7 +178,7 @@ func openAndParseEPUB(zr *zip.ReadCloser) (*parsedEPUB, error) {
 	}, nil
 }
 
-func inspectEPUB(filePath string) (*BookMetadata, error) {
+func inspectEPUB(filePath string, includeCover bool) (*BookMetadata, error) {
 	zr, err := zip.OpenReader(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidBook, err)
@@ -205,22 +208,26 @@ func inspectEPUB(filePath string) (*BookMetadata, error) {
 		Chapters:  parsed.chapters,
 	}
 
-	if coverItem, ok := findEPUBCoverItem(&parsed.pkg, parsed.manifestMap); ok {
-		coverPath := resolveZipPath(parsed.opfDir, coverItem.Href)
-		if coverFile, exists := parsed.fileIndex[coverPath]; exists {
-			if data, readErr := readZipFileCapped(coverFile, MaxCoverBytes); readErr == nil && len(data) > 0 {
-				meta.CoverBytes = data
-				ext := extForImageMediaType(coverItem.MediaType)
-				if ext == "" {
-					ext = strings.ToLower(path.Ext(coverPath))
-					if ext == ".jpeg" {
-						ext = ".jpg"
+	if includeCover {
+		if coverItem, ok := findEPUBCoverItem(&parsed.pkg, parsed.manifestMap); ok {
+			coverPath := resolveZipPath(parsed.opfDir, coverItem.Href)
+			ext := extForImageMediaType(coverItem.MediaType)
+			if ext == "" {
+				cand := strings.ToLower(path.Ext(coverPath))
+				if isComicImageExt(cand) {
+					if cand == ".jpeg" {
+						cand = ".jpg"
+					}
+					ext = cand
+				}
+			}
+			if ext != "" {
+				if coverFile, exists := parsed.fileIndex[coverPath]; exists {
+					if data, readErr := readZipFileCapped(coverFile, MaxCoverBytes); readErr == nil && len(data) > 0 {
+						meta.CoverBytes = data
+						meta.CoverExt = ext
 					}
 				}
-				if ext == "" {
-					ext = ".jpg"
-				}
-				meta.CoverExt = ext
 			}
 		}
 	}
@@ -279,6 +286,10 @@ func ReadResource(filePath string, relPath string) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("%w: %v", ErrInvalidBook, err)
 	}
 	defer zr.Close()
+
+	if len(zr.File) > MaxZipEntries {
+		return nil, "", fmt.Errorf("%w: archive exceeds %d entries", ErrInvalidBook, MaxZipEntries)
+	}
 
 	var target *zip.File
 	for _, f := range zr.File {
@@ -559,16 +570,9 @@ func nonEmptyTrimmed(vals []string) []string {
 }
 
 var (
-	reBodyExtract      = regexp.MustCompile(`(?is)<body\b[^>]*>(.*?)</body>`)
-	reDangerousPaired  = regexp.MustCompile(`(?is)<(script|iframe|object|embed|form|style|noscript|applet)\b[^>]*>.*?</\s*(?:script|iframe|object|embed|form|style|noscript|applet)\s*>`)
-	reDangerousSingle  = regexp.MustCompile(`(?is)</?(?:script|iframe|object|embed|form|style|noscript|applet|meta|link|base)\b[^>]*>`)
-	reEventAttrDouble  = regexp.MustCompile(`(?is)\s+on[a-z]+\s*=\s*"[^"]*"`)
-	reEventAttrSingle  = regexp.MustCompile(`(?is)\s+on[a-z]+\s*=\s*'[^']*'`)
-	reEventAttrUnquote = regexp.MustCompile(`(?is)\s+on[a-z]+\s*=\s*[^\s"'=<>` + "`" + `]+`)
-	reTagWithAttrs     = regexp.MustCompile(`(?is)<([a-z][a-z0-9:-]*)\b([^>]*)>`)
-	reAttrPair         = regexp.MustCompile(`(?is)((?:xlink:)?(?:src|href|action|formaction))\s*=\s*(?:"([^"]*)"|'([^']*)')`)
-	reAnyHTMLTag       = regexp.MustCompile(`(?is)<[^>]+>`)
-	reMultiSpace       = regexp.MustCompile(`\s+`)
+	reBodyExtract = regexp.MustCompile(`(?is)<body\b[^>]*>(.*?)</body>`)
+	reAnyHTMLTag  = regexp.MustCompile(`(?is)<[^>]+>`)
+	reMultiSpace  = regexp.MustCompile(`\s+`)
 )
 
 func extractHTMLBody(doc string) string {
@@ -585,89 +589,6 @@ func stripHTMLTags(s string) string {
 	noTags := reAnyHTMLTag.ReplaceAllString(s, " ")
 	unescaped := html.UnescapeString(noTags)
 	return strings.TrimSpace(reMultiSpace.ReplaceAllString(unescaped, " "))
-}
-
-func sanitizeAndRewriteEPUBHTML(body, chapterDir, resourceURLPrefix string) string {
-	out := body
-	// Repeatedly strip paired dangerous tags to defeat simple nesting tricks.
-	for i := 0; i < 3; i++ {
-		next := reDangerousPaired.ReplaceAllString(out, "")
-		if next == out {
-			break
-		}
-		out = next
-	}
-	out = reDangerousSingle.ReplaceAllString(out, "")
-
-	prefix := strings.TrimRight(resourceURLPrefix, "/") + "/"
-	if resourceURLPrefix == "" {
-		prefix = ""
-	}
-
-	out = reTagWithAttrs.ReplaceAllStringFunc(out, func(tag string) string {
-		// Strip inline event handlers inside the opening tag.
-		cleaned := reEventAttrDouble.ReplaceAllString(tag, "")
-		cleaned = reEventAttrSingle.ReplaceAllString(cleaned, "")
-		cleaned = reEventAttrUnquote.ReplaceAllString(cleaned, "")
-
-		// Sanitize dangerous URI schemes and rewrite relative resource URLs.
-		cleaned = reAttrPair.ReplaceAllStringFunc(cleaned, func(attr string) string {
-			m := reAttrPair.FindStringSubmatch(attr)
-			if len(m) < 4 {
-				return attr
-			}
-			attrName := m[1]
-			val := m[2]
-			if val == "" && strings.Contains(attr, "'") {
-				val = m[3]
-			}
-			trimmedVal := strings.TrimSpace(html.UnescapeString(val))
-			lowerVal := strings.ToLower(strings.Map(func(r rune) rune {
-				if r <= 0x20 {
-					return -1
-				}
-				return r
-			}, trimmedVal))
-
-			if strings.HasPrefix(lowerVal, "javascript:") ||
-				strings.HasPrefix(lowerVal, "vbscript:") ||
-				strings.HasPrefix(lowerVal, "data:text/html") {
-				return fmt.Sprintf(`%s="#"`, attrName)
-			}
-
-			if prefix == "" || trimmedVal == "" ||
-				strings.HasPrefix(lowerVal, "http://") ||
-				strings.HasPrefix(lowerVal, "https://") ||
-				strings.HasPrefix(lowerVal, "data:") ||
-				strings.HasPrefix(lowerVal, "mailto:") ||
-				strings.HasPrefix(trimmedVal, "#") ||
-				strings.HasPrefix(trimmedVal, "/") {
-				return attr
-			}
-
-			lowerAttr := strings.ToLower(attrName)
-			shouldRewrite := lowerAttr == "src" || lowerAttr == "xlink:href"
-			if !shouldRewrite && lowerAttr == "href" {
-				// Rewrite relative hrefs that point to image/media resources.
-				ext := strings.ToLower(path.Ext(stripURLFragment(trimmedVal)))
-				if isComicImageExt(ext) || ext == ".svg" {
-					shouldRewrite = true
-				}
-			}
-			if !shouldRewrite {
-				return attr
-			}
-
-			resolved := resolveZipPath(chapterDir, trimmedVal)
-			if resolved == "" {
-				return fmt.Sprintf(`%s="#"`, attrName)
-			}
-			return fmt.Sprintf(`%s="%s"`, attrName, html.EscapeString(prefix+escapeZipPathForURL(resolved)))
-		})
-		return cleaned
-	})
-
-	return strings.TrimSpace(out)
 }
 
 func escapeZipPathForURL(zipPath string) string {

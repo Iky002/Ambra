@@ -23,21 +23,30 @@ import (
 )
 
 const (
-	defaultSSDPAddr        = "239.255.255.250:1900"
-	ssdpSearchTarget       = "urn:schemas-upnp-org:device:MediaRenderer:1"
-	avTransportService     = "urn:schemas-upnp-org:service:AVTransport:1"
-	renderingControlSvc    = "urn:schemas-upnp-org:service:RenderingControl:1"
-	maxDescriptionXMLBytes = 1 << 20 // 1 MiB
-	maxSOAPResponseBytes   = 1 << 20 // 1 MiB
-	defaultDiscoverTimeout = 2 * time.Second
+	defaultSSDPAddr         = "239.255.255.250:1900"
+	ssdpSearchTarget        = "urn:schemas-upnp-org:device:MediaRenderer:1"
+	avTransportService      = "urn:schemas-upnp-org:service:AVTransport:1"
+	renderingControlSvc     = "urn:schemas-upnp-org:service:RenderingControl:1"
+	maxDescriptionXMLBytes  = 1 << 20 // 1 MiB
+	maxSOAPResponseBytes    = 1 << 20 // 1 MiB
+	defaultDiscoverTimeout  = 2 * time.Second
+	maxSSDPLocationsPerScan = 64
+	maxCachedDevices        = 128
 )
 
 var (
-	ErrInvalidDeviceURL = errors.New("cast: invalid or disallowed device url")
-	ErrDeviceNotFound   = errors.New("cast: device not found")
-	ErrUnsupportedMedia = errors.New("cast: device does not expose AVTransport service")
-	ErrNoVolumeControl  = errors.New("cast: device does not expose RenderingControl service")
+	ErrInvalidDeviceURL   = errors.New("cast: invalid or disallowed device url")
+	ErrDeviceNotFound     = errors.New("cast: device not found")
+	ErrUnsupportedMedia   = errors.New("cast: device does not expose AVTransport service")
+	ErrNoVolumeControl    = errors.New("cast: device does not expose RenderingControl service")
+	ErrDeviceLimitReached = errors.New("cast: maximum cached devices limit reached")
 )
+
+// Options configures a DLNA Manager.
+type Options struct {
+	// AllowLoopback permits 127.0.0.0/8, ::1, and localhost device URLs (intended for tests only).
+	AllowLoopback bool
+}
 
 // Device represents a discovered or manually added DLNA/UPnP MediaRenderer.
 type Device struct {
@@ -73,19 +82,41 @@ type MediaMetadata struct {
 
 // Manager discovers, caches, and controls DLNA MediaRenderer devices.
 type Manager struct {
-	mu         sync.RWMutex
-	devices    map[string]Device
-	httpClient *http.Client
-	ssdpAddr   string
+	mu            sync.RWMutex
+	devices       map[string]Device
+	httpClient    *http.Client
+	ssdpAddr      string
+	allowLoopback bool
 }
 
-// NewManager creates a DLNA PlayTo casting manager with LAN-only SSRF-protected HTTP client.
+// NewManager creates a DLNA PlayTo casting manager with LAN-only SSRF-protected HTTP client (loopback rejected).
 func NewManager() *Manager {
-	return &Manager{
-		devices:    make(map[string]Device),
-		httpClient: newLANOnlyHTTPClient(10 * time.Second),
-		ssdpAddr:   defaultSSDPAddr,
+	return NewManagerWithOptions(Options{})
+}
+
+// NewManagerWithOptions creates a DLNA PlayTo casting manager with explicit options.
+func NewManagerWithOptions(opts Options) *Manager {
+	m := &Manager{
+		devices:       make(map[string]Device),
+		ssdpAddr:      defaultSSDPAddr,
+		allowLoopback: opts.AllowLoopback,
 	}
+	m.httpClient = newLANOnlyHTTPClientWithOpts(10*time.Second, m.isLoopbackAllowed)
+	return m
+}
+
+// SetAllowLoopbackForTest enables or disables loopback addresses for unit tests using httptest.
+func (m *Manager) SetAllowLoopbackForTest(allow bool) {
+	m.mu.Lock()
+	m.allowLoopback = allow
+	m.mu.Unlock()
+}
+
+func (m *Manager) isLoopbackAllowed() bool {
+	m.mu.RLock()
+	allow := m.allowLoopback
+	m.mu.RUnlock()
+	return allow
 }
 
 // SetHTTPClient overrides the HTTP client used for UPnP XML & SOAP requests (useful in tests).
@@ -112,12 +143,21 @@ func (m *Manager) client() *http.Client {
 	if c != nil {
 		return c
 	}
-	return newLANOnlyHTTPClient(10 * time.Second)
+	return newLANOnlyHTTPClientWithOpts(10*time.Second, m.isLoopbackAllowed)
 }
 
-// ValidateDeviceURL ensures rawURL uses http/https and resolves strictly to private LAN or loopback IPs.
-// Public internet hosts, cloud metadata (169.254.169.254), link-local, unspecified, and multicast targets are rejected.
+func (m *Manager) validateDeviceURL(rawURL string) error {
+	return validateDeviceURLWithOpts(rawURL, m.isLoopbackAllowed())
+}
+
+// ValidateDeviceURL ensures rawURL uses http/https and resolves strictly to private LAN IPs.
+// Loopback (127.0.0.0/8, ::1, localhost), public internet hosts, cloud metadata (169.254.169.254),
+// link-local, unspecified, and multicast targets are rejected.
 func ValidateDeviceURL(rawURL string) error {
+	return validateDeviceURLWithOpts(rawURL, false)
+}
+
+func validateDeviceURLWithOpts(rawURL string, allowLoopback bool) error {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return fmt.Errorf("%w: empty url", ErrInvalidDeviceURL)
@@ -135,25 +175,41 @@ func ValidateDeviceURL(rawURL string) error {
 		return fmt.Errorf("%w: empty host", ErrInvalidDeviceURL)
 	}
 
-	// First reject cloud metadata, link-local, unspecified, multicast, and reserved prefixes.
-	if err := netutil.ValidateRemoteURL(trimmed, true); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidDeviceURL, err)
+	// Reject cloud metadata, link-local, unspecified, multicast, reserved prefixes, and loopback unless explicitly allowed.
+	if allowLoopback {
+		if err := netutil.ValidateRemoteURL(trimmed, true); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidDeviceURL, err)
+		}
+	} else {
+		if err := netutil.ValidateRemoteURLNoLoopback(trimmed, true); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidDeviceURL, err)
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := resolveLANOrLoopback(ctx, host); err != nil {
+	if _, err := resolveLANWithOpts(ctx, host, allowLoopback); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidDeviceURL, err)
 	}
 	return nil
 }
 
 func resolveLANOrLoopback(ctx context.Context, host string) ([]netip.Addr, error) {
+	return resolveLANWithOpts(ctx, host, false)
+}
+
+func resolveLANWithOpts(ctx context.Context, host string, allowLoopback bool) ([]netip.Addr, error) {
 	if addr, err := netip.ParseAddr(host); err == nil {
-		if err := validateLANOrLoopbackAddr(addr); err != nil {
+		if err := validateLANAddr(addr, allowLoopback); err != nil {
 			return nil, err
 		}
 		return []netip.Addr{addr.WithZone("").Unmap()}, nil
+	}
+	if !allowLoopback {
+		lower := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+		if lower == "localhost" || strings.HasSuffix(lower, ".localhost") {
+			return nil, fmt.Errorf("loopback host %q is not allowed for DLNA devices", host)
+		}
 	}
 	ipAddrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {
@@ -168,7 +224,7 @@ func resolveLANOrLoopback(ctx context.Context, host string) ([]netip.Addr, error
 		if !ok {
 			return nil, fmt.Errorf("invalid ip %q", ia.IP.String())
 		}
-		if err := validateLANOrLoopbackAddr(addr); err != nil {
+		if err := validateLANAddr(addr, allowLoopback); err != nil {
 			return nil, err
 		}
 		out = append(out, addr.WithZone("").Unmap())
@@ -177,20 +233,34 @@ func resolveLANOrLoopback(ctx context.Context, host string) ([]netip.Addr, error
 }
 
 func validateLANOrLoopbackAddr(addr netip.Addr) error {
+	return validateLANAddr(addr, false)
+}
+
+func validateLANAddr(addr netip.Addr, allowLoopback bool) error {
 	addr = addr.WithZone("").Unmap()
 	if !addr.IsValid() {
 		return errors.New("invalid ip address")
 	}
+	if addr.IsLoopback() {
+		if !allowLoopback {
+			return fmt.Errorf("loopback address %s is not allowed for DLNA devices", addr)
+		}
+		return nil
+	}
 	if err := netutil.ValidateIP(addr.AsSlice(), true); err != nil {
 		return err
 	}
-	if !addr.IsLoopback() && !addr.IsPrivate() {
+	if !addr.IsPrivate() {
 		return fmt.Errorf("public internet address %s is not allowed for DLNA devices", addr)
 	}
 	return nil
 }
 
 func newLANOnlyHTTPClient(timeout time.Duration) *http.Client {
+	return newLANOnlyHTTPClientWithOpts(timeout, func() bool { return false })
+}
+
+func newLANOnlyHTTPClientWithOpts(timeout time.Duration, allowLoopbackFn func() bool) *http.Client {
 	dialer := &net.Dialer{
 		Timeout:   5 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -201,7 +271,8 @@ func newLANOnlyHTTPClient(timeout time.Duration) *http.Client {
 			if err != nil {
 				return nil, err
 			}
-			ips, err := resolveLANOrLoopback(ctx, host)
+			allowLB := allowLoopbackFn != nil && allowLoopbackFn()
+			ips, err := resolveLANWithOpts(ctx, host, allowLB)
 			if err != nil {
 				return nil, err
 			}
@@ -222,14 +293,8 @@ func newLANOnlyHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 {
-				return errors.New("stopped after 3 redirects")
-			}
-			if req.URL == nil {
-				return errors.New("redirect target url is nil")
-			}
-			return ValidateDeviceURL(req.URL.String())
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
 	}
 }
@@ -258,10 +323,14 @@ func (m *Manager) Discover(ctx context.Context, timeout time.Duration) ([]Device
 			continue
 		}
 		m.mu.Lock()
-		if existing, ok := m.devices[dev.ID]; ok && existing.Manual {
-			dev.Manual = true
+		if existing, ok := m.devices[dev.ID]; ok {
+			if existing.Manual {
+				dev.Manual = true
+			}
+			m.devices[dev.ID] = dev
+		} else if len(m.devices) < maxCachedDevices {
+			m.devices[dev.ID] = dev
 		}
-		m.devices[dev.ID] = dev
 		m.mu.Unlock()
 	}
 	return m.Devices(), nil
@@ -277,6 +346,16 @@ func discoverSSDPLocations(ctx context.Context, targetAddr string, timeout time.
 		return nil
 	}
 	defer conn.Close()
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.SetReadDeadline(time.Now().Add(-time.Second))
+		case <-done:
+		}
+	}()
 
 	mx := int(timeout.Seconds())
 	if mx < 1 {
@@ -314,6 +393,9 @@ func discoverSSDPLocations(ctx context.Context, targetAddr string, timeout time.
 			if _, ok := seen[loc]; !ok {
 				seen[loc] = struct{}{}
 				locations = append(locations, loc)
+				if len(locations) >= maxSSDPLocationsPerScan {
+					break
+				}
 			}
 		}
 	}
@@ -335,7 +417,7 @@ func parseSSDPLocation(packet []byte) string {
 	return ""
 }
 
-// AddManualDevice validates descriptionURL (LAN/loopback only), fetches & parses the UPnP Device
+// AddManualDevice validates descriptionURL (LAN-only by default), fetches & parses the UPnP Device
 // Description XML, and stores the device in the manager cache.
 func (m *Manager) AddManualDevice(ctx context.Context, descriptionURL string) (Device, error) {
 	dev, err := m.fetchAndParseDevice(ctx, descriptionURL, true)
@@ -343,8 +425,27 @@ func (m *Manager) AddManualDevice(ctx context.Context, descriptionURL string) (D
 		return Device{}, err
 	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.devices[dev.ID]; !exists && len(m.devices) >= maxCachedDevices {
+		// Evict oldest non-manual device if possible, otherwise enforce cap.
+		var oldestID string
+		var oldestSeen int64
+		for id, d := range m.devices {
+			if d.Manual {
+				continue
+			}
+			if oldestID == "" || d.LastSeen < oldestSeen {
+				oldestID = id
+				oldestSeen = d.LastSeen
+			}
+		}
+		if oldestID != "" {
+			delete(m.devices, oldestID)
+		} else {
+			return Device{}, ErrDeviceLimitReached
+		}
+	}
 	m.devices[dev.ID] = dev
-	m.mu.Unlock()
 	return dev, nil
 }
 
@@ -391,11 +492,11 @@ type upnpRoot struct {
 }
 
 type upnpDevice struct {
-	DeviceType   string       `xml:"deviceType"`
-	FriendlyName string       `xml:"friendlyName"`
-	Manufacturer string       `xml:"manufacturer"`
-	ModelName    string       `xml:"modelName"`
-	UDN          string       `xml:"UDN"`
+	DeviceType   string        `xml:"deviceType"`
+	FriendlyName string        `xml:"friendlyName"`
+	Manufacturer string        `xml:"manufacturer"`
+	ModelName    string        `xml:"modelName"`
+	UDN          string        `xml:"UDN"`
 	Services     []upnpService `xml:"serviceList>service"`
 	Devices      []upnpDevice  `xml:"deviceList>device"`
 }
@@ -407,7 +508,7 @@ type upnpService struct {
 
 func (m *Manager) fetchAndParseDevice(ctx context.Context, rawDescURL string, manual bool) (Device, error) {
 	descURL := strings.TrimSpace(rawDescURL)
-	if err := ValidateDeviceURL(descURL); err != nil {
+	if err := m.validateDeviceURL(descURL); err != nil {
 		return Device{}, err
 	}
 
@@ -432,10 +533,23 @@ func (m *Manager) fetchAndParseDevice(ctx context.Context, rawDescURL string, ma
 		return Device{}, errors.New("cast: device description exceeds maximum size")
 	}
 
-	return parseDeviceDescription(descURL, raw, manual)
+	return parseDeviceDescriptionWithOpts(descURL, raw, manual, m.isLoopbackAllowed())
+}
+
+func sameDeviceHost(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	ha := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a.Hostname())), ".")
+	hb := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(b.Hostname())), ".")
+	return ha != "" && ha == hb
 }
 
 func parseDeviceDescription(descURL string, raw []byte, manual bool) (Device, error) {
+	return parseDeviceDescriptionWithOpts(descURL, raw, manual, false)
+}
+
+func parseDeviceDescriptionWithOpts(descURL string, raw []byte, manual, allowLoopback bool) (Device, error) {
 	var root upnpRoot
 	if err := xml.Unmarshal(raw, &root); err != nil {
 		return Device{}, fmt.Errorf("cast: parse UPnP XML: %w", err)
@@ -449,7 +563,10 @@ func parseDeviceDescription(descURL string, raw []byte, manual bool) (Device, er
 	if err != nil {
 		return Device{}, fmt.Errorf("cast: invalid base url: %w", err)
 	}
-	parsedDesc, _ := url.Parse(descURL)
+	parsedDesc, err := url.Parse(descURL)
+	if err != nil {
+		return Device{}, fmt.Errorf("cast: invalid description url: %w", err)
+	}
 
 	targetDev, avCtrl, rcCtrl := findRendererDevice(&root.Device)
 	if targetDev == nil || avCtrl == "" {
@@ -460,16 +577,28 @@ func parseDeviceDescription(descURL string, raw []byte, manual bool) (Device, er
 	if err != nil {
 		return Device{}, err
 	}
-	if err := ValidateDeviceURL(avURL); err != nil {
+	if err := validateDeviceURLWithOpts(avURL, allowLoopback); err != nil {
 		return Device{}, err
+	}
+	parsedAV, err := url.Parse(avURL)
+	if err != nil || !sameDeviceHost(parsedDesc, parsedAV) {
+		return Device{}, fmt.Errorf("%w: AVTransport controlURL host does not match description host", ErrInvalidDeviceURL)
 	}
 
 	var rcURL string
 	if rcCtrl != "" {
 		resolved, rErr := resolveControlURL(baseURL, rcCtrl)
-		if rErr == nil && ValidateDeviceURL(resolved) == nil {
-			rcURL = resolved
+		if rErr != nil {
+			return Device{}, rErr
 		}
+		if err := validateDeviceURLWithOpts(resolved, allowLoopback); err != nil {
+			return Device{}, err
+		}
+		parsedRC, pErr := url.Parse(resolved)
+		if pErr != nil || !sameDeviceHost(parsedDesc, parsedRC) {
+			return Device{}, fmt.Errorf("%w: RenderingControl controlURL host does not match description host", ErrInvalidDeviceURL)
+		}
+		rcURL = resolved
 	}
 
 	id := normalizeUDN(targetDev.UDN, descURL)
