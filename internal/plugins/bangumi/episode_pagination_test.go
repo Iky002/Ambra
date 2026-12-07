@@ -158,4 +158,80 @@ func TestFetchEpisode_StopsAtTotalBoundaryAndRespectsPageCap(t *testing.T) {
 			t.Fatalf("expected exactly %d page requests, got %d", maxEpisodePages, got)
 		}
 	})
+
+	t.Run("advances offset by actual page size when server clamps limit", func(t *testing.T) {
+		var requestedOffsets []int
+		const serverMaxPage = 30
+		const total = 85
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+			requestedOffsets = append(requestedOffsets, offset)
+			items := make([]bgmEpisode, 0, serverMaxPage)
+			for i := 0; i < serverMaxPage && offset+i < total; i++ {
+				epNum := offset + i + 1
+				items = append(items, bgmEpisode{
+					ID:     epNum,
+					Sort:   float64(epNum),
+					Ep:     float64(epNum),
+					NameCN: "第" + strconv.Itoa(epNum) + "话",
+				})
+			}
+			_ = json.NewEncoder(w).Encode(bgmEpisodesResponse{
+				Data:   items,
+				Total:  total,
+				Limit:  serverMaxPage,
+				Offset: offset,
+			})
+		}))
+		defer srv.Close()
+
+		p := New()
+		p.SetHTTPClient(srv.Client())
+		_ = p.Configure(map[string]any{"enabled": true, "base_url": srv.URL})
+
+		res, err := p.FetchMetadata(context.Background(), plugins.MediaQuery{
+			ItemType:      "Episode",
+			SeasonNumber:  1,
+			EpisodeNumber: 75,
+			ProviderIDs:   map[string]string{"Bangumi": "200"},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res == nil || res.Name != "第75话" {
+			t.Fatalf("expected 第75话, got %+v", res)
+		}
+		if len(requestedOffsets) != 3 || requestedOffsets[0] != 0 || requestedOffsets[1] != 30 || requestedOffsets[2] != 60 {
+			t.Fatalf("expected offsets [0 30 60], got %v", requestedOffsets)
+		}
+	})
+
+	t.Run("stops on short page when total <= 0 and on empty data", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			_ = json.NewEncoder(w).Encode(bgmEpisodesResponse{
+				Data:  []bgmEpisode{{ID: 1, Sort: 1, Ep: 1}},
+				Total: 0,
+			})
+		}))
+		defer srv.Close()
+
+		p := New()
+		p.SetHTTPClient(srv.Client())
+		_ = p.Configure(map[string]any{"enabled": true, "base_url": srv.URL})
+
+		res, err := p.FetchMetadata(context.Background(), plugins.MediaQuery{
+			ItemType:      "Episode",
+			SeasonNumber:  1,
+			EpisodeNumber: 5,
+			ProviderIDs:   map[string]string{"Bangumi": "201"},
+		})
+		if err != nil || res != nil {
+			t.Fatalf("expected (nil, nil), got (%+v, %v)", res, err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("expected 1 call when total<=0 and short page, got %d", got)
+		}
+	})
 }

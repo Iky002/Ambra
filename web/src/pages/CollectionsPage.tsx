@@ -171,13 +171,18 @@ export function CollectionsPage() {
       return api.setPlaylistVisibility(target.Id, !target.IsPublic)
     },
     onSuccess: async (res, target) => {
+      const nextIsPublic = res?.IsPublic ?? !target.IsPublic
+      queryClient.setQueryData<BaseItemDto | undefined>(
+        ['item', userId, target.Id],
+        (prev) => (prev ? { ...prev, IsPublic: nextIsPublic } : prev),
+      )
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['collections', userId] }),
-        queryClient.invalidateQueries({ queryKey: ['collection-detail', userId, target.Id] }),
+        queryClient.invalidateQueries({ queryKey: ['item', userId, target.Id] }),
       ])
       setFeedback({
         type: 'success',
-        message: res.IsPublic
+        message: nextIsPublic
           ? t('collectionsUi.playlistNowPublic')
           : t('collectionsUi.playlistNowPrivate'),
       })

@@ -16,6 +16,8 @@ import (
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
 
+const maxWatchlistPerUser = 5000
+
 type watchlistMutationResult struct {
 	InWatchlist bool `json:"InWatchlist"`
 	Count       int  `json:"Count"`
@@ -147,6 +149,7 @@ func (h *Handler) handleGetWatchlist(w http.ResponseWriter, r *http.Request) {
 		if dErr != nil || itemDTO == nil {
 			continue
 		}
+		h.hydratePlaylistVisibility(r.Context(), itemDTO)
 		if isNonAdmin {
 			dto.SanitizeItemPaths(itemDTO)
 		}
@@ -156,12 +159,12 @@ func (h *Handler) handleGetWatchlist(w http.ResponseWriter, r *http.Request) {
 	q := httpx.ParseQuery(r)
 	total := len(accessible)
 	startIndex := max(0, q.Int("StartIndex", 0))
-	limit := q.Int("Limit", 0)
+	limit := clampCollectionsLimit(q.Int("Limit", 0), maxCollectionsQueryLimit, maxCollectionsQueryLimit)
 	if startIndex >= total {
 		accessible = []dto.BaseItemDto{}
 	} else {
 		accessible = accessible[startIndex:]
-		if limit > 0 && limit < len(accessible) {
+		if limit < len(accessible) {
 			accessible = accessible[:limit]
 		}
 	}
@@ -212,15 +215,20 @@ func (h *Handler) handleAddWatchlistItem(w http.ResponseWriter, r *http.Request)
 		httpx.Error(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
+	normID := guid.Normalize(rec.ID)
 	exists := false
 	for _, existing := range ids {
-		if existing == rec.ID {
+		if existing == normID {
 			exists = true
 			break
 		}
 	}
 	if !exists {
-		ids = append(ids, rec.ID)
+		if len(ids) >= maxWatchlistPerUser {
+			httpx.Error(w, http.StatusBadRequest, "watchlist item limit reached")
+			return
+		}
+		ids = append(ids, normID)
 		if err := h.saveWatchlistIDs(r.Context(), userID, ids); err != nil {
 			slog.Error("failed to save watchlist", "user_id", userID, "error", err)
 			httpx.Error(w, http.StatusInternalServerError, "internal server error")

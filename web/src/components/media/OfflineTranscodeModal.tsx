@@ -89,8 +89,7 @@ export function OfflineTranscodeModal({
 
   const itemJobs = jobs.filter(
     (j) =>
-      !j.RequestedItemIds?.length ||
-      j.RequestedItemIds.includes(item.Id) ||
+      Boolean(j.RequestedItemIds?.includes(item.Id)) ||
       jobItems.some((ji) => ji.JobId === j.Id && ji.ItemId === item.Id),
   )
 
@@ -187,11 +186,7 @@ export function OfflineTranscodeModal({
                   const readyItems = jobItems.filter(
                     (ji) =>
                       ji.JobId === job.Id &&
-                      (ji.Status === 'ReadyToTransfer' ||
-                        ji.Status === 'Synced' ||
-                        ji.Status === 'Completed' ||
-                        job.Status === 'Completed' ||
-                        job.Status === 'ReadyToTransfer'),
+                      (ji.Status === 'Completed' || ji.Status === 'ReadyToTransfer'),
                   )
                   const progressPct = Math.min(100, Math.max(0, Math.round(job.Progress ?? 0)))
                   return (

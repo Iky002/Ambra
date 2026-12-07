@@ -19,7 +19,10 @@ import (
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 )
 
-const defaultCatchupDays = 7
+const (
+	defaultCatchupDays = 7
+	maxCatchupDuration = 24 * time.Hour
+)
 
 var catchupPlaceholderRe = regexp.MustCompile(`\$\{([^}]+)\}`)
 
@@ -186,6 +189,152 @@ func parseCatchupTimestamp(raw string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("invalid timestamp %q: expected RFC3339 or Unix seconds", raw)
 }
 
+type catchupCandidate struct {
+	ch              *ChannelInfo
+	catchupURL      string
+	allowPrivateLAN bool
+}
+
+func isCatchupTranscodeRequested(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	v := strings.TrimSpace(r.URL.Query().Get("catchup"))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+func (h *Handler) parseAndValidateCatchupRequest(r *http.Request, ch *ChannelInfo) (catchupURL string, start, end, now time.Time, allowPrivateLAN bool, errMsg string) {
+	if strings.TrimSpace(ch.Catchup) == "" && strings.TrimSpace(ch.CatchupSource) == "" {
+		return "", time.Time{}, time.Time{}, time.Time{}, false, "catchup is not enabled for this channel"
+	}
+
+	q := r.URL.Query()
+	rawStart := strings.TrimSpace(q.Get("start"))
+	if rawStart == "" {
+		return "", time.Time{}, time.Time{}, time.Time{}, false, "start parameter is required"
+	}
+	var err error
+	start, err = parseCatchupTimestamp(rawStart)
+	if err != nil {
+		return "", time.Time{}, time.Time{}, time.Time{}, false, fmt.Sprintf("invalid start parameter: %v", err)
+	}
+
+	now = h.nowUTC()
+	if rawEnd := strings.TrimSpace(q.Get("end")); rawEnd != "" {
+		end, err = parseCatchupTimestamp(rawEnd)
+		if err != nil {
+			return "", time.Time{}, time.Time{}, time.Time{}, false, fmt.Sprintf("invalid end parameter: %v", err)
+		}
+	} else {
+		end = now
+	}
+	if !end.After(start) {
+		return "", time.Time{}, time.Time{}, time.Time{}, false, "end must be after start"
+	}
+	if end.After(now.Add(5 * time.Minute)) {
+		return "", time.Time{}, time.Time{}, time.Time{}, false, "catchup end time cannot be in the future"
+	}
+	if end.Sub(start) > maxCatchupDuration {
+		return "", time.Time{}, time.Time{}, time.Time{}, false, "catchup duration cannot exceed 24 hours"
+	}
+
+	catchupDays := ch.CatchupDays
+	if catchupDays <= 0 {
+		catchupDays = defaultCatchupDays
+	}
+	earliest := now.Add(-time.Duration(catchupDays) * 24 * time.Hour)
+	if start.Before(earliest) {
+		return "", time.Time{}, time.Time{}, time.Time{}, false, fmt.Sprintf("requested catchup start is older than %d-day retention window", catchupDays)
+	}
+	if start.After(now.Add(5 * time.Minute)) {
+		return "", time.Time{}, time.Time{}, time.Time{}, false, "catchup start time cannot be in the future"
+	}
+
+	catchupURL, err = BuildCatchupURL(ch, start, end, now)
+	if err != nil {
+		return "", time.Time{}, time.Time{}, time.Time{}, false, err.Error()
+	}
+
+	allowPrivateLAN = h.channelAllowsPrivateLANForChannel(ch)
+	if err := h.validateStreamURL(catchupURL, allowPrivateLAN); err != nil {
+		slog.Warn("livetv: unsafe catchup stream url", "channel_id", ch.Id, "host", redactStreamURLHost(catchupURL))
+		return "", time.Time{}, time.Time{}, time.Time{}, false, "unsafe catchup stream url"
+	}
+	return catchupURL, start, end, now, allowPrivateLAN, ""
+}
+
+func (h *Handler) catchupCandidates(ch *ChannelInfo, primaryURL string, primaryAllowLAN bool, start, end, now time.Time) []catchupCandidate {
+	cands := []catchupCandidate{{
+		ch:              ch,
+		catchupURL:      primaryURL,
+		allowPrivateLAN: primaryAllowLAN,
+	}}
+	for _, alt := range h.findAlternateTunerChannels(ch) {
+		if strings.TrimSpace(alt.Catchup) == "" && strings.TrimSpace(alt.CatchupSource) == "" {
+			continue
+		}
+		altCopy := alt
+		altURL, err := BuildCatchupURL(&altCopy, start, end, now)
+		if err != nil {
+			continue
+		}
+		altAllowLAN := h.channelAllowsPrivateLANForChannel(&altCopy)
+		if h.validateStreamURL(altURL, altAllowLAN) != nil {
+			continue
+		}
+		cands = append(cands, catchupCandidate{
+			ch:              &altCopy,
+			catchupURL:      altURL,
+			allowPrivateLAN: altAllowLAN,
+		})
+	}
+	return cands
+}
+
+func (h *Handler) buildCatchupTranscodeParams(r *http.Request, ch *ChannelInfo, catchupURL string, start, end time.Time, allowPrivateLAN bool) (transcode.SessionParams, url.Values) {
+	params, childQ := h.buildChannelTranscodeParams(r, ch)
+	params.ItemID = "livetv-catchup-" + ch.Id
+	params.InputPath = catchupURL
+	params.DisallowPrivateLAN = !allowPrivateLAN
+	if dur := end.Sub(start).Seconds(); dur > 0 {
+		params.DurationSec = dur
+	}
+	childQ.Set("catchup", "1")
+	childQ.Set("start", strconv.FormatInt(start.UTC().Unix(), 10))
+	childQ.Set("end", strconv.FormatInt(end.UTC().Unix(), 10))
+	return params, childQ
+}
+
+func (h *Handler) prepareCatchupTranscodeSession(w http.ResponseWriter, r *http.Request, ch *ChannelInfo, catchupURL string, start, end, now time.Time, allowPrivateLAN bool) (*ChannelInfo, transcode.SessionParams, url.Values, func(), bool) {
+	leaseTTL := h.leaseTTL
+	if leaseTTL <= 0 {
+		leaseTTL = defaultLiveStreamLeaseTTL
+	}
+	cands := h.catchupCandidates(ch, catchupURL, allowPrivateLAN, start, end, now)
+	for _, cand := range cands {
+		params, childQ := h.buildCatchupTranscodeParams(r, cand.ch, cand.catchupURL, start, end, cand.allowPrivateLAN)
+		sessKey := transcode.SessionKey(params)
+		releaseSlot := func() {}
+		if h.cfg != nil {
+			if limit := h.cfg.Snapshot().SimultaneousStreamLimit; limit > 0 {
+				rel, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, sessKey)
+				if !allowed {
+					httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
+					return nil, transcode.SessionParams{}, nil, nil, false
+				}
+				releaseSlot = rel
+			}
+		}
+		if _, acquired := h.tryAcquireTunerLease(cand.ch.TunerHostId, "catchup-transcode:"+sessKey, leaseTTL, false); acquired {
+			h.transcodeMgr.TouchSession(sessKey)
+			return cand.ch, params, childQ, releaseSlot, true
+		}
+		releaseSlot()
+	}
+	httpx.Error(w, http.StatusTooManyRequests, "all tuner slots are currently in use")
+	return nil, transcode.SessionParams{}, nil, nil, false
+}
+
 func (h *Handler) handleChannelCatchup(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("Id")
 	ch, ok := h.GetChannelByID(id)
@@ -201,92 +350,38 @@ func (h *Handler) handleChannelCatchup(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusForbidden, "Remote access is disabled")
 		return
 	}
-	if strings.TrimSpace(ch.Catchup) == "" && strings.TrimSpace(ch.CatchupSource) == "" {
-		httpx.Error(w, http.StatusBadRequest, "catchup is not enabled for this channel")
-		return
-	}
 
-	q := r.URL.Query()
-	rawStart := strings.TrimSpace(q.Get("start"))
-	if rawStart == "" {
-		httpx.Error(w, http.StatusBadRequest, "start parameter is required")
-		return
-	}
-	start, err := parseCatchupTimestamp(rawStart)
-	if err != nil {
-		httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("invalid start parameter: %v", err))
-		return
-	}
-
-	now := h.nowUTC()
-	var end time.Time
-	if rawEnd := strings.TrimSpace(q.Get("end")); rawEnd != "" {
-		end, err = parseCatchupTimestamp(rawEnd)
-		if err != nil {
-			httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("invalid end parameter: %v", err))
-			return
-		}
-	} else {
-		end = now
-	}
-	if !end.After(start) {
-		httpx.Error(w, http.StatusBadRequest, "end must be after start")
-		return
-	}
-
-	catchupDays := ch.CatchupDays
-	if catchupDays <= 0 {
-		catchupDays = defaultCatchupDays
-	}
-	earliest := now.Add(-time.Duration(catchupDays) * 24 * time.Hour)
-	if start.Before(earliest) {
-		httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("requested catchup start is older than %d-day retention window", catchupDays))
-		return
-	}
-	if start.After(now.Add(5 * time.Minute)) {
-		httpx.Error(w, http.StatusBadRequest, "catchup start time cannot be in the future")
-		return
-	}
-
-	catchupURL, err := BuildCatchupURL(ch, start, end, now)
-	if err != nil {
-		httpx.Error(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	allowPrivateLAN := h.channelAllowsPrivateLANForChannel(ch)
-	if err := h.validateStreamURL(catchupURL, allowPrivateLAN); err != nil {
-		slog.Warn("livetv: unsafe catchup stream url", "channel_id", ch.Id, "host", redactStreamURLHost(catchupURL))
-		httpx.Error(w, http.StatusBadRequest, "unsafe catchup stream url")
+	catchupURL, start, end, now, allowPrivateLAN, errMsg := h.parseAndValidateCatchupRequest(r, ch)
+	if errMsg != "" {
+		httpx.Error(w, http.StatusBadRequest, errMsg)
 		return
 	}
 
 	if isTranscodeRequested(r) {
-		h.handleCatchupTranscode(w, r, ch, catchupURL, start, end, allowPrivateLAN)
+		h.handleCatchupTranscode(w, r, ch, catchupURL, start, end, now, allowPrivateLAN)
 		return
 	}
 
 	// Enforce TunerCount across active LiveTV streams and DVR recordings.
+	// Only fail over to alternate channels that have valid catchup config and URL.
 	releaseTuner := func() {}
 	if r.Method != http.MethodHead {
-		leaseID := "catchup:" + ch.Id + ":" + guid.New()
-		resolvedCh, rel, acquired := h.acquireChannelTunerLease(ch, func(c *ChannelInfo) string {
-			return leaseID
-		}, 0, false)
+		cands := h.catchupCandidates(ch, catchupURL, allowPrivateLAN, start, end, now)
+		acquired := false
+		for _, cand := range cands {
+			leaseID := "catchup:" + cand.ch.Id + ":" + guid.New()
+			if rel, ok := h.tryAcquireTunerLease(cand.ch.TunerHostId, leaseID, 0, false); ok {
+				ch = cand.ch
+				catchupURL = cand.catchupURL
+				allowPrivateLAN = cand.allowPrivateLAN
+				releaseTuner = rel
+				acquired = true
+				break
+			}
+		}
 		if !acquired {
 			httpx.Error(w, http.StatusTooManyRequests, "all tuner slots are currently in use")
 			return
-		}
-		releaseTuner = rel
-		if resolvedCh != nil && resolvedCh.Id != ch.Id && (strings.TrimSpace(resolvedCh.Catchup) != "" || strings.TrimSpace(resolvedCh.CatchupSource) != "") {
-			if altURL, altErr := BuildCatchupURL(resolvedCh, start, end, now); altErr == nil {
-				altAllowLAN := h.channelAllowsPrivateLANForChannel(resolvedCh)
-				if h.validateStreamURL(altURL, altAllowLAN) == nil {
-					catchupURL = altURL
-					allowPrivateLAN = altAllowLAN
-					ch = resolvedCh
-				}
-			}
 		}
 	}
 	defer releaseTuner()
@@ -299,7 +394,7 @@ func (h *Handler) handleChannelCatchup(w http.ResponseWriter, r *http.Request) {
 	h.proxyDirectCatchupStream(w, r, ch.Id, catchupURL, allowPrivateLAN, now.Unix(), streamUID, streamTH)
 }
 
-func (h *Handler) handleCatchupTranscode(w http.ResponseWriter, r *http.Request, ch *ChannelInfo, catchupURL string, start, end time.Time, allowPrivateLAN bool) {
+func (h *Handler) handleCatchupTranscode(w http.ResponseWriter, r *http.Request, ch *ChannelInfo, catchupURL string, start, end, now time.Time, allowPrivateLAN bool) {
 	if !h.canCallerTranscodeVideo(r) {
 		httpx.Error(w, http.StatusForbidden, "Video transcoding is disabled for this user")
 		return
@@ -309,41 +404,13 @@ func (h *Handler) handleCatchupTranscode(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	params, childQ := h.buildChannelTranscodeParams(r, ch)
-	params.ItemID = "livetv-catchup-" + ch.Id
-	params.InputPath = catchupURL
-	params.DisallowPrivateLAN = !allowPrivateLAN
-	if dur := end.Sub(start).Seconds(); dur > 0 {
-		params.DurationSec = dur
-	}
-
-	sessKey := transcode.SessionKey(params)
-	releaseSlot := func() {}
-	if h.cfg != nil {
-		if limit := h.cfg.Snapshot().SimultaneousStreamLimit; limit > 0 {
-			rel, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, sessKey)
-			if !allowed {
-				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
-				return
-			}
-			releaseSlot = rel
-		}
+	resolvedCh, params, childQ, releaseSlot, ok := h.prepareCatchupTranscodeSession(w, r, ch, catchupURL, start, end, now, allowPrivateLAN)
+	if !ok {
+		return
 	}
 	defer releaseSlot()
 
-	leaseTTL := h.leaseTTL
-	if leaseTTL <= 0 {
-		leaseTTL = defaultLiveStreamLeaseTTL
-	}
-	if _, _, acquired := h.acquireChannelTunerLease(ch, func(_ *ChannelInfo) string {
-		return "catchup-transcode:" + sessKey
-	}, leaseTTL, false); !acquired {
-		httpx.Error(w, http.StatusTooManyRequests, "all tuner slots are currently in use")
-		return
-	}
-
-	h.transcodeMgr.TouchSession(sessKey)
-	h.serveTranscodedChannelHLSMasterWithParams(w, ch, params, childQ, true)
+	h.serveTranscodedChannelHLSMasterWithParams(w, resolvedCh, params, childQ, true)
 }
 
 func (h *Handler) proxyDirectCatchupStream(w http.ResponseWriter, r *http.Request, channelID, catchupURL string, allowPrivateLAN bool, sessionIAT int64, streamUID, streamTH string) {

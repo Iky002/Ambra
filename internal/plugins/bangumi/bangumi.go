@@ -497,8 +497,8 @@ func (p *Provider) fetchEpisode(ctx context.Context, snap providerSnapshot, subj
 	}
 	want := float64(episodeNum)
 
+	offset := 0
 	for page := 0; page < maxEpisodePages; page++ {
-		offset := page * episodePageLimit
 		params := url.Values{}
 		params.Set("subject_id", subjectID)
 		params.Set("type", strconv.Itoa(epType))
@@ -540,10 +540,15 @@ func (p *Provider) fetchEpisode(ctx context.Context, snap providerSnapshot, subj
 			}
 		}
 
-		if len(parsed.Data) == 0 || len(parsed.Data) < episodePageLimit {
+		if len(parsed.Data) == 0 {
 			break
 		}
-		if parsed.Total > 0 && offset+len(parsed.Data) >= parsed.Total {
+		offset += len(parsed.Data)
+		if parsed.Total > 0 {
+			if offset >= parsed.Total {
+				break
+			}
+		} else if len(parsed.Data) < episodePageLimit {
 			break
 		}
 	}

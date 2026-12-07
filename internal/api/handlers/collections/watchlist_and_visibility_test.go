@@ -405,3 +405,102 @@ func TestWatchlistAndVisibility_EdgeCasesAndErrors(t *testing.T) {
 	}
 }
 
+func TestPlaylistVisibilityHydrationAndWatchlistCapAndLimitClamp(t *testing.T) {
+	h, mux, store, repo, _, authSvc := setupWatchlistAndVisibilityTest(t)
+	ctx := context.Background()
+	alice, err := authSvc.CreateUser(ctx, "alice_cap", "pw123", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceTok, err := authSvc.AuthenticateByName(ctx, "alice_cap", "pw123", "", auth.ClientInfo{DeviceID: "d-cap"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Create a public playlist and a private (unset) playlist, verify GET /Playlists hydrates IsPublic.
+	pubPL, err := repo.CreatePlaylist(ctx, "Hydrated Public", "Video", alice.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privPL, err := repo.CreatePlaylist(ctx, "Hydrated Private", "Video", alice.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.setPlaylistVisibility(ctx, pubPL.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	listRec := doAuthJSON(t, mux, aliceTok.AccessToken, http.MethodGet, "/Playlists", nil)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /Playlists: %d %s", listRec.Code, listRec.Body.String())
+	}
+	var listRes dto.QueryResult[dto.BaseItemDto]
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listRes); err != nil {
+		t.Fatal(err)
+	}
+	byID := make(map[string]dto.BaseItemDto, len(listRes.Items))
+	for _, it := range listRes.Items {
+		byID[guid.Normalize(it.Id)] = it
+	}
+	if p := byID[guid.Normalize(pubPL.ID)]; p.IsPublic == nil || !*p.IsPublic {
+		t.Fatalf("expected GET /Playlists to hydrate IsPublic=true for public playlist, got %v", p.IsPublic)
+	}
+	if p := byID[guid.Normalize(privPL.ID)]; p.IsPublic == nil || *p.IsPublic {
+		t.Fatalf("expected GET /Playlists to hydrate IsPublic=false for unset playlist, got %v", p.IsPublic)
+	}
+
+	// 2. Add both playlists to watchlist, verify GET /api/watchlist hydrates IsPublic and clamps Limit.
+	if rec := doAuthJSON(t, mux, aliceTok.AccessToken, http.MethodPost, "/api/watchlist/"+pubPL.ID, nil); rec.Code != http.StatusOK {
+		t.Fatalf("add pubPL to watchlist: %d", rec.Code)
+	}
+	if rec := doAuthJSON(t, mux, aliceTok.AccessToken, http.MethodPost, "/api/watchlist/"+privPL.ID, nil); rec.Code != http.StatusOK {
+		t.Fatalf("add privPL to watchlist: %d", rec.Code)
+	}
+	wlRec := doAuthJSON(t, mux, aliceTok.AccessToken, http.MethodGet, "/api/watchlist?Limit=999999", nil)
+	if wlRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/watchlist: %d", wlRec.Code)
+	}
+	var wlRes dto.QueryResult[dto.BaseItemDto]
+	if err := json.Unmarshal(wlRec.Body.Bytes(), &wlRes); err != nil {
+		t.Fatal(err)
+	}
+	if wlRes.TotalRecordCount != 2 || len(wlRes.Items) != 2 {
+		t.Fatalf("expected 2 watchlist items, got total=%d len=%d", wlRes.TotalRecordCount, len(wlRes.Items))
+	}
+	if wlRes.Items[0].IsPublic == nil || !*wlRes.Items[0].IsPublic {
+		t.Fatalf("expected watchlist item 0 IsPublic=true, got %v", wlRes.Items[0].IsPublic)
+	}
+	if wlRes.Items[1].IsPublic == nil || *wlRes.Items[1].IsPublic {
+		t.Fatalf("expected watchlist item 1 IsPublic=false, got %v", wlRes.Items[1].IsPublic)
+	}
+	wlLimRec := doAuthJSON(t, mux, aliceTok.AccessToken, http.MethodGet, "/api/watchlist?Limit=1", nil)
+	var wlLimRes dto.QueryResult[dto.BaseItemDto]
+	_ = json.Unmarshal(wlLimRec.Body.Bytes(), &wlLimRes)
+	if wlLimRes.TotalRecordCount != 2 || len(wlLimRes.Items) != 1 {
+		t.Fatalf("expected Limit=1 to return 1 of 2 items, got %+v", wlLimRes)
+	}
+
+	// 3. Per-user watchlist cap (maxWatchlistPerUser = 5000): adding a new item at cap returns 400; existing item stays 200.
+	fullIDs := make([]string, maxWatchlistPerUser)
+	fullIDs[0] = guid.Normalize(pubPL.ID)
+	for i := 1; i < maxWatchlistPerUser; i++ {
+		fullIDs[i] = guid.New()
+	}
+	rawFull, _ := json.Marshal(fullIDs)
+	if _, err := store.Writer.ExecContext(ctx,
+		`INSERT OR REPLACE INTO server_config(key, value_json, updated_at) VALUES(?, ?, 1)`,
+		watchlistConfigKey(alice.ID), string(rawFull),
+	); err != nil {
+		t.Fatal(err)
+	}
+	// Adding already-present item is idempotent (200)
+	if rec := doAuthJSON(t, mux, aliceTok.AccessToken, http.MethodPost, "/api/watchlist/"+pubPL.ID, nil); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 idempotent add for existing item at cap, got %d: %s", rec.Code, rec.Body.String())
+	}
+	// Adding a brand-new item exceeds cap -> 400
+	if rec := doAuthJSON(t, mux, aliceTok.AccessToken, http.MethodPost, "/api/watchlist/"+privPL.ID, nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when watchlist reaches maxWatchlistPerUser=%d, got %d: %s", maxWatchlistPerUser, rec.Code, rec.Body.String())
+	}
+}
+
+

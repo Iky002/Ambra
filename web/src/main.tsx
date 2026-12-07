@@ -16,10 +16,15 @@ async function bootstrap() {
   )
 
   if (import.meta.env.PROD && typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-    window.addEventListener('load', () => {
+    const registerSw = () => {
       const swUrl = `${import.meta.env.BASE_URL}sw.js`
       navigator.serviceWorker.register(swUrl).catch(() => undefined)
-    })
+    }
+    if (document.readyState === 'complete') {
+      registerSw()
+    } else {
+      window.addEventListener('load', registerSw, { once: true })
+    }
   }
 }
 

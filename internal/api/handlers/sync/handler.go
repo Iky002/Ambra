@@ -747,12 +747,13 @@ func (h *Handler) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !u.IsAdmin && !u.Policy.IsAdministrator {
-			if !u.Policy.EnableSyncTranscoding {
-				httpx.Error(w, http.StatusForbidden, "offline sync transcoding is disabled for this user")
-				return
-			}
 			if !u.Policy.EnableContentDownloading {
 				httpx.Error(w, http.StatusForbidden, "content downloading is disabled")
+				return
+			}
+			wantTranscode, _ := needsSyncTranscode(req.Quality, req.Bitrate)
+			if wantTranscode && !u.Policy.EnableSyncTranscoding {
+				httpx.Error(w, http.StatusForbidden, "offline sync transcoding is disabled for this user")
 				return
 			}
 		}

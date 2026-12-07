@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Loader2, Search } from 'lucide-react'
-import { useSearchParams } from 'react-router-dom'
+import { Loader2, Search, Tv } from 'lucide-react'
+import { Link, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
-import type { BaseItemDto } from '../api/types'
+import type { BaseItemDto, LiveTvChannelInfo } from '../api/types'
 import { MediaCard } from '../components/MediaCard'
 import { QueryErrorState } from '../components/QueryErrorState'
 import { useAuth } from '../context/AuthContext'
@@ -83,6 +83,8 @@ export function SearchPage() {
   }, [input, urlQuery, setSearchParams])
 
   const activePill = TYPE_PILLS.find((p) => p.id === typeFilter) || TYPE_PILLS[0]
+  const includeLiveTv = typeFilter === 'all' || typeFilter === 'LiveTvChannel'
+  const isLiveTvOnly = typeFilter === 'LiveTvChannel'
 
   const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['searchItems', auth?.userId, debounced, activePill.includeItemTypes],
@@ -92,10 +94,40 @@ export function SearchPage() {
         includeItemTypes: activePill.includeItemTypes,
         limit: 48,
       }),
-    enabled: debounced.length > 0,
+    enabled: debounced.length > 0 && !isLiveTvOnly,
   })
 
-  const items = data?.Items || []
+  const {
+    data: liveTvData,
+    isLoading: liveTvLoading,
+    isError: liveTvIsError,
+    error: liveTvError,
+    refetch: refetchLiveTv,
+  } = useQuery({
+    queryKey: ['searchLiveTvChannels', auth?.userId],
+    queryFn: () => api.getLiveTvChannels(200),
+    enabled: debounced.length > 0 && includeLiveTv,
+    retry: false,
+  })
+
+  const items = isLiveTvOnly ? [] : data?.Items || []
+  const normalizedQuery = debounced.toLowerCase()
+  const existingIds = new Set(items.map((it) => it.Id))
+  const matchingChannels: LiveTvChannelInfo[] =
+    includeLiveTv && normalizedQuery
+      ? (liveTvData?.Items || []).filter((ch) => {
+          if (existingIds.has(ch.Id)) return false
+          const nameMatch = ch.Name?.toLowerCase().includes(normalizedQuery)
+          const numberMatch = ch.Number?.toLowerCase().includes(normalizedQuery)
+          return Boolean(nameMatch || numberMatch)
+        })
+      : []
+
+  const effectiveLoading = isLiveTvOnly ? liveTvLoading : isLoading
+  const effectiveIsError = isLiveTvOnly ? liveTvIsError : isError
+  const effectiveError = isLiveTvOnly ? liveTvError : error
+  const effectiveRefetch = isLiveTvOnly ? refetchLiveTv : refetch
+  const totalResults = items.length + matchingChannels.length
 
   return (
     <div className="space-y-6 px-4 pt-6 lg:px-8">
@@ -145,23 +177,53 @@ export function SearchPage() {
           <kbd className="rounded bg-white/10 px-1.5 py-0.5 text-zinc-300">⌘K</kbd>{' '}
           {t('search.multiKeywordHintSuffix')}
         </div>
-      ) : isLoading ? (
+      ) : effectiveLoading ? (
         <div className="flex h-48 items-center justify-center">
           <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
         </div>
-      ) : isError ? (
+      ) : effectiveIsError ? (
         <QueryErrorState
           compact
           title={t('search.requestFailedTitle')}
-          error={error}
-          onRetry={() => void refetch()}
+          error={effectiveError}
+          onRetry={() => void effectiveRefetch()}
         />
-      ) : items.length === 0 ? (
+      ) : totalResults === 0 ? (
         <div className="rounded-2xl border border-white/6 bg-white/[0.02] py-16 text-center text-sm text-zinc-500">
           {t('search.noResults')}
         </div>
       ) : (
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+          {matchingChannels.map((ch) => (
+            <Link
+              key={`livetv-${ch.Id}`}
+              to={`/livetv?channel=${encodeURIComponent(ch.Id)}`}
+              className="group relative flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/70 transition-all hover:-translate-y-0.5 hover:border-amber-400/50 hover:shadow-lg hover:shadow-black/40"
+            >
+              <div className="relative flex aspect-[2/3] w-full items-center justify-center bg-zinc-950/80 p-4">
+                {ch.ImageUrl ? (
+                  <img
+                    src={ch.ImageUrl}
+                    alt={ch.Name}
+                    className="max-h-full max-w-full object-contain transition-transform duration-300 group-hover:scale-105"
+                  />
+                ) : (
+                  <Tv className="h-10 w-10 text-amber-400/70" />
+                )}
+                {ch.Number && (
+                  <span className="absolute left-2 top-2 rounded-md bg-black/75 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-300 ring-1 ring-amber-400/30 backdrop-blur-md">
+                    #{ch.Number}
+                  </span>
+                )}
+              </div>
+              <div className="space-y-0.5 p-3">
+                <p className="truncate text-sm font-medium text-zinc-100 group-hover:text-amber-300">
+                  {ch.Name}
+                </p>
+                <p className="truncate text-xs text-zinc-400">{t('search.typeLiveTvChannel')}</p>
+              </div>
+            </Link>
+          ))}
           {items.map((item) => (
             <MediaCard key={item.Id} item={item} linkTo={resolveSearchItemLink(item)} />
           ))}

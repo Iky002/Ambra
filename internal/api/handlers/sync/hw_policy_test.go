@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ambra-media/ambra/internal/api/middleware"
 	"github.com/ambra-media/ambra/internal/config"
@@ -111,14 +112,46 @@ func TestSyncDefaultOffPolicyEnforcementAndEnableSyncTranscoding(t *testing.T) {
 		return rec
 	}
 
-	// Default regular user -> 403 with exact message on POST /Sync/Jobs
+	// Default regular user (EnableContentDownloading=false, EnableSyncTranscoding=false) -> 403 'content downloading is disabled'
 	recDef := doJSON(defaultUser, http.MethodPost, "/Sync/Jobs", map[string]any{
 		"TargetId": "dev-1",
 		"Quality":  "original",
 		"ItemIds":  []string{movie.ID},
 	})
-	if recDef.Code != http.StatusForbidden || !strings.Contains(recDef.Body.String(), "offline sync transcoding is disabled for this user") {
-		t.Fatalf("expected 403 'offline sync transcoding is disabled for this user', got %d: %s", recDef.Code, recDef.Body.String())
+	if recDef.Code != http.StatusForbidden || !strings.Contains(recDef.Body.String(), "content downloading is disabled") {
+		t.Fatalf("expected 403 'content downloading is disabled', got %d: %s", recDef.Code, recDef.Body.String())
+	}
+
+	// Download-only user (EnableContentDownloading=true, EnableSyncTranscoding=false):
+	//   - Quality: "original" -> 200 OK
+	//   - Quality: "720p" -> 403 'offline sync transcoding is disabled for this user'
+	dlOnlyPol := sqlite.DefaultUserPolicy(false)
+	dlOnlyPol.EnableContentDownloading = true
+	dlOnlyPol.EnableSyncTranscoding = false
+	dlOnlyUser := &sqlite.UserRecord{
+		ID:     guid.New(),
+		Name:   "dl_only_user",
+		Policy: dlOnlyPol,
+		Config: sqlite.DefaultUserConfig(),
+	}
+	if err := userRepo.CreateUser(ctx, dlOnlyUser); err != nil {
+		t.Fatal(err)
+	}
+	recOrig := doJSON(dlOnlyUser, http.MethodPost, "/Sync/Jobs", map[string]any{
+		"TargetId": "dev-orig",
+		"Quality":  "original",
+		"ItemIds":  []string{movie.ID},
+	})
+	if recOrig.Code != http.StatusOK {
+		t.Fatalf("expected 200 for original sync job when EnableContentDownloading=true & EnableSyncTranscoding=false, got %d: %s", recOrig.Code, recOrig.Body.String())
+	}
+	rec720p := doJSON(dlOnlyUser, http.MethodPost, "/Sync/Jobs", map[string]any{
+		"TargetId": "dev-720p",
+		"Quality":  "720p",
+		"ItemIds":  []string{movie.ID},
+	})
+	if rec720p.Code != http.StatusForbidden || !strings.Contains(rec720p.Body.String(), "offline sync transcoding is disabled for this user") {
+		t.Fatalf("expected 403 'offline sync transcoding is disabled for this user' for 720p job, got %d: %s", rec720p.Code, rec720p.Body.String())
 	}
 
 	// Default regular user -> 403 on GET /Sync/Items/Ready
@@ -207,7 +240,7 @@ func TestBuildSyncFFmpegArgsWithHWAndHDRTonemapAndFallback(t *testing.T) {
 		t.Fatalf("expected software HDR tonemap + libx264, got: %s", swHDR)
 	}
 
-	// 3. VAAPI SDR & HDR (with tonemap_vaapi and without tonemap_vaapi)
+	// 3. VAAPI SDR & HDR (with tonemap_vaapi, with zscale+tonemap, and without tonemap filter)
 	vaapiCaps := &transcode.HWCapabilities{
 		PreferredH264Encoder: "h264_vaapi",
 		VAAPIDevice:          "/dev/dri/renderD129",
@@ -223,11 +256,19 @@ func TestBuildSyncFFmpegArgsWithHWAndHDRTonemapAndFallback(t *testing.T) {
 	}
 	vaapiNoTM := &transcode.HWCapabilities{
 		PreferredH264Encoder: "h264_vaapi",
-		Filters:              map[string]bool{"zscale": true},
+		Filters:              map[string]bool{"zscale": true, "tonemap": true},
 	}
 	vaapiSWFallbackTM := strings.Join(buildSyncFFmpegArgsWithHW("/media/hdr.mkv", "/tmp/o.mp4", "Video", 4_000_000, vaapiNoTM, true), " ")
 	if !strings.Contains(vaapiSWFallbackTM, "zscale=t=linear:npl=100,tonemap=hable") || !strings.Contains(vaapiSWFallbackTM, "format=nv12,hwupload") {
 		t.Fatalf("expected VAAPI SW tonemap + hwupload, got: %s", vaapiSWFallbackTM)
+	}
+	vaapiMissingTonemap := &transcode.HWCapabilities{
+		PreferredH264Encoder: "h264_vaapi",
+		Filters:              map[string]bool{"zscale": true},
+	}
+	vaapiNoSWFilter := strings.Join(buildSyncFFmpegArgsWithHW("/media/hdr.mkv", "/tmp/o.mp4", "Video", 4_000_000, vaapiMissingTonemap, true), " ")
+	if strings.Contains(vaapiNoSWFilter, "zscale=") || strings.Contains(vaapiNoSWFilter, "tonemap=") || !strings.Contains(vaapiNoSWFilter, "format=nv12,hwupload") {
+		t.Fatalf("expected VAAPI without tonemap filter to skip zscale/tonemap while keeping hwupload, got: %s", vaapiNoSWFilter)
 	}
 
 	// 4. NVENC SDR & HDR (with and without tonemap_cuda)
@@ -306,10 +347,10 @@ func TestSyncWorkerHWTranscodeHDRAndSoftwareFallbackRetry(t *testing.T) {
 		t.Fatal("expected SDR/empty not to be detected as HDR")
 	}
 
-	// Wire transcode.Manager with NVENC capabilities.
+	// Wire transcode.Manager with NVENC capabilities including zscale+tonemap.
 	mgr := transcode.NewManager(config.Default(tmp), transcode.WithCapabilities(&transcode.HWCapabilities{
 		PreferredH264Encoder: "h264_nvenc",
-		Filters:              map[string]bool{"tonemap_cuda": true},
+		Filters:              map[string]bool{"tonemap_cuda": true, "zscale": true, "tonemap": true},
 	}))
 	defer mgr.Close()
 	h.SetTranscodeManager(mgr)
@@ -346,18 +387,26 @@ printf 'FALLBACK-SW-MP4' > "$last"
 	h.state.Jobs = append(h.state.Jobs, job)
 	h.state.JobItems = append(h.state.JobItems, ji)
 	h.mu.Unlock()
+	h.wakeWorker()
 
-	h.processQueuedSyncItem(ctx, &queuedSyncWork{
-		job:       job,
-		jobItem:   ji,
-		srcPath:   srcFile,
-		mediaType: "Video",
-		bitrate:   4_000_000,
-	})
+	waitReady := func(id string) *SyncJobItem {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			got, found, _ := h.GetJobItemForCaller(id, "", true)
+			if found && got.Status == "ReadyToTransfer" {
+				return got
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		got, _, _ := h.GetJobItemForCaller(id, "", true)
+		t.Fatalf("timed out waiting for ReadyToTransfer, got %+v", got)
+		return got
+	}
 
-	gotJI, found, _ := h.GetJobItemForCaller(jiID, "", true)
-	if !found || gotJI.Status != "ReadyToTransfer" || !gotJI.Transcoded {
-		t.Fatalf("expected ReadyToTransfer after HW->SW fallback retry, got %+v", gotJI)
+	gotJI := waitReady(jiID)
+	if !gotJI.Transcoded {
+		t.Fatalf("expected Transcoded=true after HW->SW fallback retry, got %+v", gotJI)
 	}
 	logBytes, err := os.ReadFile(argsLog)
 	if err != nil {
@@ -369,6 +418,34 @@ printf 'FALLBACK-SW-MP4' > "$last"
 	}
 	if !strings.Contains(logStr, "-c:v libx264") || !strings.Contains(logStr, "-preset veryfast") || !strings.Contains(logStr, "tonemap=hable") {
 		t.Fatalf("expected fallback retry to use libx264 -preset veryfast + software tonemap, got:\n%s", logStr)
+	}
+
+	// Verify software fallback retry omits zscale+tonemap when caps.Filters lacks them.
+	_ = os.Remove(argsLog)
+	h.SetHWCapabilities(&transcode.HWCapabilities{
+		PreferredH264Encoder: "h264_nvenc",
+		Filters:              map[string]bool{"tonemap_cuda": true},
+	})
+	jobID2 := guid.New()
+	jiID2 := guid.New()
+	job2 := SyncJob{Id: jobID2, Quality: "medium", Bitrate: 4_000_000, Status: "Queued"}
+	ji2 := SyncJobItem{Id: jiID2, JobId: jobID2, ItemId: hdrItem.ID, MediaType: "Video", SourcePath: srcFile, Status: "Queued"}
+	h.mu.Lock()
+	h.state.Jobs = append(h.state.Jobs, job2)
+	h.state.JobItems = append(h.state.JobItems, ji2)
+	h.mu.Unlock()
+	h.wakeWorker()
+	_ = waitReady(jiID2)
+	logBytes2, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines2 := strings.Split(strings.TrimSpace(string(logBytes2)), "\n")
+	if len(lines2) < 2 {
+		t.Fatalf("expected 2 ffmpeg invocations (HW + SW retry), got:\n%s", string(logBytes2))
+	}
+	if !strings.Contains(lines2[1], "-c:v libx264") || strings.Contains(lines2[1], "zscale=") || strings.Contains(lines2[1], "tonemap=hable") {
+		t.Fatalf("expected SW fallback retry without zscale/tonemap filters to omit software tonemap, got:\n%s", lines2[1])
 	}
 
 	// Verify non-HDR and empty itemID paths for isSyncItemHDR.
