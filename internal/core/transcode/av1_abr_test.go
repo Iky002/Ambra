@@ -2,8 +2,11 @@ package transcode
 
 import (
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
 
 func TestBuildHWCapabilities_AV1ProbingAndPriority(t *testing.T) {
@@ -114,31 +117,31 @@ func TestBuildFFmpegArgs_AV1Encoders(t *testing.T) {
 			caps:     SoftwareOnlyCapabilities(),
 			crf:      30,
 			wantEnc:  "libsvtav1",
-			wantFlag: []string{"-c:v libsvtav1", "-preset 8", "-pix_fmt yuv420p", "-crf 30", "-b:v 4000000"},
+			wantFlag: []string{"-c:v libsvtav1", "-preset 8", "-pix_fmt yuv420p", "-b:v 4000000", "-hls_segment_type fmp4"},
 		},
 		{
 			name:     "av1_nvenc",
 			caps:     &HWCapabilities{PreferredHWAccel: "cuda", PreferredAV1Encoder: "av1_nvenc"},
 			wantEnc:  "av1_nvenc",
-			wantFlag: []string{"-hwaccel cuda", "-c:v av1_nvenc", "-preset p4", "-b:v 4000000"},
+			wantFlag: []string{"-hwaccel cuda", "-c:v av1_nvenc", "-preset p4", "-b:v 4000000", "-hls_segment_type fmp4"},
 		},
 		{
 			name:     "av1_qsv",
 			caps:     &HWCapabilities{PreferredHWAccel: "qsv", PreferredAV1Encoder: "av1_qsv"},
 			wantEnc:  "av1_qsv",
-			wantFlag: []string{"-hwaccel qsv", "-c:v av1_qsv", "-preset medium", "-b:v 4000000"},
+			wantFlag: []string{"-hwaccel qsv", "-c:v av1_qsv", "-preset medium", "-b:v 4000000", "-hls_segment_type fmp4"},
 		},
 		{
 			name:     "av1_vaapi",
 			caps:     &HWCapabilities{PreferredHWAccel: "vaapi", PreferredAV1Encoder: "av1_vaapi", VAAPIDevice: "/dev/dri/renderD128"},
 			wantEnc:  "av1_vaapi",
-			wantFlag: []string{"-vaapi_device /dev/dri/renderD128", "-hwaccel vaapi", "-c:v av1_vaapi", "-b:v 4000000"},
+			wantFlag: []string{"-vaapi_device /dev/dri/renderD128", "-hwaccel vaapi", "-c:v av1_vaapi", "-b:v 4000000", "-hls_segment_type fmp4"},
 		},
 		{
 			name:     "av1_amf",
 			caps:     &HWCapabilities{PreferredHWAccel: "d3d11va", PreferredAV1Encoder: "av1_amf"},
 			wantEnc:  "av1_amf",
-			wantFlag: []string{"-c:v av1_amf", "-quality balanced", "-pix_fmt yuv420p", "-b:v 4000000"},
+			wantFlag: []string{"-c:v av1_amf", "-quality balanced", "-pix_fmt yuv420p", "-b:v 4000000", "-hls_segment_type fmp4"},
 		},
 	}
 
@@ -157,19 +160,32 @@ func TestBuildFFmpegArgs_AV1Encoders(t *testing.T) {
 					t.Fatalf("expected %q in ffmpeg args: %s", f, joined)
 				}
 			}
+			if tc.name == "libsvtav1" && strings.Contains(joined, " -crf ") {
+				t.Fatalf("libsvtav1 must omit -crf when -b:v is set, got: %s", joined)
+			}
 		})
 	}
 
-	// Normalization: av01 -> av1, invalid -> h264
+	// Normalization: av01 -> av1 + fMP4 promotion ("" / "ts" -> "m4s", "mp4" preserved), invalid -> h264
 	p := SessionParams{VideoCodec: "av01"}
 	p.normalize()
-	if p.VideoCodec != "av1" {
-		t.Fatalf("expected av01 normalized to av1, got %q", p.VideoCodec)
+	if p.VideoCodec != "av1" || p.SegmentContainer != "m4s" {
+		t.Fatalf("expected av01 normalized to av1/m4s, got %q/%q", p.VideoCodec, p.SegmentContainer)
+	}
+	pTS := SessionParams{VideoCodec: "av1", SegmentContainer: "ts"}
+	pTS.normalize()
+	if pTS.SegmentContainer != "m4s" {
+		t.Fatalf("expected av1+ts promoted to m4s, got %q", pTS.SegmentContainer)
+	}
+	pMP4 := SessionParams{VideoCodec: "av1", SegmentContainer: "mp4"}
+	pMP4.normalize()
+	if pMP4.SegmentContainer != "mp4" {
+		t.Fatalf("expected av1+mp4 preserved as mp4, got %q", pMP4.SegmentContainer)
 	}
 	p2 := SessionParams{VideoCodec: "vp9_invalid"}
 	p2.normalize()
-	if p2.VideoCodec != "h264" {
-		t.Fatalf("expected invalid codec normalized to h264, got %q", p2.VideoCodec)
+	if p2.VideoCodec != "h264" || p2.SegmentContainer != "ts" {
+		t.Fatalf("expected invalid codec normalized to h264/ts, got %q/%q", p2.VideoCodec, p2.SegmentContainer)
 	}
 }
 
@@ -194,14 +210,14 @@ func TestPlaylist_AV1CodecsAndABRLadder(t *testing.T) {
 		"abr":           {"true"},
 	}
 
-	// 1080p source, unlimited bitrate -> 3 rungs (1080p, 720p, 480p), never upscaling to 4K
-	v1080 := BuildABRVariants(1920, 1080, 0, "av1", "aac", baseQ)
+	// 1080p source, unlimited bitrate, 192kbps audio -> 3 rungs (1080p, 720p, 480p), never upscaling to 4K
+	v1080 := BuildABRVariants(1920, 1080, 0, 192_000, "av1", "aac", baseQ)
 	if len(v1080) != 3 {
 		t.Fatalf("expected 3 rungs for 1080p source, got %d: %+v", len(v1080), v1080)
 	}
-	if v1080[0].Height != 1080 || v1080[0].Bandwidth != 8_000_000 ||
-		v1080[1].Height != 720 || v1080[1].Bandwidth != 4_000_000 ||
-		v1080[2].Height != 480 || v1080[2].Bandwidth != 1_500_000 {
+	if v1080[0].Height != 1080 || v1080[0].Bandwidth != 8_192_000 ||
+		v1080[1].Height != 720 || v1080[1].Bandwidth != 4_192_000 ||
+		v1080[2].Height != 480 || v1080[2].Bandwidth != 1_692_000 {
 		t.Fatalf("unexpected 1080p ladder: %+v", v1080)
 	}
 	if v1080[0].Codecs != "av01.0.08M.08,mp4a.40.2" {
@@ -211,43 +227,61 @@ func TestPlaylist_AV1CodecsAndABRLadder(t *testing.T) {
 		!strings.Contains(v1080[1].URI, "MaxHeight=720") ||
 		!strings.Contains(v1080[1].URI, "MaxWidth=1280") ||
 		!strings.Contains(v1080[1].URI, "VideoBitRate=4000000") ||
+		!strings.Contains(v1080[1].URI, "PlaySessionId=ps1-abr-720p-4000000") ||
 		!strings.Contains(v1080[1].URI, "api_key=tok123") ||
 		strings.Contains(v1080[1].URI, "abr=true") {
 		t.Fatalf("unexpected 720p variant URI: %q", v1080[1].URI)
 	}
+	// Verify every rung has a distinct PlaySessionId suffix
+	if !strings.Contains(v1080[0].URI, "PlaySessionId=ps1-abr-1080p-8000000") ||
+		!strings.Contains(v1080[2].URI, "PlaySessionId=ps1-abr-480p-1500000") {
+		t.Fatalf("expected distinct PlaySessionId per rung, got: %+v", v1080)
+	}
+
+	// Ultrawide 1080p (1920x800) must retain its 1080p rung (bounded to 1920x800, not dropped to 720p!)
+	vUltrawide := BuildABRVariants(1920, 800, 0, 192_000, "h264", "aac", nil)
+	if len(vUltrawide) != 3 {
+		t.Fatalf("expected 3 rungs for 1920x800 ultrawide source, got %d: %+v", len(vUltrawide), vUltrawide)
+	}
+	if vUltrawide[0].Width != 1920 || vUltrawide[0].Height != 800 || vUltrawide[0].Bandwidth != 8_192_000 {
+		t.Fatalf("expected top ultrawide rung 1920x800 @ 8192000, got %+v", vUltrawide[0])
+	}
+	if !strings.Contains(vUltrawide[0].URI, "PlaySessionId=abr-800p-8000000") {
+		t.Fatalf("expected fallback PlaySessionId without base session, got %q", vUltrawide[0].URI)
+	}
 
 	// 4K source -> 4 rungs including 2160p
-	v4k := BuildABRVariants(3840, 2160, 0, "hevc", "aac", nil)
+	v4k := BuildABRVariants(3840, 2160, 0, 0, "hevc", "aac", nil)
 	if len(v4k) != 4 || v4k[0].Height != 2160 || v4k[0].Bandwidth != 20_000_000 {
 		t.Fatalf("expected 4 rungs starting at 2160p for 4K source, got %+v", v4k)
 	}
 
 	// 720p source -> 2 rungs (never upscales to 1080p)
-	v720 := BuildABRVariants(1280, 720, 0, "h264", "aac", nil)
+	v720 := BuildABRVariants(1280, 720, 0, 0, "h264", "aac", nil)
 	if len(v720) != 2 || v720[0].Height != 720 || v720[1].Height != 480 {
 		t.Fatalf("expected 720p/480p for 720p source, got %+v", v720)
 	}
 
 	// Clamped by maxBitrate = 5 Mbps -> 720p (4M) and 480p (1.5M)
-	vCap := BuildABRVariants(1920, 1080, 5_000_000, "h264", "aac", nil)
+	vCap := BuildABRVariants(1920, 1080, 5_000_000, 0, "h264", "aac", nil)
 	if len(vCap) != 2 || vCap[0].Bandwidth > 5_000_000 || vCap[0].Height != 720 {
 		t.Fatalf("expected bitrate-clamped 720p/480p, got %+v", vCap)
 	}
 
-	// Very low maxBitrate (1 Mbps) -> always at least 1 rung, strictly <= maxBitrate
-	vLow := BuildABRVariants(1920, 1080, 1_000_000, "h264", "aac", nil)
+	// Very low maxBitrate (1 Mbps) -> always at least 1 rung, strictly <= maxBitrate + audioBitrate
+	vLow := BuildABRVariants(1920, 1080, 1_000_000, -100, "h264", "aac", nil)
 	if len(vLow) != 1 || vLow[0].Bandwidth != 1_000_000 || vLow[0].Height > 480 {
 		t.Fatalf("expected 1 clamped fallback rung at 1Mbps, got %+v", vLow)
 	}
 
 	// Small source (640x360) -> 1 rung at 640x360, never upscaled
-	vSmall := BuildABRVariants(640, 360, 0, "h264", "aac", nil)
+	vSmall := BuildABRVariants(640, 360, 0, 0, "h264", "aac", nil)
 	if len(vSmall) != 1 || vSmall[0].Width != 640 || vSmall[0].Height != 360 {
 		t.Fatalf("expected 1 non-upscaled 640x360 rung, got %+v", vSmall)
 	}
 
 	// Unknown dimensions (0x0) -> 3 standard rungs (1080p, 720p, 480p)
-	vUnk := BuildABRVariants(0, 0, 0, "h264", "aac", nil)
+	vUnk := BuildABRVariants(0, 0, 0, 0, "h264", "aac", nil)
 	if len(vUnk) != 3 || vUnk[0].Height != 1080 {
 		t.Fatalf("expected 3 standard rungs for unknown dimensions, got %+v", vUnk)
 	}
@@ -271,5 +305,46 @@ func TestPlaylist_AV1CodecsAndABRLadder(t *testing.T) {
 		!strings.Contains(abrFMP4, `SUBTITLES="subs"`) ||
 		strings.Count(abrFMP4, "#EXT-X-STREAM-INF:") != 1 {
 		t.Fatalf("unexpected fMP4 ABR master playlist:\n%s", abrFMP4)
+	}
+}
+
+func TestEnableAV1EncodingOption(t *testing.T) {
+	if DefaultEncodingOptions().EnableAV1Encoding {
+		t.Fatalf("expected DefaultEncodingOptions().EnableAV1Encoding == false")
+	}
+
+	var nilMgr *Manager
+	if got := nilMgr.ApplyEncodingOptions(SessionParams{VideoCodec: "av1"}); got.VideoCodec != "av1" {
+		t.Fatalf("nil Manager ApplyEncodingOptions should return params unchanged, got %q", got.VideoCodec)
+	}
+
+	mgr := NewManager(nil)
+	defer mgr.Close()
+
+	// Disabled by default: av1 and av01 downgrade to h264
+	if got := mgr.ApplyEncodingOptions(SessionParams{VideoCodec: "av1"}); got.VideoCodec != "h264" {
+		t.Fatalf("expected av1 downgraded to h264 when EnableAV1Encoding=false, got %q", got.VideoCodec)
+	}
+	if got := mgr.ApplyEncodingOptions(SessionParams{VideoCodec: "av01"}); got.VideoCodec != "h264" {
+		t.Fatalf("expected av01 downgraded to h264 when EnableAV1Encoding=false, got %q", got.VideoCodec)
+	}
+
+	// Enabled via store reload: av1 is preserved
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "enc.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer store.Close()
+	mgr.SetStore(store)
+	_, err = store.Writer.Exec(`INSERT OR REPLACE INTO server_config(key, value_json, updated_at) VALUES ('encoding_ffmpeg_options', '{"EnableAV1Encoding":true}', 1)`)
+	if err != nil {
+		t.Fatalf("insert encoding_ffmpeg_options: %v", err)
+	}
+	mgr.ReloadEncodingOptions(t.Context())
+	if !mgr.EncodingOptionsSnapshot().EnableAV1Encoding {
+		t.Fatalf("expected EnableAV1Encoding=true after reload")
+	}
+	if got := mgr.ApplyEncodingOptions(SessionParams{VideoCodec: "av1"}); got.VideoCodec != "av1" {
+		t.Fatalf("expected av1 preserved when EnableAV1Encoding=true, got %q", got.VideoCodec)
 	}
 }

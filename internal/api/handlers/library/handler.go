@@ -349,11 +349,9 @@ func (h *Handler) hydratePhotoEXIF(ctx context.Context, item *dto.BaseItemDto) {
 	if item == nil || !strings.EqualFold(item.Type, "Photo") {
 		return
 	}
-	if len(item.ProviderIds) > 0 {
+	if item.ProviderIds != nil {
 		applyPhotoEXIFFromProviderIDs(item, item.ProviderIds)
-		if item.Orientation > 0 || item.Latitude != nil || item.Longitude != nil {
-			return
-		}
+		return
 	}
 	if h.repo == nil || item.Id == "" {
 		return

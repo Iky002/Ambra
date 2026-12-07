@@ -158,4 +158,22 @@ func TestPhotoEXIFHydrationInLibraryEndpoints(t *testing.T) {
 	if !foundLatest {
 		t.Fatal("photoWithEXIF not found in Latest items")
 	}
+
+	// 4. hydratePhotoEXIFSlice must NOT query DB when ProviderIds is already populated (non-nil),
+	// even if it is empty or contains no exif_* keys; it only falls back to DB when ProviderIds == nil.
+	items := []dto.BaseItemDto{
+		{Id: photoWithEXIF.ID, Type: "Photo", ProviderIds: map[string]string{}},
+		{Id: photoWithEXIF.ID, Type: "Photo", ProviderIds: map[string]string{"exif_orientation": "8"}},
+		{Id: photoWithEXIF.ID, Type: "Photo", ProviderIds: nil},
+	}
+	h.hydratePhotoEXIFSlice(ctx, items)
+	if items[0].Orientation != 0 || items[0].Latitude != nil {
+		t.Fatalf("expected non-nil empty ProviderIds to skip DB fallback, got orient=%d lat=%v", items[0].Orientation, items[0].Latitude)
+	}
+	if items[1].Orientation != 8 {
+		t.Fatalf("expected populated ProviderIds applied directly, got orient=%d", items[1].Orientation)
+	}
+	if items[2].Orientation != 6 || items[2].Latitude == nil {
+		t.Fatalf("expected nil ProviderIds to fall back to DB, got orient=%d lat=%v", items[2].Orientation, items[2].Latitude)
+	}
 }

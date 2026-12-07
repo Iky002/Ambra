@@ -43,7 +43,6 @@ interface MountFormState {
   RemotePath: string
   LocalStrmDir: string
   Enabled: boolean
-  AutoSyncIntervalMin: number
 }
 
 const EMPTY_FORM: MountFormState = {
@@ -58,7 +57,6 @@ const EMPTY_FORM: MountFormState = {
   RemotePath: '/',
   LocalStrmDir: '',
   Enabled: false,
-  AutoSyncIntervalMin: 60,
 }
 
 function normalizeProvider(raw?: string): CloudMountProvider {
@@ -107,21 +105,20 @@ export function CloudMountsPanel() {
   const saveMutation = useMutation({
     mutationFn: async (state: MountFormState) => {
       const payload: CloudMountUpsertPayload = {
-        Id: state.Id,
-        Name: state.Name.trim(),
-        Provider: state.Provider,
-        BaseURL: state.BaseURL.trim(),
-        Username: state.Username.trim() || undefined,
-        RemotePath: state.RemotePath.trim() || '/',
-        LocalStrmDir: state.LocalStrmDir.trim(),
-        Enabled: state.Enabled,
-        AutoSyncIntervalMin: Math.max(0, Number(state.AutoSyncIntervalMin) || 0),
+        id: state.Id,
+        name: state.Name.trim(),
+        provider: state.Provider,
+        base_url: state.BaseURL.trim(),
+        username: state.Username.trim() || undefined,
+        remote_path: state.RemotePath.trim() || '/',
+        local_strm_dir: state.LocalStrmDir.trim(),
+        enabled: state.Enabled,
       }
       if (state.Password.trim()) {
-        payload.Password = state.Password.trim()
+        payload.password = state.Password.trim()
       }
       if (state.Token.trim()) {
-        payload.Token = state.Token.trim()
+        payload.token = state.Token.trim()
       }
       return api.saveCloudMount(payload)
     },
@@ -132,7 +129,7 @@ export function CloudMountsPanel() {
       await queryClient.invalidateQueries({ queryKey: ['admin', 'cloudMounts'] })
       setFeedback({
         type: 'success',
-        message: t('cloudMounts.savedSuccess', { name: saved?.Name || form.Name }),
+        message: t('cloudMounts.savedSuccess', { name: saved?.name || form.Name }),
       })
     },
     onError: (err) => {
@@ -143,7 +140,7 @@ export function CloudMountsPanel() {
   const deleteMutation = useMutation({
     mutationFn: (id: string) => api.deleteCloudMount(id),
     onSuccess: async () => {
-      const name = deleteTarget?.Name || ''
+      const name = deleteTarget?.name || ''
       setDeleteTarget(null)
       await queryClient.invalidateQueries({ queryKey: ['admin', 'cloudMounts'] })
       setFeedback({
@@ -161,18 +158,18 @@ export function CloudMountsPanel() {
   })
 
   const handleSync = async (mount: CloudMountConfig) => {
-    setSyncingId(mount.Id)
+    setSyncingId(mount.id)
     setFeedback(null)
     try {
-      const res = await api.syncCloudMount(mount.Id)
+      const res = await api.syncCloudMount(mount.id)
       await queryClient.invalidateQueries({ queryKey: ['admin', 'cloudMounts'] })
       setFeedback({
         type: 'success',
         message: t('cloudMounts.syncSuccess', {
-          name: mount.Name,
-          created: res?.Created ?? 0,
-          updated: res?.Updated ?? 0,
-          removed: res?.Removed ?? 0,
+          name: mount.name,
+          created: res?.created ?? 0,
+          updated: res?.updated ?? 0,
+          removed: res?.removed ?? 0,
         }),
       })
     } catch (err) {
@@ -196,19 +193,18 @@ export function CloudMountsPanel() {
 
   const openEditModal = (mount: CloudMountConfig) => {
     setForm({
-      Id: mount.Id,
-      Name: mount.Name || '',
-      Provider: normalizeProvider(mount.Provider),
-      BaseURL: mount.BaseURL || '',
-      Username: mount.Username || '',
+      Id: mount.id,
+      Name: mount.name || '',
+      Provider: normalizeProvider(mount.provider),
+      BaseURL: mount.base_url || '',
+      Username: mount.username || '',
       Password: '',
       Token: '',
-      HasPassword: Boolean(mount.HasPassword || mount.Password),
-      HasToken: Boolean(mount.HasToken || mount.Token),
-      RemotePath: mount.RemotePath || '/',
-      LocalStrmDir: mount.LocalStrmDir || '',
-      Enabled: Boolean(mount.Enabled),
-      AutoSyncIntervalMin: mount.AutoSyncIntervalMin ?? 60,
+      HasPassword: mount.password === '********' || Boolean(mount.password),
+      HasToken: mount.token === '********' || Boolean(mount.token),
+      RemotePath: mount.remote_path || '/',
+      LocalStrmDir: mount.local_strm_dir || '',
+      Enabled: Boolean(mount.enabled),
     })
     setModalError(null)
     setBrowseOpen(false)
@@ -230,13 +226,13 @@ export function CloudMountsPanel() {
     setBrowseError(null)
     try {
       const entries = await api.browseCloudMount({
-        Id: form.Id,
-        Provider: form.Provider,
-        BaseURL: form.BaseURL.trim(),
-        Username: form.Username.trim() || undefined,
-        Password: form.Password.trim() || undefined,
-        Token: form.Token.trim() || undefined,
-        RemotePath: nextPath,
+        mount_id: form.Id,
+        provider: form.Provider,
+        base_url: form.BaseURL.trim(),
+        username: form.Username.trim() || undefined,
+        password: form.Password.trim() || undefined,
+        token: form.Token.trim() || undefined,
+        path: nextPath,
       })
       setBrowseEntries(Array.isArray(entries) ? entries : [])
     } catch (err) {
@@ -305,41 +301,44 @@ export function CloudMountsPanel() {
       ) : (
         <div className="grid gap-3 md:grid-cols-2">
           {mounts.map((mount) => {
-            const isSyncing = syncingId === mount.Id
+            const isSyncing = syncingId === mount.id
             const hasCreds = Boolean(
-              mount.HasPassword || mount.Password || mount.HasToken || mount.Token,
+              mount.password === '********' ||
+                mount.password ||
+                mount.token === '********' ||
+                mount.token,
             )
             return (
               <div
-                key={mount.Id}
-                data-testid={`cloud-mount-card-${mount.Id}`}
+                key={mount.id}
+                data-testid={`cloud-mount-card-${mount.id}`}
                 className="flex flex-col justify-between gap-3 rounded-xl border border-white/8 bg-white/[0.02] p-4"
               >
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2">
                       <span className="truncate text-sm font-semibold text-zinc-100">
-                        {mount.Name}
+                        {mount.name}
                       </span>
                       <span className="rounded-md bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-sky-300">
-                        {mount.Provider}
+                        {mount.provider}
                       </span>
                     </div>
                     <span
                       className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                        mount.Enabled
+                        mount.enabled
                           ? 'bg-emerald-500/15 text-emerald-300'
                           : 'bg-zinc-700/60 text-zinc-400'
                       }`}
                     >
-                      {mount.Enabled ? t('cloudMounts.statusEnabled') : t('cloudMounts.statusDisabled')}
+                      {mount.enabled ? t('cloudMounts.statusEnabled') : t('cloudMounts.statusDisabled')}
                     </span>
                   </div>
 
                   <div className="space-y-1 text-xs text-zinc-400">
-                    <p className="truncate font-mono text-[11px] text-zinc-300">{mount.BaseURL}</p>
+                    <p className="truncate font-mono text-[11px] text-zinc-300">{mount.base_url}</p>
                     <p className="truncate font-mono text-[11px]">
-                      {mount.RemotePath || '/'} → {mount.LocalStrmDir}
+                      {mount.remote_path || '/'} → {mount.local_strm_dir}
                     </p>
                     {hasCreds && (
                       <p className="text-[11px] text-zinc-500">
@@ -350,24 +349,26 @@ export function CloudMountsPanel() {
 
                   {/* Last sync stats */}
                   <div className="rounded-lg border border-white/6 bg-black/25 px-3 py-2 text-[11px] text-zinc-400">
-                    {mount.LastSyncAt ? (
+                    {mount.last_sync_at || mount.last_error ? (
                       <div className="space-y-1">
                         <div className="flex items-center justify-between gap-2">
                           <span className="inline-flex items-center gap-1 text-zinc-300">
-                            {mount.LastSyncError ? (
+                            {mount.last_error ? (
                               <AlertCircle className="h-3.5 w-3.5 text-red-400" />
                             ) : (
                               <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
                             )}
-                            <span>{formatDateTime(mount.LastSyncAt)}</span>
+                            <span>
+                              {mount.last_sync_at ? formatDateTime(mount.last_sync_at) : t('cloudMounts.neverSynced')}
+                            </span>
                           </span>
                           <span className="font-mono text-zinc-300">
-                            +{mount.LastSyncCreated ?? 0} / ~{mount.LastSyncUpdated ?? 0} / -
-                            {mount.LastSyncRemoved ?? 0}
+                            +{mount.last_sync_stats?.created ?? 0} / ~{mount.last_sync_stats?.updated ?? 0} / -
+                            {mount.last_sync_stats?.removed ?? 0}
                           </span>
                         </div>
-                        {mount.LastSyncError && (
-                          <p className="truncate text-red-300">{mount.LastSyncError}</p>
+                        {mount.last_error && (
+                          <p className="truncate text-red-300">{mount.last_error}</p>
                         )}
                       </div>
                     ) : (
@@ -380,7 +381,7 @@ export function CloudMountsPanel() {
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      data-testid={`cloud-mount-sync-${mount.Id}`}
+                      data-testid={`cloud-mount-sync-${mount.id}`}
                       disabled={isSyncing}
                       onClick={() => void handleSync(mount)}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-500/25 disabled:opacity-50"
@@ -390,7 +391,7 @@ export function CloudMountsPanel() {
                     </button>
                     <button
                       type="button"
-                      data-testid={`cloud-mount-edit-${mount.Id}`}
+                      data-testid={`cloud-mount-edit-${mount.id}`}
                       onClick={() => openEditModal(mount)}
                       className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/10"
                     >
@@ -401,7 +402,7 @@ export function CloudMountsPanel() {
 
                   <button
                     type="button"
-                    data-testid={`cloud-mount-delete-${mount.Id}`}
+                    data-testid={`cloud-mount-delete-${mount.id}`}
                     onClick={() => setDeleteTarget(mount)}
                     className="inline-flex items-center gap-1 rounded-lg border border-red-500/20 bg-red-500/10 px-2.5 py-1.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/20"
                   >
@@ -648,22 +649,22 @@ export function CloudMountsPanel() {
                 <div className="max-h-44 divide-y divide-white/5 overflow-y-auto rounded-lg border border-white/8 bg-[#12121a]">
                   {browseEntries.map((entry) => (
                     <button
-                      key={entry.Path}
+                      key={entry.path}
                       type="button"
-                      disabled={!entry.IsDir}
+                      disabled={!entry.is_dir}
                       onClick={() => {
-                        if (entry.IsDir) {
-                          void handleBrowse(entry.Path)
+                        if (entry.is_dir) {
+                          void handleBrowse(entry.path)
                         }
                       }}
                       className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-zinc-200 transition-colors hover:bg-white/[0.06] disabled:cursor-default disabled:text-zinc-500"
                     >
-                      {entry.IsDir ? (
+                      {entry.is_dir ? (
                         <Folder className="h-3.5 w-3.5 shrink-0 text-amber-400" />
                       ) : (
                         <FileIcon className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
                       )}
-                      <span className="truncate">{entry.Name}</span>
+                      <span className="truncate">{entry.name}</span>
                     </button>
                   ))}
                 </div>
@@ -671,34 +672,13 @@ export function CloudMountsPanel() {
             </div>
           )}
 
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div>
-              <label
-                htmlFor="cloud-mount-interval"
-                className="mb-1 block text-xs font-medium text-zinc-300"
-              >
-                {t('cloudMounts.intervalLabel')}
-              </label>
-              <input
-                id="cloud-mount-interval"
-                type="number"
-                min={0}
-                value={form.AutoSyncIntervalMin}
-                onChange={(e) =>
-                  setForm((f) => ({ ...f, AutoSyncIntervalMin: Number(e.target.value) || 0 }))
-                }
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
-              />
-            </div>
-
-            <div className="flex items-end">
-              <ToggleSwitch
-                checked={form.Enabled}
-                onChange={(v) => setForm((f) => ({ ...f, Enabled: v }))}
-                label={t('cloudMounts.enableMountLabel')}
-                description={t('cloudMounts.enableMountDesc')}
-              />
-            </div>
+          <div>
+            <ToggleSwitch
+              checked={form.Enabled}
+              onChange={(v) => setForm((f) => ({ ...f, Enabled: v }))}
+              label={t('cloudMounts.enableMountLabel')}
+              description={t('cloudMounts.enableMountDesc')}
+            />
           </div>
 
           <div className="flex justify-end gap-2 border-t border-white/8 pt-3">
@@ -734,7 +714,7 @@ export function CloudMountsPanel() {
       >
         <div className="space-y-4">
           <p className="text-sm text-zinc-300">
-            {t('cloudMounts.deleteConfirmPrompt', { name: deleteTarget?.Name || '' })}
+            {t('cloudMounts.deleteConfirmPrompt', { name: deleteTarget?.name || '' })}
           </p>
           <div className="flex justify-end gap-2">
             <button
@@ -748,7 +728,7 @@ export function CloudMountsPanel() {
               type="button"
               data-testid="cloud-mount-confirm-delete-btn"
               disabled={deleteMutation.isPending}
-              onClick={() => deleteTarget && deleteMutation.mutate(deleteTarget.Id)}
+              onClick={() => deleteTarget && deleteMutation.mutate(deleteTarget.id)}
               className="inline-flex items-center gap-1.5 rounded-xl bg-red-500 px-4 py-2 text-xs font-semibold text-white hover:bg-red-400 disabled:opacity-60"
             >
               {deleteMutation.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}

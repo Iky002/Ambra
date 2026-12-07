@@ -1829,4 +1829,101 @@ describe('Demo Mock 引擎 - Serverless 完整闭环测试', () => {
     const emptySubs = await api.searchRemoteSubtitles('item-dune-2', 'chi')
     expect(emptySubs).toEqual([])
   })
+
+  it('v0.18.0 Cloud Mounts, Smart Playlists & Photo Shares 严格对齐 Go 后端 JSON 契约', async () => {
+    await loginAsDemo('admin')
+
+    // 1. Cloud Mounts: { mounts } wrapper, snake_case fields, masked secrets, { entries }, lowercase sync stats
+    const rawMountsRes = await embyFetch<{ mounts: Array<{ id: string; password?: string; token?: string }> }>(
+      '/api/admin/cloud-mounts',
+    )
+    expect(Array.isArray(rawMountsRes.mounts)).toBe(true)
+    expect(rawMountsRes.mounts[0].id).toBe('mount-demo-alist')
+    expect(rawMountsRes.mounts[0].password).toBe('********')
+    expect(rawMountsRes.mounts[0].token).toBe('********')
+
+    const mounts = await api.getCloudMounts()
+    expect(mounts.length).toBeGreaterThanOrEqual(1)
+    expect(mounts[0].base_url).toBe('https://alist.demo.local')
+
+    const createdMount = await api.saveCloudMount({
+      name: 'Test WebDAV',
+      provider: 'webdav',
+      enabled: false,
+      base_url: 'https://dav.demo.local',
+      remote_path: '/Movies',
+      local_strm_dir: '/media/strm/dav',
+      password: 'secret',
+    })
+    expect(createdMount.id).toBeTruthy()
+    expect(createdMount.password).toBe('********')
+
+    const rawBrowse = await embyFetch<{ entries: Array<{ name: string; path: string; is_dir: boolean }> }>(
+      '/api/admin/cloud-mounts/browse',
+      {
+        method: 'POST',
+        body: JSON.stringify({ provider: 'webdav', base_url: 'https://dav.demo.local', path: '/' }),
+      },
+    )
+    expect(Array.isArray(rawBrowse.entries)).toBe(true)
+    expect(rawBrowse.entries[0]).toMatchObject({ name: 'Movies', path: '/Movies', is_dir: true })
+
+    const syncStats = await api.syncCloudMount(createdMount.id)
+    expect(syncStats).toMatchObject({
+      created: expect.any(Number),
+      updated: expect.any(Number),
+      removed: expect.any(Number),
+      skipped: expect.any(Number),
+      errors: expect.any(Number),
+    })
+
+    // 2. Smart Playlists: { Items, TotalRecordCount } wrapper, singular Rule, Unix-second timestamps
+    const rawSmartRes = await embyFetch<{ Items: Array<{ Id: string; Rule: unknown; CreatedAt: number }>; TotalRecordCount: number }>(
+      '/api/smart-playlists',
+    )
+    expect(Array.isArray(rawSmartRes.Items)).toBe(true)
+    expect(rawSmartRes.TotalRecordCount).toBe(rawSmartRes.Items.length)
+    expect(typeof rawSmartRes.Items[0].CreatedAt).toBe('number')
+    expect(rawSmartRes.Items[0].Rule).toBeTruthy()
+
+    const createdSp = await api.saveSmartPlaylist({
+      Name: 'Top Audio',
+      Rule: { MediaTypes: ['Audio'], Limit: 10 },
+    })
+    expect(createdSp.Rule.MediaTypes).toEqual(['Audio'])
+    expect(typeof createdSp.CreatedAt).toBe('number')
+    const spItems = await api.getSmartPlaylistItems(createdSp.Id)
+    expect(Array.isArray(spItems.Items)).toBe(true)
+
+    // 3. Photo Shares: { Items, TotalRecordCount }, Name + ExpiresHours, Unix-second timestamps, { Share, Items } + X-Share-Password
+    const rawSharesRes = await embyFetch<{ Items: Array<{ Token: string; Name: string; CreatedAt: number }>; TotalRecordCount: number }>(
+      '/api/photo-shares',
+    )
+    expect(Array.isArray(rawSharesRes.Items)).toBe(true)
+    expect(rawSharesRes.TotalRecordCount).toBe(rawSharesRes.Items.length)
+    expect(typeof rawSharesRes.Items[0].CreatedAt).toBe('number')
+
+    const createdShare = await api.createPhotoShare({
+      Name: 'Protected Trip',
+      ParentId: 'lib-photos',
+      ExpiresHours: 24,
+      Password: 'pw123',
+    })
+    expect(createdShare.Name).toBe('Protected Trip')
+    expect(createdShare.HasPassword).toBe(true)
+    expect(typeof createdShare.ExpiresAt).toBe('number')
+
+    // Missing/wrong password returns 401 with { RequiresPassword: true }
+    await expect(api.getPublicPhotoShare(createdShare.Token)).rejects.toMatchObject({
+      status: 401,
+      data: { RequiresPassword: true },
+    })
+
+    // Correct password via X-Share-Password returns { Share, Items, TotalRecordCount }
+    const unlocked = await api.getPublicPhotoShare(createdShare.Token, 'pw123')
+    expect(unlocked.Share.Token).toBe(createdShare.Token)
+    expect(unlocked.Share.Name).toBe('Protected Trip')
+    expect(Array.isArray(unlocked.Items)).toBe(true)
+    expect(unlocked.TotalRecordCount).toBe(unlocked.Items.length)
+  })
 })

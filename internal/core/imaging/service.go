@@ -254,6 +254,13 @@ func validateWebPPayload(data []byte) error {
 func (s *Service) getImageFromRecord(ctx context.Context, rec *sqlite.ImageRecord, opts Options) (*ImagePayload, error) {
 	opts = opts.Normalized()
 	if opts.IsZero() {
+		etag := fmt.Sprintf(`"%s"`, rec.Tag)
+		fallbackCacheKey := computeOriginalFallbackCacheKey(rec.ItemID, rec.ImageType, rec.ImageIndex, rec.Tag)
+		if IsFFmpegFallbackImage(rec.Path, "", nil) {
+			if cached, ok := s.readDiskCache(fallbackCacheKey, Options{Format: "jpg"}, etag); ok {
+				return cached, nil
+			}
+		}
 		key := fmt.Sprintf("orig:%s:%s:%d:%s", rec.ItemID, strings.ToLower(rec.ImageType), rec.ImageIndex, rec.Tag)
 		v, err, _ := s.sf.Do(key, func() (any, error) {
 			data, err := readLimitedImageFile(rec.Path)
@@ -266,20 +273,29 @@ func (s *Service) getImageFromRecord(ctx context.Context, rec *sqlite.ImageRecor
 					return nil, err
 				}
 			} else if IsFFmpegFallbackImage(rec.Path, ct, data) {
+				if cached, ok := s.readDiskCache(fallbackCacheKey, Options{Format: "jpg"}, etag); ok {
+					return cached, nil
+				}
+				release, slotErr := s.acquireDecodeSlot(context.WithoutCancel(ctx))
+				if slotErr != nil {
+					return nil, slotErr
+				}
+				defer release()
 				jpegData, tErr := TranscodeToJPEG(context.WithoutCancel(ctx), rec.Path)
 				if tErr != nil {
 					return nil, tErr
 				}
+				_ = s.writeDiskCache(fallbackCacheKey, "image/jpeg", jpegData)
 				return &ImagePayload{
 					Data:        jpegData,
 					ContentType: "image/jpeg",
-					ETag:        fmt.Sprintf(`"%s"`, rec.Tag),
+					ETag:        etag,
 				}, nil
 			}
 			return &ImagePayload{
 				Data:        data,
 				ContentType: ct,
-				ETag:        fmt.Sprintf(`"%s"`, rec.Tag),
+				ETag:        etag,
 			}, nil
 		})
 		if err != nil {
@@ -432,6 +448,17 @@ func computeCacheKey(itemID, imageType string, index int, tag string, opts Optio
 		index,
 		tag,
 		opts.CacheSignature(),
+	)
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func computeOriginalFallbackCacheKey(itemID, imageType string, index int, tag string) string {
+	raw := fmt.Sprintf("%s|%s|%d|%s|orig-jpeg-fallback",
+		itemID,
+		strings.ToLower(imageType),
+		index,
+		tag,
 	)
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])

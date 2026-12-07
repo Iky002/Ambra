@@ -127,7 +127,7 @@ func TestTranscodeToJPEG_AndServiceHEICFallback(t *testing.T) {
 		t.Fatalf("read args log: %v", err)
 	}
 	argLine := string(rawArgs)
-	for _, flag := range []string{"-i " + heicPath, "-frames:v 1", "-f image2pipe", "-vcodec mjpeg", "-"} {
+	for _, flag := range []string{"-protocol_whitelist file", "-i " + heicPath, "-frames:v 1", "-pix_fmt yuvj420p", "-q:v 2", "-f image2pipe", "-vcodec mjpeg", "-"} {
 		if !strings.Contains(argLine, flag) {
 			t.Errorf("expected ffmpeg args %q to contain %q", argLine, flag)
 		}
@@ -142,7 +142,7 @@ func TestTranscodeToJPEG_AndServiceHEICFallback(t *testing.T) {
 	repo := sqlite.NewLibraryRepo(store)
 	ctx := context.Background()
 
-	svc := New(repo).WithCacheDir(filepath.Join(tmp, "cache")).WithFFmpegPath(fakeFFmpeg)
+	svc := New(repo).WithCacheDir(filepath.Join(tmp, "cache")).WithFFmpegPath(fakeFFmpeg).WithMaxConcurrency(2)
 
 	for _, tc := range []struct {
 		id   string
@@ -162,7 +162,7 @@ func TestTranscodeToJPEG_AndServiceHEICFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Original request -> transcoded to JPEG so browsers can render it
+		// Original request -> transcoded to JPEG so browsers can render it and persisted in disk cache
 		origPayload, err := svc.GetImage(ctx, tc.id, "Primary", 0)
 		if err != nil {
 			t.Fatalf("%s GetImage: %v", tc.id, err)
@@ -183,6 +183,40 @@ func TestTranscodeToJPEG_AndServiceHEICFallback(t *testing.T) {
 		if err != nil || rcfg.Width != 100 || rcfg.Height != 60 {
 			t.Errorf("%s resized dims=(%dx%d, %v), want 100x60", tc.id, rcfg.Width, rcfg.Height, err)
 		}
+	}
+
+	// 3. Second original-size GetImage must hit disk cache without invoking FFmpeg again
+	failFFmpeg := writeFakeFFmpegJPEGScript(t, t.TempDir(), "", "", 1)
+	SetFFmpegPath(failFFmpeg)
+	cachedOrig, err := svc.GetImage(ctx, "item-heic", "Primary", 0)
+	if err != nil {
+		t.Fatalf("expected original HEIC fallback disk cache hit, got err: %v", err)
+	}
+	if cachedOrig.ContentType != "image/jpeg" || len(cachedOrig.Data) == 0 {
+		t.Fatalf("unexpected cached original HEIC payload: ct=%q len=%d", cachedOrig.ContentType, len(cachedOrig.Data))
+	}
+
+	// 4. Non-HEIC extension with HEIC magic bytes populates & hits the inside-singleflight disk cache
+	magicPath := filepath.Join(tmp, "photo.bin")
+	if err := os.WriteFile(magicPath, append([]byte{0, 0, 0, 24}, []byte("ftypheic0000")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.UpsertImage(ctx, &sqlite.ImageRecord{
+		ItemID:     "item-magic",
+		ImageType:  "Primary",
+		ImageIndex: 0,
+		Path:       magicPath,
+		Tag:        "tag-magic",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	SetFFmpegPath(fakeFFmpeg)
+	if _, err := svc.GetImage(ctx, "item-magic", "Primary", 0); err != nil {
+		t.Fatalf("magic-byte HEIC GetImage: %v", err)
+	}
+	SetFFmpegPath(failFFmpeg)
+	if cachedMagic, err := svc.GetImage(ctx, "item-magic", "Primary", 0); err != nil || cachedMagic.ContentType != "image/jpeg" {
+		t.Fatalf("expected magic-byte HEIC disk cache hit, got (%v, %v)", cachedMagic, err)
 	}
 }
 

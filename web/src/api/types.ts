@@ -1140,73 +1140,74 @@ export interface ThemeMediaResult {
 
 export type CloudMountProvider = 'webdav' | 'alist' | 'openlist'
 
+export interface CloudMountSyncStats {
+  created: number
+  updated: number
+  removed: number
+  skipped: number
+  errors: number
+}
+
+export type CloudMountSyncResult = CloudMountSyncStats
+
 export interface CloudMountConfig {
-  Id: string
-  Name: string
-  Provider: CloudMountProvider | string
-  BaseURL: string
-  Username?: string
-  Password?: string
-  Token?: string
-  HasPassword?: boolean
-  HasToken?: boolean
-  RemotePath: string
-  LocalStrmDir: string
-  Enabled: boolean
-  AutoSyncIntervalMin?: number
-  LastSyncAt?: string
-  LastSyncStatus?: string
-  LastSyncError?: string
-  LastSyncCreated?: number
-  LastSyncUpdated?: number
-  LastSyncRemoved?: number
-  LastSyncTotal?: number
+  id: string
+  name: string
+  provider: CloudMountProvider | string
+  enabled: boolean
+  base_url: string
+  remote_path: string
+  username?: string
+  password?: string
+  token?: string
+  local_strm_dir: string
+  stream_url_prefix?: string
+  allow_private_lan?: boolean
+  extensions?: string[]
+  delete_orphans?: boolean
+  last_sync_at?: string
+  last_sync_stats?: CloudMountSyncStats
+  last_error?: string
 }
 
 export interface CloudMountUpsertPayload {
-  Id?: string
-  Name: string
-  Provider: CloudMountProvider | string
-  BaseURL: string
-  Username?: string
-  Password?: string
-  Token?: string
-  RemotePath: string
-  LocalStrmDir: string
-  Enabled: boolean
-  AutoSyncIntervalMin?: number
-}
-
-export interface CloudMountSyncResult {
-  MountId?: string
-  Created: number
-  Updated: number
-  Removed: number
-  Total?: number
-  Status?: string
-  Error?: string
-  SyncedAt?: string
+  id?: string
+  name: string
+  provider: CloudMountProvider | string
+  enabled: boolean
+  base_url: string
+  remote_path: string
+  username?: string
+  password?: string
+  token?: string
+  local_strm_dir: string
+  stream_url_prefix?: string
+  allow_private_lan?: boolean
+  extensions?: string[]
+  delete_orphans?: boolean
 }
 
 export interface CloudMountBrowseEntry {
-  Name: string
-  Path: string
-  IsDir: boolean
-  Size?: number
-  Modified?: string
+  name: string
+  path: string
+  is_dir: boolean
+  size?: number
+  modified?: string
+  raw_url?: string
 }
 
 export interface CloudMountBrowseRequest {
-  Id?: string
-  Provider: CloudMountProvider | string
-  BaseURL: string
-  Username?: string
-  Password?: string
-  Token?: string
-  RemotePath: string
+  mount_id?: string
+  provider?: CloudMountProvider | string
+  base_url?: string
+  path?: string
+  username?: string
+  password?: string
+  token?: string
+  allow_private_lan?: boolean
 }
 
-export interface SmartPlaylistRules {
+export interface SmartPlaylistRule {
   MediaTypes?: string[]
   Genres?: string[]
   MinRating?: number
@@ -1220,51 +1221,49 @@ export interface SmartPlaylistRules {
   Limit?: number
 }
 
+export type SmartPlaylistRules = SmartPlaylistRule
+
 export interface SmartPlaylist {
   Id: string
   UserId?: string
   Name: string
   Description?: string
-  Rules: SmartPlaylistRules
+  Rule: SmartPlaylistRule
   ItemCount?: number
-  CreatedAt?: string
-  UpdatedAt?: string
+  CreatedAt?: number | string
+  UpdatedAt?: number | string
 }
 
 export interface SmartPlaylistUpsertPayload {
   Id?: string
   Name: string
   Description?: string
-  Rules: SmartPlaylistRules
+  Rule: SmartPlaylistRule
 }
 
 export interface PhotoShare {
   Token: string
-  Title: string
+  Name: string
+  OwnerUserId?: string
   ParentId?: string
   ItemIds?: string[]
-  UserId?: string
   HasPassword?: boolean
-  ExpiresAt?: string
-  CreatedAt?: string
+  CreatedAt?: number | string
+  ExpiresAt?: number | string
   ItemCount?: number
 }
 
 export interface PhotoShareCreatePayload {
-  Title: string
+  Name: string
   ParentId?: string
   ItemIds?: string[]
-  ExpiresInHours?: number
+  ExpiresHours?: number
   Password?: string
 }
 
 export interface PublicPhotoShareResponse {
-  Token: string
-  Title: string
-  ExpiresAt?: string
+  Share: PhotoShare
+  Items: BaseItemDto[]
+  TotalRecordCount: number
   RequiresPassword?: boolean
-  Items?: BaseItemDto[]
-  TotalRecordCount?: number
 }
-
-

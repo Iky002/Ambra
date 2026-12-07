@@ -7,8 +7,10 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
 
@@ -421,8 +423,10 @@ func TestIntroDetector_SeasonAndAllSeriesMarkers(t *testing.T) {
 func TestIntroDetector_FFmpegHelpersWithFakeBinary(t *testing.T) {
 	tmpDir := t.TempDir()
 	fakeFFmpeg := filepath.Join(tmpDir, "fake-ffmpeg.sh")
-	// Script outputs 2 seconds of non-zero s16le PCM when asked for s16le, or blackdetect stderr otherwise.
+	argsLog := filepath.Join(tmpDir, "ffmpeg-args.log")
+	// Script records args, outputs 2 seconds of non-zero s16le PCM when asked for s16le, or blackdetect stderr otherwise.
 	script := `#!/bin/sh
+printf '%s\n' "$*" >> "` + argsLog + `"
 for arg in "$@"; do
   if [ "$arg" = "s16le" ]; then
     head -c 32000 /dev/urandom
@@ -454,6 +458,14 @@ exit 0
 	// seekOffset = 1200 - 240 = 960; 960 + 45 = 1005
 	if math.Abs(cs-1005.0) > 0.01 {
 		t.Fatalf("expected credits start 1005.0, got %.3f", cs)
+	}
+	rawArgs, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("read args log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], "-nostdin") || !strings.Contains(lines[1], "-nostdin") {
+		t.Fatalf("expected -nostdin in both ffmpeg invocations, got:\n%s", string(rawArgs))
 	}
 
 	// Short duration <= 60s skips credits detection
@@ -487,6 +499,149 @@ exit 0
 	}
 	if string(sink) != "abcd" {
 		t.Fatalf("limitedWriter captured %q, want abcd", string(sink))
+	}
+}
+
+func TestIntroDetector_PreservesMarkersAndRefetchesBeforeUpsert(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	store, err := sqlite.Open(filepath.Join(tmpDir, "intro_preserve.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	repo := sqlite.NewLibraryRepo(store)
+	det := NewIntroDetector(repo, "ffmpeg")
+
+	lib, err := repo.CreateLibrary(ctx, "TV", "tvshows", []string{tmpDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	series := &sqlite.ItemRecord{ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID, Type: "Series", Name: "Show", IsFolder: true}
+	season := &sqlite.ItemRecord{ID: guid.New(), LibraryID: lib.ID, ParentID: series.ID, SeriesID: series.ID, Type: "Season", Name: "S1", IsFolder: true}
+	rt := int64(1300) * introTicksPerSecond
+
+	ep1Path := filepath.Join(tmpDir, "s01e01.mkv")
+	ep2Path := filepath.Join(tmpDir, "s01e02.mkv")
+	ep3Path := filepath.Join(tmpDir, "s01e03.mkv")
+	for _, p := range []string{ep1Path, ep2Path, ep3Path} {
+		_ = os.WriteFile(p, []byte("vid"), 0o600)
+	}
+
+	// ep1 has existing CreditsStart -> creditsFn must NOT run for ep1 and CreditsStart must be preserved
+	ep1 := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: lib.ID, ParentID: season.ID, SeriesID: series.ID, SeasonID: season.ID,
+		Type: "Episode", MediaType: "Video", Name: "Ep1", Path: ep1Path, RuntimeTicks: &rt,
+		Extra: sqlite.ItemExtra{
+			Chapters: []sqlite.ChapterRecord{
+				{StartPositionTicks: 1150 * introTicksPerSecond, Name: "Manual Credits", MarkerType: "CreditsStart"},
+			},
+		},
+	}
+	// ep2 has partial IntroStart only -> must NOT overwrite partial intro markers, but still detect credits
+	ep2 := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: lib.ID, ParentID: season.ID, SeriesID: series.ID, SeasonID: season.ID,
+		Type: "Episode", MediaType: "Video", Name: "Ep2", Path: ep2Path, RuntimeTicks: &rt,
+		Extra: sqlite.ItemExtra{
+			Chapters: []sqlite.ChapterRecord{
+				{StartPositionTicks: 12 * introTicksPerSecond, Name: "Manual IntroStart", MarkerType: "IntroStart"},
+			},
+		},
+	}
+	// ep3 has no markers initially, but during credits detection another writer adds a custom chapter + Overview
+	ep3 := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: lib.ID, ParentID: season.ID, SeriesID: series.ID, SeasonID: season.ID,
+		Type: "Episode", MediaType: "Video", Name: "Ep3", Path: ep3Path, RuntimeTicks: &rt,
+	}
+	for _, rec := range []*sqlite.ItemRecord{series, season, ep1, ep2, ep3} {
+		if err := repo.UpsertItem(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sharedIntro := makeDeterministicFrames(40, 999)
+	fp1 := makeDeterministicFrames(180, 11)
+	copy(fp1[15:55], sharedIntro)
+	fp2 := makeDeterministicFrames(180, 22)
+	copy(fp2[20:60], sharedIntro)
+	fp3 := makeDeterministicFrames(180, 33)
+	copy(fp3[25:65], sharedIntro)
+
+	det.extractFingerprintFn = func(_ context.Context, mediaPath string) ([]AudioFeatureFrame, error) {
+		switch mediaPath {
+		case ep1Path:
+			return fp1, nil
+		case ep2Path:
+			return fp2, nil
+		case ep3Path:
+			return fp3, nil
+		default:
+			return nil, nil
+		}
+	}
+	creditsCalledFor := map[string]bool{}
+	det.detectCreditsFn = func(c context.Context, mediaPath string, durationSec float64) (float64, bool, error) {
+		creditsCalledFor[mediaPath] = true
+		if mediaPath == ep3Path {
+			// Simulate concurrent update to ep3 before UpsertItem (adds custom chapter + Overview + CreditsStart)
+			cur, err := repo.GetItemRecordByID(c, ep3.ID)
+			if err == nil && cur != nil {
+				cur.Extra.Overview = "Concurrent Metadata Update"
+				cur.Extra.Chapters = append(cur.Extra.Chapters,
+					sqlite.ChapterRecord{StartPositionTicks: 500 * introTicksPerSecond, Name: "Concurrent Chapter"},
+					sqlite.ChapterRecord{StartPositionTicks: 1180 * introTicksPerSecond, Name: "Concurrent Credits", MarkerType: "CreditsStart"},
+				)
+				_ = repo.UpsertItem(c, cur)
+			}
+		}
+		return durationSec - 60.0, true, nil
+	}
+
+	n, err := det.DetectSeasonMarkers(ctx, season.ID)
+	if err != nil {
+		t.Fatalf("DetectSeasonMarkers error: %v", err)
+	}
+	if n != 3 {
+		t.Fatalf("expected 3 episodes updated, got %d", n)
+	}
+	if creditsCalledFor[ep1Path] {
+		t.Fatalf("creditsFn must not be called when CreditsStart already exists on ep1")
+	}
+
+	got1, _ := repo.GetItemRecordByID(ctx, ep1.ID)
+	if !HasIntroMarkers(got1.Extra.Chapters) || !hasCreditsMarker(got1.Extra.Chapters) {
+		t.Fatalf("ep1 missing expected markers: %+v", got1.Extra.Chapters)
+	}
+	for _, ch := range got1.Extra.Chapters {
+		if ch.MarkerType == "CreditsStart" && ch.Name != "Manual Credits" {
+			t.Fatalf("ep1 existing CreditsStart was overwritten: %+v", ch)
+		}
+	}
+
+	got2, _ := repo.GetItemRecordByID(ctx, ep2.ID)
+	if HasIntroMarkers(got2.Extra.Chapters) {
+		t.Fatalf("ep2 partial IntroStart should not have been overwritten with auto intro: %+v", got2.Extra.Chapters)
+	}
+	if !hasCreditsMarker(got2.Extra.Chapters) {
+		t.Fatalf("ep2 should have gained CreditsStart: %+v", got2.Extra.Chapters)
+	}
+
+	got3, _ := repo.GetItemRecordByID(ctx, ep3.ID)
+	if got3.Extra.Overview != "Concurrent Metadata Update" {
+		t.Fatalf("ep3 concurrent Overview lost due to stale write: %q", got3.Extra.Overview)
+	}
+	foundConcurrentCh := false
+	for _, ch := range got3.Extra.Chapters {
+		if ch.Name == "Concurrent Chapter" {
+			foundConcurrentCh = true
+		}
+		if ch.MarkerType == "CreditsStart" && ch.Name != "Concurrent Credits" {
+			t.Fatalf("ep3 concurrent CreditsStart was overwritten: %+v", ch)
+		}
+	}
+	if !foundConcurrentCh || !HasIntroMarkers(got3.Extra.Chapters) {
+		t.Fatalf("ep3 chapters did not merge cleanly with concurrent updates: %+v", got3.Extra.Chapters)
 	}
 }
 

@@ -172,12 +172,16 @@ var standardABRRungs = []abrRung{
 }
 
 // BuildABRVariants generates a descending multi-variant ABR ladder (e.g. 1080p 8Mbps, 720p 4Mbps, 480p 1.5Mbps),
-// strictly clamped to <= sourceHeight and <= maxBitrate (never upscaling; always returning at least 1 rung).
-func BuildABRVariants(sourceWidth, sourceHeight, maxBitrate int, videoCodec, audioCodec string, baseQuery url.Values) []ABRVariant {
+// strictly clamped to fit within the source bounding box and <= maxBitrate (never upscaling; always returning at least 1 rung).
+func BuildABRVariants(sourceWidth, sourceHeight, maxBitrate, audioBitrate int, videoCodec, audioCodec string, baseQuery url.Values) []ABRVariant {
+	if audioBitrate < 0 {
+		audioBitrate = 0
+	}
+	basePlaySessionID := queryGetFold(baseQuery, "playsessionid")
 	codecs := hlsCodecsAttr(videoCodec, audioCodec)
 	makeVariant := func(w, h, bitrate int) ABRVariant {
 		q := cloneQueryWithout(baseQuery,
-			"maxwidth", "maxheight", "videobitrate", "abr", "enableadaptivebitrate",
+			"maxwidth", "maxheight", "videobitrate", "abr", "enableadaptivebitrate", "playsessionid",
 		)
 		if w > 0 {
 			q.Set("MaxWidth", strconv.Itoa(w))
@@ -188,12 +192,17 @@ func BuildABRVariants(sourceWidth, sourceHeight, maxBitrate int, videoCodec, aud
 		if bitrate > 0 {
 			q.Set("VideoBitRate", strconv.Itoa(bitrate))
 		}
+		if basePlaySessionID != "" {
+			q.Set("PlaySessionId", fmt.Sprintf("%s-abr-%dp-%d", basePlaySessionID, h, bitrate))
+		} else {
+			q.Set("PlaySessionId", fmt.Sprintf("abr-%dp-%d", h, bitrate))
+		}
 		uri := "main.m3u8"
 		if enc := encodeQuery(q); enc != "" {
 			uri += "?" + enc
 		}
 		return ABRVariant{
-			Bandwidth: bitrate,
+			Bandwidth: bitrate + audioBitrate,
 			Width:     w,
 			Height:    h,
 			Codecs:    codecs,
@@ -203,17 +212,17 @@ func BuildABRVariants(sourceWidth, sourceHeight, maxBitrate int, videoCodec, aud
 
 	variants := make([]ABRVariant, 0, len(standardABRRungs))
 	for _, r := range standardABRRungs {
-		if r.requireExplicit && sourceHeight < r.height {
+		if r.requireExplicit && sourceHeight < r.height && sourceWidth < r.width {
 			continue
 		}
-		if sourceHeight > 0 && r.height > sourceHeight {
+		if (sourceHeight > 0 || sourceWidth > 0) && r.height > sourceHeight && r.width > sourceWidth {
 			continue
 		}
 		if maxBitrate > 0 && r.bitrate > maxBitrate {
 			continue
 		}
-		w := computeRungWidth(sourceWidth, sourceHeight, r.width, r.height)
-		variants = append(variants, makeVariant(w, r.height, r.bitrate))
+		w, h := computeRungDimensions(sourceWidth, sourceHeight, r.width, r.height)
+		variants = append(variants, makeVariant(w, h, r.bitrate))
 	}
 
 	if len(variants) == 0 {
@@ -221,29 +230,49 @@ func BuildABRVariants(sourceWidth, sourceHeight, maxBitrate int, videoCodec, aud
 		if sourceHeight > 0 && sourceHeight < h {
 			h = sourceHeight
 		}
-		w := computeRungWidth(sourceWidth, sourceHeight, 854, h)
+		w, fh := computeRungDimensions(sourceWidth, sourceHeight, 854, h)
 		bitrate := 1_500_000
 		if maxBitrate > 0 && maxBitrate < bitrate {
 			bitrate = maxBitrate
 		}
-		variants = append(variants, makeVariant(w, h, bitrate))
+		variants = append(variants, makeVariant(w, fh, bitrate))
 	}
 
 	return variants
 }
 
-func computeRungWidth(sourceWidth, sourceHeight, defaultWidth, targetHeight int) int {
-	if sourceWidth > 0 && sourceHeight > 0 && targetHeight > 0 {
-		w := int(math.Round(float64(sourceWidth)*float64(targetHeight)/float64(sourceHeight)/2.0)) * 2
-		if w > sourceWidth {
-			w = sourceWidth &^ 1
+func queryGetFold(q url.Values, lowerKey string) string {
+	for k, vals := range q {
+		if strings.EqualFold(k, lowerKey) {
+			for _, v := range vals {
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					return trimmed
+				}
+			}
 		}
+	}
+	return ""
+}
+
+func computeRungDimensions(sourceWidth, sourceHeight, boxWidth, boxHeight int) (int, int) {
+	if sourceWidth > 0 && sourceHeight > 0 && boxWidth > 0 && boxHeight > 0 {
+		scaleW := float64(boxWidth) / float64(sourceWidth)
+		scaleH := float64(boxHeight) / float64(sourceHeight)
+		scale := math.Min(scaleW, scaleH)
+		if scale > 1.0 {
+			scale = 1.0
+		}
+		w := int(math.Round(float64(sourceWidth)*scale/2.0)) * 2
+		h := int(math.Round(float64(sourceHeight)*scale/2.0)) * 2
 		if w < 2 {
 			w = 2
 		}
-		return w
+		if h < 2 {
+			h = 2
+		}
+		return w, h
 	}
-	return defaultWidth
+	return boxWidth, boxHeight
 }
 
 func cloneQueryWithout(raw url.Values, stripLower ...string) url.Values {

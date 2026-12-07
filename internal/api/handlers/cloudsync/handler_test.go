@@ -329,3 +329,53 @@ func TestHandler_ErrorResponsesAndFallbackAuth(t *testing.T) {
 	}
 }
 
+func TestHandler_SyncInProgressConflict(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"code":200,"message":"ok","data":{"total":0,"content":[]}}`)
+	}))
+	defer slowSrv.Close()
+
+	mux, _ := setupHandlerTest(t)
+	rec := doReq(t, mux, http.MethodPost, "/api/admin/cloud-mounts", "admin", map[string]any{
+		"name":           "Slow Mount",
+		"provider":       "alist",
+		"base_url":       slowSrv.URL,
+		"remote_path":    "/",
+		"local_strm_dir": filepath.Join(t.TempDir(), "slow-strm"),
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create mount: %d %s", rec.Code, rec.Body.String())
+	}
+	var created corecloud.MountConfig
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+
+	done := make(chan int, 1)
+	go func() {
+		r1 := doReq(t, mux, http.MethodPost, "/api/admin/cloud-mounts/"+created.ID+"/sync", "admin", nil)
+		done <- r1.Code
+	}()
+
+	<-started
+
+	rec2 := doReq(t, mux, http.MethodPost, "/api/admin/cloud-mounts/"+created.ID+"/sync", "admin", nil)
+	if rec2.Code != http.StatusConflict {
+		close(release)
+		t.Fatalf("expected 409 Conflict for concurrent sync, got %d body=%s", rec2.Code, rec2.Body.String())
+	}
+
+	close(release)
+	if code := <-done; code != http.StatusOK {
+		t.Fatalf("expected first sync 200 OK, got %d", code)
+	}
+}
+
+
