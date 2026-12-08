@@ -22,6 +22,7 @@ import {
   Image as ImageIcon,
   Info,
   Layers,
+  ListOrdered,
   Loader2,
   Music,
   Pause,
@@ -141,6 +142,10 @@ export function ItemDetailPage() {
   const [editModalOpen, setEditModalOpen] = useState(false)
   const [imageModalOpen, setImageModalOpen] = useState(false)
   const [identifyModalOpen, setIdentifyModalOpen] = useState(false)
+  const [episodeGroupModalOpen, setEpisodeGroupModalOpen] = useState(false)
+  const [selectedEpisodeGroupId, setSelectedEpisodeGroupId] = useState('')
+  const [refreshEpisodeGroupChildren, setRefreshEpisodeGroupChildren] = useState(true)
+  const [episodeGroupError, setEpisodeGroupError] = useState<string | null>(null)
   const [mergeModalOpen, setMergeModalOpen] = useState(false)
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
   const [addToColOpen, setAddToColOpen] = useState(false)
@@ -160,6 +165,16 @@ export function ItemDetailPage() {
   const [themeVideoPlaying, setThemeVideoPlaying] = useState(false)
   const [offlineTranscodeOpen, setOfflineTranscodeOpen] = useState(false)
   const [toast, setToast] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
+
+  const tFallback = (key: string, fallback: string, vars?: Record<string, string | number>) => {
+    const translated = t(key, vars)
+    if (translated !== key) return translated
+    if (!vars) return fallback
+    return fallback.replace(/\{\{\s*(\w+)\s*\}\}/g, (match, name: string) => {
+      const value = vars[name]
+      return value === undefined || value === null ? match : String(value)
+    })
+  }
 
   const showToast = (type: 'success' | 'error', message: string) => {
     setToast({ type, message })
@@ -636,6 +651,60 @@ export function ItemDetailPage() {
     },
     onError: (err) => {
       showToast('error', err instanceof Error ? err.message : t('admin.metadata.refreshFailed'))
+    },
+  })
+
+  const episodeGroupsQuery = useQuery({
+    queryKey: ['seriesEpisodeGroups', item?.Id],
+    queryFn: () => api.getSeriesEpisodeGroups(item!.Id),
+    enabled: Boolean(episodeGroupModalOpen && isAdmin && isSeries && item?.Id),
+  })
+
+  useEffect(() => {
+    if (episodeGroupModalOpen && episodeGroupsQuery.data) {
+      setSelectedEpisodeGroupId(episodeGroupsQuery.data.current_group_id || '')
+    }
+  }, [episodeGroupModalOpen, episodeGroupsQuery.data])
+
+  const openEpisodeGroupModal = () => {
+    setEpisodeGroupError(null)
+    setRefreshEpisodeGroupChildren(true)
+    setSelectedEpisodeGroupId(
+      getProviderIdCaseInsensitive(item?.ProviderIds, 'TmdbEpisodeGroup') || '',
+    )
+    setEpisodeGroupModalOpen(true)
+  }
+
+  const setEpisodeGroupMutation = useMutation({
+    mutationFn: (payload: { groupId: string; refreshChildren: boolean }) =>
+      api.setSeriesEpisodeGroup(item!.Id, payload.groupId, payload.refreshChildren),
+    onSuccess: async (res, variables) => {
+      setEpisodeGroupError(null)
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['item', item!.Id] }),
+        queryClient.invalidateQueries({ queryKey: ['item', userId, id] }),
+        queryClient.invalidateQueries({ queryKey: ['seasons', item!.Id] }),
+        queryClient.invalidateQueries({ queryKey: ['episodes'] }),
+        queryClient.invalidateQueries({ queryKey: ['seriesEpisodeGroups', item!.Id] }),
+      ])
+      const message =
+        variables.refreshChildren || res.refreshed_count > 0
+          ? tFallback(
+              'itemDetailUi.episodeGroupSavedRefreshed',
+              'Episode group updated ({{count}} items re-scraped)',
+              { count: res.refreshed_count },
+            )
+          : tFallback('itemDetailUi.episodeGroupSavedNoRefresh', 'Episode group updated')
+      showToast('success', message)
+      setEpisodeGroupModalOpen(false)
+    },
+    onError: (err) => {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : tFallback('itemDetailUi.episodeGroupSaveFailed', 'Failed to update episode group')
+      setEpisodeGroupError(msg)
+      showToast('error', msg)
     },
   })
 
@@ -1438,6 +1507,36 @@ export function ItemDetailPage() {
                         <span>{t('detail.identify')}</span>
                       </button>
                     )}
+                    {isSeries && (() => {
+                      const activeEpisodeGroupId = getProviderIdCaseInsensitive(
+                        item.ProviderIds,
+                        'TmdbEpisodeGroup',
+                      )
+                      return (
+                        <button
+                          type="button"
+                          data-testid="item-episode-group-btn"
+                          onClick={openEpisodeGroupModal}
+                          className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors ${
+                            activeEpisodeGroupId
+                              ? 'border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                              : 'border-white/10 bg-white/[0.04] text-zinc-200 hover:border-amber-400/40 hover:bg-white/10 hover:text-amber-200'
+                          }`}
+                        >
+                          <ListOrdered className="h-3.5 w-3.5" />
+                          <span>{tFallback('itemDetailUi.episodeGroupBtn', 'Episode Group')}</span>
+                          {activeEpisodeGroupId && (
+                            <span
+                              data-testid="episode-group-active-badge"
+                              className="inline-flex items-center gap-1 rounded-full bg-amber-400/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 ring-1 ring-amber-400/40"
+                            >
+                              <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                              {tFallback('itemDetailUi.episodeGroupActiveBadge', 'Active')}
+                            </span>
+                          )}
+                        </button>
+                      )
+                    })()}
                     <button
                       type="button"
                       disabled={refreshMetadataMutation.isPending}
@@ -2859,6 +2958,299 @@ export function ItemDetailPage() {
             onClose={() => setRemoteSubModalOpen(false)}
             onDownloaded={(msg) => showToast('success', msg)}
           />
+          {isSeries && (
+            <AdminModal
+              open={episodeGroupModalOpen}
+              title={tFallback('itemDetailUi.episodeGroupModalTitle', 'TMDB Episode Group')}
+              subtitle={tFallback(
+                'itemDetailUi.episodeGroupModalSubtitle',
+                'Choose an alternative TMDB episode ordering (DVD, Absolute, Story Arc) for this series.',
+              )}
+              maxWidthClass="max-w-xl"
+              onClose={() => {
+                if (!setEpisodeGroupMutation.isPending) {
+                  setEpisodeGroupModalOpen(false)
+                }
+              }}
+            >
+              <div data-testid="episode-group-modal" className="space-y-4">
+                {episodeGroupsQuery.isLoading ? (
+                  <div
+                    data-testid="episode-group-loading"
+                    className="flex items-center justify-center gap-2.5 py-10 text-sm text-zinc-400"
+                  >
+                    <Loader2 className="h-5 w-5 animate-spin text-amber-400" />
+                    <span>
+                      {tFallback(
+                        'itemDetailUi.episodeGroupLoading',
+                        'Loading TMDB episode groups...',
+                      )}
+                    </span>
+                  </div>
+                ) : episodeGroupsQuery.isError ? (
+                  <div className="space-y-3 rounded-xl border border-red-500/30 bg-red-950/40 p-4 text-sm text-red-200">
+                    <div className="flex items-start gap-2.5">
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+                      <span>
+                        {episodeGroupsQuery.error instanceof Error
+                          ? episodeGroupsQuery.error.message
+                          : tFallback(
+                              'itemDetailUi.episodeGroupLoadFailed',
+                              'Failed to load TMDB episode groups',
+                            )}
+                      </span>
+                    </div>
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => void episodeGroupsQuery.refetch()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/15"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        <span>{t('common.retry')}</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : !episodeGroupsQuery.data?.tmdb_id ? (
+                  <div
+                    data-testid="episode-group-no-tmdb"
+                    className="space-y-4"
+                  >
+                    <div className="flex items-start gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 p-4 text-sm text-amber-100">
+                      <Info className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
+                      <div className="space-y-1">
+                        <p className="font-semibold text-amber-200">
+                          {tFallback('itemDetailUi.episodeGroupNoTmdbTitle', 'TMDB ID Required')}
+                        </p>
+                        <p className="text-xs leading-relaxed text-amber-100/85">
+                          {tFallback(
+                            'itemDetailUi.episodeGroupNoTmdbHint',
+                            'Please identify this series or bind a TMDB ID in metadata before selecting an episode group.',
+                          )}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-end gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setEpisodeGroupModalOpen(false)}
+                        className="rounded-xl border border-white/10 bg-white/[0.04] px-4 py-2 text-sm font-medium text-zinc-300 hover:bg-white/10"
+                      >
+                        {t('common.cancel')}
+                      </button>
+                      {canIdentifyItem && (
+                        <button
+                          type="button"
+                          data-testid="episode-group-go-identify-btn"
+                          onClick={() => {
+                            setEpisodeGroupModalOpen(false)
+                            setIdentifyModalOpen(true)
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-4 py-2 text-sm font-semibold text-zinc-950 transition-colors hover:bg-amber-400"
+                        >
+                          <ScanSearch className="h-4 w-4" />
+                          <span>
+                            {tFallback('itemDetailUi.episodeGroupGoIdentify', 'Identify Series')}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between text-xs text-zinc-400">
+                      <span className="font-mono">
+                        TMDB ID: <strong className="text-zinc-200">{episodeGroupsQuery.data.tmdb_id}</strong>
+                      </span>
+                    </div>
+
+                    {episodeGroupError && (
+                      <div
+                        role="alert"
+                        className="flex items-center gap-2 rounded-xl border border-red-500/35 bg-red-950/50 px-3.5 py-2.5 text-xs text-red-200"
+                      >
+                        <AlertTriangle className="h-4 w-4 shrink-0 text-red-400" />
+                        <span>{episodeGroupError}</span>
+                      </div>
+                    )}
+
+                    <div
+                      role="radiogroup"
+                      aria-label={tFallback(
+                        'itemDetailUi.episodeGroupModalTitle',
+                        'TMDB Episode Group',
+                      )}
+                      className="max-h-80 space-y-2.5 overflow-y-auto pr-1"
+                    >
+                      {/* Default Aired Order */}
+                      <label
+                        data-testid="episode-group-option-default"
+                        className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 transition-colors ${
+                          selectedEpisodeGroupId === ''
+                            ? 'border-amber-400/60 bg-amber-500/10'
+                            : 'border-white/10 bg-white/[0.03] hover:border-white/20 hover:bg-white/[0.06]'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="tmdb-episode-group"
+                          value=""
+                          checked={selectedEpisodeGroupId === ''}
+                          onChange={() => setSelectedEpisodeGroupId('')}
+                          className="mt-1 h-4 w-4 accent-amber-400"
+                        />
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-semibold text-white">
+                              {tFallback(
+                                'itemDetailUi.episodeGroupDefaultName',
+                                'Default Aired Order',
+                              )}
+                            </span>
+                            {!episodeGroupsQuery.data.current_group_id && (
+                              <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-500/30">
+                                {tFallback('itemDetailUi.episodeGroupCurrentBadge', 'Current')}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs leading-relaxed text-zinc-400">
+                            {tFallback(
+                              'itemDetailUi.episodeGroupDefaultDesc',
+                              'Use the standard TMDB air-date season and episode ordering.',
+                            )}
+                          </p>
+                        </div>
+                      </label>
+
+                      {/* TMDB Episode Groups */}
+                      {(episodeGroupsQuery.data.groups || []).map((group) => {
+                        const isSelected = selectedEpisodeGroupId === group.id
+                        const isCurrent = episodeGroupsQuery.data.current_group_id === group.id
+                        return (
+                          <label
+                            key={group.id}
+                            data-testid={`episode-group-option-${group.id}`}
+                            className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 transition-colors ${
+                              isSelected
+                                ? 'border-amber-400/60 bg-amber-500/10'
+                                : 'border-white/10 bg-white/[0.03] hover:border-white/20 hover:bg-white/[0.06]'
+                            }`}
+                          >
+                            <input
+                              type="radio"
+                              name="tmdb-episode-group"
+                              value={group.id}
+                              checked={isSelected}
+                              onChange={() => setSelectedEpisodeGroupId(group.id)}
+                              className="mt-1 h-4 w-4 accent-amber-400"
+                            />
+                            <div className="min-w-0 flex-1 space-y-1.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-sm font-semibold text-white">
+                                  {group.name}
+                                </span>
+                                {group.type_name && (
+                                  <span className="rounded-md bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-300 ring-1 ring-amber-500/30">
+                                    {group.type_name}
+                                  </span>
+                                )}
+                                {isCurrent && (
+                                  <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-500/30">
+                                    {tFallback('itemDetailUi.episodeGroupCurrentBadge', 'Current')}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-400">
+                                <span>
+                                  {tFallback(
+                                    'itemDetailUi.episodeGroupSeasonsCount',
+                                    '{{count}} seasons',
+                                    { count: group.group_count },
+                                  )}
+                                </span>
+                                <span>·</span>
+                                <span>
+                                  {tFallback(
+                                    'itemDetailUi.episodeGroupEpisodesCount',
+                                    '{{count}} episodes',
+                                    { count: group.episode_count },
+                                  )}
+                                </span>
+                                {group.network && (
+                                  <>
+                                    <span>·</span>
+                                    <span className="text-zinc-300">{group.network}</span>
+                                  </>
+                                )}
+                              </div>
+                              {group.description && (
+                                <p className="text-xs leading-relaxed text-zinc-400">
+                                  {group.description}
+                                </p>
+                              )}
+                            </div>
+                          </label>
+                        )
+                      })}
+
+                      {(episodeGroupsQuery.data.groups || []).length === 0 && (
+                        <p className="rounded-xl border border-white/8 bg-white/[0.02] px-3.5 py-3 text-center text-xs text-zinc-400">
+                          {tFallback(
+                            'itemDetailUi.episodeGroupEmptyList',
+                            'No alternative episode groups were found on TMDB for this series.',
+                          )}
+                        </p>
+                      )}
+                    </div>
+
+                    <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-white/10 bg-black/30 px-3.5 py-2.5 text-xs text-zinc-200">
+                      <input
+                        type="checkbox"
+                        data-testid="episode-group-refresh-checkbox"
+                        checked={refreshEpisodeGroupChildren}
+                        onChange={(e) => setRefreshEpisodeGroupChildren(e.target.checked)}
+                        className="h-4 w-4 rounded accent-amber-400"
+                      />
+                      <span>
+                        {tFallback(
+                          'itemDetailUi.episodeGroupRefreshChildrenLabel',
+                          'Immediately re-scrape all seasons & episodes under this series',
+                        )}
+                      </span>
+                    </label>
+
+                    <div className="flex items-center justify-end gap-3 pt-1">
+                      <button
+                        type="button"
+                        disabled={setEpisodeGroupMutation.isPending}
+                        onClick={() => setEpisodeGroupModalOpen(false)}
+                        className="rounded-xl border border-white/10 bg-white/[0.04] px-4 py-2 text-sm font-medium text-zinc-300 hover:bg-white/10 disabled:opacity-50"
+                      >
+                        {t('common.cancel')}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="episode-group-apply-btn"
+                        disabled={setEpisodeGroupMutation.isPending}
+                        onClick={() =>
+                          setEpisodeGroupMutation.mutate({
+                            groupId: selectedEpisodeGroupId,
+                            refreshChildren: refreshEpisodeGroupChildren,
+                          })
+                        }
+                        className="inline-flex items-center gap-2 rounded-xl bg-amber-500 px-5 py-2 text-sm font-semibold text-zinc-950 transition-colors hover:bg-amber-400 disabled:opacity-60"
+                      >
+                        {setEpisodeGroupMutation.isPending && (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        )}
+                        <span>{tFallback('itemDetailUi.episodeGroupApplyBtn', 'Apply')}</span>
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            </AdminModal>
+          )}
         </>
       )}
 

@@ -253,8 +253,12 @@ func (s *Scanner) applyParentSeriesQueryContext(ctx context.Context, parentSerie
 		deleteProviderIDCaseInsensitive(q.ProviderIDs, "tmdb")
 		q.ProviderIDs["tmdb"] = tmdbID
 	}
+	deleteProviderIDCaseInsensitive(q.ProviderIDs, "tmdbepisodegroup")
+	if egID := getProviderID(parent.Extra.ProviderIDs, "tmdbepisodegroup"); egID != "" {
+		q.ProviderIDs["TmdbEpisodeGroup"] = egID
+	}
 	for k, v := range parent.Extra.ProviderIDs {
-		if strings.EqualFold(k, "tvdb") || strings.EqualFold(k, "tmdb") {
+		if strings.EqualFold(k, "tvdb") || strings.EqualFold(k, "tmdb") || strings.EqualFold(k, "tmdbepisodegroup") {
 			continue
 		}
 		if getProviderID(q.ProviderIDs, k) == "" && strings.TrimSpace(v) != "" {

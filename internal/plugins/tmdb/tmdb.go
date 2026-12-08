@@ -57,6 +57,8 @@ type Provider struct {
 	priority      int
 	client        *http.Client
 	customClient  bool
+	egCacheMu     sync.Mutex
+	egCache       map[string]episodeGroupCacheEntry
 }
 
 type providerConfig struct {
@@ -290,6 +292,7 @@ func (p *Provider) Configure(cfg map[string]any) error {
 	p.imageBaseURL = nextImageBaseURL
 	p.enabled = nextEnabled
 	p.priority = nextPriority
+	p.clearEpisodeGroupCache()
 	return nil
 }
 
@@ -743,8 +746,16 @@ func (p *Provider) fetchSeries(ctx context.Context, q plugins.MediaQuery, lang s
 }
 
 func (p *Provider) fetchSeason(ctx context.Context, q plugins.MediaQuery, lang string) (*plugins.MetadataResult, error) {
+	if q.SeasonNumber < 0 {
+		return nil, nil
+	}
+	if groupID := providerID(q.ProviderIDs, "tmdbepisodegroup"); groupID != "" {
+		if res := p.fetchSeasonFromEpisodeGroup(ctx, groupID, q.SeasonNumber, lang); res != nil {
+			return res, nil
+		}
+	}
 	tmdbID := providerID(q.ProviderIDs, "tmdb")
-	if tmdbID == "" || q.SeasonNumber < 0 {
+	if tmdbID == "" {
 		return nil, nil
 	}
 	snap := p.snapshot()
@@ -778,11 +789,19 @@ func (p *Provider) fetchSeason(ctx context.Context, q plugins.MediaQuery, lang s
 }
 
 func (p *Provider) fetchEpisode(ctx context.Context, q plugins.MediaQuery, lang string) (*plugins.MetadataResult, error) {
-	tmdbID := providerID(q.ProviderIDs, "tmdb")
-	if tmdbID == "" || q.EpisodeNumber <= 0 {
+	if q.EpisodeNumber <= 0 {
 		return nil, nil
 	}
 	snap := p.snapshot()
+	if groupID := providerID(q.ProviderIDs, "tmdbepisodegroup"); groupID != "" {
+		if res := p.fetchEpisodeFromEpisodeGroup(ctx, groupID, q.SeasonNumber, q.EpisodeNumber, lang, snap.imageBaseURL); res != nil {
+			return res, nil
+		}
+	}
+	tmdbID := providerID(q.ProviderIDs, "tmdb")
+	if tmdbID == "" {
+		return nil, nil
+	}
 	params := url.Values{}
 	params.Set("language", lang)
 

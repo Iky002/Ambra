@@ -100,6 +100,8 @@ var canonicalSegments = map[string]string{
 	"download":                     "Download",
 	"drives":                       "Drives",
 	"episode":                      "Episode",
+	"episodegroup":                 "EpisodeGroup",
+	"episodegroups":                "EpisodeGroups",
 	"season":                       "Season",
 	"visibility":                   "Visibility",
 	"embywebsocket":                "embywebsocket",

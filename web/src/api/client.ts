@@ -73,9 +73,11 @@ import type {
   ScanProgressSnapshot,
   ScheduledTaskInfo,
   SearchHintResult,
+  SeriesEpisodeGroupsResponse,
   ServerConfiguration,
   ServerLogFile,
   SessionInfo,
+  SetSeriesEpisodeGroupResponse,
   SetupAdminRequest,
   SetupCompleteRequest,
   SetupStatus,
@@ -159,7 +161,7 @@ export function buildEmbyAuthHeader(token?: string): string {
     'Client="Ambra Web"',
     'Device="Web Browser"',
     `DeviceId="${deviceId}"`,
-    'Version="0.19.1"',
+    'Version="0.19.2"',
   ]
   if (token) {
     parts.push(`Token="${token}"`)
@@ -1209,6 +1211,20 @@ export const api = {
       { method: 'POST' },
     )
   },
+
+  getSeriesEpisodeGroups: (seriesId: string) =>
+    embyFetch<SeriesEpisodeGroupsResponse>(
+      `/emby/Items/${encodeURIComponent(seriesId)}/EpisodeGroups`,
+    ),
+
+  setSeriesEpisodeGroup: (seriesId: string, groupId: string, refreshChildren = true) =>
+    embyFetch<SetSeriesEpisodeGroupResponse>(
+      `/emby/Items/${encodeURIComponent(seriesId)}/EpisodeGroup`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ group_id: groupId, refresh_children: refreshChildren }),
+      },
+    ),
 
   getItemDeleteInfo: (itemId: string) =>
     embyFetch<{ Paths?: string[] }>(`/emby/Items/${encodeURIComponent(itemId)}/DeleteInfo`),

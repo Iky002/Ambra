@@ -1448,3 +1448,29 @@ export interface BookEpubPageResponse {
   html: string
 }
 
+// ==================== TMDB Episode Groups ====================
+
+export interface TmdbEpisodeGroup {
+  id: string
+  name: string
+  description?: string
+  type: number
+  type_name: string
+  episode_count: number
+  group_count: number
+  network?: string
+}
+
+export interface SeriesEpisodeGroupsResponse {
+  tmdb_id: string
+  current_group_id: string
+  groups: TmdbEpisodeGroup[]
+}
+
+export interface SetSeriesEpisodeGroupResponse {
+  series_id: string
+  group_id: string
+  refreshed_count: number
+}
+
+
