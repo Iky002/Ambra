@@ -231,6 +231,8 @@ func (h *Handler) BuildRouter(auth AuthFuncs) http.Handler {
 	r.Post("/Items/RemoteSearch/Apply/{Id}", adminFn(h.handleRemoteSearchApply))
 	r.Post("/Items/Metadata/Reset", adminFn(h.handleMetadataReset))
 	r.Post("/Items/{Id}/Refresh", adminFn(h.handleItemRefresh))
+	r.Get("/Items/{Id}/EpisodeGroups", adminFn(h.handleGetEpisodeGroups))
+	r.Post("/Items/{Id}/EpisodeGroup", adminFn(h.handleSetEpisodeGroup))
 	r.Post("/Items/Delete", authFn(h.handleDeleteItemsBatch))
 	r.Delete("/Items", authFn(h.handleDeleteItemsBatch))
 	r.Post("/Items/Access", adminFn(h.handleItemsAccess))

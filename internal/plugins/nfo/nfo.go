@@ -254,11 +254,13 @@ type xmlNFO struct {
 	Directors     []string      `xml:"director"`
 	Writers       []string      `xml:"writer"`
 	Credits       []string      `xml:"credits"`
-	TMDBID        string        `xml:"tmdbid"`
-	IMDBID        string        `xml:"imdbid"`
-	TVDBID        string        `xml:"tvdbid"`
-	ID            string        `xml:"id"`
-	UniqueIDs     []xmlUniqueID `xml:"uniqueid"`
+	TMDBID           string        `xml:"tmdbid"`
+	IMDBID           string        `xml:"imdbid"`
+	TVDBID           string        `xml:"tvdbid"`
+	TMDBEpisodeGroup string        `xml:"tmdbepisodegroup"`
+	EpisodeGroup     string        `xml:"episodegroup"`
+	ID               string        `xml:"id"`
+	UniqueIDs        []xmlUniqueID `xml:"uniqueid"`
 }
 
 // ParseNFO parses standard Kodi/Emby XML NFO content (<movie>, <tvshow>, <episodedetails>).
@@ -365,6 +367,11 @@ func ParseNFO(data []byte) (*plugins.MetadataResult, error) {
 	}
 	if v := strings.TrimSpace(doc.TVDBID); v != "" {
 		res.ProviderIDs["tvdb"] = v
+	}
+	if v := strings.TrimSpace(doc.TMDBEpisodeGroup); v != "" {
+		res.ProviderIDs["TmdbEpisodeGroup"] = v
+	} else if v := strings.TrimSpace(doc.EpisodeGroup); v != "" {
+		res.ProviderIDs["TmdbEpisodeGroup"] = v
 	}
 	if v := strings.TrimSpace(doc.ID); v != "" && strings.HasPrefix(v, "tt") {
 		if _, ok := res.ProviderIDs["imdb"]; !ok {
