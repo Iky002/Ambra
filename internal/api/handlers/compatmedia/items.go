@@ -2327,8 +2327,9 @@ func (h *Handler) handleUploadSubtitle(w http.ResponseWriter, r *http.Request) {
 	q := httpx.ParseQuery(r)
 	requestedMSID := guid.Normalize(q.Get("MediaSourceId"))
 	var (
-		mediaSourceID string
-		mediaPath     string
+		mediaSourceID  string
+		mediaPath      string
+		needsMinimalMS bool
 	)
 	if requestedMSID != "" && h.store != nil {
 		var p sql.NullString
@@ -2340,6 +2341,7 @@ func (h *Handler) handleUploadSubtitle(w http.ResponseWriter, r *http.Request) {
 			if requestedMSID == itemID && strings.TrimSpace(rec.Path) != "" {
 				mediaSourceID = itemID
 				mediaPath = rec.Path
+				needsMinimalMS = true
 			} else {
 				httpx.Error(w, http.StatusNotFound, "media source not found")
 				return
@@ -2369,6 +2371,14 @@ func (h *Handler) handleUploadSubtitle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	_, preStatErr := os.Lstat(destPath)
+	existedBefore := !errors.Is(preStatErr, os.ErrNotExist)
+	cleanupNewFile := func() {
+		if !existedBefore {
+			_ = os.Remove(destPath)
+		}
+	}
+
 	tmpPath := destPath + ".tmp." + guid.New()[:8]
 	if err := os.WriteFile(tmpPath, decoded, 0o644); err != nil {
 		slog.Error("failed to write uploaded subtitle", "path", tmpPath, "error", err)
@@ -2391,6 +2401,7 @@ func (h *Handler) handleUploadSubtitle(w http.ResponseWriter, r *http.Request) {
 		}
 		if mediaSourceID == "" {
 			mediaSourceID = itemID
+			needsMinimalMS = true
 		}
 
 		cls := scanner.ClassifySubtitle(filepath.Base(destPath), format)
@@ -2405,11 +2416,21 @@ func (h *Handler) handleUploadSubtitle(w http.ResponseWriter, r *http.Request) {
 
 		tx, txErr := h.store.Writer.BeginTx(r.Context(), nil)
 		if txErr != nil {
+			cleanupNewFile()
 			slog.Error("failed to begin subtitle metadata transaction", "item_id", itemID, "error", txErr)
 			httpx.Error(w, http.StatusInternalServerError, "failed to save subtitle metadata")
 			return
 		}
 		defer func() { _ = tx.Rollback() }()
+
+		if needsMinimalMS || mediaSourceID == itemID {
+			if err := ensureMinimalMediaSourceTx(r.Context(), tx, itemID, mediaPath); err != nil {
+				cleanupNewFile()
+				slog.Error("failed to ensure minimal media source for subtitle upload", "item_id", itemID, "error", err)
+				httpx.Error(w, http.StatusInternalServerError, "failed to save subtitle metadata")
+				return
+			}
+		}
 
 		var existingIdx int
 		qErr := tx.QueryRowContext(r.Context(), `
@@ -2427,6 +2448,7 @@ func (h *Handler) handleUploadSubtitle(w http.ResponseWriter, r *http.Request) {
 				format, streamLang, cls.SubVariant, cls.DisplayTitle, filepath.Base(destPath), isForcedInt,
 				mediaSourceID, existingIdx, destPath,
 			); err != nil {
+				cleanupNewFile()
 				slog.Error("failed to update subtitle stream record", "item_id", itemID, "error", err)
 				httpx.Error(w, http.StatusInternalServerError, "failed to save subtitle metadata")
 				return
@@ -2437,6 +2459,7 @@ func (h *Handler) handleUploadSubtitle(w http.ResponseWriter, r *http.Request) {
 				`SELECT COALESCE(MAX(stream_index), -1) FROM item_media_streams WHERE item_id = ?`,
 				itemID,
 			).Scan(&maxIdx); err != nil {
+				cleanupNewFile()
 				slog.Error("failed to query max subtitle stream index", "item_id", itemID, "error", err)
 				httpx.Error(w, http.StatusInternalServerError, "failed to save subtitle metadata")
 				return
@@ -2452,16 +2475,19 @@ func (h *Handler) handleUploadSubtitle(w http.ResponseWriter, r *http.Request) {
 				mediaSourceID, itemID, nextIdx, format, streamLang, cls.SubVariant,
 				cls.DisplayTitle, filepath.Base(destPath), isForcedInt, destPath,
 			); err != nil {
+				cleanupNewFile()
 				slog.Error("failed to insert subtitle stream record", "item_id", itemID, "error", err)
 				httpx.Error(w, http.StatusInternalServerError, "failed to save subtitle metadata")
 				return
 			}
 		} else {
+			cleanupNewFile()
 			slog.Error("failed to query existing subtitle stream", "item_id", itemID, "error", qErr)
 			httpx.Error(w, http.StatusInternalServerError, "failed to load subtitle metadata")
 			return
 		}
 		if err := tx.Commit(); err != nil {
+			cleanupNewFile()
 			slog.Error("failed to commit subtitle stream record", "item_id", itemID, "error", err)
 			httpx.Error(w, http.StatusInternalServerError, "failed to save subtitle metadata")
 			return
@@ -2991,7 +3017,7 @@ func (h *Handler) handleProviderSubtitleDownload(w http.ResponseWriter, r *http.
 }
 
 func (h *Handler) validateLocalMediaForExtraction(ctx context.Context, w http.ResponseWriter, mediaPath string, emptyArrayOnNotFound bool) (string, bool) {
-	if isHTTPURL(mediaPath) || strings.EqualFold(filepath.Ext(mediaPath), ".strm") {
+	if isHTTPURL(mediaPath) {
 		return mediaPath, true
 	}
 	writeNotFound := func(msg string) {
@@ -3001,6 +3027,7 @@ func (h *Handler) validateLocalMediaForExtraction(ctx context.Context, w http.Re
 		}
 		httpx.Error(w, http.StatusNotFound, msg)
 	}
+	isInputStrm := strings.EqualFold(filepath.Ext(mediaPath), ".strm")
 	realMedia, err := filepath.EvalSymlinks(mediaPath)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
@@ -3010,8 +3037,13 @@ func (h *Handler) validateLocalMediaForExtraction(ctx context.Context, w http.Re
 		writeNotFound("media file not found")
 		return "", false
 	}
-	if strings.EqualFold(filepath.Ext(realMedia), ".strm") {
+	isRealStrm := strings.EqualFold(filepath.Ext(realMedia), ".strm")
+	if !isInputStrm && isRealStrm {
 		httpx.Error(w, http.StatusForbidden, "downloading .strm files is not allowed")
+		return "", false
+	}
+	if isInputStrm && !isRealStrm {
+		httpx.Error(w, http.StatusForbidden, "invalid .strm target")
 		return "", false
 	}
 	if hasPaths, lErr := h.hasConfiguredLibraryPaths(ctx); lErr != nil || (hasPaths && !h.isPathWithinLibraryRoots(ctx, realMedia)) {
@@ -3664,13 +3696,11 @@ func (h *Handler) serveCompatDynamicHLSSegment(w http.ResponseWriter, r *http.Re
 		httpx.Error(w, http.StatusNotFound, notFoundMsg)
 		return
 	}
-	if !isHTTPURL(rawMediaPath) {
-		if fi, stErr := os.Stat(rawMediaPath); stErr != nil || fi.IsDir() {
-			httpx.Error(w, http.StatusNotFound, notFoundMsg)
-			return
-		}
+	validatedPath, ok := h.validateLocalMediaForExtraction(r.Context(), w, rawMediaPath, false)
+	if !ok {
+		return
 	}
-	inputPath, inputHeaders, rErr := h.resolveExtractionMediaTarget(r.Context(), rawMediaPath)
+	inputPath, inputHeaders, rErr := h.resolveExtractionMediaTarget(r.Context(), validatedPath)
 	if rErr != nil || strings.TrimSpace(inputPath) == "" {
 		httpx.Error(w, http.StatusNotFound, notFoundMsg)
 		return

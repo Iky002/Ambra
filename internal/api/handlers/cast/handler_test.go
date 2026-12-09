@@ -7,10 +7,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ambra-media/ambra/internal/api/middleware"
 	corecast "github.com/ambra-media/ambra/internal/core/cast"
@@ -299,11 +302,30 @@ func TestCastHandlersEndToEndAndPolicyEnforcement(t *testing.T) {
 	mu.Lock()
 	uriPayload := lastURI
 	mu.Unlock()
-	if !strings.Contains(uriPayload, "/Videos/"+movieAllowed.ID+"/stream") || !strings.Contains(uriPayload, "api_key=alice-tok") {
+	if !strings.Contains(uriPayload, "/Cast/Stream/"+movieAllowed.ID) || !strings.Contains(uriPayload, "sig=") || !strings.Contains(uriPayload, "exp=") {
 		t.Fatalf("unexpected stream URL in SetAVTransportURI: %s", uriPayload)
 	}
+	if strings.Contains(uriPayload, "api_key") || strings.Contains(uriPayload, "alice-tok") {
+		t.Fatalf("SetAVTransportURI must not leak caller api_key: %s", uriPayload)
+	}
 
-	// 5b. Cross-user ownership enforcement: bob gets 403 on Control & Status while alice is active owner
+	// 5b. Cross-user ownership enforcement: bob gets 403 on Play, Control & Status while alice is active owner
+	mu.Lock()
+	actionsBeforeHijack := len(actions)
+	mu.Unlock()
+	playHijack, _ := json.Marshal(map[string]any{"device_id": devID, "item_id": audioAllowed.ID})
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, withUser(httptest.NewRequest(http.MethodPost, "/Cast/Play", bytes.NewReader(playHijack)), bob, "bob-tok"))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-user POST /Cast/Play hijack, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	if len(actions) != actionsBeforeHijack {
+		mu.Unlock()
+		t.Fatalf("hijacked POST /Cast/Play must not send SOAP commands (got %d new actions)", len(actions)-actionsBeforeHijack)
+	}
+	mu.Unlock()
+
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, withUser(httptest.NewRequest(http.MethodPost, "/Cast/Control", strings.NewReader(`{"device_id":"`+devID+`","command":"pause"}`)), bob, "bob-tok"))
 	if rec.Code != http.StatusForbidden {
@@ -352,8 +374,8 @@ func TestCastHandlersEndToEndAndPolicyEnforcement(t *testing.T) {
 	mu.Lock()
 	audioPayload := lastURI
 	mu.Unlock()
-	if !strings.Contains(audioPayload, "/Audio/"+audioAllowed.ID+"/stream") {
-		t.Fatalf("expected /Audio/ stream URL, got %s", audioPayload)
+	if !strings.Contains(audioPayload, "/Cast/Stream/"+audioAllowed.ID) || strings.Contains(audioPayload, "admin-tok") {
+		t.Fatalf("expected /Cast/Stream/ signed URL without admin token, got %s", audioPayload)
 	}
 
 	// Missing item / device / invalid JSON on Play
@@ -529,12 +551,22 @@ func TestCastHandlerHelpersAndErrorPaths(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "/Cast/Play?api_key=qtok", nil)
 	req.Host = ""
+	req.RemoteAddr = "198.51.100.10:54321" // untrusted peer: must ignore forwarded headers
 	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("X-Forwarded-Host", "evil.example.com")
 	if tok := hNil.extractToken(req); tok != "qtok" {
 		t.Fatalf("expected extracted query token qtok, got %q", tok)
 	}
-	if u := hNil.buildStreamURL(req, &sqlite.ItemRecord{ID: "i1"}, "qtok"); !strings.HasPrefix(u, "https://localhost:8096/Videos/i1/stream?") {
-		t.Fatalf("unexpected default https stream url: %s", u)
+	if u := hNil.buildStreamURL(req, &sqlite.ItemRecord{ID: "i1"}, "qtok"); !strings.HasPrefix(u, "http://localhost:8096/Cast/Stream/i1?") || strings.Contains(u, "api_key") || strings.Contains(u, "evil.example.com") {
+		t.Fatalf("untrusted peer must not spoof forwarded headers or embed api_key: %s", u)
+	}
+	reqTrusted := httptest.NewRequest(http.MethodGet, "/Cast/Play", nil)
+	reqTrusted.Host = "internal:8096"
+	reqTrusted.RemoteAddr = "127.0.0.1:54321" // trusted loopback proxy
+	reqTrusted.Header.Set("X-Forwarded-Proto", "https")
+	reqTrusted.Header.Set("X-Forwarded-Host", "media.example.com")
+	if u := hNil.buildStreamURL(reqTrusted, &sqlite.ItemRecord{ID: "i1"}, "qtok"); !strings.HasPrefix(u, "https://media.example.com/Cast/Stream/i1?") || strings.Contains(u, "api_key") {
+		t.Fatalf("trusted proxy should honor X-Forwarded-Proto/Host without api_key: %s", u)
 	}
 	hNil.BuildStreamURL = func(_ *http.Request, item *sqlite.ItemRecord, _ string) string {
 		return "http://custom/" + item.ID
@@ -549,3 +581,146 @@ func TestCastHandlerHelpersAndErrorPaths(t *testing.T) {
 		t.Fatal("expected true when users repo is nil in passthrough test")
 	}
 }
+
+func TestCastStreamHMACAndContainment(t *testing.T) {
+	tmp := t.TempDir()
+	libDir := filepath.Join(tmp, "library")
+	outsideDir := filepath.Join(tmp, "outside")
+	if err := os.MkdirAll(libDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	movieBytes := []byte("0123456789ABCDEF-MOVIE-CONTENT")
+	moviePath := filepath.Join(libDir, "ok.mp4")
+	if err := os.WriteFile(moviePath, movieBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	secretPath := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(secretPath, []byte("TOP-SECRET"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	escapeLink := filepath.Join(libDir, "escape.mp4")
+	if err := os.Symlink(secretPath, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	strmPath := filepath.Join(libDir, "remote.strm")
+	if err := os.WriteFile(strmPath, []byte("https://example.com/stream.mp4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	strmLink := filepath.Join(libDir, "sneaky.mp4")
+	if err := os.Symlink(strmPath, strmLink); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := sqlite.Open(filepath.Join(tmp, "cast_stream.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	libRepo := sqlite.NewLibraryRepo(store)
+	lib, err := libRepo.CreateLibrary(ctx, "Movies", "movies", []string{libDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	okItem := &sqlite.ItemRecord{ID: guid.New(), LibraryID: lib.ID, Type: "Movie", MediaType: "Video", Name: "OK", Container: "mp4", Path: moviePath}
+	escItem := &sqlite.ItemRecord{ID: guid.New(), LibraryID: lib.ID, Type: "Movie", MediaType: "Video", Name: "Escape", Container: "mp4", Path: escapeLink}
+	strmItem := &sqlite.ItemRecord{ID: guid.New(), LibraryID: lib.ID, Type: "Movie", MediaType: "Video", Name: "Strm", Container: "mp4", Path: strmPath}
+	strmLinkItem := &sqlite.ItemRecord{ID: guid.New(), LibraryID: lib.ID, Type: "Movie", MediaType: "Video", Name: "StrmLink", Container: "mp4", Path: strmLink}
+	dirItem := &sqlite.ItemRecord{ID: guid.New(), LibraryID: lib.ID, Type: "Movie", MediaType: "Video", Name: "Dir", Container: "mp4", Path: libDir}
+	for _, it := range []*sqlite.ItemRecord{okItem, escItem, strmItem, strmLinkItem, dirItem} {
+		if err := libRepo.UpsertItem(ctx, it); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseNow := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	curNow := baseNow
+	h := New(nil, libRepo, nil)
+	h.nowFn = func() time.Time { return curNow }
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, AuthFuncs{})
+
+	reqCtx := httptest.NewRequest(http.MethodPost, "/Cast/Play", nil)
+	reqCtx.Host = "192.168.1.5:8096"
+	reqCtx.RemoteAddr = "192.168.1.99:5555"
+
+	signedOK := h.buildStreamURL(reqCtx, okItem, "must-not-appear")
+	parsedOK, err := url.Parse(signedOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsedOK.Path != "/Cast/Stream/"+okItem.ID {
+		t.Fatalf("unexpected stream path %q", parsedOK.Path)
+	}
+
+	// 1. Valid signed stream serves 200 with Content-Type, Accept-Ranges, and supports Range 206
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, parsedOK.RequestURI(), nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid cast stream, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Body.String() != string(movieBytes) {
+		t.Fatalf("unexpected body %q", rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "video/mp4" {
+		t.Fatalf("expected Content-Type video/mp4, got %q", ct)
+	}
+	if ar := rec.Header().Get("Accept-Ranges"); ar != "bytes" {
+		t.Fatalf("expected Accept-Ranges bytes, got %q", ar)
+	}
+
+	rangeReq := httptest.NewRequest(http.MethodGet, parsedOK.RequestURI(), nil)
+	rangeReq.Header.Set("Range", "bytes=0-9")
+	recRange := httptest.NewRecorder()
+	mux.ServeHTTP(recRange, rangeReq)
+	if recRange.Code != http.StatusPartialContent || recRange.Body.String() != "0123456789" {
+		t.Fatalf("expected 206 partial content '0123456789', got %d %q", recRange.Code, recRange.Body.String())
+	}
+
+	// 2. Missing, forged, wrong-item, and expired HMAC tokens are rejected with 403
+	for _, badURI := range []string{
+		"/Cast/Stream/" + okItem.ID,
+		"/Cast/Stream/" + okItem.ID + "?exp=9999999999&sig=deadbeef",
+		"/Cast/Stream/" + escItem.ID + "?" + parsedOK.RawQuery, // item-scoped signature mismatch
+	} {
+		r := httptest.NewRecorder()
+		mux.ServeHTTP(r, httptest.NewRequest(http.MethodGet, badURI, nil))
+		if r.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for %s, got %d", badURI, r.Code)
+		}
+	}
+
+	// Expired after 6h TTL -> 403
+	curNow = baseNow.Add(castStreamTokenTTL + time.Minute)
+	recExp := httptest.NewRecorder()
+	mux.ServeHTTP(recExp, httptest.NewRequest(http.MethodGet, parsedOK.RequestURI(), nil))
+	if recExp.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for expired cast stream token, got %d", recExp.Code)
+	}
+	curNow = baseNow
+
+	// 3. Symlink escape outside library, .strm, symlink to .strm, and directory are rejected
+	for _, tc := range []struct {
+		name string
+		item *sqlite.ItemRecord
+	}{
+		{"symlink escape", escItem},
+		{"strm file", strmItem},
+		{"symlink to strm", strmLinkItem},
+		{"directory", dirItem},
+	} {
+		u, _ := url.Parse(h.buildStreamURL(reqCtx, tc.item, ""))
+		r := httptest.NewRecorder()
+		mux.ServeHTTP(r, httptest.NewRequest(http.MethodGet, u.RequestURI(), nil))
+		if r.Code != http.StatusForbidden && r.Code != http.StatusNotFound {
+			t.Fatalf("%s: expected 403/404, got %d body=%s", tc.name, r.Code, r.Body.String())
+		}
+	}
+}
+

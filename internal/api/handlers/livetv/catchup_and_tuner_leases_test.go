@@ -2,6 +2,7 @@ package livetv
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -941,5 +942,170 @@ func TestTunerLeaseFailoverLeaksAndCatchupBounds(t *testing.T) {
 	}
 	relP1()
 }
+
+func TestLiveTVSecretRedactionTimerGuardsAndLeaseRelease(t *testing.T) {
+	h, mux, st, _ := setupLiveTVTest(t)
+	ctx := context.Background()
+	userRepo := sqlite.NewUserRepo(st)
+	h.SetUserRepo(userRepo)
+
+	adminUser := &sqlite.UserRecord{
+		ID:      "admin-red",
+		Name:    "admin",
+		IsAdmin: true,
+		Policy:  sqlite.DefaultUserPolicy(true),
+		Config:  sqlite.DefaultUserConfig(),
+	}
+	viewerUser := &sqlite.UserRecord{
+		ID:     "viewer-red",
+		Name:   "viewer",
+		Policy: sqlite.DefaultUserPolicy(false),
+		Config: sqlite.DefaultUserConfig(),
+	}
+	viewerUser.Policy.EnableLiveTvAccess = true
+	viewerUser.Policy.EnableLiveTvManagement = true
+	if err := userRepo.CreateUser(ctx, adminUser); err != nil {
+		t.Fatal(err)
+	}
+	if err := userRepo.CreateUser(ctx, viewerUser); err != nil {
+		t.Fatal(err)
+	}
+	adminAC := &middleware.AuthContext{User: adminUser}
+	viewerAC := &middleware.AuthContext{User: viewerUser}
+
+	now := time.Now().UTC()
+	h.mu.Lock()
+	h.state.TunerHosts = []TunerHostInfo{
+		{Id: "th-1", Type: "m3u", TunerCount: 1},
+		{Id: "th-2", Type: "m3u", TunerCount: 1},
+	}
+	h.state.Channels = []ChannelInfo{
+		{
+			Id:            "ch-sec",
+			Name:          "Secret News",
+			Type:          "TvChannel",
+			ChannelType:   "TV",
+			TunerHostId:   "th-1",
+			StreamUrl:     "http://user:secretpass@192.168.1.50/live.ts?token=abc",
+			BackupURLs:    []string{"http://user:backuppass@192.168.1.51/backup.ts?token=def"},
+			Catchup:       "default",
+			CatchupSource: "http://user:catchuppass@192.168.1.52/catchup/{start}.m3u8?token=ghi",
+		},
+		{
+			Id:          "ch-th2",
+			Name:        "Host2 Channel",
+			Type:        "TvChannel",
+			ChannelType: "TV",
+			TunerHostId: "th-2",
+			StreamUrl:   "http://192.168.1.60/live.ts",
+		},
+	}
+	h.state.SeriesTimers = []SeriesTimerInfo{
+		{Id: "st-lease", Name: "Nightly Show", ChannelId: "ch-sec"},
+	}
+	h.state.Timers = []TimerInfo{
+		{Id: "t-inprog", ChannelId: "ch-sec", SeriesTimerId: "st-lease", Name: "Rec1", Status: "InProgress", StartDate: now.Add(-5 * time.Minute), EndDate: now.Add(55 * time.Minute)},
+		{Id: "t-completed", ChannelId: "ch-sec", Name: "Done", Status: "Completed", StartDate: now.Add(-2 * time.Hour), EndDate: now.Add(-1 * time.Hour)},
+		{Id: "t-failed", ChannelId: "ch-sec", Name: "Fail", Status: "Failed", StartDate: now.Add(-2 * time.Hour), EndDate: now.Add(-1 * time.Hour)},
+		{Id: "t-cancelled", ChannelId: "ch-sec", Name: "Canc", Status: "Cancelled", StartDate: now.Add(-2 * time.Hour), EndDate: now.Add(-1 * time.Hour)},
+		{Id: "t-conflicted", ChannelId: "ch-sec", Name: "Conf", Status: "Conflicted", StartDate: now.Add(time.Hour), EndDate: now.Add(2 * time.Hour)},
+		{Id: "t-th2-inprog", ChannelId: "ch-th2", Name: "Host2Rec", Status: "InProgress", StartDate: now.Add(-5 * time.Minute), EndDate: now.Add(55 * time.Minute)},
+	}
+	_ = h.saveStateLocked(ctx)
+	h.mu.Unlock()
+
+	// 1. Non-admin GET /LiveTv/Channels and GET /LiveTv/Channels/{Id} MUST redact StreamUrl, BackupUrls, and CatchupSource
+	recListViewer := doLiveTVAuthReq(t, mux, viewerAC, http.MethodGet, "/LiveTv/Channels", nil)
+	if recListViewer.Code != http.StatusOK {
+		t.Fatalf("viewer GET /LiveTv/Channels status=%d", recListViewer.Code)
+	}
+	var listResp dto.QueryResult[ChannelInfo]
+	if err := json.Unmarshal(recListViewer.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	for _, ch := range listResp.Items {
+		if ch.Id == "ch-sec" {
+			if ch.StreamUrl != "" || len(ch.BackupURLs) != 0 || ch.CatchupSource != "" {
+				t.Fatalf("non-admin list leaked upstream channel URLs: %+v", ch)
+			}
+		}
+	}
+
+	recGetViewer := doLiveTVAuthReq(t, mux, viewerAC, http.MethodGet, "/LiveTv/Channels/ch-sec", nil)
+	if recGetViewer.Code != http.StatusOK {
+		t.Fatalf("viewer GET /LiveTv/Channels/ch-sec status=%d", recGetViewer.Code)
+	}
+	var gotViewer ChannelInfo
+	if err := json.Unmarshal(recGetViewer.Body.Bytes(), &gotViewer); err != nil {
+		t.Fatal(err)
+	}
+	if gotViewer.StreamUrl != "" || len(gotViewer.BackupURLs) != 0 || gotViewer.CatchupSource != "" {
+		t.Fatalf("non-admin get leaked upstream channel URLs: %+v", gotViewer)
+	}
+
+	// Admin still sees full URLs
+	recGetAdmin := doLiveTVAuthReq(t, mux, adminAC, http.MethodGet, "/LiveTv/Channels/ch-sec", nil)
+	var gotAdmin ChannelInfo
+	if err := json.Unmarshal(recGetAdmin.Body.Bytes(), &gotAdmin); err != nil {
+		t.Fatal(err)
+	}
+	if gotAdmin.StreamUrl == "" || len(gotAdmin.BackupURLs) != 1 || gotAdmin.CatchupSource == "" {
+		t.Fatalf("admin should retain channel URLs: %+v", gotAdmin)
+	}
+
+	// 2. handleUpdateTimer rejects status mutations on terminal/InProgress timers (409) and transitions back to New (400)
+	for _, tid := range []string{"t-inprog", "t-completed", "t-failed", "t-cancelled"} {
+		rec := doLiveTVAuthReq(t, mux, adminAC, http.MethodPost, "/LiveTv/Timers/"+tid, map[string]any{
+			"Status": "New",
+		})
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("timer %s status mutation expected 409 Conflict, got %d body=%s", tid, rec.Code, rec.Body.String())
+		}
+	}
+	recBackToNew := doLiveTVAuthReq(t, mux, adminAC, http.MethodPost, "/LiveTv/Timers/t-conflicted", map[string]any{
+		"Status": "New",
+	})
+	if recBackToNew.Code != http.StatusBadRequest {
+		t.Fatalf("transitioning timer back to New expected 400 Bad Request, got %d body=%s", recBackToNew.Code, recBackToNew.Body.String())
+	}
+	// Non-status metadata update on InProgress timer still succeeds
+	recMetaUpd := doLiveTVAuthReq(t, mux, adminAC, http.MethodPost, "/LiveTv/Timers/t-inprog", map[string]any{
+		"Name": "Rec1 Updated",
+	})
+	if recMetaUpd.Code != http.StatusOK {
+		t.Fatalf("non-status metadata update on InProgress timer expected 200, got %d body=%s", recMetaUpd.Code, recMetaUpd.Body.String())
+	}
+
+	// 3. DeleteSeriesTimer releases recording tuner leases for cancelled InProgress timers
+	chSec, _ := h.GetChannelByID("ch-sec")
+	if _, ok := h.acquireRecordingTunerLease("t-inprog", chSec); !ok {
+		t.Fatal("failed to acquire recording tuner lease for t-inprog")
+	}
+	if got := h.ActiveTunerLeaseCount("th-1"); got != 1 {
+		t.Fatalf("expected 1 active tuner lease on th-1, got %d", got)
+	}
+	if !h.DeleteSeriesTimer(ctx, "st-lease") {
+		t.Fatal("DeleteSeriesTimer returned false")
+	}
+	if got := h.ActiveTunerLeaseCount("th-1"); got != 0 {
+		t.Fatalf("expected 0 active tuner leases on th-1 after DeleteSeriesTimer, got %d", got)
+	}
+
+	// 4. DeleteTunerHost releases recording tuner leases for cancelled InProgress timers
+	chTh2, _ := h.GetChannelByID("ch-th2")
+	if _, ok := h.acquireRecordingTunerLease("t-th2-inprog", chTh2); !ok {
+		t.Fatal("failed to acquire recording tuner lease for t-th2-inprog")
+	}
+	if got := h.ActiveTunerLeaseCount("th-2"); got != 1 {
+		t.Fatalf("expected 1 active tuner lease on th-2, got %d", got)
+	}
+	if !h.DeleteTunerHost(ctx, "th-2") {
+		t.Fatal("DeleteTunerHost returned false")
+	}
+	if got := h.ActiveTunerLeaseCount("th-2"); got != 0 {
+		t.Fatalf("expected 0 active tuner leases on th-2 after DeleteTunerHost, got %d", got)
+	}
+}
+
 
 

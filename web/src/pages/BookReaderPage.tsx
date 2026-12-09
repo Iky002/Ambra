@@ -31,6 +31,7 @@ import {
 } from '../api/client'
 import type { BookManifest } from '../api/types'
 import { isDemoMode } from '../demo/demoMode'
+import { useAuth } from '../context/AuthContext'
 import { useI18n } from '../i18n/I18nContext'
 
 function rewriteEpubResourceUrls(html: string): string {
@@ -40,13 +41,22 @@ function rewriteEpubResourceUrls(html: string): string {
     (match, attr: string, quote: string, rawUrl: string) => {
       const trimmed = rawUrl.trim().replace(/&amp;/g, '&')
       let pathname = ''
+      let normalized = trimmed
       if (trimmed.startsWith('/')) {
         if (trimmed.startsWith('//')) return match
         pathname = trimmed.split(/[?#]/)[0]
+        if (/^\/Books\//i.test(pathname)) {
+          normalized = `/emby${trimmed}`
+        }
       } else if (/^https?:\/\//i.test(trimmed)) {
         if (!isSameOriginUrl(trimmed)) return match
         try {
-          pathname = new URL(trimmed).pathname
+          const parsed = new URL(trimmed)
+          pathname = parsed.pathname
+          if (/^\/Books\//i.test(pathname)) {
+            parsed.pathname = `/emby${parsed.pathname}`
+            normalized = parsed.toString()
+          }
         } catch {
           return match
         }
@@ -56,7 +66,7 @@ function rewriteEpubResourceUrls(html: string): string {
       if (!/^\/(?:emby\/)?Books\/[^/]+\/Resource\//i.test(pathname)) {
         return match
       }
-      const resolved = resolveApiUrl(trimmed)
+      const resolved = resolveApiUrl(normalized)
       return `${attr}=${quote}${resolved}${quote}`
     },
   )
@@ -136,7 +146,9 @@ const THEME_STYLES: Record<
 export function BookReaderPage() {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
+  const { user, isAdmin } = useAuth()
   const { t } = useI18n()
+  const canDownload = isAdmin || Boolean(user?.Policy?.EnableContentDownloading)
 
   const [pageIndex, setPageIndex] = useState(0)
   const [restoredForId, setRestoredForId] = useState<string | null>(null)
@@ -337,6 +349,7 @@ export function BookReaderPage() {
 
   const activeTheme = manifest.format === 'epub' ? THEME_STYLES[theme] : THEME_STYLES.dark
   const pdfUrl = getBookFileUrl(id)
+  const pdfDownloadUrl = getBookFileUrl(id, { download: true })
 
   return (
     <div
@@ -587,15 +600,17 @@ export function BookReaderPage() {
                 <ExternalLink className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">{t('bookReader.openInNewTab')}</span>
               </a>
-              <a
-                href={pdfUrl}
-                download
-                data-testid="pdf-download-link"
-                className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-white/10"
-                title={t('bookReader.download')}
-              >
-                <Download className="h-3.5 w-3.5" />
-              </a>
+              {canDownload && (
+                <a
+                  href={pdfDownloadUrl}
+                  download
+                  data-testid="pdf-download-link"
+                  className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-white/10"
+                  title={t('bookReader.download')}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                </a>
+              )}
             </div>
           )}
 

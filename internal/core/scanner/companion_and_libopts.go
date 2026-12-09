@@ -537,24 +537,28 @@ func (s *Scanner) findItemsInOrMatchingDir(ctx context.Context, libraryID, dir s
 		}
 	}
 
-	if itemPaths, err := s.repo.ListLibraryItemPaths(ctx, libraryID); err == nil {
-		for p, itemID := range itemPaths {
-			if filepath.Clean(filepath.Dir(p)) != cleanDir {
+	if dirItems, err := s.repo.FindItemsInDirectory(ctx, libraryID, cleanDir); err == nil {
+		for _, rec := range dirItems {
+			if rec == nil {
 				continue
 			}
-			if rec, gErr := s.repo.GetItemRecordByID(ctx, itemID); gErr == nil && rec != nil {
-				add(rec)
-				if rec.SeasonID != "" {
+			add(rec)
+			if rec.SeasonID != "" {
+				if _, ok := seen[rec.SeasonID]; !ok {
 					if seaRec, sErr := s.repo.GetItemRecordByID(ctx, rec.SeasonID); sErr == nil {
 						add(seaRec)
 					}
 				}
-				if rec.SeriesID != "" {
+			}
+			if rec.SeriesID != "" {
+				if _, ok := seen[rec.SeriesID]; !ok {
 					if serRec, sErr := s.repo.GetItemRecordByID(ctx, rec.SeriesID); sErr == nil {
 						add(serRec)
 					}
 				}
-				if rec.ParentID != "" && rec.ParentID != libraryID {
+			}
+			if rec.ParentID != "" && rec.ParentID != libraryID {
+				if _, ok := seen[rec.ParentID]; !ok {
 					if parRec, pErr := s.repo.GetItemRecordByID(ctx, rec.ParentID); pErr == nil {
 						add(parRec)
 					}

@@ -172,8 +172,15 @@ func (p *Plugin) Configure(raw map[string]any) error {
 		return nil
 	}
 	p.mu.Lock()
+	prev := p.cfg
 	next := p.cfg
 	p.mu.Unlock()
+
+	var (
+		newSonarrKeySupplied bool
+		newRadarrKeySupplied bool
+		newQBitPassSupplied  bool
+	)
 
 	for k, v := range raw {
 		if v == nil {
@@ -200,7 +207,11 @@ func (p *Plugin) Configure(raw map[string]any) error {
 				next.SonarrUrl = u
 			}
 		case "sonarrapikey":
-			next.SonarrApiKey = strings.TrimSpace(fmt.Sprint(v))
+			val := strings.TrimSpace(fmt.Sprint(v))
+			next.SonarrApiKey = val
+			if val != "" {
+				newSonarrKeySupplied = true
+			}
 		case "sonarrrootfolder":
 			next.SonarrRootFolder = strings.TrimSpace(fmt.Sprint(v))
 		case "sonarrqualityprofileid":
@@ -222,7 +233,11 @@ func (p *Plugin) Configure(raw map[string]any) error {
 				next.RadarrUrl = u
 			}
 		case "radarrapikey":
-			next.RadarrApiKey = strings.TrimSpace(fmt.Sprint(v))
+			val := strings.TrimSpace(fmt.Sprint(v))
+			next.RadarrApiKey = val
+			if val != "" {
+				newRadarrKeySupplied = true
+			}
 		case "radarrrootfolder":
 			next.RadarrRootFolder = strings.TrimSpace(fmt.Sprint(v))
 		case "radarrqualityprofileid":
@@ -246,7 +261,11 @@ func (p *Plugin) Configure(raw map[string]any) error {
 		case "qbittorrentusername":
 			next.QBittorrentUsername = strings.TrimSpace(fmt.Sprint(v))
 		case "qbittorrentpassword":
-			next.QBittorrentPassword = strings.TrimSpace(fmt.Sprint(v))
+			val := strings.TrimSpace(fmt.Sprint(v))
+			next.QBittorrentPassword = val
+			if val != "" {
+				newQBitPassSupplied = true
+			}
 		case "qbittorrentcategory":
 			cat := strings.TrimSpace(fmt.Sprint(v))
 			if cat == "" {
@@ -254,6 +273,16 @@ func (p *Plugin) Configure(raw map[string]any) error {
 			}
 			next.QBittorrentCategory = cat
 		}
+	}
+
+	if serviceOriginChangedOrDowngraded(prev.SonarrUrl, next.SonarrUrl) && !newSonarrKeySupplied {
+		next.SonarrApiKey = ""
+	}
+	if serviceOriginChangedOrDowngraded(prev.RadarrUrl, next.RadarrUrl) && !newRadarrKeySupplied {
+		next.RadarrApiKey = ""
+	}
+	if serviceOriginChangedOrDowngraded(prev.QBittorrentUrl, next.QBittorrentUrl) && !newQBitPassSupplied {
+		next.QBittorrentPassword = ""
 	}
 
 	if next.SonarrQualityProfileId <= 0 {
@@ -270,6 +299,29 @@ func (p *Plugin) Configure(raw map[string]any) error {
 	p.cfg = next
 	p.mu.Unlock()
 	return nil
+}
+
+func serviceOriginChangedOrDowngraded(oldRaw, newRaw string) bool {
+	oldTrim := strings.TrimSpace(oldRaw)
+	newTrim := strings.TrimSpace(newRaw)
+	if oldTrim == newTrim {
+		return false
+	}
+	if oldTrim == "" || newTrim == "" {
+		return true
+	}
+	oldU, err1 := url.Parse(oldTrim)
+	newU, err2 := url.Parse(newTrim)
+	if err1 != nil || err2 != nil {
+		return true
+	}
+	if !strings.EqualFold(oldU.Host, newU.Host) {
+		return true
+	}
+	if strings.EqualFold(oldU.Scheme, "https") && !strings.EqualFold(newU.Scheme, "https") {
+		return true
+	}
+	return false
 }
 
 // TestConnection checks connectivity to the specified target ("sonarr", "radarr", or "qbittorrent")

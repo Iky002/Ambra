@@ -151,10 +151,36 @@ func TestDiscoverAndCreateRespectLibraryAndParentalPolicy(t *testing.T) {
 		t.Fatalf("expected 409 for accessible PG item, got %d", rr.Code)
 	}
 
-	// Background/admin SyncAvailable remains unscoped and matches the two created requests.
+	// SyncAvailable MUST enforce each requester's library & parental policy:
+	// kid's requests for restricted-library and R-rated items MUST NOT be marked available or notified.
+	notifsBefore := len(env.notifier.userNotifs)
 	updated, err := env.handler.SyncAvailable(ctx)
-	if err != nil || updated != 2 {
-		t.Fatalf("expected unscoped SyncAvailable to update 2 requests, got updated=%d err=%v", updated, err)
+	if err != nil || updated != 0 {
+		t.Fatalf("expected policy-scoped SyncAvailable to skip kid's 2 inaccessible requests, got updated=%d err=%v", updated, err)
+	}
+	if len(env.notifier.userNotifs) != notifsBefore {
+		t.Fatalf("expected no notifications sent to kid for inaccessible items, got %d new notifs", len(env.notifier.userNotifs)-notifsBefore)
+	}
+
+	// An admin request for the restricted-library film IS marked available by SyncAvailable.
+	adminReq := &sqlite.MediaRequest{
+		ID:        guid.New(),
+		UserID:    env.adminUser.ID,
+		Username:  env.adminUser.Name,
+		MediaType: "movie",
+		Title:     "Secret Vault Film",
+		Year:      2024,
+		TMDBID:    "9001",
+		Status:    sqlite.RequestStatusPending,
+		CreatedAt: time.Now().Unix(),
+		UpdatedAt: time.Now().Unix(),
+	}
+	if err := env.store.CreateMediaRequest(ctx, adminReq); err != nil {
+		t.Fatalf("CreateMediaRequest admin: %v", err)
+	}
+	updated, err = env.handler.SyncAvailable(ctx)
+	if err != nil || updated != 1 {
+		t.Fatalf("expected SyncAvailable to update admin's accessible request only, got updated=%d err=%v", updated, err)
 	}
 }
 

@@ -23,7 +23,7 @@ export function FavoritesPage() {
     queryFn: () =>
       api.getItems(userId, {
         filters: 'IsFavorite',
-        includeItemTypes: 'Movie,Series,Episode,MusicAlbum,MusicArtist,Audio',
+        includeItemTypes: 'Movie,Series,Episode,MusicAlbum,MusicArtist,Audio,AudioBook,Book,Photo',
         sortBy: 'SortName',
         sortOrder: 'Ascending',
         startIndex: 0,

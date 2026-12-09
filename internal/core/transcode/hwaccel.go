@@ -209,16 +209,25 @@ func (d *HardwareDetector) SetCapabilities(caps *HWCapabilities) {
 	d.cached = caps
 }
 
+var probeStepTimeout = 3 * time.Second
+
 // ProbeHardware runs `ffmpeg -hwaccels`, `ffmpeg -encoders`, and `ffmpeg -filters` to detect available acceleration.
 func ProbeHardware(ctx context.Context, ffmpegPath string) *HWCapabilities {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if strings.TrimSpace(ffmpegPath) == "" {
 		ffmpegPath = "ffmpeg"
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
 
-	hwOut, err1 := runFFmpegOutput(probeCtx, ffmpegPath, "-hide_banner", "-hwaccels")
-	encOut, err2 := runFFmpegOutput(probeCtx, ffmpegPath, "-hide_banner", "-encoders")
+	runStep := func(args ...string) (string, error) {
+		stepCtx, cancel := context.WithTimeout(ctx, probeStepTimeout)
+		defer cancel()
+		return runFFmpegOutput(stepCtx, ffmpegPath, args...)
+	}
+
+	hwOut, err1 := runStep("-hide_banner", "-hwaccels")
+	encOut, err2 := runStep("-hide_banner", "-encoders")
 
 	if err1 != nil && err2 != nil {
 		caps := BuildHWCapabilities(nil, nil, runtime.GOOS)
@@ -227,7 +236,7 @@ func ProbeHardware(ctx context.Context, ffmpegPath string) *HWCapabilities {
 	}
 
 	var filters map[string]bool
-	if fltOut, err3 := runFFmpegOutput(probeCtx, ffmpegPath, "-hide_banner", "-filters"); err3 == nil {
+	if fltOut, err3 := runStep("-hide_banner", "-filters"); err3 == nil {
 		filters = ParseFilters(fltOut)
 	}
 
@@ -237,13 +246,18 @@ func ProbeHardware(ctx context.Context, ffmpegPath string) *HWCapabilities {
 
 	// Verify candidate hardware encoders with a 1-frame 64x64 nullsrc self-check so broken
 	// GPU drivers downgrade immediately at probe time instead of crashing every first playback.
+	// Each encoder probe receives an independent timeout budget so one hanging driver cannot
+	// exhaust the deadline for subsequent healthy encoders or BSF probes.
 	if probeEncoderFn != nil {
 		var failedHW []string
 		for _, ci := range caps.Codecs {
 			if !ci.IsHardwareCodec {
 				continue
 			}
-			if !probeEncoderFn(probeCtx, ffmpegPath, ci.ShortName, caps.VAAPIDevice) {
+			encCtx, encCancel := context.WithTimeout(ctx, probeStepTimeout)
+			ok := probeEncoderFn(encCtx, ffmpegPath, ci.ShortName, caps.VAAPIDevice)
+			encCancel()
+			if !ok {
 				failedHW = append(failedHW, ci.ShortName)
 			}
 		}
@@ -262,7 +276,7 @@ func ProbeHardware(ctx context.Context, ffmpegPath string) *HWCapabilities {
 	if len(filters) > 0 {
 		caps.Filters = filters
 	}
-	caps.DoviStripBSF = probeDoviStripBSF(probeCtx, ffmpegPath)
+	caps.DoviStripBSF = probeDoviStripBSF(ctx, ffmpegPath)
 	caps.FFmpegAvailable = true
 	return caps
 }
@@ -284,7 +298,12 @@ func ParseBitStreamFilters(output string) map[string]bool {
 }
 
 func probeDoviStripBSF(ctx context.Context, ffmpegPath string) string {
-	bsfOut, err := runFFmpegOutput(ctx, ffmpegPath, "-hide_banner", "-bsfs")
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	bsfCtx, bsfCancel := context.WithTimeout(ctx, probeStepTimeout)
+	bsfOut, err := runFFmpegOutput(bsfCtx, ffmpegPath, "-hide_banner", "-bsfs")
+	bsfCancel()
 	if err != nil {
 		return ""
 	}
@@ -293,7 +312,9 @@ func probeDoviStripBSF(ctx context.Context, ffmpegPath string) string {
 		return "dovi_rpu=strip=1"
 	}
 	if bsfs["hevc_metadata"] {
-		helpOut, helpErr := runFFmpegOutput(ctx, ffmpegPath, "-hide_banner", "-h", "bsf=hevc_metadata")
+		helpCtx, helpCancel := context.WithTimeout(ctx, probeStepTimeout)
+		helpOut, helpErr := runFFmpegOutput(helpCtx, ffmpegPath, "-hide_banner", "-h", "bsf=hevc_metadata")
+		helpCancel()
 		if helpErr == nil && strings.Contains(strings.ToLower(helpOut), "remove_dovi") {
 			return "hevc_metadata=remove_dovi=1"
 		}

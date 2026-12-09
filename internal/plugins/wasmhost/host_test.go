@@ -261,7 +261,8 @@ func TestHostLoadFromDirAndExecutePlugins(t *testing.T) {
 		"Enabled": true,
 		"Priority": 20,
 		"Kinds": ["stream"],
-		"WasmFile": "resolver.wasm"
+		"WasmFile": "resolver.wasm",
+		"AllowedHosts": ["93.184.216.34"]
 	}`), 0o644)
 
 	count, err := host.LoadFromDir(ctx, pluginsDir, reg)

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Check, Film, Flame, Music, Play, Star, X } from 'lucide-react'
+import { BookOpen, Check, Film, Flame, Music, Play, Star, X } from 'lucide-react'
 import { Link, useNavigate } from 'react-router-dom'
 import { getFallbackImageUrl, getImageUrl } from '../api/client'
 import type { BaseItemDto } from '../api/types'
@@ -41,8 +41,12 @@ export function MediaCard({
   const navigate = useNavigate()
   const { playTrack } = useAudioPlayer()
   const isLandscape = variant === 'landscape'
+  const isBookItem = item.Type === 'Book'
   const isMusicItem =
-    item.Type === 'Audio' || item.Type === 'MusicAlbum' || item.Type === 'MusicArtist'
+    item.Type === 'Audio' ||
+    item.Type === 'AudioBook' ||
+    item.Type === 'MusicAlbum' ||
+    item.Type === 'MusicArtist'
   const targetUrl = linkTo ?? `/item/${item.Id}`
 
   let imgUrl = ''
@@ -95,9 +99,10 @@ export function MediaCard({
             ? t('mediaCard.series')
             : ''
 
-  const isAudioItem = item.Type === 'Audio'
+  const isAudioItem = item.Type === 'Audio' || item.Type === 'AudioBook'
   const canDirectPlay =
     !selectable &&
+    !isBookItem &&
     (isAudioItem || item.Type === 'Movie' || item.Type === 'Episode' || item.MediaType === 'Video')
   const directPlayUrl =
     showProgress && item.UserData?.PlaybackPositionTicks && item.UserData.PlaybackPositionTicks > 0
@@ -149,7 +154,9 @@ export function MediaCard({
             />
           ) : (
             <div className="flex h-full w-full flex-col items-center justify-center bg-gradient-to-br from-zinc-800 to-zinc-950 text-zinc-600">
-              {isMusicItem ? (
+              {isBookItem ? (
+                <BookOpen className="h-10 w-10 opacity-40" />
+              ) : isMusicItem ? (
                 <Music className="h-10 w-10 opacity-40" />
               ) : (
                 <Film className="h-10 w-10 opacity-40" />

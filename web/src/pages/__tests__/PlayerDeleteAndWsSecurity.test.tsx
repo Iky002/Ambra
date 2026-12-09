@@ -620,10 +620,10 @@ describe('Subagent 4 Audit Remediation Suite (C-01, H-14, H-15, M-16..M-18, L-11
       ['/livetv'],
     )
 
-    // 3.2-5: EPG 查询携带充足 Limit (>= 2000) 与时间窗口过滤选项
+    // 3.2-5: EPG 查询省略 ChannelIds（防止海量频道触发 HTTP 414）并携带充足 Limit (>= 2000) 与时间窗口过滤选项
     await waitFor(() => {
       expect(progsSpy).toHaveBeenCalledWith(
-        ['ch-1'],
+        undefined,
         expect.any(Number),
         expect.objectContaining({
           minEndDate: expect.any(String),

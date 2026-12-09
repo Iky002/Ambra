@@ -10,9 +10,11 @@ import { OfflineTranscodeModal } from '../../components/media/OfflineTranscodeMo
 import { IdentifyModal } from '../../components/media/IdentifyModal'
 import { WatchTogetherDrawer } from '../../components/WatchTogetherDrawer'
 import { AudioPlayerProvider } from '../../context/AudioPlayerContext'
-import { AuthProvider } from '../../context/AuthContext'
+import { AuthProvider, useAuth } from '../../context/AuthContext'
 import { WebSocketContext, type PlaystateCommand } from '../../context/WebSocketContext'
 import { I18nProvider } from '../../i18n/I18nContext'
+import { StreamMkvRemuxer } from '../../player/streamMkvRemuxer'
+import * as wasmRemuxerMod from '../../player/wasmRemuxer'
 import { CollectionsPage } from '../CollectionsPage'
 import { ItemDetailPage } from '../ItemDetailPage'
 import { PlayerPage } from '../PlayerPage'
@@ -449,6 +451,18 @@ describe('v0.17.0 Web UI & PWA Review Fixes', () => {
     expect(swSource).toContain("request.mode === 'navigate'")
     expect(swSource).toContain("url.pathname.includes('/assets/')")
     expect(swSource).toContain('cached || Response.error()')
+    expect(swSource).toContain("request.headers.has('Authorization')")
+    expect(swSource).toContain("request.headers.has('X-Emby-Token')")
+    expect(swSource).toContain("request.headers.has('X-MediaBrowser-Token')")
+    expect(swSource).toContain("api_key")
+    expect(swSource).toContain("'/embywebsocket'")
+    expect(swSource).toContain("'/Requests'")
+    expect(swSource).toContain("'/Discover'")
+    expect(swSource).toContain("'/Cast'")
+    expect(swSource).toContain("'/Books'")
+    expect(swSource).toContain("no-store")
+    expect(swSource).toContain("private")
+    expect(swSource).toContain('STATIC_ASSET_RE')
   })
 
   it('Fix #6: SearchPage queries Live TV channels and filters by Name or Number with /livetv?channel= link', async () => {
@@ -621,5 +635,217 @@ describe('v0.17.0 Web UI & PWA Review Fixes', () => {
       const btn720 = screen.getByRole('button', { name: /720p/i })
       expect(btn720).toBeDisabled()
     })
+  })
+
+  it('AuthContext logout clears ambra-* caches while preserving non-ambra caches', async () => {
+    saveAuth({
+      accessToken: 'tok-logout',
+      userId: 'u-logout',
+      serverId: 'srv-1',
+      userName: 'LogoutUser',
+      isAdmin: false,
+      deviceId: 'dev-1',
+    })
+    vi.spyOn(api, 'getUser').mockResolvedValue({
+      Id: 'u-logout',
+      Name: 'LogoutUser',
+      ServerId: 'srv-1',
+      Policy: { IsAdministrator: false },
+    })
+    vi.spyOn(api, 'logout').mockResolvedValue(undefined)
+
+    const deletedKeys: string[] = []
+    const origCaches = globalThis.caches
+    Object.defineProperty(globalThis, 'caches', {
+      configurable: true,
+      value: {
+        keys: vi.fn().mockResolvedValue(['ambra-shell-v2', 'ambra-legacy', 'other-app-v1']),
+        delete: vi.fn(async (key: string) => {
+          deletedKeys.push(key)
+          return true
+        }),
+      },
+    })
+
+    function LogoutHarness() {
+      const { logout } = useAuth()
+      return (
+        <button type="button" data-testid="do-logout" onClick={logout}>
+          Logout
+        </button>
+      )
+    }
+
+    try {
+      render(
+        <QueryClientProvider client={createTestQueryClient()}>
+          <I18nProvider>
+            <AuthProvider>
+              <LogoutHarness />
+            </AuthProvider>
+          </I18nProvider>
+        </QueryClientProvider>,
+      )
+
+      fireEvent.click(screen.getByTestId('do-logout'))
+      await waitFor(() => {
+        expect(deletedKeys).toEqual(['ambra-shell-v2', 'ambra-legacy'])
+      })
+    } finally {
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: origCaches,
+      })
+    }
+  })
+
+  it('PlayerPage gates Hybrid Video-Only MSE on EnableAudioPlaybackTranscoding and hides WASM Switch-to-HLS button without EnableVideoPlaybackTranscoding', async () => {
+    saveAuth({
+      accessToken: 'tok-no-tc',
+      userId: 'u-no-tc',
+      serverId: 'srv-1',
+      userName: 'NoTranscodeUser',
+      isAdmin: false,
+      deviceId: 'dev-1',
+    })
+
+    vi.spyOn(api, 'getUser').mockResolvedValue({
+      Id: 'u-no-tc',
+      Name: 'NoTranscodeUser',
+      ServerId: 'srv-1',
+      Policy: {
+        IsAdministrator: false,
+        EnableVideoPlaybackTranscoding: false,
+        EnableAudioPlaybackTranscoding: false,
+      },
+    })
+    vi.spyOn(api, 'getItem').mockResolvedValue({
+      Id: 'movie-mkv-big',
+      Name: 'Big Dolby MKV',
+      Type: 'Movie',
+      RunTimeTicks: 9000 * 10_000_000,
+    })
+    vi.spyOn(api, 'getPlaybackInfo').mockResolvedValue({
+      PlaySessionId: 'ps-no-audio-tc',
+      MediaSources: [
+        {
+          Id: 'ms-big',
+          Name: 'Big AC3 MKV',
+          Container: 'mkv',
+          Size: 10 * 1024 * 1024 * 1024, // 10 GB > 150 MB -> eligible for hybrid MSE if audio transcode allowed
+          RunTimeTicks: 9000 * 10_000_000,
+          SupportsDirectPlay: false,
+          DefaultAudioStreamIndex: 1,
+          MediaStreams: [
+            { Index: 0, Type: 'Video', Codec: 'h264', Width: 1920, Height: 1080 },
+            { Index: 1, Type: 'Audio', Codec: 'ac3', Channels: 6, Language: 'eng' },
+          ],
+        },
+      ],
+    })
+    vi.spyOn(api, 'reportPlaying').mockResolvedValue(undefined)
+    vi.spyOn(api, 'reportProgress').mockResolvedValue(undefined)
+    vi.spyOn(api, 'reportStopped').mockResolvedValue(undefined)
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('', { status: 404 }))
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
+    vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => undefined)
+
+    const origMS = globalThis.MediaSource
+    // @ts-expect-error mock MediaSource
+    globalThis.MediaSource = {
+      isTypeSupported: vi.fn((mime: string) => mime.includes('avc1')),
+    }
+    const attachSpy = vi.spyOn(StreamMkvRemuxer.prototype, 'attach')
+
+    try {
+      const { unmount } = render(
+        <QueryClientProvider client={createTestQueryClient()}>
+          <I18nProvider initialLocale="en-US">
+            <AuthProvider>
+              <WebSocketContext.Provider
+                value={{ connected: false, subscribePlaystate: () => () => undefined }}
+              >
+                <AudioPlayerProvider>
+                  <MemoryRouter initialEntries={['/play/movie-mkv-big']}>
+                    <Routes>
+                      <Route path="/play/:id" element={<PlayerPage />} />
+                    </Routes>
+                  </MemoryRouter>
+                </AudioPlayerProvider>
+              </WebSocketContext.Provider>
+            </AuthProvider>
+          </I18nProvider>
+        </QueryClientProvider>,
+      )
+
+      // Wait for user & playbackInfo to settle; Hybrid Video-Only MSE must NOT attach because EnableAudioPlaybackTranscoding is false
+      await waitFor(() => {
+        expect(api.getPlaybackInfo).toHaveBeenCalled()
+      })
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 50))
+      })
+      expect(attachSpy).not.toHaveBeenCalled()
+      unmount()
+
+      // Small MKV triggers WASM remux overlay; Switch to Server HLS button must NOT render when canServerTranscode is false
+      vi.spyOn(api, 'getItem').mockResolvedValue({
+        Id: 'movie-mkv-small',
+        Name: 'Small AC3 MKV',
+        Type: 'Movie',
+        RunTimeTicks: 300 * 10_000_000,
+      })
+      vi.spyOn(api, 'getPlaybackInfo').mockResolvedValue({
+        PlaySessionId: 'ps-wasm-1',
+        MediaSources: [
+          {
+            Id: 'ms-small',
+            Name: 'Small AC3 MKV',
+            Container: 'mkv',
+            Size: 20 * 1024 * 1024, // 20 MB <= 150 MB -> WASM strategy
+            RunTimeTicks: 300 * 10_000_000,
+            SupportsDirectPlay: false,
+            DefaultAudioStreamIndex: 1,
+            MediaStreams: [
+              { Index: 0, Type: 'Video', Codec: 'h264', Width: 1280, Height: 720 },
+              { Index: 1, Type: 'Audio', Codec: 'ac3', Channels: 2, Language: 'eng' },
+            ],
+          },
+        ],
+      })
+      vi.spyOn(wasmRemuxerMod, 'canUseWasmRemux').mockReturnValue(true)
+      vi.spyOn(wasmRemuxerMod.WasmRemuxer.prototype, 'remuxToMP4').mockImplementation(
+        async (_url, _headers, opts) => {
+          opts?.onProgress?.('remux', 40, 'Remuxing...')
+          // Keep promise pending so WASM overlay remains visible for assertion
+          return new Promise(() => undefined)
+        },
+      )
+
+      render(
+        <QueryClientProvider client={createTestQueryClient()}>
+          <I18nProvider initialLocale="en-US">
+            <AuthProvider>
+              <WebSocketContext.Provider
+                value={{ connected: false, subscribePlaystate: () => () => undefined }}
+              >
+                <AudioPlayerProvider>
+                  <MemoryRouter initialEntries={['/play/movie-mkv-small']}>
+                    <Routes>
+                      <Route path="/play/:id" element={<PlayerPage />} />
+                    </Routes>
+                  </MemoryRouter>
+                </AudioPlayerProvider>
+              </WebSocketContext.Provider>
+            </AuthProvider>
+          </I18nProvider>
+        </QueryClientProvider>,
+      )
+
+      await screen.findByText('Remuxing...')
+      expect(screen.queryByRole('button', { name: /Switch to Server HLS|切换服务端 HLS/i })).toBeNull()
+    } finally {
+      globalThis.MediaSource = origMS
+    }
   })
 })

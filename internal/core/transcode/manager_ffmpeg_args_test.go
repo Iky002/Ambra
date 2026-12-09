@@ -132,6 +132,7 @@ func TestBuildFFmpegArgsHDRSubtitleAndPlaylistCoverage(t *testing.T) {
 	vaapiCaps := &HWCapabilities{
 		PreferredH264Encoder: "h264_vaapi",
 		VAAPIDevice:          "/dev/dri/renderD128",
+		Filters:              map[string]bool{"tonemap_vaapi": true},
 		Codecs: []CodecInfo{{
 			ShortName:       "h264_vaapi",
 			VideoMediaType:  "h264",

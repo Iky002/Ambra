@@ -2,10 +2,19 @@ package cast
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -13,10 +22,14 @@ import (
 	"github.com/ambra-media/ambra/internal/api/httpx"
 	"github.com/ambra-media/ambra/internal/api/middleware"
 	corecast "github.com/ambra-media/ambra/internal/core/cast"
+	"github.com/ambra-media/ambra/internal/pkg/netutil"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
 
-const defaultDiscoverTimeout = 2 * time.Second
+const (
+	defaultDiscoverTimeout = 2 * time.Second
+	castStreamTokenTTL     = 6 * time.Hour
+)
 
 // AuthFuncs decouples route registration from the concrete middleware package.
 type AuthFuncs struct {
@@ -35,6 +48,10 @@ type Handler struct {
 	users          *sqlite.UserRepo
 	auth           AuthFuncs
 	BuildStreamURL StreamURLBuilder
+	nowFn          func() time.Time
+
+	secretMu     sync.Mutex
+	streamSecret []byte
 
 	ownerMu      sync.RWMutex
 	activeOwners map[string]string // deviceID -> userID
@@ -45,15 +62,18 @@ func New(mgr *corecast.Manager, repo *sqlite.LibraryRepo, users *sqlite.UserRepo
 	if mgr == nil {
 		mgr = corecast.NewManager()
 	}
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
 	return &Handler{
 		mgr:          mgr,
 		repo:         repo,
 		users:        users,
+		streamSecret: secret,
 		activeOwners: make(map[string]string),
 	}
 }
 
-// RegisterRoutes registers all authenticated /Cast/* routes on mux.
+// RegisterRoutes registers all authenticated /Cast/* routes and the HMAC-verified /Cast/Stream/{Id} route on mux.
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, auth AuthFuncs) {
 	h.auth = auth
 	wrapAuth := auth.RequireAuth
@@ -72,6 +92,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, auth AuthFuncs) {
 	mux.Handle("POST /Cast/Play", wrapAuth(http.HandlerFunc(h.handlePlay)))
 	mux.Handle("POST /Cast/Control", wrapAuth(http.HandlerFunc(h.handleControl)))
 	mux.Handle("GET /Cast/Devices/{Id}/Status", wrapAuth(http.HandlerFunc(h.handleDeviceStatus)))
+	// Unauthenticated endpoint verified via short-lived item-scoped HMAC token (exp + sig) for DLNA renderers.
+	mux.HandleFunc("GET /Cast/Stream/{Id}", h.handleCastStream)
 }
 
 func passthrough(next http.Handler) http.Handler {
@@ -215,6 +237,10 @@ func (h *Handler) handlePlay(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, ok := h.mgr.GetDevice(deviceID); !ok {
 		httpx.Error(w, http.StatusNotFound, "device not found")
+		return
+	}
+	if !h.canControlDevice(r, deviceID) {
+		httpx.Error(w, http.StatusForbidden, "device is currently controlled by another user")
 		return
 	}
 	if h.repo == nil {
@@ -433,28 +459,261 @@ func (h *Handler) extractToken(r *http.Request) string {
 	return info.Token
 }
 
+func (h *Handler) nowUTC() time.Time {
+	if h != nil && h.nowFn != nil {
+		return h.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (h *Handler) signingSecret() []byte {
+	h.secretMu.Lock()
+	defer h.secretMu.Unlock()
+	if len(h.streamSecret) == 0 {
+		secret := make([]byte, 32)
+		_, _ = rand.Read(secret)
+		h.streamSecret = secret
+	}
+	return h.streamSecret
+}
+
+func (h *Handler) signStreamToken(itemID string, exp int64) string {
+	mac := hmac.New(sha256.New, h.signingSecret())
+	_, _ = fmt.Fprintf(mac, "cast-stream:%s:%d", itemID, exp)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (h *Handler) verifyStreamToken(itemID, expStr, sig string) bool {
+	itemID = strings.TrimSpace(itemID)
+	expStr = strings.TrimSpace(expStr)
+	sig = strings.TrimSpace(sig)
+	if itemID == "" || expStr == "" || sig == "" {
+		return false
+	}
+	exp, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil || exp <= 0 {
+		return false
+	}
+	if h.nowUTC().Unix() > exp {
+		return false
+	}
+	gotMAC, err := hex.DecodeString(sig)
+	if err != nil || len(gotMAC) != sha256.Size {
+		return false
+	}
+	mac := hmac.New(sha256.New, h.signingSecret())
+	_, _ = fmt.Fprintf(mac, "cast-stream:%s:%d", itemID, exp)
+	return hmac.Equal(gotMAC, mac.Sum(nil))
+}
+
+func parseRemoteAddr(raw string) (netip.Addr, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return netip.Addr{}, false
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
+	}
+	s = strings.Trim(s, "[]")
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.WithZone("").Unmap(), true
+}
+
 func (h *Handler) buildStreamURL(r *http.Request, item *sqlite.ItemRecord, token string) string {
 	if h.BuildStreamURL != nil {
 		return h.BuildStreamURL(r, item, token)
 	}
-	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
-		scheme = "https"
+	trustedProxy := false
+	if addr, ok := parseRemoteAddr(r.RemoteAddr); ok && netutil.IsTrustedProxyIP(addr) {
+		trustedProxy = true
 	}
-	host := r.Host
+
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	} else if trustedProxy {
+		proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+		if idx := strings.IndexByte(proto, ','); idx >= 0 {
+			proto = strings.TrimSpace(proto[:idx])
+		}
+		if strings.EqualFold(proto, "https") {
+			scheme = "https"
+		}
+	}
+
+	host := strings.TrimSpace(r.Host)
+	if trustedProxy {
+		if xfHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfHost != "" {
+			if idx := strings.IndexByte(xfHost, ','); idx >= 0 {
+				xfHost = strings.TrimSpace(xfHost[:idx])
+			}
+			if xfHost != "" && !strings.ContainsAny(xfHost, " /\\@\r\n\t?#") {
+				host = xfHost
+			}
+		}
+	}
 	if host == "" {
 		host = "localhost:8096"
 	}
-	endpoint := "Videos"
-	if strings.EqualFold(item.MediaType, "Audio") || strings.EqualFold(item.Type, "Audio") {
-		endpoint = "Audio"
-	}
+
+	exp := h.nowUTC().Add(castStreamTokenTTL).Unix()
+	sig := h.signStreamToken(item.ID, exp)
 	q := url.Values{}
-	q.Set("static", "true")
-	if token != "" {
-		q.Set("api_key", token)
+	q.Set("exp", strconv.FormatInt(exp, 10))
+	q.Set("sig", sig)
+	return fmt.Sprintf("%s://%s/Cast/Stream/%s?%s", scheme, host, url.PathEscape(item.ID), q.Encode())
+}
+
+func isCastHTTPURL(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
+func isCastPathWithinDir(rootDir, targetFile string) bool {
+	if rootDir == "" || targetFile == "" {
+		return false
 	}
-	return fmt.Sprintf("%s://%s/%s/%s/stream?%s", scheme, host, endpoint, url.PathEscape(item.ID), q.Encode())
+	cleanRoot := filepath.Clean(rootDir)
+	cleanTarget := filepath.Clean(targetFile)
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func (h *Handler) isPathWithinRegisteredLibraries(ctx context.Context, realTarget string) bool {
+	if h == nil || h.repo == nil || realTarget == "" {
+		return false
+	}
+	libs, err := h.repo.ListLibraries(ctx)
+	if err != nil || len(libs) == 0 {
+		return false
+	}
+	cleanTarget := filepath.Clean(realTarget)
+	for _, lib := range libs {
+		for _, rawRoot := range lib.Paths {
+			rawRoot = strings.TrimSpace(rawRoot)
+			if rawRoot == "" {
+				continue
+			}
+			realRoot, err := filepath.EvalSymlinks(rawRoot)
+			if err != nil {
+				realRoot, err = filepath.Abs(rawRoot)
+				if err != nil {
+					continue
+				}
+			}
+			if isCastPathWithinDir(realRoot, cleanTarget) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (h *Handler) handleCastStream(w http.ResponseWriter, r *http.Request) {
+	itemID := strings.TrimSpace(r.PathValue("Id"))
+	q := r.URL.Query()
+	if !h.verifyStreamToken(itemID, q.Get("exp"), q.Get("sig")) {
+		httpx.Error(w, http.StatusForbidden, "invalid or expired cast stream token")
+		return
+	}
+	if h.repo == nil {
+		httpx.Error(w, http.StatusInternalServerError, "library repository is not configured")
+		return
+	}
+
+	item, err := h.repo.GetItemRecordByID(r.Context(), itemID)
+	if err != nil {
+		if errors.Is(err, sqlite.ErrNotFound) {
+			httpx.Error(w, http.StatusNotFound, "item not found")
+			return
+		}
+		httpx.Error(w, http.StatusInternalServerError, "failed to load item")
+		return
+	}
+	if !isPlayableCastItemType(item.Type) {
+		httpx.Error(w, http.StatusBadRequest, "item type is not playable via DLNA cast")
+		return
+	}
+
+	mediaPath := strings.TrimSpace(item.Path)
+	if mediaPath == "" {
+		if sources, sErr := h.repo.GetMediaSourcesByItemID(r.Context(), item.ID); sErr == nil && len(sources) > 0 {
+			mediaPath = strings.TrimSpace(sources[0].Path)
+		}
+	}
+	if mediaPath == "" {
+		httpx.Error(w, http.StatusNotFound, "media file not found")
+		return
+	}
+	if isCastHTTPURL(mediaPath) || strings.EqualFold(filepath.Ext(mediaPath), ".strm") {
+		httpx.Error(w, http.StatusForbidden, "invalid media file path")
+		return
+	}
+
+	realPath, err := filepath.EvalSymlinks(mediaPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			httpx.Error(w, http.StatusNotFound, "media file missing on disk")
+			return
+		}
+		httpx.Error(w, http.StatusForbidden, "media file path is not accessible")
+		return
+	}
+	realPath = filepath.Clean(realPath)
+	if strings.EqualFold(filepath.Ext(realPath), ".strm") {
+		httpx.Error(w, http.StatusForbidden, "invalid media file path")
+		return
+	}
+	if !h.isPathWithinRegisteredLibraries(r.Context(), realPath) {
+		httpx.Error(w, http.StatusForbidden, "media file path is outside registered libraries")
+		return
+	}
+
+	preStat, err := os.Stat(realPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			httpx.Error(w, http.StatusNotFound, "media file missing on disk")
+			return
+		}
+		httpx.Error(w, http.StatusForbidden, "media file is not accessible")
+		return
+	}
+	if preStat.IsDir() {
+		httpx.Error(w, http.StatusNotFound, "media file missing on disk")
+		return
+	}
+	if !preStat.Mode().IsRegular() {
+		httpx.Error(w, http.StatusForbidden, "media file is not a regular file")
+		return
+	}
+
+	f, err := os.Open(realPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			httpx.Error(w, http.StatusNotFound, "media file missing on disk")
+			return
+		}
+		httpx.Error(w, http.StatusForbidden, "failed to open media file")
+		return
+	}
+	defer f.Close()
+
+	stat, err := f.Stat()
+	if err != nil || stat.IsDir() || !stat.Mode().IsRegular() {
+		httpx.Error(w, http.StatusForbidden, "media file is not a regular file")
+		return
+	}
+
+	w.Header().Set("Content-Type", inferContentType(item))
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Cache-Control", "private, no-store")
+	http.ServeContent(w, r, stat.Name(), stat.ModTime(), f)
 }
 
 func inferContentType(item *sqlite.ItemRecord) string {

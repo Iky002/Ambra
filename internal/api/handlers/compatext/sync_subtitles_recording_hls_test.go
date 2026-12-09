@@ -259,6 +259,7 @@ printf 'TS-SEGMENT-ZERO' > "$dir/seg_0.ts"
 	alicePol.EnableContentDownloading = true
 	alicePol.EnableSyncTranscoding = true
 	alicePol.EnableVideoPlaybackTranscoding = true
+	alicePol.EnableAudioPlaybackTranscoding = true
 	_ = userRepo.UpdateUserPolicy(ctx, alice.ID, alicePol)
 	alice.Policy = alicePol
 	aliceAuth, _ := authSvc.AuthenticateByName(ctx, "alice_real", "pass1234", "", auth.ClientInfo{DeviceID: "d-ar"})
@@ -377,6 +378,7 @@ func TestLiveRecordingHLSApiKeyPropagationAndDirectStreamLimit(t *testing.T) {
 	aliceRec, _ := authSvc.CreateUser(ctx, "alice_rec", "pass1234", false)
 	aliceRecPol := aliceRec.Policy
 	aliceRecPol.EnableVideoPlaybackTranscoding = true
+	aliceRecPol.EnableAudioPlaybackTranscoding = true
 	_ = userRepo.UpdateUserPolicy(ctx, aliceRec.ID, aliceRecPol)
 	aliceAuth, _ := authSvc.AuthenticateByName(ctx, "alice_rec", "pass1234", "", auth.ClientInfo{DeviceID: "d-rec"})
 

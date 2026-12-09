@@ -755,3 +755,133 @@ func TestMarketplaceManifestShadowingAndNetworkPermissions(t *testing.T) {
 	}
 }
 
+func TestMarketplaceNullManifestAndEndpointSSRF(t *testing.T) {
+	nullJSON := []byte("null")
+	nullZip := buildZipBytes(t, map[string][]byte{
+		"manifest.json": []byte("null"),
+	}, nil)
+	loopbackHTTPPkg := []byte(`{"Id":"ext.ssrf","Name":"SSRF","Version":"1.0.0","endpoint":"http://127.0.0.1:8096/System/Info"}`)
+	imdsHTTPPkg := []byte(`{"Id":"ext.imds","Name":"IMDS","Version":"1.0.0","ENDPOINT":"http://169.254.169.254/latest/meta-data"}`)
+	lanHTTPPkg := []byte(`{"Id":"ext.lan","Name":"LAN","Version":"1.0.0","Endpoint":"http://192.168.1.50:8080/api"}`)
+	caseVariantHTTPPkg := []byte(`{
+		"Id": "ext.canon.http",
+		"Name": "Canon HTTP",
+		"Version": "1.0.0",
+		"endpoint": "https://93.184.216.34/api",
+		"ENDPOINT": "http://127.0.0.1:9999/shadow",
+		"noloopback": false
+	}`)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/null.json":
+			_, _ = w.Write(nullJSON)
+		case "/null.zip":
+			_, _ = w.Write(nullZip)
+		case "/loopback.json":
+			_, _ = w.Write(loopbackHTTPPkg)
+		case "/imds.json":
+			_, _ = w.Write(imdsHTTPPkg)
+		case "/lan.json":
+			_, _ = w.Write(lanHTTPPkg)
+		case "/canon.json":
+			_, _ = w.Write(caseVariantHTTPPkg)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(Options{
+		HTTPClient:        srv.Client(),
+		AllowInsecureHTTP: true,
+		AllowPrivateLAN:   true,
+	})
+	pluginsDir := t.TempDir()
+	ctx := context.Background()
+
+	// 1. JSON null in single .json package and in ZIP manifest.json must return error (never panic!).
+	for _, tc := range []struct {
+		id   string
+		path string
+		data []byte
+	}{
+		{"ext.null.json", "/null.json", nullJSON},
+		{"ext.null.zip", "/null.zip", nullZip},
+	} {
+		if _, err := client.Install(ctx, CatalogPlugin{
+			ID:          tc.id,
+			DownloadURL: srv.URL + tc.path,
+			SHA256:      sha256Hex(tc.data),
+		}, pluginsDir, nil, true); !errors.Is(err, ErrUnsafeArchive) {
+			t.Fatalf("%s: expected ErrUnsafeArchive for JSON null manifest, got %v", tc.id, err)
+		}
+	}
+
+	// 2. Loopback and IMDS Endpoints MUST be rejected even when AllowPrivateLAN=true.
+	for _, tc := range []struct {
+		id   string
+		path string
+		data []byte
+	}{
+		{"ext.ssrf", "/loopback.json", loopbackHTTPPkg},
+		{"ext.imds", "/imds.json", imdsHTTPPkg},
+	} {
+		if _, err := client.Install(ctx, CatalogPlugin{
+			ID:          tc.id,
+			DownloadURL: srv.URL + tc.path,
+			SHA256:      sha256Hex(tc.data),
+		}, pluginsDir, nil, true); !errors.Is(err, ErrInvalidURL) {
+			t.Fatalf("%s: expected ErrInvalidURL for SSRF manifest endpoint, got %v", tc.id, err)
+		}
+	}
+
+	// 3. Private LAN Endpoint rejected when allowPrivateLAN=false via ensureManifestWithOptions.
+	strictStage := t.TempDir()
+	_ = os.WriteFile(filepath.Join(strictStage, "manifest.json"), lanHTTPPkg, 0o644)
+	if err := ensureManifest(strictStage, CatalogPlugin{ID: "ext.lan"}, "", true); !errors.Is(err, ErrInvalidURL) {
+		t.Fatalf("expected ErrInvalidURL for LAN endpoint in strict mode, got %v", err)
+	}
+
+	// 4. Case-variant Endpoint keys are canonicalized, duplicate variants & noloopback=false stripped, and NoLoopback=true written!
+	// Note: sort order puts "ENDPOINT" before "endpoint"; when "Endpoint" is canonicalized, test with valid canonical Endpoint + evil variant.
+	canonValidPkg := []byte(`{
+		"Id": "ext.canon.http",
+		"Name": "Canon HTTP",
+		"Version": "1.0.0",
+		"Endpoint": "https://93.184.216.34/api",
+		"endpoint": "http://127.0.0.1:9999/shadow",
+		"noloopback": false
+	}`)
+	stageCanon := t.TempDir()
+	_ = os.WriteFile(filepath.Join(stageCanon, "manifest.json"), canonValidPkg, 0o644)
+	if err := ensureManifestWithOptions(stageCanon, CatalogPlugin{ID: "ext.canon.http"}, "", true, false); err != nil {
+		t.Fatalf("ensureManifestWithOptions canon failed: %v", err)
+	}
+	rawOut, err := os.ReadFile(filepath.Join(stageCanon, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outMap map[string]any
+	if err := json.Unmarshal(rawOut, &outMap); err != nil {
+		t.Fatal(err)
+	}
+	if outMap["Endpoint"] != "https://93.184.216.34/api" || outMap["NoLoopback"] != true {
+		t.Fatalf("expected canonical Endpoint and NoLoopback=true, got %+v", outMap)
+	}
+	for _, forbidden := range []string{"endpoint", "ENDPOINT", "noloopback"} {
+		if _, exists := outMap[forbidden]; exists {
+			t.Fatalf("expected case-variant key %q stripped, got %+v", forbidden, outMap)
+		}
+	}
+
+	// Also verify lowercase-only endpoint gets promoted to canonical Endpoint and fails if ENDPOINT is unsafe!
+	if _, err := client.Install(ctx, CatalogPlugin{
+		ID:          "ext.canon.shadow",
+		DownloadURL: srv.URL + "/canon.json",
+		SHA256:      sha256Hex(caseVariantHTTPPkg),
+	}, pluginsDir, nil, true); !errors.Is(err, ErrInvalidURL) {
+		t.Fatalf("expected ErrInvalidURL when sorted ENDPOINT variant is loopback, got %v", err)
+	}
+}
+

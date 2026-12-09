@@ -19,6 +19,7 @@ import {
 } from 'lucide-react'
 import { api, ApiError } from '../api/client'
 import type { CastDevice, CastPlaybackStatus } from '../api/types'
+import { useAuth } from '../context/AuthContext'
 import { useI18n } from '../i18n/I18nContext'
 
 export interface CastButtonProps {
@@ -66,6 +67,7 @@ export function CastButton({
   compact = false,
   className = '',
 }: CastButtonProps) {
+  const { isAdmin } = useAuth()
   const { t } = useI18n()
   const containerRef = useRef<HTMLDivElement>(null)
 
@@ -555,7 +557,7 @@ export function CastButton({
                             </p>
                           </div>
                         </button>
-                        {device.manual && (
+                        {isAdmin && device.manual && (
                           <button
                             type="button"
                             onClick={() => void handleDeleteDevice(device.id)}
@@ -571,54 +573,56 @@ export function CastButton({
                 </div>
               )}
 
-              {/* Collapsible Add Manual URL Form */}
-              <div className="pt-1">
-                <button
-                  type="button"
-                  data-testid="cast-manual-toggle"
-                  onClick={() => setManualOpen((v) => !v)}
-                  className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs text-zinc-400 transition-colors hover:bg-white/5 hover:text-zinc-200"
-                >
-                  <span className="inline-flex items-center gap-1.5">
-                    <Plus className="h-3.5 w-3.5" />
-                    <span>{t('cast.addManualUrl')}</span>
-                  </span>
-                  {manualOpen ? (
-                    <ChevronUp className="h-3.5 w-3.5" />
-                  ) : (
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  )}
-                </button>
-
-                {manualOpen && (
-                  <form
-                    onSubmit={(e) => void handleAddManual(e)}
-                    className="mt-1.5 flex items-center gap-1.5"
+              {/* Collapsible Add Manual URL Form (Admin-only) */}
+              {isAdmin && (
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    data-testid="cast-manual-toggle"
+                    onClick={() => setManualOpen((v) => !v)}
+                    className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs text-zinc-400 transition-colors hover:bg-white/5 hover:text-zinc-200"
                   >
-                    <input
-                      type="url"
-                      data-testid="cast-manual-url-input"
-                      value={manualUrl}
-                      onChange={(e) => setManualUrl(e.target.value)}
-                      placeholder="http://192.168.1.50:49152/description.xml"
-                      required
-                      className="min-w-0 flex-1 rounded-lg border border-white/15 bg-black/40 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-amber-400/60 focus:outline-none"
-                    />
-                    <button
-                      type="submit"
-                      data-testid="cast-manual-submit"
-                      disabled={addingManual || !manualUrl.trim()}
-                      className="shrink-0 rounded-lg bg-amber-500 px-2.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+                    <span className="inline-flex items-center gap-1.5">
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>{t('cast.addManualUrl')}</span>
+                    </span>
+                    {manualOpen ? (
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+
+                  {manualOpen && (
+                    <form
+                      onSubmit={(e) => void handleAddManual(e)}
+                      className="mt-1.5 flex items-center gap-1.5"
                     >
-                      {addingManual ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        t('cast.addBtn')
-                      )}
-                    </button>
-                  </form>
-                )}
-              </div>
+                      <input
+                        type="url"
+                        data-testid="cast-manual-url-input"
+                        value={manualUrl}
+                        onChange={(e) => setManualUrl(e.target.value)}
+                        placeholder="http://192.168.1.50:49152/description.xml"
+                        required
+                        className="min-w-0 flex-1 rounded-lg border border-white/15 bg-black/40 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-amber-400/60 focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        data-testid="cast-manual-submit"
+                        disabled={addingManual || !manualUrl.trim()}
+                        className="shrink-0 rounded-lg bg-amber-500 px-2.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+                      >
+                        {addingManual ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          t('cast.addBtn')
+                        )}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* AirPlay (Safari native) */}

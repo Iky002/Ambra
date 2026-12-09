@@ -155,4 +155,92 @@ describe('ItemDetailPage v0.19.0 features (Book Read Now, Missing Episodes, Miss
       'The Dark Knight Rises',
     )
   })
+
+  it('plays AudioBook via AudioPlayer instead of navigating to video player and hides Play/OfflineTranscode for Photo items', async () => {
+    const playSpy = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
+    vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => undefined)
+    vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => undefined)
+    vi.spyOn(api, 'getAudioLyrics').mockResolvedValue({ Lyrics: [] })
+
+    const audioBookItem: BaseItemDto = {
+      Id: 'ab-1',
+      Name: 'Project Hail Mary',
+      Type: 'AudioBook',
+      MediaType: 'Audio',
+      Artists: ['Andy Weir'],
+    }
+    vi.spyOn(api, 'getItem').mockResolvedValue(audioBookItem)
+
+    const { unmount } = renderItemDetail('ab-1')
+    const playBtn = await screen.findByRole('button', { name: /^Play$/i })
+    fireEvent.click(playBtn)
+
+    await waitFor(() => {
+      expect(playSpy).toHaveBeenCalled()
+    })
+    unmount()
+
+    // Photo item must NOT render video Play button or Offline Transcode button
+    const photoItem: BaseItemDto = {
+      Id: 'photo-1',
+      Name: 'Sunset.jpg',
+      Type: 'Photo',
+      MediaType: 'Photo',
+    }
+    vi.spyOn(api, 'getItem').mockResolvedValue(photoItem)
+
+    renderItemDetail('photo-1')
+    await screen.findByText('Sunset.jpg')
+    expect(screen.queryByRole('button', { name: /^Play$/i })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Offline Transcode/i })).toBeNull()
+  })
+
+  it('excludes Book from offline transcode and enforces EnableVideoPlaybackTranscoding / EnableAudioPlaybackTranscoding', async () => {
+    // Even admin cannot offline-transcode a Book
+    vi.spyOn(api, 'getItem').mockResolvedValue({
+      Id: 'book-101',
+      Name: 'Neuromancer',
+      Type: 'Book',
+    })
+    const { unmount: unmountBook } = renderItemDetail('book-101')
+    await screen.findByTestId('item-read-book-btn')
+    expect(screen.queryByRole('button', { name: /Offline Transcode/i })).toBeNull()
+    unmountBook()
+
+    // Non-admin with Sync+Download but EnableVideoPlaybackTranscoding=false cannot offline-transcode a Movie
+    vi.spyOn(api, 'getUser').mockResolvedValue({
+      Id: 'user-1',
+      Name: 'Member',
+      Policy: {
+        IsAdministrator: false,
+        EnableContentDownloading: true,
+        EnableSyncTranscoding: true,
+        EnableVideoPlaybackTranscoding: false,
+        EnableAudioPlaybackTranscoding: true,
+      },
+    })
+    vi.spyOn(api, 'getItem').mockResolvedValue({
+      Id: 'movie-no-transcode',
+      Name: 'No Video Transcode Movie',
+      Type: 'Movie',
+      MediaType: 'Video',
+    })
+    const { unmount: unmountMovie } = renderItemDetail('movie-no-transcode')
+    await screen.findByText('No Video Transcode Movie')
+    expect(screen.queryByRole('button', { name: /Offline Transcode/i })).toBeNull()
+    unmountMovie()
+
+    // Same user WITH EnableAudioPlaybackTranscoding=true CAN offline-transcode an AudioBook
+    vi.spyOn(api, 'getItem').mockResolvedValue({
+      Id: 'ab-transcode-ok',
+      Name: 'AudioBook Allowed',
+      Type: 'AudioBook',
+      MediaType: 'Audio',
+    })
+    renderItemDetail('ab-transcode-ok')
+    await screen.findByText('AudioBook Allowed')
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Offline Transcode/i })).toBeTruthy()
+    })
+  })
 })

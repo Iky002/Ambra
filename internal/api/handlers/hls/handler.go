@@ -338,7 +338,9 @@ func (h *Handler) authorizeAndAcquireHLS(w http.ResponseWriter, r *http.Request,
 			httpx.Error(w, http.StatusForbidden, "media playback is disabled for this user")
 			return nil, false
 		}
-		isAudio := item != nil && (strings.EqualFold(item.Type, "Audio") || strings.EqualFold(item.MediaType, "Audio"))
+		isAudio := params.AudioOnly ||
+			strings.EqualFold(strings.TrimSpace(params.VideoCodec), "none") ||
+			(item != nil && (strings.EqualFold(item.Type, "Audio") || strings.EqualFold(item.Type, "AudioBook") || strings.EqualFold(item.MediaType, "Audio")))
 		if isAudio {
 			if !pol.EnableAudioPlaybackTranscoding {
 				httpx.Error(w, http.StatusForbidden, "audio playback transcoding is disabled for this user")
@@ -354,6 +356,11 @@ func (h *Handler) authorizeAndAcquireHLS(w http.ResponseWriter, r *http.Request,
 				}
 			} else if !pol.EnableVideoPlaybackTranscoding {
 				httpx.Error(w, http.StatusForbidden, "video playback transcoding is disabled for this user")
+				return nil, false
+			}
+			audioCodec := strings.TrimSpace(params.AudioCodec)
+			if audioCodec != "" && !strings.EqualFold(audioCodec, "copy") && !pol.EnableAudioPlaybackTranscoding {
+				httpx.Error(w, http.StatusForbidden, "audio playback transcoding is disabled for this user")
 				return nil, false
 			}
 		}
@@ -1541,7 +1548,7 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 	if src != nil {
 		srcBitrate = src.Bitrate
 	}
-	isAudio := item != nil && (strings.EqualFold(item.Type, "Audio") || strings.EqualFold(item.MediaType, "Audio"))
+	isAudio := item != nil && (strings.EqualFold(item.Type, "Audio") || strings.EqualFold(item.Type, "AudioBook") || strings.EqualFold(item.MediaType, "Audio"))
 	if remoteLimit > 0 && isRemote && !isAudio && (srcBitrate <= 0 || srcBitrate > remoteLimit) && strings.EqualFold(strings.TrimSpace(videoCodec), "copy") {
 		if pol, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil && !pol.EnableVideoPlaybackTranscoding {
 			if strmErr == nil {

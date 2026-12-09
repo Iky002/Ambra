@@ -356,7 +356,10 @@ func deleteItemIDsTx(ctx context.Context, tx *sql.Tx, seedIDs []string) (int64, 
 	return deleted, nil
 }
 
-// ListLibraryItemPaths returns a map of media file path -> itemID for all Movie, Episode, and Audio
+// fileBackedLeafTypesSQL lists all file-backed leaf item types corresponding to physical media files on disk.
+const fileBackedLeafTypesSQL = `'Movie', 'Episode', 'Audio', 'Video', 'MusicVideo', 'Photo', 'Book', 'AudioBook'`
+
+// ListLibraryItemPaths returns a map of media file path -> itemID for all file-backed leaf
 // items (and their attached media sources) belonging to libraryID.
 func (r *LibraryRepo) ListLibraryItemPaths(ctx context.Context, libraryID string) (map[string]string, error) {
 	libID := guid.Normalize(libraryID)
@@ -364,7 +367,7 @@ func (r *LibraryRepo) ListLibraryItemPaths(ctx context.Context, libraryID string
 
 	rows, err := r.store.Reader.QueryContext(ctx,
 		`SELECT id, path FROM items
-		 WHERE library_id = ? AND path != '' AND type IN ('Movie', 'Episode', 'Audio')`,
+		 WHERE library_id = ? AND path != '' AND type IN (`+fileBackedLeafTypesSQL+`)`,
 		libID,
 	)
 	if err != nil {
@@ -388,7 +391,7 @@ func (r *LibraryRepo) ListLibraryItemPaths(ctx context.Context, libraryID string
 		`SELECT ms.item_id, ms.path
 		 FROM item_media_sources ms
 		 JOIN items i ON i.id = ms.item_id
-		 WHERE i.library_id = ? AND ms.path != '' AND i.type IN ('Movie', 'Episode', 'Audio')`,
+		 WHERE i.library_id = ? AND ms.path != '' AND i.type IN (`+fileBackedLeafTypesSQL+`)`,
 		libID,
 	)
 	if err != nil {
@@ -404,6 +407,97 @@ func (r *LibraryRepo) ListLibraryItemPaths(ctx context.Context, libraryID string
 	}
 	if err := msRows.Err(); err != nil {
 		return nil, err
+	}
+	return out, nil
+}
+
+// FindItemsInDirectory returns all file-backed leaf items in libraryID whose primary path
+// or attached media source path resides directly in cleanDir (using a B-tree range prefix scan).
+func (r *LibraryRepo) FindItemsInDirectory(ctx context.Context, libraryID, cleanDir string) ([]*ItemRecord, error) {
+	libID := guid.Normalize(libraryID)
+	dir := filepath.Clean(strings.TrimSpace(cleanDir))
+	if libID == "" || dir == "" || dir == "." {
+		return nil, nil
+	}
+	sep := string(filepath.Separator)
+	prefix := dir
+	if !strings.HasSuffix(prefix, sep) {
+		prefix += sep
+	}
+	upper := prefix[:len(prefix)-1] + string(prefix[len(prefix)-1]+1)
+
+	seen := make(map[string]struct{})
+	var out []*ItemRecord
+
+	rows, err := r.store.Reader.QueryContext(ctx,
+		`SELECT id, library_id, parent_id, series_id, season_id, type, media_type, is_folder, is_strm,
+		        name, original_title, sort_name, index_number, parent_index_number, production_year,
+		        premiere_date, end_date, community_rating, critic_rating, official_rating,
+		        runtime_ticks, container, path, file_size, file_mtime, etag, extra_json, date_created, date_modified
+		 FROM items
+		 WHERE library_id = ? AND path >= ? AND path < ? AND type IN (`+fileBackedLeafTypesSQL+`)`,
+		libID, prefix, upper,
+	)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		rec, scanErr := scanItemRecord(rows)
+		if scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		if filepath.Clean(filepath.Dir(rec.Path)) != dir {
+			continue
+		}
+		if _, ok := seen[rec.ID]; ok {
+			continue
+		}
+		seen[rec.ID] = struct{}{}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	msRows, err := r.store.Reader.QueryContext(ctx,
+		`SELECT ms.item_id, ms.path
+		 FROM item_media_sources ms
+		 JOIN items i ON i.id = ms.item_id
+		 WHERE i.library_id = ? AND ms.path >= ? AND ms.path < ? AND i.type IN (`+fileBackedLeafTypesSQL+`)`,
+		libID, prefix, upper,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var extraIDs []string
+	for msRows.Next() {
+		var id, p string
+		if scanErr := msRows.Scan(&id, &p); scanErr != nil {
+			_ = msRows.Close()
+			return nil, scanErr
+		}
+		if filepath.Clean(filepath.Dir(p)) != dir {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		extraIDs = append(extraIDs, id)
+	}
+	if err := msRows.Err(); err != nil {
+		_ = msRows.Close()
+		return nil, err
+	}
+	_ = msRows.Close()
+
+	for _, id := range extraIDs {
+		if rec, gErr := r.GetItemRecordByID(ctx, id); gErr == nil && rec != nil {
+			out = append(out, rec)
+		}
 	}
 	return out, nil
 }
@@ -941,6 +1035,87 @@ func (r *LibraryRepo) GetContainerItemsWithUserPolicy(
 		}
 	}
 	return out, total, nil
+}
+
+// MatchAccessibleContainerItems returns the subset of candidateIDs that exist in containerID
+// and are accessible under the given library RBAC, parental policy, and playlist visibility rules.
+func (r *LibraryRepo) MatchAccessibleContainerItems(
+	ctx context.Context,
+	containerID string,
+	candidateIDs []string,
+	allowedLibraryIDs []string,
+	policy dto.UserPolicy,
+	viewerUserID string,
+	viewerIsAdmin bool,
+	publicOnly bool,
+) (map[string]bool, error) {
+	containerID = guid.Normalize(containerID)
+	out := make(map[string]bool)
+	if containerID == "" || len(candidateIDs) == 0 {
+		return out, nil
+	}
+	seen := make(map[string]struct{}, len(candidateIDs))
+	unique := make([]string, 0, len(candidateIDs))
+	for _, raw := range candidateIDs {
+		if id := guid.Normalize(raw); id != "" {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				unique = append(unique, id)
+			}
+		}
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	effectiveAllowed := r.excludeLiveTvFromAllowedLibraries(ctx, allowedLibraryIDs, policy)
+	pPolicy := policyFromUserPolicy(policy)
+	polConds, polArgs := buildLibraryAndPolicyWhere("i", effectiveAllowed, pPolicy)
+	if plClause, plArgs := appendPlaylistVisibilitySQL("i", viewerUserID, viewerIsAdmin || policy.IsAdministrator, publicOnly); plClause != "" {
+		polConds = append(polConds, plClause)
+		polArgs = append(polArgs, plArgs...)
+	}
+	polSQL := ""
+	if len(polConds) > 0 {
+		polSQL = " AND " + strings.Join(polConds, " AND ")
+	}
+
+	const batchSize = 500
+	for start := 0; start < len(unique); start += batchSize {
+		end := min(start+batchSize, len(unique))
+		batch := unique[start:end]
+		ph := make([]string, len(batch))
+		args := make([]any, 0, 1+len(batch)+len(polArgs))
+		args = append(args, containerID)
+		for i, id := range batch {
+			ph[i] = "?"
+			args = append(args, id)
+		}
+		args = append(args, polArgs...)
+
+		query := `SELECT DISTINCT ic.item_id
+			FROM item_collections ic
+			JOIN items i ON i.id = ic.item_id
+			WHERE ic.container_id = ? AND ic.item_id IN (` + strings.Join(ph, ",") + `)` + polSQL
+		rows, err := r.store.Reader.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id string
+			if scanErr := rows.Scan(&id); scanErr != nil {
+				_ = rows.Close()
+				return nil, scanErr
+			}
+			out[guid.Normalize(id)] = true
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
 }
 
 func scanContainerItemRow(rows *sql.Rows, hasUser bool) (string, ItemRecord, *dto.UserItemDataDto, error) {

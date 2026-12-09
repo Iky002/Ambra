@@ -309,125 +309,124 @@ func (h *Handler) SetupAdmin(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusTooManyRequests, "too many setup attempts")
 		return
 	}
-	h.setupMu.Lock()
-	defer h.setupMu.Unlock()
-
-	if h.cfg != nil && h.cfg.Snapshot().IsStartupWizardCompleted {
-		httpx.Error(w, http.StatusForbidden, "setup wizard is already completed")
-		return
-	}
 	if h.setup.Auth == nil {
 		httpx.Error(w, http.StatusInternalServerError, "auth service unavailable")
 		return
 	}
+	h.setup.Auth.WithSetupLock(func() {
+		if h.cfg != nil && h.cfg.Snapshot().IsStartupWizardCompleted {
+			httpx.Error(w, http.StatusForbidden, "setup wizard is already completed")
+			return
+		}
 
-	ac, hasAC := middleware.AuthFromContext(r.Context())
-	isAuthAdmin := hasAC && ac != nil && ac.IsAdmin()
+		ac, hasAC := middleware.AuthFromContext(r.Context())
+		isAuthAdmin := hasAC && ac != nil && ac.IsAdmin()
 
-	if h.userRepo != nil {
-		count, err := h.userRepo.CountUsers(r.Context())
-		if err != nil {
-			httpx.Error(w, http.StatusInternalServerError, "failed to check existing users")
-			return
-		}
-		if count > 0 && !isAuthAdmin {
-			httpx.Error(w, http.StatusForbidden, "admin user already exists")
-			return
-		}
-	}
-
-	var req SetupAdminRequest
-	if err := httpx.DecodeJSONLimit(r, &req, 0); err != nil {
-		httpx.Error(w, http.StatusBadRequest, "invalid json body")
-		return
-	}
-
-	if auth.ContainsControlChar(req.Username) || auth.ContainsControlChar(req.ServerName) {
-		httpx.Error(w, http.StatusBadRequest, "invalid control characters in username or server name")
-		return
-	}
-	username := strings.TrimSpace(req.Username)
-	if username == "" || len([]rune(username)) > 64 {
-		httpx.Error(w, http.StatusBadRequest, "username is required")
-		return
-	}
-	if len(req.Password) < 4 {
-		httpx.Error(w, http.StatusBadRequest, "password must be at least 4 characters")
-		return
-	}
-
-	tmdbLangChanged := false
-	h.cfg.Update(func(c *config.Config) {
-		if name := strings.TrimSpace(req.ServerName); name != "" {
-			c.ServerName = name
-		}
-		if lang := strings.TrimSpace(req.Language); lang != "" {
-			c.TMDBLanguage = lang
-			tmdbLangChanged = true
-		}
-	})
-	if saveErr := h.cfg.Save(); saveErr != nil {
-		httpx.Error(w, http.StatusInternalServerError, "failed to save configuration")
-		return
-	}
-	if country := strings.TrimSpace(req.Country); country != "" && h.userRepo != nil {
-		h.extraConfigMu.Lock()
-		extra := h.loadExtraConfigLocked(r.Context())
-		extra["MetadataCountryCode"] = strings.ToUpper(country)
-		_ = h.saveExtraConfigLocked(r.Context(), extra)
-		h.extraConfigMu.Unlock()
-	}
-	if tmdbLangChanged {
-		h.syncTMDBPlugin()
-	}
-	h.syncSTRMPlugin()
-
-	ctx := r.Context()
-	if _, err := h.setup.Auth.CreateUser(ctx, username, req.Password, true); err != nil {
-		if !errors.Is(err, auth.ErrUserExists) {
-			httpx.Error(w, http.StatusInternalServerError, "failed to create admin user")
-			return
-		}
-		if !isAuthAdmin {
-			httpx.Error(w, http.StatusForbidden, "admin user already exists")
-			return
-		}
-		if h.userRepo == nil {
-			httpx.Error(w, http.StatusInternalServerError, "user repository unavailable")
-			return
-		}
-		existing, lookupErr := h.userRepo.GetUserByName(ctx, username)
-		if lookupErr != nil {
-			httpx.Error(w, http.StatusInternalServerError, "failed to load existing user")
-			return
-		}
-		if pwErr := h.setup.Auth.ChangePassword(ctx, existing.ID, "", req.Password, true); pwErr != nil {
-			httpx.Error(w, http.StatusInternalServerError, "failed to update admin password")
-			return
-		}
-		if !existing.IsAdmin || !existing.Policy.IsAdministrator || existing.IsDisabled || existing.Policy.IsDisabled {
-			policy := existing.Policy
-			policy.IsAdministrator = true
-			policy.IsDisabled = false
-			if polErr := h.userRepo.UpdateUserPolicy(ctx, existing.ID, policy); polErr != nil {
-				httpx.Error(w, http.StatusInternalServerError, "failed to promote admin user")
+		if h.userRepo != nil {
+			count, err := h.userRepo.CountUsers(r.Context())
+			if err != nil {
+				httpx.Error(w, http.StatusInternalServerError, "failed to check existing users")
 				return
 			}
-			h.setup.Auth.InvalidateUserCache(existing.ID)
+			if count > 0 && !isAuthAdmin {
+				httpx.Error(w, http.StatusForbidden, "admin user already exists")
+				return
+			}
 		}
-	}
 
-	clientInfo := middleware.ExtractClientInfo(r)
-	if clientInfo.Client == "" {
-		clientInfo.Client = "Ambra Web Setup"
-	}
-	authRes, err := h.setup.Auth.AuthenticateByName(ctx, username, req.Password, "", clientInfo)
-	if err != nil {
-		httpx.Error(w, http.StatusInternalServerError, "failed to authenticate admin user")
-		return
-	}
+		var req SetupAdminRequest
+		if err := httpx.DecodeJSONLimit(r, &req, 0); err != nil {
+			httpx.Error(w, http.StatusBadRequest, "invalid json body")
+			return
+		}
 
-	httpx.JSON(w, http.StatusOK, authRes)
+		if auth.ContainsControlChar(req.Username) || auth.ContainsControlChar(req.ServerName) {
+			httpx.Error(w, http.StatusBadRequest, "invalid control characters in username or server name")
+			return
+		}
+		username := strings.TrimSpace(req.Username)
+		if username == "" || len([]rune(username)) > 64 {
+			httpx.Error(w, http.StatusBadRequest, "username is required")
+			return
+		}
+		if len(req.Password) < 4 {
+			httpx.Error(w, http.StatusBadRequest, "password must be at least 4 characters")
+			return
+		}
+
+		tmdbLangChanged := false
+		h.cfg.Update(func(c *config.Config) {
+			if name := strings.TrimSpace(req.ServerName); name != "" {
+				c.ServerName = name
+			}
+			if lang := strings.TrimSpace(req.Language); lang != "" {
+				c.TMDBLanguage = lang
+				tmdbLangChanged = true
+			}
+		})
+		if saveErr := h.cfg.Save(); saveErr != nil {
+			httpx.Error(w, http.StatusInternalServerError, "failed to save configuration")
+			return
+		}
+		if country := strings.TrimSpace(req.Country); country != "" && h.userRepo != nil {
+			h.extraConfigMu.Lock()
+			extra := h.loadExtraConfigLocked(r.Context())
+			extra["MetadataCountryCode"] = strings.ToUpper(country)
+			_ = h.saveExtraConfigLocked(r.Context(), extra)
+			h.extraConfigMu.Unlock()
+		}
+		if tmdbLangChanged {
+			h.syncTMDBPlugin()
+		}
+		h.syncSTRMPlugin()
+
+		ctx := r.Context()
+		if _, err := h.setup.Auth.CreateUser(ctx, username, req.Password, true); err != nil {
+			if !errors.Is(err, auth.ErrUserExists) {
+				httpx.Error(w, http.StatusInternalServerError, "failed to create admin user")
+				return
+			}
+			if !isAuthAdmin {
+				httpx.Error(w, http.StatusForbidden, "admin user already exists")
+				return
+			}
+			if h.userRepo == nil {
+				httpx.Error(w, http.StatusInternalServerError, "user repository unavailable")
+				return
+			}
+			existing, lookupErr := h.userRepo.GetUserByName(ctx, username)
+			if lookupErr != nil {
+				httpx.Error(w, http.StatusInternalServerError, "failed to load existing user")
+				return
+			}
+			if pwErr := h.setup.Auth.ChangePassword(ctx, existing.ID, "", req.Password, true); pwErr != nil {
+				httpx.Error(w, http.StatusInternalServerError, "failed to update admin password")
+				return
+			}
+			if !existing.IsAdmin || !existing.Policy.IsAdministrator || existing.IsDisabled || existing.Policy.IsDisabled {
+				policy := existing.Policy
+				policy.IsAdministrator = true
+				policy.IsDisabled = false
+				if polErr := h.userRepo.UpdateUserPolicy(ctx, existing.ID, policy); polErr != nil {
+					httpx.Error(w, http.StatusInternalServerError, "failed to promote admin user")
+					return
+				}
+				h.setup.Auth.InvalidateUserCache(existing.ID)
+			}
+		}
+
+		clientInfo := middleware.ExtractClientInfo(r)
+		if clientInfo.Client == "" {
+			clientInfo.Client = "Ambra Web Setup"
+		}
+		authRes, err := h.setup.Auth.AuthenticateByName(ctx, username, req.Password, "", clientInfo)
+		if err != nil {
+			httpx.Error(w, http.StatusInternalServerError, "failed to authenticate admin user")
+			return
+		}
+
+		httpx.JSON(w, http.StatusOK, authRes)
+	})
 }
 
 func (h *Handler) CompleteSetup(w http.ResponseWriter, r *http.Request) {

@@ -185,23 +185,15 @@ export function LiveTvPage() {
   })
 
   const channels = useMemo(() => channelsData?.Items || [], [channelsData])
-  const channelIdsForEpg = useMemo(
-    () => channels.map((ch) => ch.Id).filter((id): id is string => Boolean(id)),
-    [channels],
-  )
 
   const { data: programsData } = useQuery({
-    queryKey: ['liveTv', 'programs', channelIdsForEpg.join(',')],
+    queryKey: ['liveTv', 'programs', channels.length],
     queryFn: () => {
       const baseNow = Date.now()
       const minEndDate = new Date(baseNow - 5 * 60_000).toISOString()
       const maxStartDate = new Date(baseNow + 24 * 3_600_000).toISOString()
-      const limit = Math.max(2000, channelIdsForEpg.length * 16)
-      return api.getLiveTvPrograms(
-        channelIdsForEpg.length > 0 ? channelIdsForEpg : undefined,
-        limit,
-        { minEndDate, maxStartDate },
-      )
+      const limit = Math.max(2000, channels.length * 16)
+      return api.getLiveTvPrograms(undefined, limit, { minEndDate, maxStartDate })
     },
     enabled: channels.length > 0,
     staleTime: 60_000,

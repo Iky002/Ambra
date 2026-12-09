@@ -280,6 +280,8 @@ export function PlayerPage() {
   authAccessTokenRef.current = auth?.accessToken
   const canServerTranscode =
     isAdmin || Boolean(user?.Policy?.EnableVideoPlaybackTranscoding)
+  const canAudioTranscode =
+    isAdmin || Boolean(user?.Policy?.EnableAudioPlaybackTranscoding)
   const partyParam = searchParams.get('party')
   const [watchTogetherOpen, setWatchTogetherOpen] = useState(
     () => partyParam === 'create' || Boolean(partyParam),
@@ -1010,7 +1012,12 @@ export function PlayerPage() {
     }
 
     // 3.5 大体积 (>150MB) 杜比 AC3/EAC3/DTS/TrueHD MKV 电影零视频重编码：MSE 仅解复用直通视频轨 + 隐藏同步 <audio> 播放服务端轻量 AAC 音轨流
-    if ((requiresRemux || needsTrackSwitchRemux) && preferWasmRemux && mkvVideoOnlyEligible) {
+    if (
+      canAudioTranscode &&
+      (requiresRemux || needsTrackSwitchRemux) &&
+      preferWasmRemux &&
+      mkvVideoOnlyEligible
+    ) {
       return {
         strategy: 'stream-mkv' as const,
         videoOnly: true,
@@ -1061,6 +1068,7 @@ export function PlayerPage() {
     activeAudioStream?.Codec,
     audioStreams.length,
     preferWasmRemux,
+    canAudioTranscode,
     useProxyDirect,
     forceServerHls,
     qualityPreset,
@@ -3151,17 +3159,19 @@ export function PlayerPage() {
                 <span className="inline-block h-1.5 w-1.5 rounded-full bg-amber-400" />
                 {t('playerUi.wasmPassthroughHint')}
               </span>
-              <button
-                type="button"
-                onClick={() => {
-                  captureResumePosition()
-                  setWasmFallbackNotice(t('playerUi.switchedToServerHlsManual'))
-                  setForceServerHls(true)
-                }}
-                className="rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition-colors hover:bg-white/15"
-              >
-                {t('playerUi.switchToServerHlsBtn')}
-              </button>
+              {canServerTranscode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    captureResumePosition()
+                    setWasmFallbackNotice(t('playerUi.switchedToServerHlsManual'))
+                    setForceServerHls(true)
+                  }}
+                  className="rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition-colors hover:bg-white/15"
+                >
+                  {t('playerUi.switchToServerHlsBtn')}
+                </button>
+              )}
             </div>
           </div>
         </div>

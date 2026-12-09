@@ -83,7 +83,15 @@ func NewHTTPPlugin(m ExternalManifest) (*HTTPPlugin, error) {
 	if name == "" {
 		return nil, errors.New("manifest Name is required")
 	}
-	endpoint, err := validateEndpoint(m.Endpoint)
+	var (
+		endpoint string
+		err      error
+	)
+	if m.NoLoopback {
+		endpoint, err = validateRuntimeEndpointNoLoopback(m.Endpoint)
+	} else {
+		endpoint, err = validateEndpoint(m.Endpoint)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -107,22 +115,28 @@ func NewHTTPPlugin(m ExternalManifest) (*HTTPPlugin, error) {
 		kinds = []plugins.Kind{plugins.KindMetadata, plugins.KindStream}
 	}
 
+	httpClient := netutil.NewSafeHTTPClient(timeout, true)
+	if m.NoLoopback {
+		httpClient = netutil.NewSafeHTTPClientNoLoopback(timeout, true)
+	}
+
 	return &HTTPPlugin{
-		id:               id,
-		name:             name,
-		version:          m.Version,
-		description:      m.Description,
-		author:           m.Author,
-		endpoint:         endpoint,
-		apiKey:           strings.TrimSpace(m.APIKey),
-		enabled:          enabled,
-		priority:         m.Priority,
-		kinds:            kinds,
-		timeout:          timeout,
-		client:           netutil.NewSafeHTTPClient(timeout, true),
-		failureThreshold: defaultFailureThreshold,
-		resetTimeout:     defaultResetTimeout,
-		nowFunc:          time.Now,
+		id:                id,
+		name:              name,
+		version:           m.Version,
+		description:       m.Description,
+		author:            m.Author,
+		endpoint:          endpoint,
+		apiKey:            strings.TrimSpace(m.APIKey),
+		enabled:           enabled,
+		priority:          m.Priority,
+		kinds:             kinds,
+		timeout:           timeout,
+		client:            httpClient,
+		runtimeNoLoopback: m.NoLoopback,
+		failureThreshold:  defaultFailureThreshold,
+		resetTimeout:      defaultResetTimeout,
+		nowFunc:           time.Now,
 	}, nil
 }
 

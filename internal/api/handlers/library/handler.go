@@ -319,8 +319,33 @@ func (h *Handler) hydratePlaylistVisibility(ctx context.Context, item *dto.BaseI
 }
 
 func (h *Handler) hydratePlaylistVisibilitySlice(ctx context.Context, items []dto.BaseItemDto) {
+	if len(items) == 0 {
+		return
+	}
+	var idxs []int
+	var ids []string
 	for i := range items {
-		h.hydratePlaylistVisibility(ctx, &items[i])
+		if strings.EqualFold(items[i].Type, "Playlist") {
+			idxs = append(idxs, i)
+			if items[i].Id != "" {
+				ids = append(ids, items[i].Id)
+			}
+		}
+	}
+	if len(idxs) == 0 {
+		return
+	}
+	if h.repo != nil && len(ids) > 0 {
+		if visMap, err := h.repo.GetPlaylistVisibilityBatch(ctx, ids); err == nil {
+			for _, idx := range idxs {
+				pub := visMap[guid.Normalize(items[idx].Id)]
+				items[idx].IsPublic = &pub
+			}
+			return
+		}
+	}
+	for _, idx := range idxs {
+		h.hydratePlaylistVisibility(ctx, &items[idx])
 	}
 }
 
@@ -364,8 +389,43 @@ func (h *Handler) hydratePhotoEXIF(ctx context.Context, item *dto.BaseItemDto) {
 }
 
 func (h *Handler) hydratePhotoEXIFSlice(ctx context.Context, items []dto.BaseItemDto) {
+	if len(items) == 0 {
+		return
+	}
+	var needIdxs []int
+	var needIDs []string
 	for i := range items {
-		h.hydratePhotoEXIF(ctx, &items[i])
+		if !strings.EqualFold(items[i].Type, "Photo") {
+			continue
+		}
+		if items[i].ProviderIds != nil {
+			applyPhotoEXIFFromProviderIDs(&items[i], items[i].ProviderIds)
+			continue
+		}
+		if items[i].Id != "" {
+			needIdxs = append(needIdxs, i)
+			needIDs = append(needIDs, items[i].Id)
+		}
+	}
+	if len(needIdxs) == 0 || h.repo == nil {
+		return
+	}
+	extraMap, err := h.repo.GetItemExtraJSONBatch(ctx, needIDs)
+	if err != nil {
+		for _, idx := range needIdxs {
+			h.hydratePhotoEXIF(ctx, &items[idx])
+		}
+		return
+	}
+	for _, idx := range needIdxs {
+		raw, ok := extraMap[guid.Normalize(items[idx].Id)]
+		if !ok || raw == "" {
+			continue
+		}
+		var extra sqlite.ItemExtra
+		if json.Unmarshal([]byte(raw), &extra) == nil && len(extra.ProviderIDs) > 0 {
+			applyPhotoEXIFFromProviderIDs(&items[idx], extra.ProviderIDs)
+		}
 	}
 }
 

@@ -1151,7 +1151,8 @@ func (h *Handler) UpdateUserPassword(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC()
 	ip := netutil.ClientIP(r)
-	if !ac.IsAdmin() {
+	requireCurrentPw := isSelf || !ac.IsAdmin()
+	if requireCurrentPw {
 		if !h.tryReserveLoginAttempt(ip, targetID, now) {
 			httpx.Error(w, http.StatusTooManyRequests, "Too many password attempts")
 			return
@@ -1165,9 +1166,9 @@ func (h *Handler) UpdateUserPassword(w http.ResponseWriter, r *http.Request) {
 	if isSelf && strings.TrimSpace(ac.Token) != "" {
 		keepToken = strings.TrimSpace(ac.Token)
 	}
-	err := h.authSvc.ChangePasswordKeepToken(r.Context(), targetID, req.CurrentPw, newPw, ac.IsAdmin(), keepToken)
+	err := h.authSvc.ChangePasswordKeepToken(r.Context(), targetID, req.CurrentPw, newPw, !requireCurrentPw, keepToken)
 	if err != nil {
-		if !ac.IsAdmin() && !errors.Is(err, auth.ErrInvalidCredentials) {
+		if requireCurrentPw && !errors.Is(err, auth.ErrInvalidCredentials) {
 			h.refundLoginAttempt(ip, targetID, now)
 		}
 		switch {
@@ -1182,7 +1183,7 @@ func (h *Handler) UpdateUserPassword(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if !ac.IsAdmin() {
+	if requireCurrentPw {
 		h.clearLoginFailures(ip, targetID, now)
 	}
 	if keepToken != "" {

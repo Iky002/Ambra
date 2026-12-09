@@ -490,3 +490,89 @@ func TestSafeHTTPClientStripsCredentialsOnCrossOriginRedirect(t *testing.T) {
 		t.Fatal("expected redirect to 169.254.169.254 to be blocked")
 	}
 }
+
+func TestConfigureClearsSecretsOnOriginChangeAndSchemeDowngrade(t *testing.T) {
+	p := New()
+	if err := p.Configure(map[string]any{
+		"Enabled":             true,
+		"SonarrUrl":           "https://192.168.1.10:8989",
+		"SonarrApiKey":        "sonarr-secret",
+		"RadarrUrl":           "https://192.168.1.11:7878",
+		"RadarrApiKey":        "radarr-secret",
+		"QBittorrentUrl":      "https://192.168.1.12:8080",
+		"QBittorrentUsername": "admin",
+		"QBittorrentPassword": "qbit-secret",
+	}); err != nil {
+		t.Fatalf("initial configure failed: %v", err)
+	}
+
+	// 1. Same-origin path change preserves all secrets.
+	if err := p.Configure(map[string]any{
+		"SonarrUrl": "https://192.168.1.10:8989/sonarr",
+	}); err != nil {
+		t.Fatalf("same-origin path change failed: %v", err)
+	}
+	cfg := p.Config()
+	if cfg["SonarrApiKey"] != "sonarr-secret" || cfg["RadarrApiKey"] != "radarr-secret" || cfg["QBittorrentPassword"] != "qbit-secret" {
+		t.Fatalf("expected all secrets preserved on same-origin path change, got %+v", cfg)
+	}
+
+	// 2. Host change on SonarrUrl without new SonarrApiKey clears ONLY SonarrApiKey.
+	if err := p.Configure(map[string]any{
+		"SonarrUrl": "https://192.168.1.99:8989",
+	}); err != nil {
+		t.Fatalf("sonarr host change failed: %v", err)
+	}
+	cfg = p.Config()
+	if cfg["SonarrApiKey"] != "" {
+		t.Fatalf("expected SonarrApiKey cleared on host change, got %q", cfg["SonarrApiKey"])
+	}
+	if cfg["RadarrApiKey"] != "radarr-secret" || cfg["QBittorrentPassword"] != "qbit-secret" {
+		t.Fatalf("expected other service secrets preserved, got %+v", cfg)
+	}
+
+	// 3. HTTPS -> HTTP downgrade on RadarrUrl without new RadarrApiKey clears ONLY RadarrApiKey.
+	if err := p.Configure(map[string]any{
+		"RadarrUrl": "http://192.168.1.11:7878",
+	}); err != nil {
+		t.Fatalf("radarr downgrade failed: %v", err)
+	}
+	cfg = p.Config()
+	if cfg["RadarrApiKey"] != "" {
+		t.Fatalf("expected RadarrApiKey cleared on HTTPS->HTTP downgrade, got %q", cfg["RadarrApiKey"])
+	}
+	if cfg["QBittorrentPassword"] != "qbit-secret" {
+		t.Fatalf("expected QBittorrentPassword preserved, got %q", cfg["QBittorrentPassword"])
+	}
+
+	// 4. Port change (origin change) on QBittorrentUrl without new password clears QBittorrentPassword.
+	if err := p.Configure(map[string]any{
+		"QBittorrentUrl": "https://192.168.1.12:9090",
+	}); err != nil {
+		t.Fatalf("qbit port change failed: %v", err)
+	}
+	if got := p.Config()["QBittorrentPassword"]; got != "" {
+		t.Fatalf("expected QBittorrentPassword cleared on port change, got %q", got)
+	}
+
+	// 5. Host change WITH a new non-empty secret in the same Configure call keeps the new secret.
+	if err := p.Configure(map[string]any{
+		"SonarrUrl":      "https://192.168.1.50:8989",
+		"SonarrApiKey":   "brand-new-sonarr-key",
+		"RadarrUrl":      "https://192.168.1.51:7878",
+		"RadarrApiKey":   "brand-new-radarr-key",
+		"QBittorrentUrl": "https://192.168.1.52:8080",
+		"QBittorrentPassword": "brand-new-qbit-pass",
+	}); err != nil {
+		t.Fatalf("host change with new secrets failed: %v", err)
+	}
+	cfg = p.Config()
+	if cfg["SonarrApiKey"] != "brand-new-sonarr-key" || cfg["RadarrApiKey"] != "brand-new-radarr-key" || cfg["QBittorrentPassword"] != "brand-new-qbit-pass" {
+		t.Fatalf("expected new secrets kept when supplied alongside origin change, got %+v", cfg)
+	}
+
+	// 6. Direct helper edge case for invalid URL strings.
+	if !serviceOriginChangedOrDowngraded("://bad", "https://192.168.1.50:8989") {
+		t.Fatal("expected parse error in serviceOriginChangedOrDowngraded to return true")
+	}
+}

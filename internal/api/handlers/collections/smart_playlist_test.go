@@ -592,5 +592,49 @@ func TestSmartPlaylists_PaginationAndStorageBounds(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for JSON body > 32 KiB, got %d", rec.Code)
 	}
+
+	// Description: > 500 runes -> 400; exactly 500 runes (with surrounding spaces trimmed) -> 200 and persisted across list/update.
+	if rec := doAuthJSON(t, mux, tok.AccessToken, http.MethodPost, "/api/smart-playlists", map[string]any{
+		"Name":        "Long Desc",
+		"Description": strings.Repeat("好", maxSmartPlaylistDescriptionRunes+1),
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for Description > %d runes, got %d", maxSmartPlaylistDescriptionRunes, rec.Code)
+	}
+	exactDesc := strings.Repeat("好", maxSmartPlaylistDescriptionRunes)
+	recCreate := doAuthJSON(t, mux, tok.AccessToken, http.MethodPost, "/api/smart-playlists", map[string]any{
+		"Name":        "Described List",
+		"Description": "  " + exactDesc + "  ",
+	})
+	if recCreate.Code != http.StatusOK {
+		t.Fatalf("expected 200 for Description == %d runes, got %d: %s", maxSmartPlaylistDescriptionRunes, recCreate.Code, recCreate.Body.String())
+	}
+	var described SmartPlaylist
+	if err := json.Unmarshal(recCreate.Body.Bytes(), &described); err != nil {
+		t.Fatalf("decode described playlist: %v", err)
+	}
+	if described.Description != exactDesc {
+		t.Fatalf("expected trimmed 500-rune Description persisted, got len=%d", len([]rune(described.Description)))
+	}
+	// Update description
+	recUpd := doAuthJSON(t, mux, tok.AccessToken, http.MethodPost, "/api/smart-playlists", map[string]any{
+		"Id":          described.ID,
+		"Name":        "Described List",
+		"Description": "  Updated note  ",
+	})
+	if recUpd.Code != http.StatusOK {
+		t.Fatalf("expected 200 updating Description, got %d", recUpd.Code)
+	}
+	recList := doAuthJSON(t, mux, tok.AccessToken, http.MethodGet, "/api/smart-playlists", nil)
+	var listAfter dto.QueryResult[SmartPlaylist]
+	_ = json.Unmarshal(recList.Body.Bytes(), &listAfter)
+	foundDesc := ""
+	for _, it := range listAfter.Items {
+		if it.ID == described.ID {
+			foundDesc = it.Description
+		}
+	}
+	if foundDesc != "Updated note" {
+		t.Fatalf("expected persisted updated Description %q, got %q", "Updated note", foundDesc)
+	}
 }
 

@@ -415,7 +415,7 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 		case isDVProfile5 && caps.HasFilter("libplacebo"):
 			tonemapFilter = fmt.Sprintf("libplacebo=tonemapping=%s:peak_detect=true:colorspace=bt709:color_primaries=bt709:color_trc=bt709:format=yuv420p", tmAlgo)
 			hwTonemap = false
-		case !burnIn && hwAccel == "vaapi":
+		case !burnIn && hwAccel == "vaapi" && caps.HasFilter("tonemap_vaapi"):
 			vaTM := "tonemap_vaapi=format=nv12:matrix=bt709:primaries=bt709:transfer=bt709"
 			if vaAlg := normalizeVAAPITonemapAlgorithm(params.ToneMappingAlgorithm); vaAlg != "" {
 				vaTM += ":tonemap=" + vaAlg
@@ -453,6 +453,14 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 	}
 
 	needsCPUFilter := burnIn || (needsTonemap && !hwTonemap) || (needsScale && hwScaleFilter == "")
+	if needsTonemap && hwTonemap && needsCPUFilter && (hwAccel == "cuda" || hwAccel == "qsv") {
+		pixFmt := "yuv420p"
+		if hwAccel == "qsv" {
+			pixFmt = "nv12"
+		}
+		tonemapFilter = buildSoftwareTonemapFilter(params.ToneMappingAlgorithm, params.ToneMappingPeak, pixFmt)
+		hwTonemap = false
+	}
 	hwSurfacePipeline := !isAudioOnly && !isVideoCopy && hwAccel != "" && hwAccel != "videotoolbox" && !needsCPUFilter
 
 	// Emit hardware decoding input flags before -i.

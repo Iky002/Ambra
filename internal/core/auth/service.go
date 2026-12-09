@@ -80,6 +80,7 @@ type Service struct {
 	repo *sqlite.UserRepo
 	cfg  *config.Config
 
+	setupMu     sync.Mutex
 	mu          sync.RWMutex
 	cache       map[string]*cachedToken
 	revokeEpoch uint64
@@ -91,6 +92,19 @@ func NewService(repo *sqlite.UserRepo, cfg *config.Config) *Service {
 		cfg:   cfg,
 		cache: make(map[string]*cachedToken),
 	}
+}
+
+// WithSetupLock serializes initial administrator setup across all setup endpoints
+// (/api/setup/admin and /Startup/User) so concurrent requests cannot race and create
+// multiple initial administrator accounts.
+func (s *Service) WithSetupLock(fn func()) {
+	if s == nil {
+		fn()
+		return
+	}
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
+	fn()
 }
 
 // Config returns the underlying server configuration pointer (may be nil in isolated tests).
@@ -108,6 +122,9 @@ func (s *Service) EnsureDefaultAdmin(ctx context.Context) error {
 	if skip := strings.TrimSpace(os.Getenv("AMBRA_SKIP_DEFAULT_ADMIN")); strings.EqualFold(skip, "true") || skip == "1" {
 		return nil
 	}
+
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
 
 	count, err := s.repo.CountUsers(ctx)
 	if err != nil {
@@ -506,6 +523,9 @@ func (s *Service) ChangePasswordKeepToken(ctx context.Context, userID, currentPw
 			}
 		}
 	}
+	if (u.IsAdmin || u.Policy.IsAdministrator) && strings.TrimSpace(newPw) == "" {
+		return ErrWeakPassword
+	}
 	hash, err := HashPassword(newPw)
 	if err != nil {
 		return err
@@ -520,6 +540,22 @@ func (s *Service) ChangePasswordKeepToken(ctx context.Context, userID, currentPw
 		}
 		s.invalidateUserCacheExcept(u.ID, keepToken)
 		return nil
+	}
+	return s.RevokeUserTokens(ctx, u.ID)
+}
+
+// ResetPasswordForRecovery clears a user's password for dedicated LAN ForgotPassword/Pin
+// recovery and revokes all active access tokens for that user.
+func (s *Service) ResetPasswordForRecovery(ctx context.Context, userID string) error {
+	u, err := s.repo.GetUserByID(ctx, userID)
+	if err != nil {
+		if errors.Is(err, sqlite.ErrNotFound) {
+			return ErrUserNotFound
+		}
+		return err
+	}
+	if err := s.repo.UpdateUserPassword(ctx, u.ID, ""); err != nil {
+		return err
 	}
 	return s.RevokeUserTokens(ctx, u.ID)
 }

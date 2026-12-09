@@ -438,7 +438,7 @@ func (h *Handler) forgotPasswordPin(w http.ResponseWriter, r *http.Request) {
 	success := false
 	if matched != nil {
 		if h.authSvc != nil {
-			if err := h.authSvc.ChangePassword(r.Context(), matched.UserID, "", "", true); err != nil {
+			if err := h.authSvc.ResetPasswordForRecovery(r.Context(), matched.UserID); err != nil {
 				httpx.Error(w, http.StatusInternalServerError, "failed to reset password")
 				return
 			}
@@ -520,6 +520,135 @@ func recordAuthByIDFailureBucketsLocked(compMap, ipMap map[string][]time.Time, c
 		return
 	}
 	appendRateBucketWithEvictLocked(compMap, compKey, now, maxRateLimitBuckets, compLimit)
+}
+
+func removeSingleTimestampLocked(buckets map[string][]time.Time, key string, target time.Time) {
+	if buckets == nil {
+		return
+	}
+	ts, ok := buckets[key]
+	if !ok || len(ts) == 0 {
+		return
+	}
+	idx := -1
+	for i := len(ts) - 1; i >= 0; i-- {
+		if target.IsZero() || ts[i].Equal(target) {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	ts = append(ts[:idx], ts[idx+1:]...)
+	if len(ts) == 0 {
+		delete(buckets, key)
+	} else {
+		buckets[key] = ts
+	}
+}
+
+func (h *Handler) tryReserveAuthByIDAttempt(ip, uid string, now time.Time) bool {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return true
+	}
+	loopback := isLoopbackIPString(ip)
+	compKey := normalizeAuthByIDRateKey(ip, uid)
+	ipKey := normalizeAuthByIDRateKey(ip, "")
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if loopback {
+		if h.loopbackAuthByIDRates == nil {
+			h.loopbackAuthByIDRates = make(map[string][]time.Time)
+		}
+		if h.loopbackAuthByIDIPRates == nil {
+			h.loopbackAuthByIDIPRates = make(map[string][]time.Time)
+		}
+		cutoff := now.Add(-authByIDLoopbackRateWindow)
+		pruneRateBucketLocked(h.loopbackAuthByIDRates, cutoff, maxRateLimitBuckets)
+		pruneRateBucketLocked(h.loopbackAuthByIDIPRates, cutoff, maxRateLimitBuckets)
+		if len(h.loopbackAuthByIDRates[compKey]) >= authByIDLoopbackRateLimit {
+			return false
+		}
+		if uid != "" && len(h.loopbackAuthByIDRates[ipKey]) >= authByIDLoopbackRateLimit {
+			return false
+		}
+		if len(h.loopbackAuthByIDIPRates[ipKey]) >= authByIDLoopbackIPRateLimit {
+			return false
+		}
+		recordAuthByIDFailureBucketsLocked(h.loopbackAuthByIDRates, h.loopbackAuthByIDIPRates, compKey, ipKey, now, authByIDLoopbackRateLimit, authByIDLoopbackIPRateLimit)
+		return true
+	}
+	if h.authByIDRates == nil {
+		h.authByIDRates = make(map[string][]time.Time)
+	}
+	if h.authByIDIPRates == nil {
+		h.authByIDIPRates = make(map[string][]time.Time)
+	}
+	cutoff := now.Add(-authByIDRateWindow)
+	pruneRateBucketLocked(h.authByIDRates, cutoff, maxRateLimitBuckets)
+	pruneRateBucketLocked(h.authByIDIPRates, cutoff, maxRateLimitBuckets)
+	if len(h.authByIDRates[compKey]) >= authByIDRateLimit {
+		return false
+	}
+	if uid != "" && len(h.authByIDRates[ipKey]) >= authByIDRateLimit {
+		return false
+	}
+	if len(h.authByIDIPRates[ipKey]) >= authByIDIPRateLimit {
+		return false
+	}
+	recordAuthByIDFailureBucketsLocked(h.authByIDRates, h.authByIDIPRates, compKey, ipKey, now, authByIDRateLimit, authByIDIPRateLimit)
+	return true
+}
+
+func (h *Handler) clearAuthByIDFailures(ip, uid string, reservedAt time.Time) {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return
+	}
+	loopback := isLoopbackIPString(ip)
+	compKey := normalizeAuthByIDRateKey(ip, uid)
+	ipKey := normalizeAuthByIDRateKey(ip, "")
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	compMap := h.authByIDRates
+	ipMap := h.authByIDIPRates
+	if loopback {
+		compMap = h.loopbackAuthByIDRates
+		ipMap = h.loopbackAuthByIDIPRates
+	}
+	if compMap != nil {
+		if compKey != ipKey {
+			delete(compMap, compKey)
+		} else {
+			removeSingleTimestampLocked(compMap, compKey, reservedAt)
+		}
+	}
+	removeSingleTimestampLocked(ipMap, ipKey, reservedAt)
+}
+
+func (h *Handler) refundAuthByIDAttempt(ip, uid string, reservedAt time.Time) {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return
+	}
+	loopback := isLoopbackIPString(ip)
+	compKey := normalizeAuthByIDRateKey(ip, uid)
+	ipKey := normalizeAuthByIDRateKey(ip, "")
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	compMap := h.authByIDRates
+	ipMap := h.authByIDIPRates
+	if loopback {
+		compMap = h.loopbackAuthByIDRates
+		ipMap = h.loopbackAuthByIDIPRates
+	}
+	removeSingleTimestampLocked(compMap, compKey, reservedAt)
+	removeSingleTimestampLocked(ipMap, ipKey, reservedAt)
 }
 
 func (h *Handler) isAuthByIDRateLimited(ip, uid string, now time.Time) bool {
@@ -614,7 +743,34 @@ var (
 	compatAuthFailLogLast  = make(map[string]time.Time)
 	compatTwoFAVerifierMu  sync.RWMutex
 	compatTwoFAVerifiers   = make(map[*Handler]func(ctx context.Context, userID, totpCode string) error)
+	compatNowFnMu          sync.RWMutex
+	compatNowFns           = make(map[*Handler]func() time.Time)
 )
+
+func (h *Handler) setNowFn(fn func() time.Time) {
+	if h == nil {
+		return
+	}
+	compatNowFnMu.Lock()
+	if fn == nil {
+		delete(compatNowFns, h)
+	} else {
+		compatNowFns[h] = fn
+	}
+	compatNowFnMu.Unlock()
+}
+
+func (h *Handler) now() time.Time {
+	if h != nil {
+		compatNowFnMu.RLock()
+		fn := compatNowFns[h]
+		compatNowFnMu.RUnlock()
+		if fn != nil {
+			return fn()
+		}
+	}
+	return time.Now().UTC()
+}
 
 // Set2FAVerifier registers the callback used by legacy POST /Users/{Id}/Authenticate to verify
 // TOTP/recovery codes before issuing a session. Passing nil clears the verifier.
@@ -688,10 +844,10 @@ func (h *Handler) check2FAForAuthenticateByID(w http.ResponseWriter, r *http.Req
 	}
 	switch {
 	case errors.Is(twoFAErr, auth.Err2FARequired):
+		h.refundAuthByIDAttempt(ip, uid, now)
 		w.Header().Set("X-Ambra-Requires-2FA", "true")
 		writeJSONError(w, r, http.StatusUnauthorized, "two-factor authentication code required")
 	case errors.Is(twoFAErr, auth.ErrInvalid2FACode):
-		h.recordAuthByIDFailure(ip, uid, now)
 		if h.shouldLogAuthFailure(ip, uid, now) {
 			_ = h.userRepo.CreateActivityLog(r.Context(), &sqlite.ActivityLogRecord{
 				Name:     u.Name + " failed two-factor authentication",
@@ -703,6 +859,7 @@ func (h *Handler) check2FAForAuthenticateByID(w http.ResponseWriter, r *http.Req
 		w.Header().Set("X-Ambra-Requires-2FA", "true")
 		writeJSONError(w, r, http.StatusUnauthorized, "invalid two-factor authentication code")
 	default:
+		h.refundAuthByIDAttempt(ip, uid, now)
 		httpx.Error(w, http.StatusInternalServerError, "authentication failed")
 	}
 	return false
@@ -715,17 +872,16 @@ func (h *Handler) authenticateUserByID(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, r, http.StatusForbidden, "Remote access is disabled on this server")
 		return
 	}
-	now := time.Now().UTC()
+	now := h.now()
 	ip := netutil.ClientIP(r)
 	uid := h.resolveUserID(r, "Id")
 
-	if h.isAuthByIDRateLimited(ip, uid, now) {
+	if !h.tryReserveAuthByIDAttempt(ip, uid, now) {
 		httpx.Error(w, http.StatusTooManyRequests, "too many authentication attempts")
 		return
 	}
 
 	if h.userRepo == nil || uid == "" {
-		h.recordAuthByIDFailure(ip, uid, now)
 		writeJSONError(w, r, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
@@ -735,14 +891,12 @@ func (h *Handler) authenticateUserByID(w http.ResponseWriter, r *http.Request) {
 		TotpCode string `json:"TotpCode"`
 	}
 	if err := decodeOptionalJSONLimit(r, &body, maxKVJSONBodyBytes); err != nil {
-		h.recordAuthByIDFailure(ip, uid, now)
 		httpx.Error(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 	u, err := h.userRepo.GetUserByID(r.Context(), uid)
 	if err != nil {
 		auth.DummyPasswordWork(body.Pw)
-		h.recordAuthByIDFailure(ip, uid, now)
 		writeJSONError(w, r, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
@@ -762,7 +916,6 @@ func (h *Handler) authenticateUserByID(w http.ResponseWriter, r *http.Request) {
 		} else {
 			_, _ = auth.VerifyPassword(pw, u.PasswordHash)
 		}
-		h.recordAuthByIDFailure(ip, uid, now)
 		if h.shouldLogAuthFailure(ip, uid, now) {
 			_ = h.userRepo.CreateActivityLog(r.Context(), &sqlite.ActivityLogRecord{
 				Name:     u.Name + " failed to log in (remote access disabled)",
@@ -778,7 +931,6 @@ func (h *Handler) authenticateUserByID(w http.ResponseWriter, r *http.Request) {
 	// Reject empty-password accounts on remote requests uniformly with 401.
 	if !isLocal && u.PasswordHash == "" {
 		auth.DummyPasswordWork(pw)
-		h.recordAuthByIDFailure(ip, uid, now)
 		if h.shouldLogAuthFailure(ip, uid, now) {
 			_ = h.userRepo.CreateActivityLog(r.Context(), &sqlite.ActivityLogRecord{
 				Name:     u.Name + " failed to log in (empty password not allowed remotely)",
@@ -797,7 +949,6 @@ func (h *Handler) authenticateUserByID(w http.ResponseWriter, r *http.Request) {
 		if authErr != nil {
 			switch {
 			case errors.Is(authErr, auth.ErrInvalidCredentials):
-				h.recordAuthByIDFailure(ip, uid, now)
 				if h.shouldLogAuthFailure(ip, uid, now) {
 					_ = h.userRepo.CreateActivityLog(r.Context(), &sqlite.ActivityLogRecord{
 						Name:     u.Name + " failed to log in",
@@ -808,7 +959,6 @@ func (h *Handler) authenticateUserByID(w http.ResponseWriter, r *http.Request) {
 				}
 				writeJSONError(w, r, http.StatusUnauthorized, "invalid username or password")
 			case errors.Is(authErr, auth.ErrUserDisabled):
-				h.recordAuthByIDFailure(ip, uid, now)
 				if h.shouldLogAuthFailure(ip, uid, now) {
 					_ = h.userRepo.CreateActivityLog(r.Context(), &sqlite.ActivityLogRecord{
 						Name:     u.Name + " failed to log in (account disabled)",
@@ -819,6 +969,7 @@ func (h *Handler) authenticateUserByID(w http.ResponseWriter, r *http.Request) {
 				}
 				writeJSONError(w, r, http.StatusForbidden, "user is disabled")
 			default:
+				h.refundAuthByIDAttempt(ip, uid, now)
 				httpx.Error(w, http.StatusInternalServerError, "authentication failed")
 			}
 			return
@@ -828,9 +979,11 @@ func (h *Handler) authenticateUserByID(w http.ResponseWriter, r *http.Request) {
 		}
 		res, issueErr := h.authSvc.IssueSessionForUser(r.Context(), verifiedUser, client)
 		if issueErr != nil {
+			h.refundAuthByIDAttempt(ip, uid, now)
 			httpx.Error(w, http.StatusInternalServerError, "authentication failed")
 			return
 		}
+		h.clearAuthByIDFailures(ip, uid, now)
 		if h.sessions != nil {
 			client.DeviceID = res.SessionInfo.DeviceId
 			client.Device = res.SessionInfo.DeviceName
@@ -850,7 +1003,6 @@ func (h *Handler) authenticateUserByID(w http.ResponseWriter, r *http.Request) {
 
 	if u.IsDisabled || u.Policy.IsDisabled {
 		auth.DummyPasswordWork(pw)
-		h.recordAuthByIDFailure(ip, uid, now)
 		if h.shouldLogAuthFailure(ip, uid, now) {
 			_ = h.userRepo.CreateActivityLog(r.Context(), &sqlite.ActivityLogRecord{
 				Name:     u.Name + " failed to log in (account disabled)",
@@ -863,7 +1015,6 @@ func (h *Handler) authenticateUserByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !verifyUserPassword(u, pw, legacySHA1) {
-		h.recordAuthByIDFailure(ip, uid, now)
 		writeJSONError(w, r, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
@@ -886,9 +1037,11 @@ func (h *Handler) authenticateUserByID(w http.ResponseWriter, r *http.Request) {
 		AppName:    client.Client,
 		AppVersion: client.Version,
 	}); err != nil {
+		h.refundAuthByIDAttempt(ip, uid, now)
 		httpx.Error(w, http.StatusInternalServerError, "failed to create access token")
 		return
 	}
+	h.clearAuthByIDFailures(ip, uid, now)
 	_ = h.userRepo.UpdateLastLogin(r.Context(), u.ID, time.Now().UTC())
 
 	var sessInfo dto.SessionInfo
@@ -1123,11 +1276,94 @@ func hasRemovedFolder(oldFolders, newFolders []string) bool {
 	return false
 }
 
+func normalizePolicyTagSet(tags []string) map[string]struct{} {
+	if len(tags) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(tags))
+	for _, raw := range tags {
+		if norm := strings.ToLower(strings.TrimSpace(raw)); norm != "" {
+			out[norm] = struct{}{}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func hasAddedNormalizedTag(oldTags, newTags []string) bool {
+	newSet := normalizePolicyTagSet(newTags)
+	if len(newSet) == 0 {
+		return false
+	}
+	oldSet := normalizePolicyTagSet(oldTags)
+	for t := range newSet {
+		if _, ok := oldSet[t]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func sameNormalizedTagSet(a, b []string) bool {
+	setA := normalizePolicyTagSet(a)
+	setB := normalizePolicyTagSet(b)
+	if len(setA) != len(setB) {
+		return false
+	}
+	for t := range setA {
+		if _, ok := setB[t]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func expandNormalizedUnratedSet(rawTypes []string) (bool, map[string]struct{}) {
+	rawSet := normalizePolicyTagSet(rawTypes)
+	if len(rawSet) == 0 {
+		return false, nil
+	}
+	out := make(map[string]struct{}, len(rawSet)+4)
+	for u := range rawSet {
+		switch u {
+		case "all", "true", "*":
+			return true, nil
+		case "music":
+			out["music"] = struct{}{}
+			out["audio"] = struct{}{}
+			out["musicalbum"] = struct{}{}
+			out["musicartist"] = struct{}{}
+		default:
+			out[u] = struct{}{}
+		}
+	}
+	return false, out
+}
+
+func hasTightenedBlockUnrated(oldUnrated, newUnrated []string) bool {
+	oldAll, oldSet := expandNormalizedUnratedSet(oldUnrated)
+	if oldAll {
+		return false
+	}
+	newAll, newSet := expandNormalizedUnratedSet(newUnrated)
+	if newAll {
+		return true
+	}
+	for t := range newSet {
+		if _, ok := oldSet[t]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
 func policyRequiresWSDisconnect(oldPol dto.UserPolicy, wasAdmin bool, newPol dto.UserPolicy) bool {
 	if newPol.IsDisabled {
 		return true
 	}
-	if wasAdmin && !newPol.IsAdministrator {
+	if wasAdmin != newPol.IsAdministrator {
 		return true
 	}
 	if oldPol.EnableRemoteAccess && !newPol.EnableRemoteAccess {
@@ -1136,10 +1372,25 @@ func policyRequiresWSDisconnect(oldPol dto.UserPolicy, wasAdmin bool, newPol dto
 	if oldPol.EnableLiveTvAccess && !newPol.EnableLiveTvAccess {
 		return true
 	}
+	if oldPol.EnableMediaPlayback && !newPol.EnableMediaPlayback {
+		return true
+	}
 	if oldPol.EnableAllFolders && !newPol.EnableAllFolders {
 		return true
 	}
 	if !oldPol.EnableAllFolders && !newPol.EnableAllFolders && hasRemovedFolder(oldPol.EnabledFolders, newPol.EnabledFolders) {
+		return true
+	}
+	if newPol.MaxParentalRating != nil && (oldPol.MaxParentalRating == nil || *newPol.MaxParentalRating < *oldPol.MaxParentalRating) {
+		return true
+	}
+	if hasTightenedBlockUnrated(oldPol.BlockUnratedItems, newPol.BlockUnratedItems) {
+		return true
+	}
+	if hasAddedNormalizedTag(oldPol.BlockedTags, newPol.BlockedTags) {
+		return true
+	}
+	if !sameNormalizedTagSet(oldPol.AllowedTags, newPol.AllowedTags) {
 		return true
 	}
 	return false
@@ -1258,10 +1509,8 @@ func (h *Handler) updateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		if body.Policy.IsDisabled {
 			h.revokeAndDisconnectUser(r.Context(), u.ID)
-		} else if wasAdmin && !body.Policy.IsAdministrator {
-			h.disconnectUserSessions(u.ID)
 		} else if policyRequiresWSDisconnect(u.Policy, wasAdmin, *body.Policy) {
-			h.disconnectUserWS(u.ID)
+			h.disconnectUserSessions(u.ID)
 		}
 	}
 	if h.authSvc != nil {
@@ -1415,10 +1664,8 @@ func (h *Handler) copyUserData(w http.ResponseWriter, r *http.Request) {
 					} else {
 						if src.Policy.IsDisabled {
 							h.revokeAndDisconnectUser(r.Context(), tid)
-						} else if wasAdmin && !src.Policy.IsAdministrator {
-							h.disconnectUserSessions(tid)
 						} else if policyRequiresWSDisconnect(oldPol, wasAdmin, src.Policy) {
-							h.disconnectUserWS(tid)
+							h.disconnectUserSessions(tid)
 						}
 					}
 				}
@@ -2772,10 +3019,35 @@ func (h *Handler) clientInfoForRequest(r *http.Request) auth.ClientInfo {
 	return middleware.ExtractClientInfo(r)
 }
 
+func (h *Handler) resolveUserForPlayback(r *http.Request, uid string) (*sqlite.UserRecord, bool) {
+	var targetUser *sqlite.UserRecord
+	if h.userRepo != nil && uid != "" {
+		if u, err := h.userRepo.GetUserByID(r.Context(), uid); err == nil && u != nil {
+			targetUser = u
+		}
+	}
+	if !h.isCallerAdmin(r) {
+		if targetUser != nil && !targetUser.Policy.EnableMediaPlayback {
+			return nil, false
+		}
+		if targetUser == nil {
+			if ac, ok := middleware.AuthFromContext(r.Context()); ok && ac != nil && ac.User != nil && !ac.User.Policy.EnableMediaPlayback {
+				return nil, false
+			}
+		}
+	}
+	return targetUser, true
+}
+
 func (h *Handler) postUserPlayingItemStart(w http.ResponseWriter, r *http.Request) {
 	uid := h.resolveUserID(r, "UserId")
 	if !h.canModifyUser(r, uid) {
 		writeJSONError(w, r, http.StatusForbidden, "forbidden")
+		return
+	}
+	u, canPlay := h.resolveUserForPlayback(r, uid)
+	if !canPlay {
+		writeJSONError(w, r, http.StatusForbidden, "media playback is disabled for this user")
 		return
 	}
 	itemID := guid.Normalize(chi.URLParam(r, "Id"))
@@ -2784,18 +3056,16 @@ func (h *Handler) postUserPlayingItemStart(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	q := httpx.ParseQuery(r)
-	if h.sessions != nil && h.userRepo != nil && uid != "" {
-		if u, err := h.userRepo.GetUserByID(r.Context(), uid); err == nil && u != nil {
-			client := h.clientInfoForRequest(r)
-			_ = h.sessions.ReportPlaybackStart(r.Context(), u, client, session.PlaybackStartRequest{
-				ItemId:        itemID,
-				MediaSourceId: q.Get("MediaSourceId"),
-				PlaySessionId: q.Get("PlaySessionId"),
-				PlayMethod:    q.Get("PlayMethod"),
-				PositionTicks: q.Int64("PositionTicks", 0),
-				CanSeek:       q.Bool("CanSeek") != nil && *q.Bool("CanSeek"),
-			})
-		}
+	if h.sessions != nil && u != nil {
+		client := h.clientInfoForRequest(r)
+		_ = h.sessions.ReportPlaybackStart(r.Context(), u, client, session.PlaybackStartRequest{
+			ItemId:        itemID,
+			MediaSourceId: q.Get("MediaSourceId"),
+			PlaySessionId: q.Get("PlaySessionId"),
+			PlayMethod:    q.Get("PlayMethod"),
+			PositionTicks: q.Int64("PositionTicks", 0),
+			CanSeek:       q.Bool("CanSeek") != nil && *q.Bool("CanSeek"),
+		})
 	}
 	httpx.NoContent(w)
 }
@@ -2806,29 +3076,32 @@ func (h *Handler) postUserPlayingItemProgress(w http.ResponseWriter, r *http.Req
 		writeJSONError(w, r, http.StatusForbidden, "forbidden")
 		return
 	}
+	u, canPlay := h.resolveUserForPlayback(r, uid)
+	if !canPlay {
+		writeJSONError(w, r, http.StatusForbidden, "media playback is disabled for this user")
+		return
+	}
 	itemID := guid.Normalize(chi.URLParam(r, "Id"))
 	if !h.canAccessItem(r, uid, itemID) {
 		writeJSONError(w, r, http.StatusForbidden, "access denied")
 		return
 	}
 	q := httpx.ParseQuery(r)
-	if h.sessions != nil && h.userRepo != nil && uid != "" {
-		if u, err := h.userRepo.GetUserByID(r.Context(), uid); err == nil && u != nil {
-			client := h.clientInfoForRequest(r)
-			isPaused := q.Bool("IsPaused") != nil && *q.Bool("IsPaused")
-			isMuted := q.Bool("IsMuted") != nil && *q.Bool("IsMuted")
-			_ = h.sessions.ReportPlaybackProgress(r.Context(), u, client, session.PlaybackProgressRequest{
-				ItemId:        itemID,
-				MediaSourceId: q.Get("MediaSourceId"),
-				PlaySessionId: q.Get("PlaySessionId"),
-				PlayMethod:    q.Get("PlayMethod"),
-				PositionTicks: q.Int64("PositionTicks", 0),
-				IsPaused:      isPaused,
-				IsMuted:       isMuted,
-				VolumeLevel:   q.Int("VolumeLevel", 100),
-				EventName:     q.Get("EventName"),
-			})
-		}
+	if h.sessions != nil && u != nil {
+		client := h.clientInfoForRequest(r)
+		isPaused := q.Bool("IsPaused") != nil && *q.Bool("IsPaused")
+		isMuted := q.Bool("IsMuted") != nil && *q.Bool("IsMuted")
+		_ = h.sessions.ReportPlaybackProgress(r.Context(), u, client, session.PlaybackProgressRequest{
+			ItemId:        itemID,
+			MediaSourceId: q.Get("MediaSourceId"),
+			PlaySessionId: q.Get("PlaySessionId"),
+			PlayMethod:    q.Get("PlayMethod"),
+			PositionTicks: q.Int64("PositionTicks", 0),
+			IsPaused:      isPaused,
+			IsMuted:       isMuted,
+			VolumeLevel:   q.Int("VolumeLevel", 100),
+			EventName:     q.Get("EventName"),
+		})
 	}
 	httpx.NoContent(w)
 }
@@ -2839,22 +3112,25 @@ func (h *Handler) deleteUserPlayingItem(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, r, http.StatusForbidden, "forbidden")
 		return
 	}
+	u, canPlay := h.resolveUserForPlayback(r, uid)
+	if !canPlay {
+		writeJSONError(w, r, http.StatusForbidden, "media playback is disabled for this user")
+		return
+	}
 	itemID := guid.Normalize(chi.URLParam(r, "Id"))
 	if !h.canAccessItem(r, uid, itemID) {
 		writeJSONError(w, r, http.StatusForbidden, "access denied")
 		return
 	}
 	q := httpx.ParseQuery(r)
-	if h.sessions != nil && h.userRepo != nil && uid != "" {
-		if u, err := h.userRepo.GetUserByID(r.Context(), uid); err == nil && u != nil {
-			client := h.clientInfoForRequest(r)
-			_ = h.sessions.ReportPlaybackStopped(r.Context(), u, client, session.PlaybackStoppedRequest{
-				ItemId:        itemID,
-				MediaSourceId: q.Get("MediaSourceId"),
-				PlaySessionId: q.Get("PlaySessionId"),
-				PositionTicks: q.Int64("PositionTicks", 0),
-			})
-		}
+	if h.sessions != nil && u != nil {
+		client := h.clientInfoForRequest(r)
+		_ = h.sessions.ReportPlaybackStopped(r.Context(), u, client, session.PlaybackStoppedRequest{
+			ItemId:        itemID,
+			MediaSourceId: q.Get("MediaSourceId"),
+			PlaySessionId: q.Get("PlaySessionId"),
+			PositionTicks: q.Int64("PositionTicks", 0),
+		})
 	}
 	httpx.NoContent(w)
 }

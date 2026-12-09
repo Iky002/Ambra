@@ -346,3 +346,120 @@ func TestV0110_HLSPolicyInitSegmentRemoteBitrateAndLiveStreamLimits(t *testing.T
 		t.Fatalf("unexpected isSafeStrmURL / isBlockedStrmHost behavior")
 	}
 }
+
+func TestHLSPermissionParityAudioBookVideoNoneAndAudioCodec(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := sqlite.Open(filepath.Join(tmp, "hls_perm_parity.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	libRepo := sqlite.NewLibraryRepo(st)
+	userRepo := sqlite.NewUserRepo(st)
+	cfg := config.Default(tmp)
+	authSvc := auth.NewService(userRepo, cfg)
+	mgr := transcode.NewManager(cfg, transcode.WithCapabilities(transcode.SoftwareOnlyCapabilities()))
+	defer mgr.Close()
+
+	lib, err := libRepo.CreateLibrary(ctx, "Media", "movies", []string{tmp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	moviePath := filepath.Join(tmp, "movie.mp4")
+	bookPath := filepath.Join(tmp, "book.m4b")
+	if err := os.WriteFile(moviePath, []byte("MP4"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bookPath, []byte("M4B"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	movieItem := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID,
+		Type: "Movie", MediaType: "Video", Name: "Movie", Path: moviePath, Container: "mp4",
+	}
+	audioBookItem := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID,
+		Type: "AudioBook", MediaType: "Book", Name: "My AudioBook", Path: bookPath, Container: "m4b",
+	}
+	for _, it := range []*sqlite.ItemRecord{movieItem, audioBookItem} {
+		if err := libRepo.UpsertItem(ctx, it); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// User with video transcoding + remuxing enabled, but audio transcoding DISABLED
+	videoOnlyUser, err := authSvc.CreateUser(ctx, "videoonly", "pass1234", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	voPol := sqlite.DefaultUserPolicy(false)
+	voPol.EnableMediaPlayback = true
+	voPol.EnableVideoPlaybackTranscoding = true
+	voPol.EnablePlaybackRemuxing = true
+	voPol.EnableAudioPlaybackTranscoding = false
+	if err := userRepo.UpdateUserPolicy(ctx, videoOnlyUser.ID, voPol); err != nil {
+		t.Fatal(err)
+	}
+	videoOnlyUser.Policy = voPol
+
+	// User with audio transcoding enabled, video transcoding disabled
+	audioOnlyUser, err := authSvc.CreateUser(ctx, "audioonly", "pass1234", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aoPol := sqlite.DefaultUserPolicy(false)
+	aoPol.EnableMediaPlayback = true
+	aoPol.EnableVideoPlaybackTranscoding = false
+	aoPol.EnablePlaybackRemuxing = false
+	aoPol.EnableAudioPlaybackTranscoding = true
+	if err := userRepo.UpdateUserPolicy(ctx, audioOnlyUser.ID, aoPol); err != nil {
+		t.Fatal(err)
+	}
+	audioOnlyUser.Policy = aoPol
+
+	h := New(libRepo, mgr, cfg)
+	h.SetUserRepo(userRepo)
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, AuthFuncs{})
+
+	doReq := func(u *sqlite.UserRecord, target string) int {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req = req.WithContext(middleware.WithAuthContext(req.Context(), &middleware.AuthContext{User: u}))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	// 1. AudioBook is treated as audio: denied when EnableAudioPlaybackTranscoding=false, allowed when true
+	if code := doReq(videoOnlyUser, "/Videos/"+audioBookItem.ID+"/master.m3u8"); code != http.StatusForbidden {
+		t.Fatalf("AudioBook with EnableAudioPlaybackTranscoding=false expected 403, got %d", code)
+	}
+	if code := doReq(audioOnlyUser, "/Videos/"+audioBookItem.ID+"/master.m3u8"); code != http.StatusOK {
+		t.Fatalf("AudioBook with EnableAudioPlaybackTranscoding=true expected 200, got %d", code)
+	}
+
+	// 2. VideoCodec=none is treated as audio-only: denied when EnableAudioPlaybackTranscoding=false, allowed when true
+	if code := doReq(videoOnlyUser, "/Videos/"+movieItem.ID+"/master.m3u8?VideoCodec=none&AudioCodec=aac"); code != http.StatusForbidden {
+		t.Fatalf("VideoCodec=none with EnableAudioPlaybackTranscoding=false expected 403, got %d", code)
+	}
+	if code := doReq(audioOnlyUser, "/Videos/"+movieItem.ID+"/master.m3u8?VideoCodec=none&AudioCodec=aac"); code != http.StatusOK {
+		t.Fatalf("VideoCodec=none with EnableAudioPlaybackTranscoding=true expected 200, got %d", code)
+	}
+
+	// 3. Non-audio video with explicit non-copy AudioCodec denied when EnableAudioPlaybackTranscoding=false
+	if code := doReq(videoOnlyUser, "/Videos/"+movieItem.ID+"/master.m3u8?VideoCodec=copy&AudioCodec=aac"); code != http.StatusForbidden {
+		t.Fatalf("VideoCodec=copy&AudioCodec=aac with EnableAudioPlaybackTranscoding=false expected 403, got %d", code)
+	}
+	if code := doReq(videoOnlyUser, "/Videos/"+movieItem.ID+"/master.m3u8?VideoCodec=h264&AudioCodec=opus"); code != http.StatusForbidden {
+		t.Fatalf("VideoCodec=h264&AudioCodec=opus with EnableAudioPlaybackTranscoding=false expected 403, got %d", code)
+	}
+	// 4. Non-audio video with AudioCodec=copy succeeds when EnablePlaybackRemuxing=true
+	if code := doReq(videoOnlyUser, "/Videos/"+movieItem.ID+"/master.m3u8?VideoCodec=copy&AudioCodec=copy"); code != http.StatusOK {
+		t.Fatalf("VideoCodec=copy&AudioCodec=copy expected 200, got %d", code)
+	}
+}
+

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -18,6 +19,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -356,7 +358,7 @@ func (c *Client) Install(ctx context.Context, plugin CatalogPlugin, pluginsDir s
 		}
 	}()
 
-	if err := unpackPackage(payload, plugin, stageDir, acceptPermissions); err != nil {
+	if err := unpackPackage(payload, plugin, stageDir, acceptPermissions, c.allowPrivateLAN); err != nil {
 		return "", err
 	}
 
@@ -399,7 +401,7 @@ func (c *Client) downloadAndVerify(ctx context.Context, downloadURL, expectedSHA
 	return data, nil
 }
 
-func unpackPackage(data []byte, plugin CatalogPlugin, stageDir string, acceptPermissions bool) error {
+func unpackPackage(data []byte, plugin CatalogPlugin, stageDir string, acceptPermissions, allowPrivateLAN bool) error {
 	ext := strings.ToLower(path.Ext(urlPath(plugin.DownloadURL)))
 
 	switch {
@@ -407,22 +409,25 @@ func unpackPackage(data []byte, plugin CatalogPlugin, stageDir string, acceptPer
 		if err := extractZipSafe(data, stageDir); err != nil {
 			return err
 		}
-		return ensureManifest(stageDir, plugin, "", acceptPermissions)
+		return ensureManifestWithOptions(stageDir, plugin, "", acceptPermissions, allowPrivateLAN)
 	case isWasmPayload(data) || ext == ".wasm":
 		wasmName := "plugin.wasm"
 		if err := os.WriteFile(filepath.Join(stageDir, wasmName), data, 0o644); err != nil {
 			return fmt.Errorf("marketplace: write wasm file: %w", err)
 		}
-		return ensureManifest(stageDir, plugin, wasmName, acceptPermissions)
+		return ensureManifestWithOptions(stageDir, plugin, wasmName, acceptPermissions, allowPrivateLAN)
 	case ext == ".json" || bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")):
 		var m map[string]any
 		if err := json.Unmarshal(data, &m); err != nil {
 			return fmt.Errorf("marketplace: invalid manifest json package: %w", err)
 		}
+		if m == nil {
+			return fmt.Errorf("%w: manifest json package must be a JSON object", ErrUnsafeArchive)
+		}
 		if err := os.WriteFile(filepath.Join(stageDir, "manifest.json"), data, 0o644); err != nil {
 			return fmt.Errorf("marketplace: write manifest file: %w", err)
 		}
-		return ensureManifest(stageDir, plugin, "", acceptPermissions)
+		return ensureManifestWithOptions(stageDir, plugin, "", acceptPermissions, allowPrivateLAN)
 	default:
 		return fmt.Errorf("%w: unsupported package format", ErrUnsafeArchive)
 	}
@@ -548,12 +553,38 @@ func manifestStringField(m map[string]any, key string) string {
 	return strings.TrimSpace(fmt.Sprint(v))
 }
 
+func canonicalManifestStringField(m map[string]any, canonicalKey string) string {
+	if s := manifestStringField(m, canonicalKey); s != "" {
+		return s
+	}
+	var matchingKeys []string
+	for k := range m {
+		if strings.EqualFold(k, canonicalKey) {
+			matchingKeys = append(matchingKeys, k)
+		}
+	}
+	sort.Strings(matchingKeys)
+	for _, k := range matchingKeys {
+		if s := manifestStringField(m, k); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
 func ensureManifest(stageDir string, plugin CatalogPlugin, wasmFile string, acceptPermissions bool) error {
+	return ensureManifestWithOptions(stageDir, plugin, wasmFile, acceptPermissions, false)
+}
+
+func ensureManifestWithOptions(stageDir string, plugin CatalogPlugin, wasmFile string, acceptPermissions, allowPrivateLAN bool) error {
 	manifestPath := filepath.Join(stageDir, "manifest.json")
 	m := make(map[string]any)
 	if raw, err := os.ReadFile(manifestPath); err == nil {
 		if err := json.Unmarshal(raw, &m); err != nil {
 			return fmt.Errorf("marketplace: parse bundle manifest.json: %w", err)
+		}
+		if m == nil {
+			return fmt.Errorf("%w: bundle manifest.json must be a JSON object", ErrUnsafeArchive)
 		}
 	}
 
@@ -572,15 +603,27 @@ func ensureManifest(stageDir string, plugin CatalogPlugin, wasmFile string, acce
 	existingDesc := manifestStringField(m, "Description")
 	existingAuthor := manifestStringField(m, "Author")
 	existingWasm := manifestStringField(m, "WasmFile")
+	existingEndpoint := canonicalManifestStringField(m, "Endpoint")
 	existingKinds, hasKinds := m["Kinds"]
 	existingEnabled, hasEnabled := m["Enabled"]
 
 	// Remove all case-insensitive colliding keys to prevent Go encoding/json case-variant shadowing.
 	for k := range m {
 		switch strings.ToLower(k) {
-		case "id", "builtin", "permissions", "name", "version", "description", "author", "wasmfile", "kinds", "enabled":
+		case "id", "builtin", "permissions", "name", "version", "description", "author", "wasmfile", "kinds", "enabled", "endpoint", "noloopback":
 			delete(m, k)
 		}
+	}
+
+	if existingEndpoint != "" {
+		if err := netutil.ValidateRemoteURLNoLoopback(existingEndpoint, allowPrivateLAN); err != nil {
+			var dnsErr *net.DNSError
+			if !errors.As(err, &dnsErr) {
+				return fmt.Errorf("%w: unsafe manifest endpoint %q: %v", ErrInvalidURL, existingEndpoint, err)
+			}
+		}
+		m["Endpoint"] = existingEndpoint
+		m["NoLoopback"] = true
 	}
 
 	m["Id"] = plugin.ID

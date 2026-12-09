@@ -8,7 +8,9 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -99,7 +101,12 @@ func (d *IntroDetector) DetectSeasonMarkers(ctx context.Context, seasonID string
 		return 0, fmt.Errorf("query season episodes: %w", err)
 	}
 
-	var episodes []*sqlite.ItemRecord
+	type safeEpisode struct {
+		rec      *sqlite.ItemRecord
+		safePath string
+	}
+	libRootsCache := make(map[string][]string)
+	var episodes []safeEpisode
 	hasUnmarked := false
 	for _, ep := range epDTOs {
 		if err := ctx.Err(); err != nil {
@@ -109,10 +116,11 @@ func (d *IntroDetector) DetectSeasonMarkers(ctx context.Context, seasonID string
 		if recErr != nil || rec == nil {
 			continue
 		}
-		if !isLocalVideoEpisode(rec) {
+		safePath, ok := d.resolveSafeEpisodePath(ctx, rec, libRootsCache)
+		if !ok {
 			continue
 		}
-		episodes = append(episodes, rec)
+		episodes = append(episodes, safeEpisode{rec: rec, safePath: safePath})
 		if !HasIntroMarkers(rec.Extra.Chapters) {
 			hasUnmarked = true
 		}
@@ -137,9 +145,9 @@ func (d *IntroDetector) DetectSeasonMarkers(ctx context.Context, seasonID string
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		fp, fpErr := extractFn(ctx, ep.Path)
+		fp, fpErr := extractFn(ctx, ep.safePath)
 		if fpErr != nil {
-			slog.Debug("intro detector: fingerprint extraction failed", "item_id", ep.ID, "error", fpErr)
+			slog.Debug("intro detector: fingerprint extraction failed", "item_id", ep.rec.ID, "error", fpErr)
 			continue
 		}
 		fingerprints[i] = fp
@@ -199,14 +207,14 @@ func (d *IntroDetector) DetectSeasonMarkers(ctx context.Context, seasonID string
 		if err := ctx.Err(); err != nil {
 			return updated, err
 		}
-		if HasIntroMarkers(ep.Extra.Chapters) {
+		if HasIntroMarkers(ep.rec.Extra.Chapters) {
 			continue
 		}
 
 		introStart := 0.0
 		introEnd := 0.0
 		hasIntro := false
-		if bestIntro[i].found && !hasAnyIntroMarker(ep.Extra.Chapters) {
+		if bestIntro[i].found && !hasAnyIntroMarker(ep.rec.Extra.Chapters) {
 			introStart = float64(bestIntro[i].startSec)
 			introEnd = float64(bestIntro[i].endSec)
 			hasIntro = true
@@ -214,9 +222,9 @@ func (d *IntroDetector) DetectSeasonMarkers(ctx context.Context, seasonID string
 
 		creditsStart := 0.0
 		hasCredits := false
-		durSec := episodeDurationSec(ep)
-		if !hasCreditsMarker(ep.Extra.Chapters) && durSec > 60 {
-			if cs, ok, cErr := creditsFn(ctx, ep.Path, durSec); cErr == nil && ok {
+		durSec := episodeDurationSec(ep.rec)
+		if !hasCreditsMarker(ep.rec.Extra.Chapters) && durSec > 60 {
+			if cs, ok, cErr := creditsFn(ctx, ep.safePath, durSec); cErr == nil && ok {
 				creditsStart = cs
 				hasCredits = true
 			}
@@ -226,7 +234,7 @@ func (d *IntroDetector) DetectSeasonMarkers(ctx context.Context, seasonID string
 			continue
 		}
 
-		latest, fetchErr := d.libRepo.GetItemRecordByID(ctx, ep.ID)
+		latest, fetchErr := d.libRepo.GetItemRecordByID(ctx, ep.rec.ID)
 		if fetchErr != nil || latest == nil {
 			continue
 		}
@@ -250,7 +258,7 @@ func (d *IntroDetector) DetectSeasonMarkers(ctx context.Context, seasonID string
 		epCopy := *latest
 		epCopy.Extra.Chapters = merged
 		if upErr := d.libRepo.UpsertItem(ctx, &epCopy); upErr != nil {
-			return updated, fmt.Errorf("persist chapter markers for %s: %w", ep.ID, upErr)
+			return updated, fmt.Errorf("persist chapter markers for %s: %w", ep.rec.ID, upErr)
 		}
 		updated++
 	}
@@ -316,10 +324,49 @@ func isLocalVideoEpisode(rec *sqlite.ItemRecord) bool {
 		return false
 	}
 	lower := strings.ToLower(p)
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.Contains(lower, "://") {
+		return false
+	}
+	if strings.EqualFold(filepath.Ext(p), ".strm") {
 		return false
 	}
 	return true
+}
+
+func (d *IntroDetector) resolveSafeEpisodePath(ctx context.Context, rec *sqlite.ItemRecord, libRootsCache map[string][]string) (string, bool) {
+	if !isLocalVideoEpisode(rec) {
+		return "", false
+	}
+	cleanPath := filepath.Clean(strings.TrimSpace(rec.Path))
+	realPath, err := filepath.EvalSymlinks(cleanPath)
+	if err != nil {
+		return "", false
+	}
+	if strings.EqualFold(filepath.Ext(realPath), ".strm") {
+		return "", false
+	}
+	fi, err := os.Lstat(realPath)
+	if err != nil || !fi.Mode().IsRegular() {
+		return "", false
+	}
+	if d == nil || d.libRepo == nil {
+		return "", false
+	}
+	libID := guid.Normalize(rec.LibraryID)
+	if libID == "" {
+		return "", false
+	}
+	roots, cached := libRootsCache[libID]
+	if !cached {
+		if lib, lErr := d.libRepo.GetLibrary(ctx, libID); lErr == nil && lib != nil {
+			roots = lib.Paths
+		}
+		libRootsCache[libID] = roots
+	}
+	if len(roots) == 0 || !isPathWithinAnyLibraryRoot(roots, realPath) {
+		return "", false
+	}
+	return realPath, true
 }
 
 func episodeDurationSec(rec *sqlite.ItemRecord) float64 {
@@ -779,6 +826,7 @@ func (d *IntroDetector) extractAudioFingerprint(ctx context.Context, mediaPath s
 	cmd := exec.CommandContext(tCtx, d.ffmpegPath,
 		"-nostdin",
 		"-hide_banner", "-loglevel", "error",
+		"-protocol_whitelist", "file,pipe",
 		"-t", strconv.Itoa(introScanWindowSec),
 		"-i", mediaPath,
 		"-vn", "-sn", "-dn",
@@ -812,6 +860,7 @@ func (d *IntroDetector) detectCreditsStart(ctx context.Context, mediaPath string
 	cmd := exec.CommandContext(tCtx, d.ffmpegPath,
 		"-nostdin",
 		"-hide_banner", "-nostats",
+		"-protocol_whitelist", "file,pipe",
 		"-ss", strconv.FormatFloat(seekOffset, 'f', 3, 64),
 		"-i", mediaPath,
 		"-vf", "blackdetect=d=0.5:pix_th=0.10",

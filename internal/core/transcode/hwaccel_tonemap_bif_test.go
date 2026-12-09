@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ambra-media/ambra/internal/config"
 )
@@ -304,10 +305,11 @@ func TestBuildFFmpegArgsHDRAndDolbyVisionToneMapping(t *testing.T) {
 		t.Fatalf("expected libplacebo followed by VAAPI hwupload, got %q", dvVAAPIVF)
 	}
 
-	// 3. VAAPI tonemap_vaapi honors valid ToneMappingAlgorithm
+	// 3. VAAPI tonemap_vaapi honors valid ToneMappingAlgorithm when tonemap_vaapi filter is available
 	vaapiCaps := &HWCapabilities{
 		PreferredH264Encoder: "h264_vaapi",
 		VAAPIDevice:          "/dev/dri/renderD128",
+		Filters:              map[string]bool{"tonemap_vaapi": true},
 	}
 	vaArgs := BuildFFmpegArgs(SessionParams{
 		InputPath:            "/media/hdr10.mkv",
@@ -318,6 +320,22 @@ func TestBuildFFmpegArgsHDRAndDolbyVisionToneMapping(t *testing.T) {
 	vaVF := vaArgs[indexOf(vaArgs, "-vf")+1]
 	if vaVF != "tonemap_vaapi=format=nv12:matrix=bt709:primaries=bt709:transfer=bt709:tonemap=mobius" {
 		t.Fatalf("unexpected VAAPI tonemap filter: %q", vaVF)
+	}
+
+	// 3b. VAAPI WITHOUT tonemap_vaapi filter falls back to software tonemap + format=nv12,hwupload
+	vaapiNoTM := &HWCapabilities{
+		PreferredH264Encoder: "h264_vaapi",
+		VAAPIDevice:          "/dev/dri/renderD128",
+		Filters:              map[string]bool{},
+	}
+	vaFallbackArgs := BuildFFmpegArgs(SessionParams{
+		InputPath:      "/media/hdr10.mkv",
+		VideoCodec:     "h264",
+		VideoRangeType: "HDR10",
+	}, 0, "/tmp/out", vaapiNoTM)
+	vaFallbackVF := vaFallbackArgs[indexOf(vaFallbackArgs, "-vf")+1]
+	if strings.Contains(vaFallbackVF, "tonemap_vaapi") || !strings.Contains(vaFallbackVF, "zscale=") || !strings.HasSuffix(vaFallbackVF, ",format=nv12,hwupload") {
+		t.Fatalf("expected VAAPI without tonemap_vaapi to use software tonemap + hwupload, got %q", vaFallbackVF)
 	}
 
 	// 4. VAAPI HDR + CPU scale (no scale_vaapi) uses format=p010,hwupload,tonemap_vaapi
@@ -348,6 +366,18 @@ func TestBuildFFmpegArgsHDRAndDolbyVisionToneMapping(t *testing.T) {
 		t.Fatalf("expected QSV hardware vpp_qsv tonemap, got: %s", qsvJoined)
 	}
 
+	// 5b. QSV HDR + CPU scale (no scale_qsv) falls back to software tonemap instead of dropping tonemapping
+	qsvScaleArgs := BuildFFmpegArgs(SessionParams{
+		InputPath:      "/media/hdr10.mkv",
+		VideoCodec:     "h264",
+		VideoRangeType: "HDR10",
+		MaxWidth:       1280,
+	}, 0, "/tmp/out", qsvCaps)
+	qsvScaleVFIdx := indexOf(qsvScaleArgs, "-vf")
+	if qsvScaleVFIdx < 0 || !strings.Contains(qsvScaleArgs[qsvScaleVFIdx+1], "tonemap=") || !strings.Contains(qsvScaleArgs[qsvScaleVFIdx+1], "scale='min(1280,iw)':-2") || strings.Contains(qsvScaleArgs[qsvScaleVFIdx+1], "vpp_qsv") {
+		t.Fatalf("expected QSV HDR+CPU scale to fall back to software tonemap + CPU scale, got: %v", qsvScaleArgs)
+	}
+
 	// 6. CUDA with tonemap_cuda filter uses hardware tonemap_cuda
 	cudaCaps := &HWCapabilities{
 		PreferredH264Encoder: "h264_nvenc",
@@ -363,6 +393,19 @@ func TestBuildFFmpegArgsHDRAndDolbyVisionToneMapping(t *testing.T) {
 	if !strings.Contains(cudaJoined, "-hwaccel cuda -hwaccel_output_format cuda") ||
 		!strings.Contains(cudaJoined, "-vf tonemap_cuda=format=nv12:tonemap=reinhard") {
 		t.Fatalf("expected CUDA hardware tonemap_cuda, got: %s", cudaJoined)
+	}
+
+	// 6b. CUDA HDR + CPU scale (no scale_cuda) falls back to software tonemap instead of dropping tonemapping
+	cudaScaleArgs := BuildFFmpegArgs(SessionParams{
+		InputPath:            "/media/hdr10.mkv",
+		VideoCodec:           "h264",
+		VideoRangeType:       "HDR10",
+		ToneMappingAlgorithm: "reinhard",
+		MaxWidth:             1280,
+	}, 0, "/tmp/out", cudaCaps)
+	cudaScaleVFIdx := indexOf(cudaScaleArgs, "-vf")
+	if cudaScaleVFIdx < 0 || !strings.Contains(cudaScaleArgs[cudaScaleVFIdx+1], "tonemap=reinhard") || !strings.Contains(cudaScaleArgs[cudaScaleVFIdx+1], "scale='min(1280,iw)':-2") || strings.Contains(cudaScaleArgs[cudaScaleVFIdx+1], "tonemap_cuda") {
+		t.Fatalf("expected CUDA HDR+CPU scale to fall back to software tonemap + CPU scale, got: %v", cudaScaleArgs)
 	}
 
 	// 7. SDR VideoRangeType does not trigger tonemapping
@@ -533,3 +576,90 @@ exit 0
 		t.Fatalf("expected -skip_frame nokey before -i in BIF ffmpeg args, got: %v", logged)
 	}
 }
+
+func TestProbeHardwareIndependentContextBudget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake ffmpeg skipped on windows")
+	}
+	tmp := t.TempDir()
+	fakeFFmpeg := filepath.Join(tmp, "fake-ffmpeg-budget.sh")
+	script := `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    -hwaccels)
+      echo "Hardware acceleration methods:"
+      echo "cuda"
+      echo "vaapi"
+      exit 0
+      ;;
+    -encoders)
+      echo " V..... h264_nvenc           NVIDIA NVENC H.264"
+      echo " V..... h264_vaapi           VAAPI H.264"
+      echo " V..... libx264              x264"
+      exit 0
+      ;;
+    -filters)
+      echo " ... tonemap_vaapi     V->V       VAAPI VPP"
+      exit 0
+      ;;
+    -bsfs)
+      echo "Bitstream filters:"
+      echo "dovi_rpu"
+      exit 0
+      ;;
+  esac
+done
+exit 0
+`
+	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	origCheckFile := checkFileFn
+	origProbeEnc := probeEncoderFn
+	origStepTimeout := probeStepTimeout
+	t.Cleanup(func() {
+		checkFileFn = origCheckFile
+		probeEncoderFn = origProbeEnc
+		probeStepTimeout = origStepTimeout
+	})
+
+	probeStepTimeout = 150 * time.Millisecond
+	checkFileFn = func(pattern string) []string {
+		switch pattern {
+		case "/dev/nvidia0":
+			return []string{"/dev/nvidia0"}
+		case "/dev/dri/renderD*":
+			return []string{"/dev/dri/renderD128"}
+		default:
+			return nil
+		}
+	}
+
+	var probed []string
+	probeEncoderFn = func(ctx context.Context, _ string, encoder, _ string) bool {
+		probed = append(probed, encoder)
+		if encoder == "h264_nvenc" {
+			// Simulate a hanging GPU driver that blocks until its own step context expires!
+			<-ctx.Done()
+			return false
+		}
+		// Subsequent healthy encoder MUST receive a fresh non-expired context!
+		return ctx.Err() == nil
+	}
+
+	caps := ProbeHardware(context.Background(), fakeFFmpeg)
+	if !caps.FFmpegAvailable {
+		t.Fatal("expected FFmpegAvailable=true")
+	}
+	if len(probed) < 2 {
+		t.Fatalf("expected both hardware encoders to be probed, got %v", probed)
+	}
+	if caps.PreferredH264Encoder != "h264_vaapi" {
+		t.Fatalf("expected healthy h264_vaapi to survive after hanging h264_nvenc probe, got %q", caps.PreferredH264Encoder)
+	}
+	if caps.DoviStripBSF != "dovi_rpu=strip=1" {
+		t.Fatalf("expected probeDoviStripBSF to succeed with fresh context after hanging encoder probe, got %q", caps.DoviStripBSF)
+	}
+}
+

@@ -131,4 +131,40 @@ func TestRegistryBuiltInProtection(t *testing.T) {
 	if got, ok := reg.Get("core.custom"); !ok || got.Manifest().Name != "Core" {
 		t.Fatalf("expected built-in plugin to remain intact, got %+v", got)
 	}
+
+	// Case-insensitive built-in collision (e.g., built-in "arr" vs external "ARR") must be rejected.
+	arrBuiltIn := &stubPlugin{Manifest{
+		ID: "arr", Name: "Arr BuiltIn", BuiltIn: true, Enabled: true,
+	}}
+	reg.Register(arrBuiltIn)
+	arrSpoof := &stubPlugin{Manifest{
+		ID: "ARR", Name: "Arr Spoof", BuiltIn: false, Enabled: true,
+	}}
+	reg.Register(arrSpoof)
+	if got, ok := reg.Get("arr"); !ok || got != arrBuiltIn {
+		t.Fatalf("expected built-in arr to remain intact, got %+v", got)
+	}
+	if got, ok := reg.Get("ARR"); !ok || got != arrBuiltIn {
+		t.Fatalf("expected Get(ARR) to return built-in arr, got %+v", got)
+	}
+	for _, mf := range reg.List() {
+		if mf.ID == "ARR" {
+			t.Fatalf("external case-variant ARR should not be registered alongside built-in arr: %+v", reg.List())
+		}
+	}
+
+	// External plugin replaced with a different case-variant ID replaces the old entry without duplicates.
+	extLower := &stubPlugin{Manifest{ID: "ext.demo", Name: "Demo Lower", BuiltIn: false, Enabled: true}}
+	extUpper := &stubPlugin{Manifest{ID: "EXT.DEMO", Name: "Demo Upper", BuiltIn: false, Enabled: true}}
+	reg.Register(extLower)
+	reg.Register(extUpper)
+	countDemo := 0
+	for _, mf := range reg.List() {
+		if mf.ID == "ext.demo" || mf.ID == "EXT.DEMO" {
+			countDemo++
+		}
+	}
+	if countDemo != 1 {
+		t.Fatalf("expected exactly 1 demo entry after case-variant replacement, got %d", countDemo)
+	}
 }
