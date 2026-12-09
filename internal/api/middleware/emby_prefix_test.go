@@ -254,3 +254,52 @@ func TestEmbyPrefixPreservesBooksResourcePathCase(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbyPrefixCastAndDLNAControlCanonicalization(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /Cast/Control", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("cast:control:" + r.URL.Path))
+	})
+	mux.HandleFunc("POST /Cast/Devices/Manual", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("cast:manual:" + r.URL.Path))
+	})
+	mux.HandleFunc("DELETE /Cast/Devices/{Id}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("cast:del:" + r.PathValue("Id")))
+	})
+	mux.HandleFunc("GET /Cast/Devices/{Id}/Status", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("cast:status:" + r.PathValue("Id") + ":" + r.URL.Path))
+	})
+	mux.HandleFunc("GET /Cast/Stream/{Id}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("cast:stream:" + r.PathValue("Id") + ":" + r.URL.Path))
+	})
+	mux.HandleFunc("POST /Dlna/{UuId}/contentdirectory/control", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("dlna:control:" + r.PathValue("UuId") + ":" + r.URL.Path))
+	})
+	handler := EmbyPrefixAndCase(mux)
+
+	cases := []struct {
+		method string
+		path   string
+		want   string
+	}{
+		{http.MethodPost, "/emby/Cast/Control", "cast:control:/Cast/Control"},
+		{http.MethodPost, "/emby/Cast/control", "cast:control:/Cast/Control"},
+		{http.MethodPost, "/Cast/Control", "cast:control:/Cast/Control"},
+		{http.MethodPost, "/emby/Cast/Devices/Manual", "cast:manual:/Cast/Devices/Manual"},
+		{http.MethodDelete, "/emby/Cast/Devices/default", "cast:del:default"},
+		{http.MethodGet, "/emby/Cast/Devices/default/Status", "cast:status:default:/Cast/Devices/default/Status"},
+		{http.MethodGet, "/emby/Cast/Devices/default/status", "cast:status:default:/Cast/Devices/default/Status"},
+		{http.MethodGet, "/emby/Cast/Stream/movie", "cast:stream:movie:/Cast/Stream/movie"},
+		{http.MethodPost, "/emby/Dlna/abc/contentdirectory/control", "dlna:control:abc:/Dlna/abc/contentdirectory/control"},
+		{http.MethodPost, "/emby/Dlna/abc/ContentDirectory/Control", "dlna:control:abc:/Dlna/abc/contentdirectory/control"},
+	}
+
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != http.StatusOK || rec.Body.String() != tc.want {
+			t.Errorf("%s %s: got status=%d body=%q, want 200 %q", tc.method, tc.path, rec.Code, rec.Body.String(), tc.want)
+		}
+	}
+}
+

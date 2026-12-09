@@ -18,19 +18,20 @@ const maxManifestBytes = 1 << 20 // 1 MiB
 
 // ExternalManifest is the JSON schema loaded from data/plugins/*/manifest.json.
 type ExternalManifest struct {
-	ID          string         `json:"Id"`
-	Name        string         `json:"Name"`
-	Version     string         `json:"Version"`
-	Description string         `json:"Description"`
-	Author      string         `json:"Author,omitempty"`
-	Endpoint    string         `json:"Endpoint"`
-	NoLoopback  bool           `json:"NoLoopback,omitempty"`
-	WasmFile    string         `json:"WasmFile,omitempty"`
-	APIKey      string         `json:"ApiKey,omitempty"`
-	TimeoutMs   int            `json:"TimeoutMs,omitempty"`
-	Priority    int            `json:"Priority"`
-	Enabled     *bool          `json:"Enabled,omitempty"`
-	Kinds       []plugins.Kind `json:"Kinds"`
+	ID              string         `json:"Id"`
+	Name            string         `json:"Name"`
+	Version         string         `json:"Version"`
+	Description     string         `json:"Description"`
+	Author          string         `json:"Author,omitempty"`
+	Endpoint        string         `json:"Endpoint"`
+	NoLoopback      bool           `json:"NoLoopback,omitempty"`
+	BlockPrivateLAN bool           `json:"BlockPrivateLAN,omitempty"`
+	WasmFile        string         `json:"WasmFile,omitempty"`
+	APIKey          string         `json:"ApiKey,omitempty"`
+	TimeoutMs       int            `json:"TimeoutMs,omitempty"`
+	Priority        int            `json:"Priority"`
+	Enabled         *bool          `json:"Enabled,omitempty"`
+	Kinds           []plugins.Kind `json:"Kinds"`
 }
 
 // Loader discovers external HTTP plugins from manifest.json files on disk.

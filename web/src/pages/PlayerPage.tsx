@@ -269,7 +269,7 @@ export function PlayerPage() {
   const { id } = useParams<{ id: string }>()
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
-  const { auth, user, isAdmin } = useAuth()
+  const { auth, user, isAdmin, userLoading } = useAuth()
   const { locale, t } = useI18n()
   const tRef = useRef(t)
   tRef.current = t
@@ -282,6 +282,8 @@ export function PlayerPage() {
     isAdmin || Boolean(user?.Policy?.EnableVideoPlaybackTranscoding)
   const canAudioTranscode =
     isAdmin || Boolean(user?.Policy?.EnableAudioPlaybackTranscoding)
+  const canRemux = isAdmin || Boolean(user?.Policy?.EnablePlaybackRemuxing)
+  const awaitingUserPolicy = Boolean(userLoading && !user)
   const partyParam = searchParams.get('party')
   const [watchTogetherOpen, setWatchTogetherOpen] = useState(
     () => partyParam === 'create' || Boolean(partyParam),
@@ -590,7 +592,15 @@ export function PlayerPage() {
   })
 
   const playlistVideoItems = useMemo(
-    () => (playlistItemsData?.Items || []).filter((it) => it.Type !== 'Audio'),
+    () =>
+      (playlistItemsData?.Items || []).filter(
+        (it) =>
+          it.Type !== 'Audio' &&
+          it.Type !== 'AudioBook' &&
+          it.Type !== 'Book' &&
+          it.Type !== 'Photo' &&
+          it.MediaType !== 'Audio',
+      ),
     [playlistItemsData],
   )
   const currentPlaylistIdx = useMemo(
@@ -870,10 +880,34 @@ export function PlayerPage() {
 
     const activeQuality = QUALITY_PRESETS.find((q) => q.id === qualityPreset) || QUALITY_PRESETS[0]
 
+    const audioCodecLower = (activeAudioStream?.Codec || '').trim().toLowerCase()
+    const isBrowserCompatAudioCodec =
+      !audioCodecLower ||
+      audioCodecLower === 'aac' ||
+      audioCodecLower === 'mp3' ||
+      audioCodecLower.startsWith('mp4a')
+    const videoCodecLower = (videoStream?.Codec || '').trim().toLowerCase()
+    const isBrowserCompatHlsVideoCodec =
+      !videoCodecLower ||
+      videoCodecLower === 'h264' ||
+      videoCodecLower === 'avc' ||
+      videoCodecLower === 'avc1' ||
+      videoCodecLower === 'hevc' ||
+      videoCodecLower === 'h265' ||
+      videoCodecLower === 'hev1' ||
+      videoCodecLower === 'hvc1'
+
+    const useRemuxOnlyCopyParam =
+      !canServerTranscode &&
+      canRemux &&
+      qualityPreset === 'auto' &&
+      isBrowserCompatHlsVideoCodec
+
     const fallbackMasterHlsUrl = getHlsMasterUrl(id, {
       mediaSourceId: activeSource.Id,
       playSessionId: playbackInfo?.PlaySessionId,
       audioStreamIndex: effectiveAudioIndex,
+      videoCodec: useRemuxOnlyCopyParam ? 'copy' : undefined,
       maxStreamingBitrate:
         qualityPreset !== 'auto' && !activeQuality.abr ? activeQuality.maxBitrate : undefined,
       maxWidth: qualityPreset !== 'auto' && !activeQuality.abr ? activeQuality.maxWidth : undefined,
@@ -882,7 +916,7 @@ export function PlayerPage() {
       abr: Boolean(activeQuality.abr),
     })
 
-    const hlsUrl =
+    let hlsUrl =
       qualityPreset !== 'auto' || needsTrackSwitchRemux || isExternalAudioSelected
         ? fallbackMasterHlsUrl
         : activeSource.TranscodingUrl
@@ -890,6 +924,43 @@ export function PlayerPage() {
           : activeSource.DirectStreamUrl?.includes('.m3u8')
             ? resolveApiUrl(activeSource.DirectStreamUrl)
             : fallbackMasterHlsUrl
+
+    let urlVideoCodec = ''
+    let urlAudioCodec = ''
+    let urlSubtitleMethod = ''
+    try {
+      const parsedHls = new URL(hlsUrl, window.location?.origin || 'http://localhost')
+      urlVideoCodec = (parsedHls.searchParams.get('VideoCodec') || '').trim().toLowerCase()
+      urlAudioCodec = (parsedHls.searchParams.get('AudioCodec') || '').trim().toLowerCase()
+      urlSubtitleMethod = (parsedHls.searchParams.get('SubtitleMethod') || '').trim().toLowerCase()
+      if (useRemuxOnlyCopyParam && !urlVideoCodec && urlSubtitleMethod !== 'encode') {
+        parsedHls.searchParams.set('VideoCodec', 'copy')
+        hlsUrl =
+          hlsUrl.startsWith('http://') || hlsUrl.startsWith('https://')
+            ? parsedHls.toString()
+            : `${parsedHls.pathname}${parsedHls.search}`
+        urlVideoCodec = 'copy'
+      }
+    } catch {
+      // ignore URL parse failure
+    }
+
+    const hlsNeedsAudioTranscode =
+      (audioStreams.length > 0 && !isBrowserCompatAudioCodec) ||
+      (Boolean(urlAudioCodec) && urlAudioCodec !== 'copy')
+    const hlsNeedsVideoTranscode =
+      qualityPreset !== 'auto' ||
+      !isBrowserCompatHlsVideoCodec ||
+      urlSubtitleMethod === 'encode' ||
+      (Boolean(urlVideoCodec) && urlVideoCodec !== 'copy')
+
+    const canRemuxOrVideoTranscode = hlsNeedsVideoTranscode
+      ? canServerTranscode
+      : canServerTranscode || canRemux
+    const canFallbackToServerHls =
+      canRemuxOrVideoTranscode && (!hlsNeedsAudioTranscode || canAudioTranscode)
+    const canDecodeFallbackToServerHls =
+      canServerTranscode && (!hlsNeedsAudioTranscode || canAudioTranscode)
 
     const looksLikeMkvStrm =
       isStrm &&
@@ -913,32 +984,49 @@ export function PlayerPage() {
       !mkvStreamEligible &&
       audioStreams.length > 0
 
-    if (qualityPreset !== 'auto' || forceServerHls || isExternalAudioSelected) {
+    const basePlan = {
+      directUrl,
+      proxyDirectUrl,
+      hlsUrl,
+      isStrm,
+      requiresRemux,
+      withinWasmThreshold,
+      canFallbackToServerHls,
+      canDecodeFallbackToServerHls,
+    }
+
+    const buildServerHlsOrBlocked = (skipReason: string | null) => {
+      if (awaitingUserPolicy) return null
+      if (!canFallbackToServerHls) {
+        return {
+          ...basePlan,
+          strategy: 'blocked' as const,
+          videoOnly: false,
+          skipReason,
+          blockedReason: tRef.current('player.transcodePermissionRequired') as string | null,
+        }
+      }
       return {
+        ...basePlan,
         strategy: 'hls' as const,
         videoOnly: false,
-        directUrl,
-        proxyDirectUrl,
-        hlsUrl,
-        isStrm,
-        requiresRemux,
-        withinWasmThreshold,
-        skipReason: null as string | null,
+        skipReason,
+        blockedReason: null as string | null,
       }
+    }
+
+    if (qualityPreset !== 'auto' || forceServerHls || isExternalAudioSelected) {
+      return buildServerHlsOrBlocked(null)
     }
 
     // 0. STRM 直连失败后，仅在容器与音轨原生兼容时尝试服务端反代直出 (&proxy=1)；对 MKV 或不支持音轨优先走反代解复用
     if (useProxyDirect && isStrm && !requiresRemux && !needsTrackSwitchRemux) {
       return {
+        ...basePlan,
         strategy: 'proxy-direct' as const,
         videoOnly: false,
-        directUrl,
-        proxyDirectUrl,
-        hlsUrl,
-        isStrm,
-        requiresRemux,
-        withinWasmThreshold,
         skipReason: null as string | null,
+        blockedReason: null as string | null,
       }
     }
 
@@ -949,46 +1037,28 @@ export function PlayerPage() {
       activeSource.SupportsDirectPlay !== false
     ) {
       return {
+        ...basePlan,
         strategy: 'direct' as const,
         videoOnly: false,
-        directUrl,
-        proxyDirectUrl,
-        hlsUrl,
-        isStrm,
-        requiresRemux,
-        withinWasmThreshold,
         skipReason: null as string | null,
+        blockedReason: null as string | null,
       }
     }
 
     // 2. 非原生 MKV 或选中非默认内封音轨的 MKV 且浏览器 MSE 支持该音视频编码 -> 优先流式 Range + MSE（STRM 自动经同源反代）
     if ((requiresRemux || needsTrackSwitchRemux) && preferWasmRemux && mkvStreamEligible) {
       return {
+        ...basePlan,
         strategy: 'stream-mkv' as const,
         videoOnly: false,
-        directUrl,
-        proxyDirectUrl,
-        hlsUrl,
-        isStrm,
-        requiresRemux,
-        withinWasmThreshold,
         skipReason: null as string | null,
+        blockedReason: null as string | null,
       }
     }
 
     // 2.5 静态 DirectPlay 容器（如 MP4）选中非默认内封音轨（?audio=N / 偏好语言 / 手动切换）-> 切换服务端 HLS 精准选轨
     if (needsTrackSwitchRemux && !requiresRemux) {
-      return {
-        strategy: 'hls' as const,
-        videoOnly: false,
-        directUrl,
-        proxyDirectUrl,
-        hlsUrl,
-        isStrm,
-        requiresRemux,
-        withinWasmThreshold,
-        skipReason: tRef.current('playerUi.skipNonDefaultAudioHls'),
-      }
+      return buildServerHlsOrBlocked(tRef.current('playerUi.skipNonDefaultAudioHls'))
     }
 
     // 3. 小体积非原生容器 / 需音频转码（<= 150MB）-> 尝试客户端 ffmpeg.wasm
@@ -999,35 +1069,25 @@ export function PlayerPage() {
       withinWasmThreshold
     ) {
       return {
+        ...basePlan,
         strategy: 'wasm' as const,
         videoOnly: false,
-        directUrl,
-        proxyDirectUrl,
-        hlsUrl,
-        isStrm,
-        requiresRemux,
-        withinWasmThreshold,
         skipReason: null as string | null,
+        blockedReason: null as string | null,
       }
     }
 
     // 3.5 大体积 (>150MB) 杜比 AC3/EAC3/DTS/TrueHD MKV 电影零视频重编码：MSE 仅解复用直通视频轨 + 隐藏同步 <audio> 播放服务端轻量 AAC 音轨流
-    if (
-      canAudioTranscode &&
-      (requiresRemux || needsTrackSwitchRemux) &&
-      preferWasmRemux &&
-      mkvVideoOnlyEligible
-    ) {
-      return {
-        strategy: 'stream-mkv' as const,
-        videoOnly: true,
-        directUrl,
-        proxyDirectUrl,
-        hlsUrl,
-        isStrm,
-        requiresRemux,
-        withinWasmThreshold,
-        skipReason: null as string | null,
+    if ((requiresRemux || needsTrackSwitchRemux) && preferWasmRemux && mkvVideoOnlyEligible) {
+      if (awaitingUserPolicy) return null
+      if (canAudioTranscode) {
+        return {
+          ...basePlan,
+          strategy: 'stream-mkv' as const,
+          videoOnly: true,
+          skipReason: null as string | null,
+          blockedReason: null as string | null,
+        }
       }
     }
 
@@ -1046,17 +1106,7 @@ export function PlayerPage() {
       }
     }
 
-    return {
-      strategy: 'hls' as const,
-      videoOnly: false,
-      directUrl,
-      proxyDirectUrl,
-      hlsUrl,
-      isStrm,
-      requiresRemux,
-      withinWasmThreshold,
-      skipReason,
-    }
+    return buildServerHlsOrBlocked(skipReason)
   }, [
     activeSource,
     id,
@@ -1068,7 +1118,10 @@ export function PlayerPage() {
     activeAudioStream?.Codec,
     audioStreams.length,
     preferWasmRemux,
+    canServerTranscode,
     canAudioTranscode,
+    canRemux,
+    awaitingUserPolicy,
     useProxyDirect,
     forceServerHls,
     qualityPreset,
@@ -1238,7 +1291,24 @@ export function PlayerPage() {
         hls.attachMedia(video)
         hls.on(Hls.Events.MANIFEST_PARSED, startPlayback)
         hls.on(Hls.Events.ERROR, (_evt, data) => {
-          if (!data.fatal || cancelled || hlsRef.current !== hls) return
+          if (cancelled || hlsRef.current !== hls) return
+          const httpStatus = data.response?.code
+          if (httpStatus === 401 || httpStatus === 403) {
+            hls.destroy()
+            if (hlsRef.current === hls) {
+              hlsRef.current = null
+            }
+            setBuffering(false)
+            setPlayerError(
+              httpStatus === 403
+                ? tRef.current('player.transcodePermissionRequired')
+                : tRef.current('playerUi.errHlsPlayback', {
+                    details: data.details || `HTTP ${httpStatus}`,
+                  }),
+            )
+            return
+          }
+          if (!data.fatal) return
           if (hlsRecoveryCountRef.current < 2) {
             if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
               hlsRecoveryCountRef.current += 1
@@ -1326,6 +1396,12 @@ export function PlayerPage() {
           if (wasmRemuxerRef.current === remuxer) {
             wasmRemuxerRef.current = null
           }
+          if (!streamPlan.canFallbackToServerHls) {
+            setWasmProgress(null)
+            setBuffering(false)
+            setPlayerError(tRef.current('player.transcodePermissionRequired'))
+            return
+          }
           captureResumePosition()
           setWasmFallbackNotice(
             tRef.current('playerUi.fallbackToServerHlsReason', { reason: reasonMsg }),
@@ -1368,6 +1444,10 @@ export function PlayerPage() {
           tRef.current('playerUi.fallbackToWasmRemuxReason', { reason: reasonMsg }),
         )
         mountWasmRemux()
+      } else if (!streamPlan.canFallbackToServerHls) {
+        setWasmProgress(null)
+        setBuffering(false)
+        setPlayerError(tRef.current('player.transcodePermissionRequired'))
       } else {
         setWasmFallbackNotice(
           tRef.current('playerUi.fallbackToServerHlsReason', { reason: reasonMsg }),
@@ -1376,7 +1456,13 @@ export function PlayerPage() {
       }
     }
 
-    if (streamPlan.strategy === 'direct') {
+    if (streamPlan.strategy === 'blocked') {
+      setBuffering(false)
+      setWasmProgress(null)
+      setPlayerError(
+        streamPlan.blockedReason || tRef.current('player.transcodePermissionRequired'),
+      )
+    } else if (streamPlan.strategy === 'direct') {
       setPlayMethod('DirectPlay')
       video.src = streamPlan.directUrl
       video.addEventListener('loadedmetadata', startPlayback, { once: true })
@@ -3042,6 +3128,16 @@ export function PlayerPage() {
           }
           // 2) 若当前为 DirectPlay / Proxy Direct / Stream MKV (MSE) / Client WASM Remux 解码失败，自动无感回退服务端 HLS
           if (playMethod !== 'Server HLS' && !forceServerHls && streamPlan?.hlsUrl) {
+            const canFallbackHls =
+              playMethod === 'DirectPlay' || playMethod === 'Proxy Direct'
+                ? streamPlan.canDecodeFallbackToServerHls
+                : streamPlan.canFallbackToServerHls
+            if (!canFallbackHls) {
+              setBuffering(false)
+              setWasmProgress(null)
+              setPlayerError(t('player.transcodePermissionRequired'))
+              return
+            }
             captureResumePosition()
             setWasmFallbackNotice(
               playMethod === 'Proxy Direct'
@@ -3075,6 +3171,11 @@ export function PlayerPage() {
         }}
         onError={() => {
           if (isHybridVideoOnly && !forceServerHls) {
+            if (!streamPlan?.canFallbackToServerHls) {
+              setBuffering(false)
+              setPlayerError(t('player.transcodePermissionRequired'))
+              return
+            }
             captureResumePosition()
             setWasmFallbackNotice(t('playerUi.fallbackHybridAudioFailed'))
             setForceServerHls(true)

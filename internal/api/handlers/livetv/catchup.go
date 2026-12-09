@@ -315,15 +315,13 @@ func (h *Handler) prepareCatchupTranscodeSession(w http.ResponseWriter, r *http.
 		params, childQ := h.buildCatchupTranscodeParams(r, cand.ch, cand.catchupURL, start, end, cand.allowPrivateLAN)
 		sessKey := transcode.SessionKey(params)
 		releaseSlot := func() {}
-		if h.cfg != nil {
-			if limit := h.cfg.Snapshot().SimultaneousStreamLimit; limit > 0 {
-				rel, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, sessKey)
-				if !allowed {
-					httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
-					return nil, transcode.SessionParams{}, nil, nil, false
-				}
-				releaseSlot = rel
+		if limit := h.effectiveStreamLimitForRequest(r, ""); limit > 0 {
+			rel, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, sessKey)
+			if !allowed {
+				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
+				return nil, transcode.SessionParams{}, nil, nil, false
 			}
+			releaseSlot = rel
 		}
 		if _, acquired := h.tryAcquireTunerLease(cand.ch.TunerHostId, "catchup-transcode:"+sessKey, leaseTTL, false); acquired {
 			h.transcodeMgr.TouchSession(sessKey)
@@ -397,6 +395,10 @@ func (h *Handler) handleChannelCatchup(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleCatchupTranscode(w http.ResponseWriter, r *http.Request, ch *ChannelInfo, catchupURL string, start, end, now time.Time, allowPrivateLAN bool) {
 	if !h.canCallerTranscodeVideo(r) {
 		httpx.Error(w, http.StatusForbidden, "Video transcoding is disabled for this user")
+		return
+	}
+	if !h.canCallerTranscodeAudio(r) && isExplicitAudioTranscodeRequest(r) {
+		httpx.Error(w, http.StatusForbidden, "Audio transcoding is disabled for this user")
 		return
 	}
 	if h.transcodeMgr == nil {

@@ -2338,10 +2338,58 @@ func (h *Handler) handleUploadSubtitle(w http.ResponseWriter, r *http.Request) {
 			itemID, requestedMSID,
 		).Scan(&mediaSourceID, &p)
 		if errors.Is(msErr, sql.ErrNoRows) {
-			if requestedMSID == itemID && strings.TrimSpace(rec.Path) != "" {
-				mediaSourceID = itemID
-				mediaPath = rec.Path
-				needsMinimalMS = true
+			if requestedMSID == itemID {
+				type existingMS struct {
+					id   string
+					path string
+				}
+				msRows, qErr := h.store.Reader.QueryContext(r.Context(),
+					`SELECT id, COALESCE(path, '') FROM item_media_sources WHERE item_id = ? ORDER BY rowid ASC LIMIT 2`,
+					itemID,
+				)
+				if qErr != nil {
+					slog.Error("failed to list media sources for subtitle upload", "item_id", itemID, "error", qErr)
+					httpx.Error(w, http.StatusInternalServerError, "failed to load media source")
+					return
+				}
+				var existing []existingMS
+				for msRows.Next() {
+					var em existingMS
+					if scanErr := msRows.Scan(&em.id, &em.path); scanErr != nil {
+						_ = msRows.Close()
+						slog.Error("failed to scan media source for subtitle upload", "item_id", itemID, "error", scanErr)
+						httpx.Error(w, http.StatusInternalServerError, "failed to load media source")
+						return
+					}
+					existing = append(existing, em)
+				}
+				if err := msRows.Err(); err != nil {
+					_ = msRows.Close()
+					slog.Error("failed to iterate media sources for subtitle upload", "item_id", itemID, "error", err)
+					httpx.Error(w, http.StatusInternalServerError, "failed to load media source")
+					return
+				}
+				_ = msRows.Close()
+
+				switch len(existing) {
+				case 1:
+					mediaSourceID = existing[0].id
+					mediaPath = strings.TrimSpace(existing[0].path)
+					if mediaPath == "" {
+						mediaPath = strings.TrimSpace(rec.Path)
+					}
+				case 0:
+					if strings.TrimSpace(rec.Path) == "" {
+						httpx.Error(w, http.StatusNotFound, "media source not found")
+						return
+					}
+					mediaSourceID = itemID
+					mediaPath = rec.Path
+					needsMinimalMS = true
+				default:
+					httpx.Error(w, http.StatusBadRequest, "specify a valid MediaSourceId for multi-version item")
+					return
+				}
 			} else {
 				httpx.Error(w, http.StatusNotFound, "media source not found")
 				return
@@ -2423,7 +2471,7 @@ func (h *Handler) handleUploadSubtitle(w http.ResponseWriter, r *http.Request) {
 		}
 		defer func() { _ = tx.Rollback() }()
 
-		if needsMinimalMS || mediaSourceID == itemID {
+		if needsMinimalMS {
 			if err := ensureMinimalMediaSourceTx(r.Context(), tx, itemID, mediaPath); err != nil {
 				cleanupNewFile()
 				slog.Error("failed to ensure minimal media source for subtitle upload", "item_id", itemID, "error", err)

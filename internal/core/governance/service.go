@@ -41,6 +41,9 @@ type Service struct {
 	cfg        *config.Config
 	scheduler  *scheduler.Manager
 	budgetPool *budget.Pool
+
+	// beforeOrphanDeleteTx is an optional test hook invoked between Phase 1 scan and Phase 2 tx.
+	beforeOrphanDeleteTx func()
 }
 
 // NewService creates a governance Service and ensures the scrape_audit_queue table exists.
@@ -775,6 +778,48 @@ func isEligibleOrphanCandidate(isStrm, isFolder bool, path string) bool {
 	return !isVirtualPath(path)
 }
 
+type sqlQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func loadMediaSourceRefs(ctx context.Context, q sqlQueryer, itemID string) ([]mediaSourceRef, error) {
+	msRows, msErr := q.QueryContext(ctx, `SELECT path, is_remote FROM item_media_sources WHERE item_id = ? ORDER BY TRIM(path) ASC, is_remote ASC`, itemID)
+	if msErr != nil {
+		return nil, msErr
+	}
+	var sources []mediaSourceRef
+	for msRows.Next() {
+		var msPath string
+		var isRemoteInt int
+		if scanErr := msRows.Scan(&msPath, &isRemoteInt); scanErr != nil {
+			_ = msRows.Close()
+			return nil, scanErr
+		}
+		sources = append(sources, mediaSourceRef{
+			path:     strings.TrimSpace(msPath),
+			isRemote: isRemoteInt != 0,
+		})
+	}
+	if err := msRows.Err(); err != nil {
+		_ = msRows.Close()
+		return nil, err
+	}
+	_ = msRows.Close()
+	return sources, nil
+}
+
+func mediaSourceRefsEqual(a, b []mediaSourceRef) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // CleanupOrphans deletes the specified orphaned item IDs from items, item_ancestors,
 // item_search_fts, and scrape_audit_queue within a single transaction after re-verifying
 // each item is a non-STRM, non-folder physical file whose disk path no longer exists.
@@ -801,7 +846,13 @@ func (s *Service) CleanupOrphans(ctx context.Context, itemIDs []string) (*Orphan
 		return res, nil
 	}
 
-	var orphanIDs []string
+	type orphanCandidate struct {
+		id       string
+		itemPath string
+		sources  []mediaSourceRef
+	}
+
+	var candidates []orphanCandidate
 	for _, id := range unique {
 		var (
 			isStrmInt   int
@@ -819,36 +870,26 @@ func (s *Service) CleanupOrphans(ctx context.Context, itemIDs []string) (*Orphan
 		if !isEligibleOrphanCandidate(isStrmInt != 0, isFolderInt != 0, itemPath) {
 			continue
 		}
-		msRows, msErr := s.store.Reader.QueryContext(ctx, `SELECT path, is_remote FROM item_media_sources WHERE item_id = ?`, id)
+		sources, msErr := loadMediaSourceRefs(ctx, s.store.Reader, id)
 		if msErr != nil {
 			return nil, msErr
 		}
-		var sources []mediaSourceRef
-		for msRows.Next() {
-			var msPath string
-			var isRemoteInt int
-			if scanErr := msRows.Scan(&msPath, &isRemoteInt); scanErr != nil {
-				_ = msRows.Close()
-				return nil, scanErr
-			}
-			sources = append(sources, mediaSourceRef{
-				path:     strings.TrimSpace(msPath),
-				isRemote: isRemoteInt != 0,
-			})
-		}
-		if err := msRows.Err(); err != nil {
-			_ = msRows.Close()
-			return nil, err
-		}
-		_ = msRows.Close()
 		if !allPhysicalPathsMissing(itemPath, sources) {
 			continue
 		}
-		orphanIDs = append(orphanIDs, id)
+		candidates = append(candidates, orphanCandidate{
+			id:       id,
+			itemPath: itemPath,
+			sources:  sources,
+		})
 	}
 
-	if len(orphanIDs) == 0 {
+	if len(candidates) == 0 {
 		return res, nil
+	}
+
+	if s.beforeOrphanDeleteTx != nil {
+		s.beforeOrphanDeleteTx()
 	}
 
 	tx, err := s.store.Writer.BeginTx(ctx, nil)
@@ -857,7 +898,35 @@ func (s *Service) CleanupOrphans(ctx context.Context, itemIDs []string) (*Orphan
 	}
 	defer tx.Rollback()
 
-	for _, id := range orphanIDs {
+	for _, cand := range candidates {
+		id := cand.id
+
+		// Phase 2 TOCTOU guard: re-verify item eligibility, path, and media sources inside tx
+		// so items updated concurrently between Phase 1 scan and Phase 2 delete are skipped cleanly.
+		var (
+			curIsStrmInt   int
+			curIsFolderInt int
+			curPathNull    sql.NullString
+		)
+		curErr := tx.QueryRowContext(ctx, `SELECT is_strm, is_folder, path FROM items WHERE id = ?`, id).Scan(&curIsStrmInt, &curIsFolderInt, &curPathNull)
+		if errors.Is(curErr, sql.ErrNoRows) {
+			continue
+		}
+		if curErr != nil {
+			return nil, curErr
+		}
+		curPath := strings.TrimSpace(curPathNull.String)
+		if !isEligibleOrphanCandidate(curIsStrmInt != 0, curIsFolderInt != 0, curPath) || curPath != cand.itemPath {
+			continue
+		}
+		curSources, msErr := loadMediaSourceRefs(ctx, tx, id)
+		if msErr != nil {
+			return nil, msErr
+		}
+		if !mediaSourceRefsEqual(curSources, cand.sources) {
+			continue
+		}
+
 		if _, err := tx.ExecContext(ctx, `DELETE FROM item_images WHERE item_id IN (SELECT id FROM items WHERE parent_id = ? AND extra_type != '')`, id); err != nil {
 			return nil, err
 		}

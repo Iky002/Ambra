@@ -381,9 +381,11 @@ export function RequestsTab() {
         <div className="space-y-3">
           {requests.map((req) => {
             const isBusy = busyId === req.id
-            const canApprove = req.status === 'pending' || req.status === 'failed'
-            const canDecline = req.status !== 'declined' && req.status !== 'available'
-            const canMarkAvailable = req.status !== 'available'
+            const canApprove =
+              req.status === 'pending' || req.status === 'failed' || req.status === 'declined'
+            const canDecline =
+              req.status === 'pending' || req.status === 'approved' || req.status === 'failed'
+            const canMarkAvailable = req.status !== 'available' && req.status !== 'declined'
 
             return (
               <div

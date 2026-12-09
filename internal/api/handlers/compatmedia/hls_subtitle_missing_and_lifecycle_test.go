@@ -570,3 +570,277 @@ func TestShowsMissingAndEncodingSQLPolicyPushdown(t *testing.T) {
 		t.Fatalf("expected only Kid Show E02 missing (Spooky & LiveTV filtered in SQL), got %+v", res)
 	}
 }
+
+func TestInstantMixByQuerySnakeCaseAndForbiddenCrowding(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := sqlite.Open(filepath.Join(tmpDir, "instant_mix_reg.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	repo := sqlite.NewLibraryRepo(st)
+	userRepo := sqlite.NewUserRepo(st)
+	cfg := config.Default(tmpDir)
+
+	libAllowed, err := repo.CreateLibrary(ctx, "Allowed Music", "music", []string{filepath.Join(tmpDir, "music_ok")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	libForbidden, err := repo.CreateLibrary(ctx, "Forbidden Music", "music", []string{filepath.Join(tmpDir, "music_forb")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Standalone/compilation Audio tracks with album_artist and artists in extra_json (no MusicArtist row).
+	standaloneTrack := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: libAllowed.ID, ParentID: libAllowed.ID,
+		Type: "Audio", MediaType: "Audio", Name: "Standalone Track",
+		Extra: sqlite.ItemExtra{
+			AlbumArtist: "Solo Synth",
+			Artists:     []string{"Solo Synth", "Guest Vocalist"},
+		},
+	}
+	compilationTrack := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: libAllowed.ID, ParentID: libAllowed.ID,
+		Type: "Audio", MediaType: "Audio", Name: "Compilation Track",
+		Extra: sqlite.ItemExtra{
+			AlbumArtist: "Various Artists",
+			Artists:     []string{"Another Act", "Featured Artist"},
+		},
+	}
+	if err := repo.UpsertItem(ctx, standaloneTrack); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.UpsertItem(ctx, compilationTrack); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Crowding test: insert 320 matching tracks in libForbidden (> candidateCap=300 for Limit=10)
+	// before inserting 1 accessible track in libAllowed for the same artist & genre.
+	crowdedExtra, _ := json.Marshal(sqlite.ItemExtra{
+		AlbumArtist: "Crowded Artist",
+		Artists:     []string{"Crowded Artist"},
+	})
+	indieTaxID := guid.New()
+	now := time.Now().Unix()
+	tx, err := st.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO taxonomies (id, kind, name, sort_name) VALUES (?, 'genre', 'Indie', 'indie')`, indieTaxID); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	for i := 0; i < 320; i++ {
+		tid := guid.New()
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO items (id, library_id, parent_id, type, media_type, name, sort_name, etag, extra_json, date_created, date_modified)
+			VALUES (?, ?, ?, 'Audio', 'Audio', 'Forbidden Crowder', 'forbidden crowder', 'etag', ?, ?, ?)`,
+			tid, libForbidden.ID, libForbidden.ID, string(crowdedExtra), now, now,
+		); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO item_taxonomies (item_id, taxonomy_id) VALUES (?, ?)`, tid, indieTaxID); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	accessibleCrowdedTrack := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: libAllowed.ID, ParentID: libAllowed.ID,
+		Type: "Audio", MediaType: "Audio", Name: "Accessible Indie Track",
+		Extra: sqlite.ItemExtra{
+			AlbumArtist: "Crowded Artist",
+			Artists:     []string{"Crowded Artist"},
+		},
+	}
+	if err := repo.UpsertItem(ctx, accessibleCrowdedTrack); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReplaceItemTaxonomies(ctx, accessibleCrowdedTrack.ID, "genre", []string{"Indie"}); err != nil {
+		t.Fatal(err)
+	}
+
+	pol := sqlite.DefaultUserPolicy(false)
+	pol.EnableAllFolders = false
+	pol.EnabledFolders = []string{libAllowed.ID}
+	viewer := &sqlite.UserRecord{ID: guid.Normalize("mix-viewer"), Name: "viewer", IsAdmin: false, Policy: pol}
+	if err := userRepo.CreateUser(ctx, viewer); err != nil {
+		t.Fatal(err)
+	}
+
+	h := New(repo, nil, nil, nil, st, cfg)
+	defer h.Close()
+	h.SetUserRepo(userRepo)
+	router := h.BuildRouter(AuthFuncs{})
+
+	doMix := func(urlPath string) dto.QueryResult[dto.BaseItemDto] {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, urlPath, nil)
+		req = req.WithContext(middleware.WithAuthContext(req.Context(), &middleware.AuthContext{User: viewer}))
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET %s: want 200, got %d: %s", urlPath, rr.Code, rr.Body.String())
+		}
+		var out dto.QueryResult[dto.BaseItemDto]
+		if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode %s: %v", urlPath, err)
+		}
+		return out
+	}
+
+	// Verify album_artist match for standalone track
+	resAlbumArtist := doMix("/Artists/InstantMix?Name=Solo%20Synth")
+	if len(resAlbumArtist.Items) != 1 || resAlbumArtist.Items[0].Id != standaloneTrack.ID {
+		t.Fatalf("expected standaloneTrack via album_artist, got %+v", resAlbumArtist)
+	}
+
+	// Verify artists array match for compilation track
+	resArtists := doMix("/Artists/InstantMix?Name=Featured%20Artist")
+	if len(resArtists.Items) != 1 || resArtists.Items[0].Id != compilationTrack.ID {
+		t.Fatalf("expected compilationTrack via artists array, got %+v", resArtists)
+	}
+
+	// Verify forbidden library tracks cannot crowd out accessible artist track
+	resCrowdedArtist := doMix("/Artists/InstantMix?Name=Crowded%20Artist&Limit=10")
+	if len(resCrowdedArtist.Items) != 1 || resCrowdedArtist.Items[0].Id != accessibleCrowdedTrack.ID {
+		t.Fatalf("expected accessibleCrowdedTrack not crowded out by forbidden library, got %+v", resCrowdedArtist)
+	}
+
+	// Verify forbidden library tracks cannot crowd out accessible genre track
+	resCrowdedGenre := doMix("/MusicGenres/InstantMix?Name=Indie&Limit=10")
+	if len(resCrowdedGenre.Items) != 1 || resCrowdedGenre.Items[0].Id != accessibleCrowdedTrack.ID {
+		t.Fatalf("expected accessibleCrowdedTrack not crowded out by forbidden library on genre mix, got %+v", resCrowdedGenre)
+	}
+}
+
+func TestUploadSubtitleSingleVersionAndMultiVersionMediaSourceId(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := sqlite.Open(filepath.Join(tmpDir, "upload_sub_ms_reg.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	repo := sqlite.NewLibraryRepo(st)
+	cfg := config.Default(tmpDir)
+	libDir := filepath.Join(tmpDir, "movies")
+	if err := os.MkdirAll(libDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lib, err := repo.CreateLibrary(ctx, "Movies", "movies", []string{libDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := New(repo, nil, nil, nil, st, cfg)
+	defer h.Close()
+	router := h.BuildRouter(AuthFuncs{})
+
+	srtB64 := base64.StdEncoding.EncodeToString([]byte("1\n00:00:01,000 --> 00:00:02,000\nHi\n"))
+	body := `{"Language":"en","Format":"srt","Data":"` + srtB64 + `"}`
+
+	// Case 1: Single-version movie with 1 existing media source whose ID != item.ID.
+	// Uploading with MediaSourceId=<ItemId> must bind to the existing primary media source
+	// and keep COUNT(item_media_sources) == 1 (no phantom duplicate row!).
+	singlePath := filepath.Join(libDir, "single.mkv")
+	if err := os.WriteFile(singlePath, []byte("MKV"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	singleItem := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID,
+		Type: "Movie", MediaType: "Video", Name: "Single", Path: singlePath,
+	}
+	if err := repo.UpsertItem(ctx, singleItem); err != nil {
+		t.Fatal(err)
+	}
+	primaryMSID := guid.New()
+	if _, err := st.Writer.ExecContext(ctx, `
+		INSERT INTO item_media_sources (id, item_id, name, path, protocol, is_remote)
+		VALUES (?, ?, 'single.mkv', ?, 'File', 0)`,
+		primaryMSID, singleItem.ID, singlePath,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	req1 := httptest.NewRequest(http.MethodPost, "/Videos/"+singleItem.ID+"/Subtitles?MediaSourceId="+singleItem.ID, strings.NewReader(body))
+	rr1 := httptest.NewRecorder()
+	router.ServeHTTP(rr1, req1)
+	if rr1.Code != http.StatusNoContent {
+		t.Fatalf("single-version upload: want 204, got %d: %s", rr1.Code, rr1.Body.String())
+	}
+
+	var msCount int
+	if err := st.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM item_media_sources WHERE item_id = ?`, singleItem.ID).Scan(&msCount); err != nil || msCount != 1 {
+		t.Fatalf("single-version upload: expected COUNT(item_media_sources) == 1, got %d (err=%v)", msCount, err)
+	}
+	var attachedMSID string
+	if err := st.Reader.QueryRowContext(ctx, `SELECT media_source_id FROM item_media_streams WHERE item_id = ? AND is_external = 1 LIMIT 1`, singleItem.ID).Scan(&attachedMSID); err != nil {
+		t.Fatalf("single-version upload: query stream: %v", err)
+	}
+	if attachedMSID != primaryMSID {
+		t.Fatalf("single-version upload: expected subtitle attached to existing primary media source %s, got %s", primaryMSID, attachedMSID)
+	}
+
+	// Case 2: Multi-version movie (2 existing media sources) with MediaSourceId=<ItemId> -> 400 Bad Request.
+	mv1Path := filepath.Join(libDir, "multi-1080p.mkv")
+	mv2Path := filepath.Join(libDir, "multi-4k.mkv")
+	_ = os.WriteFile(mv1Path, []byte("MKV"), 0o600)
+	_ = os.WriteFile(mv2Path, []byte("MKV"), 0o600)
+	multiItem := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID,
+		Type: "Movie", MediaType: "Video", Name: "Multi", Path: mv1Path,
+	}
+	if err := repo.UpsertItem(ctx, multiItem); err != nil {
+		t.Fatal(err)
+	}
+	for _, ms := range []struct{ id, name, path string }{
+		{guid.New(), "1080p", mv1Path},
+		{guid.New(), "4K", mv2Path},
+	} {
+		if _, err := st.Writer.ExecContext(ctx, `
+			INSERT INTO item_media_sources (id, item_id, name, path, protocol, is_remote)
+			VALUES (?, ?, ?, ?, 'File', 0)`,
+			ms.id, multiItem.ID, ms.name, ms.path,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	req2 := httptest.NewRequest(http.MethodPost, "/Videos/"+multiItem.ID+"/Subtitles?MediaSourceId="+multiItem.ID, strings.NewReader(body))
+	rr2 := httptest.NewRecorder()
+	router.ServeHTTP(rr2, req2)
+	if rr2.Code != http.StatusBadRequest {
+		t.Fatalf("multi-version upload with ItemId: want 400, got %d: %s", rr2.Code, rr2.Body.String())
+	}
+	if err := st.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM item_media_sources WHERE item_id = ?`, multiItem.ID).Scan(&msCount); err != nil || msCount != 2 {
+		t.Fatalf("multi-version upload: expected COUNT(item_media_sources) == 2, got %d (err=%v)", msCount, err)
+	}
+
+	// Case 3: Zero-source movie (COUNT == 0) with MediaSourceId=<ItemId> -> synthesizes 1 minimal source (204).
+	zeroPath := filepath.Join(libDir, "zero.mkv")
+	_ = os.WriteFile(zeroPath, []byte("MKV"), 0o600)
+	zeroItem := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID,
+		Type: "Movie", MediaType: "Video", Name: "Zero", Path: zeroPath,
+	}
+	if err := repo.UpsertItem(ctx, zeroItem); err != nil {
+		t.Fatal(err)
+	}
+	req3 := httptest.NewRequest(http.MethodPost, "/Videos/"+zeroItem.ID+"/Subtitles?MediaSourceId="+zeroItem.ID, strings.NewReader(body))
+	rr3 := httptest.NewRecorder()
+	router.ServeHTTP(rr3, req3)
+	if rr3.Code != http.StatusNoContent {
+		t.Fatalf("zero-source upload: want 204, got %d: %s", rr3.Code, rr3.Body.String())
+	}
+	if err := st.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM item_media_sources WHERE item_id = ?`, zeroItem.ID).Scan(&msCount); err != nil || msCount != 1 {
+		t.Fatalf("zero-source upload: expected 1 synthesized media source, got %d (err=%v)", msCount, err)
+	}
+}

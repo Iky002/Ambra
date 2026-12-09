@@ -520,6 +520,9 @@ func isDynamicSegment(parts []string, idx int) bool {
 			seg := strings.ToLower(parts[3])
 			return len(parts) > 4 || (seg != "query" && seg != "log")
 		}
+		if p1 == "cast" && (p2 == "stream" || (p2 == "devices" && (len(parts) > 4 || !strings.EqualFold(parts[3], "manual")))) {
+			return true
+		}
 	case 4:
 		if p1 == "users" && strings.ToLower(parts[3]) == "typedsettings" {
 			return true
@@ -538,8 +541,19 @@ func isDynamicSegment(parts []string, idx int) bool {
 func canonicalizePathSegments(p string) string {
 	parts := strings.Split(p, "/")
 	changed := false
+	p1 := ""
+	if len(parts) > 1 {
+		p1 = strings.ToLower(parts[1])
+	}
 	for i := 1; i < len(parts); i++ {
 		if parts[i] == "" || isDynamicSegment(parts, i) {
+			continue
+		}
+		if p1 == "cast" && i == 2 && strings.EqualFold(parts[i], "control") {
+			if parts[i] != "Control" {
+				parts[i] = "Control"
+				changed = true
+			}
 			continue
 		}
 		if canon, ok := canonicalSegments[strings.ToLower(parts[i])]; ok && canon != parts[i] {

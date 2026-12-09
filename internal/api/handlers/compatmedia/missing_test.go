@@ -405,3 +405,82 @@ func TestCollectionMissingDoesNotLeakPolicyHiddenItemsAsMissing(t *testing.T) {
 	}
 }
 
+func TestShowsMissingDoesNotReportPolicyHiddenEpisodeAsMissing(t *testing.T) {
+	_, router, st, _, userRepo := setupMissingTestHandler(t)
+	ctx := context.Background()
+
+	lib1 := seedMissingLibrary(t, st, "lib-tv-hidden", "TV Shows", "tvshows")
+	seriesID := guid.Normalize("series-tvpg")
+	seasonID := guid.Normalize("season-tvpg-1")
+	now := time.Now().Unix()
+
+	if _, err := st.Writer.ExecContext(ctx, `
+		INSERT INTO items (id, library_id, type, is_folder, name, sort_name, official_rating, parental_rating_value, etag, extra_json, date_created, date_modified)
+		VALUES (?, ?, 'Series', 1, 'Family Drama', 'Family Drama', 'TV-PG', ?, 'etag', '{}', ?, ?)`,
+		seriesID, lib1, sqlite.ParseParentalRatingValue("TV-PG"), now, now,
+	); err != nil {
+		t.Fatalf("seed series: %v", err)
+	}
+
+	insertEp := func(epNum int, rating string) {
+		t.Helper()
+		extra, _ := json.Marshal(sqlite.ItemExtra{SeriesName: "Family Drama"})
+		if _, err := st.Writer.ExecContext(ctx, `
+			INSERT INTO items (
+				id, library_id, parent_id, series_id, season_id, type, media_type,
+				name, sort_name, parent_index_number, index_number, official_rating, parental_rating_value,
+				etag, extra_json, date_created, date_modified
+			) VALUES (?, ?, ?, ?, ?, 'Episode', 'Video', 'Ep', 'Ep', 1, ?, ?, ?, 'etag', ?, ?, ?)`,
+			guid.New(), lib1, seasonID, seriesID, seasonID,
+			epNum, rating, sqlite.ParseParentalRatingValue(rating), string(extra), now, now,
+		); err != nil {
+			t.Fatalf("seed episode %d: %v", epNum, err)
+		}
+	}
+
+	// S01E01 (TV-PG), S01E02 (TV-MA - blocked for kid), S01E03 (TV-PG).
+	// S01E02 exists in DB so it must NOT be reported as missing!
+	insertEp(1, "TV-PG")
+	insertEp(2, "TV-MA")
+	insertEp(3, "TV-PG")
+
+	maxPG := sqlite.ParseParentalRatingValue("TV-PG")
+	kidPol := sqlite.DefaultUserPolicy(false)
+	kidPol.MaxParentalRating = &maxPG
+	kid := &sqlite.UserRecord{ID: guid.Normalize("kid-show-hidden"), Name: "kid-show", IsAdmin: false, Policy: kidPol}
+	if err := userRepo.CreateUser(ctx, kid); err != nil {
+		t.Fatalf("create kid: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/Shows/Missing?SeriesId="+seriesID, nil)
+	req = req.WithContext(middleware.WithAuthContext(req.Context(), &middleware.AuthContext{User: kid}))
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var res dto.QueryResult[dto.BaseItemDto]
+	if err := json.Unmarshal(rr.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if res.TotalRecordCount != 0 || len(res.Items) != 0 {
+		t.Fatalf("expected 0 missing episodes when S01E02 is policy-blocked, got %+v", res)
+	}
+
+	// Adding S01E05 (TV-PG) creates a genuine gap at S01E04, while S01E02 remains suppressed.
+	insertEp(5, "TV-PG")
+	req = httptest.NewRequest(http.MethodGet, "/Shows/Missing?SeriesId="+seriesID, nil)
+	req = req.WithContext(middleware.WithAuthContext(req.Context(), &middleware.AuthContext{User: kid}))
+	rr = httptest.NewRecorder()
+	router.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if res.TotalRecordCount != 1 || len(res.Items) != 1 || *res.Items[0].IndexNumber != 4 {
+		t.Fatalf("expected ONLY Episode 4 missing (policy-blocked S01E02 suppressed), got %+v", res)
+	}
+}
+

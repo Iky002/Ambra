@@ -22,6 +22,7 @@ import (
 	"github.com/ambra-media/ambra/internal/core/auth"
 	"github.com/ambra-media/ambra/internal/core/transcode"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
+	"github.com/ambra-media/ambra/internal/pkg/netutil"
 	"github.com/ambra-media/ambra/internal/plugins"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
@@ -453,6 +454,8 @@ func TestV0110_AudioHLSPlaylistsSegmentsAndPolicies(t *testing.T) {
 	cfg := config.Default(tmp)
 	cfg.RemoteClientBitrateLimit = 128_000
 	cfg.LocalNetworkSubnets = []string{"203.0.113.0/28", "198.51.100.77"}
+	netutil.SetLocalNetworkSubnets(cfg.LocalNetworkSubnets)
+	t.Cleanup(func() { netutil.SetLocalNetworkSubnets(nil) })
 	cfg.FFmpegPath = createFakeFFmpegScript(t, "FAKE-TRANSCODED-AUDIO-DATA", 0)
 
 	authSvc := auth.NewService(userRepo, cfg)

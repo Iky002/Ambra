@@ -171,4 +171,108 @@ describe('admin RequestsTab', () => {
       expect(getSpy).toHaveBeenCalledWith({ status: 'pending', limit: 50, offset: 0 })
     })
   })
+
+  it('enforces exact Go state-machine button parity across all 6 statuses', async () => {
+    const allStatusesResponse: MediaRequestListResponse = {
+      requests: [
+        {
+          id: 'req-pending',
+          user_id: 'u-1',
+          username: 'alice',
+          media_type: 'movie',
+          title: 'Pending Movie',
+          status: 'pending',
+          created_at: 1730000001,
+          updated_at: 1730000001,
+        },
+        {
+          id: 'req-approved',
+          user_id: 'u-1',
+          username: 'alice',
+          media_type: 'movie',
+          title: 'Approved Movie',
+          status: 'approved',
+          created_at: 1730000002,
+          updated_at: 1730000002,
+        },
+        {
+          id: 'req-processing',
+          user_id: 'u-1',
+          username: 'alice',
+          media_type: 'movie',
+          title: 'Processing Movie',
+          status: 'processing',
+          created_at: 1730000003,
+          updated_at: 1730000003,
+        },
+        {
+          id: 'req-failed',
+          user_id: 'u-1',
+          username: 'alice',
+          media_type: 'movie',
+          title: 'Failed Movie',
+          status: 'failed',
+          created_at: 1730000004,
+          updated_at: 1730000004,
+        },
+        {
+          id: 'req-declined',
+          user_id: 'u-1',
+          username: 'alice',
+          media_type: 'movie',
+          title: 'Declined Movie',
+          status: 'declined',
+          created_at: 1730000005,
+          updated_at: 1730000005,
+        },
+        {
+          id: 'req-available',
+          user_id: 'u-1',
+          username: 'alice',
+          media_type: 'movie',
+          title: 'Available Movie',
+          status: 'available',
+          created_at: 1730000006,
+          updated_at: 1730000006,
+        },
+      ],
+      total: 6,
+      summary: {
+        pending: 1,
+        approved: 1,
+        processing: 1,
+        available: 1,
+        declined: 1,
+        failed: 1,
+        total: 6,
+      },
+    }
+    vi.spyOn(api, 'getMediaRequests').mockResolvedValue(allStatusesResponse)
+
+    renderRequestsTab()
+
+    await screen.findByTestId('admin-request-card-req-pending')
+
+    const expected: Record<
+      string,
+      { approve: boolean; decline: boolean; markAvailable: boolean }
+    > = {
+      'req-pending': { approve: true, decline: true, markAvailable: true },
+      'req-approved': { approve: false, decline: true, markAvailable: true },
+      'req-processing': { approve: false, decline: false, markAvailable: true },
+      'req-failed': { approve: true, decline: true, markAvailable: true },
+      'req-declined': { approve: true, decline: false, markAvailable: false },
+      'req-available': { approve: false, decline: false, markAvailable: false },
+    }
+
+    for (const [id, flags] of Object.entries(expected)) {
+      const card = screen.getByTestId(`admin-request-card-${id}`)
+      const approveBtn = within(card).queryByRole('button', { name: /批准|Approve/i })
+      const declineBtn = within(card).queryByRole('button', { name: /拒绝|Decline/i })
+      const availBtn = within(card).queryByRole('button', { name: /标记已入库|Mark Available/i })
+      expect(Boolean(approveBtn), `${id} approve`).toBe(flags.approve)
+      expect(Boolean(declineBtn), `${id} decline`).toBe(flags.decline)
+      expect(Boolean(availBtn), `${id} markAvailable`).toBe(flags.markAvailable)
+    }
+  })
 })

@@ -398,3 +398,91 @@ func TestHTTPPluginManifestNoLoopbackEnforcement(t *testing.T) {
 	}
 }
 
+func TestHTTPPluginManifestBlockPrivateLANEnforcement(t *testing.T) {
+	// 1. NewHTTPPlugin with BlockPrivateLAN=true rejects RFC1918 private LAN and loopback endpoints.
+	for _, bad := range []string{
+		"http://192.168.1.50:8080/api",
+		"http://10.0.0.25:8080/api",
+		"http://172.16.0.10:8080/api",
+		"http://127.0.0.1:8096/api",
+		"http://169.254.169.254/latest/meta-data",
+	} {
+		if _, err := NewHTTPPlugin(ExternalManifest{
+			ID:              "ext.mkt.lan.bad",
+			Name:            "Bad LAN HTTP",
+			Endpoint:        bad,
+			NoLoopback:      true,
+			BlockPrivateLAN: true,
+		}); err == nil {
+			t.Fatalf("expected NewHTTPPlugin(BlockPrivateLAN=true) to reject %q", bad)
+		}
+	}
+
+	// 2. Valid public endpoint with BlockPrivateLAN=true succeeds and blocks runtime Configure to private LAN!
+	p, err := NewHTTPPlugin(ExternalManifest{
+		ID:              "ext.mkt.lan.ok",
+		Name:            "Public Only HTTP",
+		Endpoint:        "https://93.184.216.34/api",
+		NoLoopback:      true,
+		BlockPrivateLAN: true,
+		Kinds:           []plugins.Kind{plugins.KindStream},
+	})
+	if err != nil {
+		t.Fatalf("expected valid public IP with BlockPrivateLAN=true to succeed, got %v", err)
+	}
+	if !p.blockPrivateLAN || !p.runtimeNoLoopback {
+		t.Fatalf("expected blockPrivateLAN=true and runtimeNoLoopback=true, got block=%v noloop=%v", p.blockPrivateLAN, p.runtimeNoLoopback)
+	}
+	for _, lanURL := range []string{
+		"http://192.168.1.50:8080/api",
+		"http://10.10.10.10:8080/api",
+		"http://172.20.0.5:8080/api",
+		"http://127.0.0.1:8096/api",
+	} {
+		if err := p.Configure(map[string]any{"Endpoint": lanURL}); err == nil {
+			t.Fatalf("expected runtime Configure with BlockPrivateLAN=true to reject %q", lanURL)
+		}
+	}
+	// Updating to another valid public endpoint still works and preserves blockPrivateLAN.
+	if err := p.Configure(map[string]any{"Endpoint": "https://1.1.1.1/api", "TimeoutMs": 2000}); err != nil {
+		t.Fatalf("expected runtime Configure to valid public IP to succeed, got %v", err)
+	}
+	if !p.blockPrivateLAN {
+		t.Fatal("expected blockPrivateLAN preserved after Configure")
+	}
+
+	// 3. ResolveStream also enforces BlockPrivateLAN=true against private LAN stream targets!
+	p.SetHTTPClient(&http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       nopReadCloser(`{"URL":"http://192.168.1.50:5244/d/movie.mkv","Is302":true}`),
+			}, nil
+		}),
+	})
+	if res, err := p.ResolveStream(context.Background(), "/media/test.strm"); err == nil || res != nil {
+		t.Fatalf("expected ResolveStream with BlockPrivateLAN=true to reject LAN stream URL, got (%+v, %v)", res, err)
+	}
+
+	// 4. Loader.LoadFromDir enforces "BlockPrivateLAN": true from manifest.json on disk.
+	dir := t.TempDir()
+	lanDir := filepath.Join(dir, "mkt-lan")
+	_ = os.MkdirAll(lanDir, 0o755)
+	_ = os.WriteFile(filepath.Join(lanDir, "manifest.json"), []byte(`{
+		"Id": "ext.mkt.lan.disk",
+		"Name": "Marketplace LAN",
+		"Endpoint": "http://192.168.1.50:8080",
+		"NoLoopback": true,
+		"BlockPrivateLAN": true
+	}`), 0o644)
+
+	loader := NewLoader()
+	reg := plugins.NewRegistry()
+	n, loadErr := loader.LoadFromDir(dir, reg)
+	if n != 0 || loadErr == nil {
+		t.Fatalf("expected BlockPrivateLAN=true LAN manifest rejected by Loader, got n=%d err=%v", n, loadErr)
+	}
+}
+
+

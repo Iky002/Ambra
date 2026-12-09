@@ -621,6 +621,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	syncH.SetFFmpegPath(snap.FFmpegPath)
 	syncH.SetTranscodeManager(transcodeMgr)
 	syncH.SetStreamResolverWithHeaders(pb.ResolveStream)
+	syncH.SetPluginRegistry(registry)
 	syncH.SubscribeEvents(bus)
 	syncH.RegisterRoutes(mediaMux, syncapi.AuthFuncs{
 		RequireAuth:   authMW.RequireAuth,
@@ -793,7 +794,8 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	})
 
 	castMgr := corecast.NewManager()
-	casthandler.New(castMgr, libRepo, userRepo).RegisterRoutes(mediaMux, casthandler.AuthFuncs{
+	castH := casthandler.New(castMgr, libRepo, userRepo)
+	castH.RegisterRoutes(mediaMux, casthandler.AuthFuncs{
 		RequireAuth:   authMW.RequireAuth,
 		RequireAdmin:  authMW.RequireAdmin,
 		UserIDFromCtx: userIDFromCtx,
@@ -812,6 +814,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		syncH.PurgeUser(c, userID)
 		collectionsH.PurgeUser(c, userID)
 		booksH.PurgeUser(c, userID)
+		castH.PurgeUser(userID)
 		_, _ = store.PurgeMediaRequestsByUser(c, userID)
 		if compatExtSvc != nil {
 			compatExtSvc.PurgeUser(c, userID)
@@ -825,6 +828,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	dlnaH.SetDefaultUserID(snap.DLNADefaultUserID)
 	dlnaH.SetTranscodeManager(transcodeMgr)
 	dlnaH.SetStreamResolverWithHeaders(pb.ResolveStream)
+	dlnaH.SetPluginRegistry(registry)
 	bus.Subscribe(eventbus.EventLibraryChanged, func(context.Context, eventbus.Event) {
 		dlnaH.BumpSystemUpdate()
 	})

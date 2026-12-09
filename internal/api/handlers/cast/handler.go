@@ -22,6 +22,7 @@ import (
 	"github.com/ambra-media/ambra/internal/api/httpx"
 	"github.com/ambra-media/ambra/internal/api/middleware"
 	corecast "github.com/ambra-media/ambra/internal/core/cast"
+	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
@@ -29,6 +30,7 @@ import (
 const (
 	defaultDiscoverTimeout = 2 * time.Second
 	castStreamTokenTTL     = 6 * time.Hour
+	activeOwnerTTL         = 4 * time.Hour
 )
 
 // AuthFuncs decouples route registration from the concrete middleware package.
@@ -53,8 +55,9 @@ type Handler struct {
 	secretMu     sync.Mutex
 	streamSecret []byte
 
-	ownerMu      sync.RWMutex
-	activeOwners map[string]string // deviceID -> userID
+	ownerMu       sync.RWMutex
+	activeOwners  map[string]string    // deviceID -> userID
+	activeOwnerAt map[string]time.Time // deviceID -> ownership timestamp
 }
 
 // New constructs a DLNA PlayTo HTTP handler.
@@ -65,11 +68,12 @@ func New(mgr *corecast.Manager, repo *sqlite.LibraryRepo, users *sqlite.UserRepo
 	secret := make([]byte, 32)
 	_, _ = rand.Read(secret)
 	return &Handler{
-		mgr:          mgr,
-		repo:         repo,
-		users:        users,
-		streamSecret: secret,
-		activeOwners: make(map[string]string),
+		mgr:           mgr,
+		repo:          repo,
+		users:         users,
+		streamSecret:  secret,
+		activeOwners:  make(map[string]string),
+		activeOwnerAt: make(map[string]time.Time),
 	}
 }
 
@@ -105,14 +109,53 @@ func (h *Handler) setActiveOwner(deviceID, userID string) {
 	if h.activeOwners == nil {
 		h.activeOwners = make(map[string]string)
 	}
+	if h.activeOwnerAt == nil {
+		h.activeOwnerAt = make(map[string]time.Time)
+	}
 	h.activeOwners[deviceID] = userID
+	h.activeOwnerAt[deviceID] = h.nowUTC()
 	h.ownerMu.Unlock()
 }
 
 func (h *Handler) clearActiveOwner(deviceID string) {
 	h.ownerMu.Lock()
 	delete(h.activeOwners, deviceID)
+	delete(h.activeOwnerAt, deviceID)
 	h.ownerMu.Unlock()
+}
+
+func (h *Handler) clearActiveOwnerIfMatch(deviceID, expectedOwner string) {
+	h.ownerMu.Lock()
+	if cur, ok := h.activeOwners[deviceID]; ok && cur == expectedOwner {
+		delete(h.activeOwners, deviceID)
+		delete(h.activeOwnerAt, deviceID)
+	}
+	h.ownerMu.Unlock()
+}
+
+// PurgeUser clears any active DLNA cast device ownership entries belonging to userID.
+func (h *Handler) PurgeUser(userID string) {
+	norm := guid.Normalize(userID)
+	if h == nil || norm == "" {
+		return
+	}
+	h.ownerMu.Lock()
+	for devID, owner := range h.activeOwners {
+		if guid.Normalize(owner) == norm {
+			delete(h.activeOwners, devID)
+			delete(h.activeOwnerAt, devID)
+		}
+	}
+	h.ownerMu.Unlock()
+}
+
+func isIdleCastState(state string) bool {
+	switch strings.ToUpper(strings.TrimSpace(state)) {
+	case "", "STOPPED", "NO_MEDIA_PRESENT", "UNKNOWN":
+		return true
+	default:
+		return false
+	}
 }
 
 func (h *Handler) callerIdentity(r *http.Request) (userID string, isAdmin bool) {
@@ -138,17 +181,36 @@ func (h *Handler) callerIdentity(r *http.Request) (userID string, isAdmin bool) 
 }
 
 func (h *Handler) canControlDevice(r *http.Request, deviceID string) bool {
+	return h.canControlDeviceWithProbe(r, deviceID, false)
+}
+
+func (h *Handler) canControlDeviceWithProbe(r *http.Request, deviceID string, probeIdle bool) bool {
 	h.ownerMu.RLock()
 	owner := h.activeOwners[deviceID]
+	ownerAt := h.activeOwnerAt[deviceID]
 	h.ownerMu.RUnlock()
 	if owner == "" {
+		return true
+	}
+	if !ownerAt.IsZero() && h.nowUTC().Sub(ownerAt) > activeOwnerTTL {
+		h.clearActiveOwnerIfMatch(deviceID, owner)
 		return true
 	}
 	uid, isAdmin := h.callerIdentity(r)
 	if isAdmin {
 		return true
 	}
-	return uid != "" && uid == owner
+	if uid != "" && guid.Normalize(uid) == guid.Normalize(owner) {
+		return true
+	}
+	if probeIdle && h.mgr != nil {
+		st, err := h.mgr.GetStatus(r.Context(), deviceID)
+		if err != nil || isIdleCastState(st.State) {
+			h.clearActiveOwnerIfMatch(deviceID, owner)
+			return true
+		}
+	}
+	return false
 }
 
 func (h *Handler) handleListDevices(w http.ResponseWriter, _ *http.Request) {
@@ -212,7 +274,7 @@ func (h *Handler) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 
 func isPlayableCastItemType(itemType string) bool {
 	switch strings.ToLower(strings.TrimSpace(itemType)) {
-	case "movie", "episode", "video", "musicvideo", "audio", "audiobook", "tvchannel", "recording":
+	case "movie", "episode", "video", "musicvideo", "audio", "audiobook", "recording":
 		return true
 	default:
 		return false
@@ -239,7 +301,7 @@ func (h *Handler) handlePlay(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusNotFound, "device not found")
 		return
 	}
-	if !h.canControlDevice(r, deviceID) {
+	if !h.canControlDeviceWithProbe(r, deviceID, true) {
 		httpx.Error(w, http.StatusForbidden, "device is currently controlled by another user")
 		return
 	}
@@ -262,8 +324,22 @@ func (h *Handler) handlePlay(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusForbidden, "access to item denied by user policy")
 		return
 	}
+	if strings.EqualFold(strings.TrimSpace(item.Type), "TvChannel") {
+		httpx.Error(w, http.StatusBadRequest, "live TV channels cannot be cast via DLNA")
+		return
+	}
 	if !isPlayableCastItemType(item.Type) {
 		httpx.Error(w, http.StatusBadRequest, "item type is not playable via DLNA cast")
+		return
+	}
+	mediaPath := strings.TrimSpace(item.Path)
+	if mediaPath == "" {
+		if sources, sErr := h.repo.GetMediaSourcesByItemID(r.Context(), item.ID); sErr == nil && len(sources) > 0 {
+			mediaPath = strings.TrimSpace(sources[0].Path)
+		}
+	}
+	if item.IsStrm || isCastHTTPURL(mediaPath) || strings.EqualFold(filepath.Ext(mediaPath), ".strm") {
+		httpx.Error(w, http.StatusBadRequest, "remote and .strm items cannot be cast via DLNA")
 		return
 	}
 

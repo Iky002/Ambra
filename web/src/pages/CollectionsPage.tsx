@@ -342,21 +342,27 @@ export function CollectionsPage() {
                 <button
                   type="button"
                   onClick={() => {
-                    const audioItems = members.filter((m) => m.Type === 'Audio')
+                    const isAudioItem = (m: BaseItemDto) =>
+                      m.Type === 'Audio' || m.Type === 'AudioBook' || m.MediaType === 'Audio'
+                    const audioItems = members.filter(isAudioItem)
                     if (
                       audioItems.length > 0 &&
                       (selectedContainer.MediaType === 'Audio' ||
                         audioItems.length === members.length ||
-                        members[0]?.Type === 'Audio')
+                        isAudioItem(members[0]))
                     ) {
                       playQueue(audioItems, 0)
                       return
                     }
-                    const firstVideo = members.find((m) => m.Type !== 'Audio') || members[0]
+                    const firstVideo = members.find(
+                      (m) => !isAudioItem(m) && m.Type !== 'Book' && m.Type !== 'Photo',
+                    )
                     if (firstVideo) {
                       navigate(
                         `/play/${encodeURIComponent(firstVideo.Id)}?playlistId=${encodeURIComponent(selectedContainer.Id)}`,
                       )
+                    } else if (audioItems.length > 0) {
+                      playQueue(audioItems, 0)
                     }
                   }}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 shadow-md shadow-amber-500/20 transition-colors hover:bg-amber-400"

@@ -272,3 +272,188 @@ func TestBatchHydrationAndPolicySQLHelpers(t *testing.T) {
 		t.Fatalf("expected only mPG matched, got %+v", matched)
 	}
 }
+
+func TestExtrasParentalPolicySQLParity(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := Open(filepath.Join(tmpDir, "extras_policy_parity.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	repo := NewLibraryRepo(st)
+	lib, err := repo.CreateLibrary(ctx, "Movies", "movies", []string{filepath.Join(tmpDir, "movies")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mPG := &ItemRecord{ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video", Name: "PG Movie", OfficialRating: "PG"}
+	mR := &ItemRecord{ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video", Name: "R Movie", OfficialRating: "R"}
+	mBlockedTag := &ItemRecord{ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video", Name: "Gore Movie", OfficialRating: "PG"}
+	mUntagged := &ItemRecord{ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video", Name: "Untagged Movie", OfficialRating: "PG"}
+
+	// Extras themselves have PG rating (not R) and no blocked tags, so blocking MUST inherit from parent_id!
+	extraOfPG := &ItemRecord{
+		ID: guid.New(), LibraryID: lib.ID, ParentID: mPG.ID, Type: "Video", MediaType: "Video",
+		Name: "PG Trailer", OfficialRating: "PG", Extra: ItemExtra{ExtraType: "Trailer"},
+	}
+	extraOfR := &ItemRecord{
+		ID: guid.New(), LibraryID: lib.ID, ParentID: mR.ID, Type: "Video", MediaType: "Video",
+		Name: "R Trailer", OfficialRating: "PG", Extra: ItemExtra{ExtraType: "Trailer"},
+	}
+	extraOfBlockedTag := &ItemRecord{
+		ID: guid.New(), LibraryID: lib.ID, ParentID: mBlockedTag.ID, Type: "Video", MediaType: "Video",
+		Name: "Gore BTS", OfficialRating: "PG", Extra: ItemExtra{ExtraType: "BehindTheScenes"},
+	}
+	extraOfUntagged := &ItemRecord{
+		ID: guid.New(), LibraryID: lib.ID, ParentID: mUntagged.ID, Type: "Video", MediaType: "Video",
+		Name: "Untagged Movie Extra", OfficialRating: "PG", Extra: ItemExtra{ExtraType: "Trailer"},
+	}
+
+	for _, rec := range []*ItemRecord{mPG, mR, mBlockedTag, mUntagged, extraOfPG, extraOfR, extraOfBlockedTag, extraOfUntagged} {
+		if err := repo.UpsertItem(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := repo.ReplaceItemTaxonomies(ctx, mPG.ID, "tag", []string{"kids"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReplaceItemTaxonomies(ctx, extraOfPG.ID, "tag", []string{"kids"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReplaceItemTaxonomies(ctx, mBlockedTag.ID, "tag", []string{"kids", "gore"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReplaceItemTaxonomies(ctx, extraOfBlockedTag.ID, "tag", []string{"kids"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReplaceItemTaxonomies(ctx, extraOfUntagged.ID, "tag", []string{"kids"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attach a person and genre ONLY to extras (both PG extra and R extra) to verify hasAccessibleLinkedItem excludes extras.
+	if err := repo.ReplaceItemTaxonomies(ctx, extraOfPG.ID, "genre", []string{"ExtraOnlyGenrePG"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReplaceItemTaxonomies(ctx, extraOfR.ID, "genre", []string{"ExtraOnlyGenreR"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReplaceItemPeople(ctx, extraOfPG.ID, []PersonInput{{Name: "ExtraOnlyActorPG", Role: "Host", Type: "Actor"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReplaceItemPeople(ctx, extraOfR.ID, []PersonInput{{Name: "ExtraOnlyActorR", Role: "Host", Type: "Actor"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	var pgExtraTaxID, rExtraTaxID, pgExtraPersonID, rExtraPersonID string
+	_ = st.Reader.QueryRowContext(ctx, `SELECT id FROM taxonomies WHERE name = 'ExtraOnlyGenrePG'`).Scan(&pgExtraTaxID)
+	_ = st.Reader.QueryRowContext(ctx, `SELECT id FROM taxonomies WHERE name = 'ExtraOnlyGenreR'`).Scan(&rExtraTaxID)
+	_ = st.Reader.QueryRowContext(ctx, `SELECT id FROM people WHERE name = 'ExtraOnlyActorPG'`).Scan(&pgExtraPersonID)
+	_ = st.Reader.QueryRowContext(ctx, `SELECT id FROM people WHERE name = 'ExtraOnlyActorR'`).Scan(&rExtraPersonID)
+
+	maxPG := ParseParentalRatingValue("PG")
+	polRatingAndBlocked := dto.UserPolicy{
+		EnableAllFolders:   true,
+		EnableLiveTvAccess: true,
+		MaxParentalRating:  &maxPG,
+		BlockedTags:        []string{"gore"},
+	}
+	polAllowedTags := dto.UserPolicy{
+		EnableAllFolders:   true,
+		EnableLiveTvAccess: true,
+		AllowedTags:        []string{"kids"},
+	}
+
+	// Helper to evaluate BuildLibraryAndPolicyWhere against a specific item ID in SQL.
+	sqlAllows := func(itemID string, pol dto.UserPolicy) bool {
+		t.Helper()
+		conds, args, noLibs := repo.BuildLibraryAndPolicyWhere(ctx, "i", []string{lib.ID}, pol)
+		if noLibs {
+			return false
+		}
+		q := `SELECT EXISTS (SELECT 1 FROM items i WHERE i.id = ?`
+		allArgs := append([]any{itemID}, args...)
+		for _, c := range conds {
+			q += " AND " + c
+		}
+		q += `)`
+		var ok int
+		if err := st.Reader.QueryRowContext(ctx, q, allArgs...).Scan(&ok); err != nil {
+			t.Fatalf("sqlAllows query failed: %v", err)
+		}
+		return ok != 0
+	}
+
+	// 1. Parity between BuildLibraryAndPolicyWhere (SQL) and IsItemBlockedByPolicy (Go)
+	for _, tc := range []struct {
+		name    string
+		rec     *ItemRecord
+		pol     dto.UserPolicy
+		wantOK  bool
+	}{
+		{"PG extra allowed under rating+blocked", extraOfPG, polRatingAndBlocked, true},
+		{"R-movie extra blocked under MaxParentalRating", extraOfR, polRatingAndBlocked, false},
+		{"Blocked-tag movie extra blocked under BlockedTags", extraOfBlockedTag, polRatingAndBlocked, false},
+		{"Tagged extra of tagged PG movie allowed under AllowedTags", extraOfPG, polAllowedTags, true},
+		{"Tagged extra of untagged movie blocked under AllowedTags", extraOfUntagged, polAllowedTags, false},
+	} {
+		gotSQL := sqlAllows(tc.rec.ID, tc.pol)
+		goBlocked, err := repo.IsItemBlockedByPolicy(ctx, tc.rec, tc.pol)
+		if err != nil {
+			t.Fatalf("%s: IsItemBlockedByPolicy: %v", tc.name, err)
+		}
+		gotGo := !goBlocked
+		if gotSQL != tc.wantOK || gotGo != tc.wantOK {
+			t.Fatalf("%s: want allowed=%v, got sql=%v go=%v", tc.name, tc.wantOK, gotSQL, gotGo)
+		}
+	}
+
+	// 2. GetContainerItemsWithUserPolicy hides extras whose parent movie is R-rated, blocked-tag, or missing AllowedTags.
+	pl := &ItemRecord{ID: guid.New(), LibraryID: "playlists", ParentID: "kid", Type: "Playlist", Name: "Extras Mix"}
+	if err := repo.UpsertItem(ctx, pl); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.AddItemsToContainer(ctx, pl.ID, []string{extraOfPG.ID, extraOfR.ID, extraOfBlockedTag.ID, extraOfUntagged.ID}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	items1, _, err := repo.GetContainerItemsWithUserPolicy(ctx, "srv", "kid", pl.ID, 0, 50, nil, []string{lib.ID}, polRatingAndBlocked)
+	if err != nil {
+		t.Fatalf("GetContainerItemsWithUserPolicy rating+blocked: %v", err)
+	}
+	gotIDs1 := map[string]bool{}
+	for _, it := range items1 {
+		gotIDs1[it.Id] = true
+	}
+	if !gotIDs1[extraOfPG.ID] || gotIDs1[extraOfR.ID] || gotIDs1[extraOfBlockedTag.ID] {
+		t.Fatalf("expected extraOfR and extraOfBlockedTag blocked in container, got %+v", gotIDs1)
+	}
+
+	items2, _, err := repo.GetContainerItemsWithUserPolicy(ctx, "srv", "kid", pl.ID, 0, 50, nil, []string{lib.ID}, polAllowedTags)
+	if err != nil {
+		t.Fatalf("GetContainerItemsWithUserPolicy allowedTags: %v", err)
+	}
+	gotIDs2 := map[string]bool{}
+	for _, it := range items2 {
+		gotIDs2[it.Id] = true
+	}
+	if !gotIDs2[extraOfPG.ID] || gotIDs2[extraOfUntagged.ID] {
+		t.Fatalf("expected extraOfUntagged blocked under AllowedTags in container, got %+v", gotIDs2)
+	}
+
+	// 3. HasAccessiblePersonItem and HasAccessibleTaxonomyItem exclude extras (matching ListPeople & ListTaxonomies).
+	if ok, err := repo.HasAccessibleTaxonomyItem(ctx, pgExtraTaxID, []string{lib.ID}, polRatingAndBlocked, "kid", false, false); err != nil || ok {
+		t.Fatalf("expected extra-only PG taxonomy excluded, got (%v, %v)", ok, err)
+	}
+	if ok, err := repo.HasAccessibleTaxonomyItem(ctx, rExtraTaxID, []string{lib.ID}, polRatingAndBlocked, "kid", false, false); err != nil || ok {
+		t.Fatalf("expected extra-only R taxonomy excluded, got (%v, %v)", ok, err)
+	}
+	if ok, err := repo.HasAccessiblePersonItem(ctx, pgExtraPersonID, []string{lib.ID}, polRatingAndBlocked, "kid", false, false); err != nil || ok {
+		t.Fatalf("expected extra-only PG person excluded, got (%v, %v)", ok, err)
+	}
+	if ok, err := repo.HasAccessiblePersonItem(ctx, rExtraPersonID, []string{lib.ID}, polRatingAndBlocked, "kid", false, false); err != nil || ok {
+		t.Fatalf("expected extra-only R person excluded, got (%v, %v)", ok, err)
+	}
+}

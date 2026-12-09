@@ -118,12 +118,17 @@ type dlnaRateWindow struct {
 	resetAt time.Time
 }
 
+type strmLoopbackAllowlister interface {
+	IsAllowedLoopbackHost(rawURL string) bool
+}
+
 // Handler implements Emby-compatible DLNA Profile management and UPnP MediaServer:1 endpoints.
 type Handler struct {
 	cfg                       *config.Config
 	libRepo                   *sqlite.LibraryRepo
 	store                     *sqlite.Store
 	userRepo                  *sqlite.UserRepo
+	registry                  *plugins.Registry
 	transcodeMgr              *transcode.Manager
 	hwCaps                    *transcode.HWCapabilities
 	defaultUserID             string
@@ -175,6 +180,34 @@ func New(cfg *config.Config, libRepo *sqlite.LibraryRepo, store *sqlite.Store) *
 	h.profiles[def.Id] = def
 	h.loadPersistedProfiles(context.Background())
 	return h
+}
+
+// SetPluginRegistry attaches the plugin registry so STRM loopback allowlists can be consulted.
+func (h *Handler) SetPluginRegistry(reg *plugins.Registry) {
+	h.mu.Lock()
+	h.registry = reg
+	h.mu.Unlock()
+}
+
+func (h *Handler) isAllowedStrmLoopback(targetURL string) bool {
+	if h == nil {
+		return false
+	}
+	h.mu.RLock()
+	reg := h.registry
+	h.mu.RUnlock()
+	if reg == nil {
+		return false
+	}
+	p, ok := reg.Get("ambra.builtin.strm")
+	if !ok || p == nil {
+		return false
+	}
+	checker, ok := p.(strmLoopbackAllowlister)
+	if !ok {
+		return false
+	}
+	return checker.IsAllowedLoopbackHost(targetURL)
 }
 
 // SetUserRepo attaches a UserRepo for optional default-user DLNA policy filtering.
@@ -911,7 +944,7 @@ func (h *Handler) resolveDLNAStrmTarget(ctx context.Context, realStrmPath string
 	if parsed.User != nil {
 		return "", nil, errors.New("embedded credentials in strm url are disallowed")
 	}
-	if customClient {
+	if customClient || h.isAllowedStrmLoopback(targetURL) {
 		if err := netutil.ValidateRemoteURL(targetURL, true); err != nil {
 			return "", nil, err
 		}
@@ -972,9 +1005,29 @@ func (h *Handler) proxyDLNARemoteStream(w http.ResponseWriter, r *http.Request, 
 	}
 
 	h.mu.RLock()
+	customClient := h.customProxyClient
 	client := h.proxyClient
 	h.mu.RUnlock()
-	if client == nil {
+	if !customClient && h.isAllowedStrmLoopback(targetURL) {
+		client = netutil.NewSafeHTTPClient(0, true)
+		baseRedirect := client.CheckRedirect
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if h.isAllowedStrmLoopback(req.URL.String()) {
+				if err := netutil.ValidateRemoteURL(req.URL.String(), true); err != nil {
+					return err
+				}
+			} else {
+				if err := netutil.ValidateRemoteURLNoLoopback(req.URL.String(), true); err != nil {
+					return err
+				}
+			}
+			if baseRedirect != nil {
+				return baseRedirect(req, via)
+			}
+			return nil
+		}
+		defer client.CloseIdleConnections()
+	} else if client == nil {
 		client = netutil.NewSafeHTTPClientNoLoopback(0, true)
 		defer client.CloseIdleConnections()
 	}
@@ -1088,11 +1141,12 @@ func (h *Handler) streamDLNATranscode(w http.ResponseWriter, r *http.Request, it
 		customClient := h.customProxyClient
 		pClient := h.proxyClient
 		h.mu.RUnlock()
+		allowLoopback := customClient || h.isAllowedStrmLoopback(mediaInput)
 		proxyOpts := transcode.LoopbackProxyOptions{
 			TargetURL:        mediaInput,
 			Headers:          headers,
 			AllowPrivateLAN:  true,
-			DisallowLoopback: !customClient,
+			DisallowLoopback: !allowLoopback,
 		}
 		if customClient && pClient != nil {
 			proxyOpts.Client = pClient

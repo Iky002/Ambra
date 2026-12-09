@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -265,31 +264,8 @@ func matchesBlockUnratedAudio(itemType, mediaType string, blockUnrated []string)
 	return false
 }
 
-func isLocalOrSubnetAudioRequest(r *http.Request, customSubnets []string) bool {
-	if netutil.IsLocalOrLANRequest(r) {
-		return true
-	}
-	if len(customSubnets) == 0 {
-		return false
-	}
-	addr, err := netip.ParseAddr(netutil.ClientIP(r))
-	if err != nil {
-		return false
-	}
-	addr = addr.Unmap()
-	for _, raw := range customSubnets {
-		s := strings.TrimSpace(raw)
-		if s == "" {
-			continue
-		}
-		if pfx, err := netip.ParsePrefix(s); err == nil && pfx.Contains(addr) {
-			return true
-		}
-		if single, err := netip.ParseAddr(s); err == nil && single.Unmap() == addr {
-			return true
-		}
-	}
-	return false
+func isLocalOrSubnetAudioRequest(r *http.Request, _ []string) bool {
+	return netutil.IsLocalOrLANRequest(r)
 }
 
 func (h *Handler) canAccessItem(r *http.Request, itemID string) bool {
@@ -1429,8 +1405,14 @@ func (h *Handler) serveAudioFile(w http.ResponseWriter, r *http.Request, mediaPa
 	realPath = filepath.Clean(realPath)
 
 	if h != nil && h.repo != nil {
-		if libs, lErr := h.repo.ListLibraries(r.Context()); lErr == nil && len(libs) > 0 {
-			if !h.isPathWithinRegisteredLibraries(r.Context(), realPath) {
+		libs, lErr := h.repo.ListLibraries(r.Context())
+		if lErr != nil {
+			slog.Error("failed to list registered libraries", "path", mediaPath, "error", lErr)
+			httpx.Error(w, http.StatusInternalServerError, "failed to verify audio file library path")
+			return
+		}
+		if len(libs) > 0 {
+			if !isPathWithinLibraries(libs, realPath) {
 				httpx.Error(w, http.StatusForbidden, "audio file path outside configured libraries")
 				return
 			}
@@ -1572,12 +1554,8 @@ func isAudioPathWithinDir(rootDir, targetFile string) bool {
 	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
-func (h *Handler) isPathWithinRegisteredLibraries(ctx context.Context, realTarget string) bool {
-	if h == nil || h.repo == nil || realTarget == "" {
-		return false
-	}
-	libs, err := h.repo.ListLibraries(ctx)
-	if err != nil {
+func isPathWithinLibraries(libs []sqlite.LibraryRecord, realTarget string) bool {
+	if realTarget == "" || len(libs) == 0 {
 		return false
 	}
 	for _, lib := range libs {
@@ -1599,6 +1577,17 @@ func (h *Handler) isPathWithinRegisteredLibraries(ctx context.Context, realTarge
 		}
 	}
 	return false
+}
+
+func (h *Handler) isPathWithinRegisteredLibraries(ctx context.Context, realTarget string) bool {
+	if h == nil || h.repo == nil || realTarget == "" {
+		return false
+	}
+	libs, err := h.repo.ListLibraries(ctx)
+	if err != nil {
+		return false
+	}
+	return isPathWithinLibraries(libs, realTarget)
 }
 
 func resolveRealMediaDir(audioPath string) string {
@@ -1803,8 +1792,12 @@ func (h *Handler) resolveSafeLocalAudioPath(ctx context.Context, mediaPath strin
 	}
 
 	if h != nil && h.repo != nil {
-		if libs, lErr := h.repo.ListLibraries(ctx); lErr == nil && len(libs) > 0 {
-			if !h.isPathWithinRegisteredLibraries(ctx, realPath) {
+		libs, lErr := h.repo.ListLibraries(ctx)
+		if lErr != nil {
+			return "", lErr
+		}
+		if len(libs) > 0 {
+			if !isPathWithinLibraries(libs, realPath) {
 				return "", errAudioPathForbidden
 			}
 		} else if isSymlink {

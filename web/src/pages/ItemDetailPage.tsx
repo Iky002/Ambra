@@ -871,6 +871,7 @@ export function ItemDetailPage() {
     !isSeries &&
     !isMusicAlbum &&
     !isMusicArtist &&
+    !isBoxSet &&
     (isAdmin || Boolean(user?.Policy?.EnableContentDownloading))
   const canTranscodeItemMedia =
     isAudio || item.MediaType === 'Audio'
@@ -882,6 +883,7 @@ export function ItemDetailPage() {
     !isMusicArtist &&
     !isBook &&
     !isPhoto &&
+    !isBoxSet &&
     (isAdmin ||
       (Boolean(user?.Policy?.EnableSyncTranscoding) &&
         Boolean(user?.Policy?.EnableContentDownloading) &&
@@ -1281,7 +1283,7 @@ export function ItemDetailPage() {
                     <Play className="h-4 w-4 fill-current" />
                     <span>{t('detail.play')}</span>
                   </button>
-                ) : !isSeries && !isPhoto ? (
+                ) : !isSeries && !isPhoto && !isBoxSet ? (
                   <>
                     <button
                       type="button"
@@ -1391,6 +1393,7 @@ export function ItemDetailPage() {
                   !isMusicAlbum &&
                   !isMusicArtist &&
                   !isAudio &&
+                  !isBoxSet &&
                   (!isSeries || primarySeriesTarget) && (
                   <button
                     type="button"

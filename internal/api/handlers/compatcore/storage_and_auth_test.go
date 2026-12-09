@@ -165,7 +165,8 @@ func TestForgotPasswordRateLimitAndFilePruning(t *testing.T) {
 		want   string
 	}{
 		{"xff empty part and host:port", "10.0.0.1:1", " , 203.0.113.5:8080", "", "203.0.113.5"},
-		{"xri host:port", "10.0.0.1:1", "invalid", "203.0.113.6:9090", "203.0.113.6"},
+		{"xri host:port", "10.0.0.1:1", "", "203.0.113.6:9090", "203.0.113.6"},
+		{"invalid xff fails closed", "10.0.0.1:1", "invalid", "203.0.113.6:9090", "10.0.0.1"},
 		{"remote without port", "198.51.100.7", "", "invalid", "198.51.100.7"},
 		{"empty remote", "", "", "", ""},
 	} {

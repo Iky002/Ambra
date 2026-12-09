@@ -176,6 +176,38 @@ func (h *Handler) handleShowsMissing(w http.ResponseWriter, r *http.Request) {
 		return ordered[i].seasonNum < ordered[j].seasonNum
 	})
 
+	// Also mark all existing (unfiltered) episode index numbers in each visible
+	// (series_id, season_num) group as present so policy-hidden episodes are NOT
+	// falsely reported as missing.
+	for _, g := range ordered {
+		if g.maxIndex <= 1 {
+			continue
+		}
+		idxRows, idxErr := h.store.Reader.QueryContext(r.Context(), `
+			SELECT DISTINCT index_number
+			FROM items
+			WHERE type = 'Episode'
+			  AND extra_type = ''
+			  AND series_id = ?
+			  AND parent_index_number = ?
+			  AND index_number > 0
+			  AND index_number < ?`,
+			g.seriesID, g.seasonNum, g.maxIndex,
+		)
+		if idxErr != nil {
+			slog.Warn("compatmedia: failed to query unfiltered season episode index numbers",
+				"series_id", g.seriesID, "season_num", g.seasonNum, "error", idxErr)
+			continue
+		}
+		for idxRows.Next() {
+			var epNum int
+			if scanErr := idxRows.Scan(&epNum); scanErr == nil && epNum > 0 {
+				g.present[epNum] = true
+			}
+		}
+		_ = idxRows.Close()
+	}
+
 	serverID := h.serverID()
 	missing := make([]dto.BaseItemDto, 0)
 	for _, g := range ordered {

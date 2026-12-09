@@ -320,9 +320,11 @@ func TestCastHandlersEndToEndAndPolicyEnforcement(t *testing.T) {
 		t.Fatalf("expected 403 for cross-user POST /Cast/Play hijack, got %d body=%s", rec.Code, rec.Body.String())
 	}
 	mu.Lock()
-	if len(actions) != actionsBeforeHijack {
-		mu.Unlock()
-		t.Fatalf("hijacked POST /Cast/Play must not send SOAP commands (got %d new actions)", len(actions)-actionsBeforeHijack)
+	for _, act := range actions[actionsBeforeHijack:] {
+		if !strings.HasSuffix(act, "#GetTransportInfo") && !strings.HasSuffix(act, "#GetPositionInfo") {
+			mu.Unlock()
+			t.Fatalf("hijacked POST /Cast/Play must not send mutating SOAP commands (got %q)", act)
+		}
 	}
 	mu.Unlock()
 

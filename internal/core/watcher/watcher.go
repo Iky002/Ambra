@@ -77,6 +77,7 @@ type Watcher struct {
 	started   bool
 	closed    bool
 	runCtx    context.Context
+	runCancel context.CancelFunc
 	stopCh    chan struct{}
 	wg        sync.WaitGroup
 }
@@ -188,12 +189,14 @@ func (w *Watcher) Start(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	runCtx, runCancel := context.WithCancel(ctx)
 	w.started = true
-	w.runCtx = ctx
+	w.runCtx = runCtx
+	w.runCancel = runCancel
 	w.wg.Add(1)
 	w.mu.Unlock()
 
-	go w.loop(ctx)
+	go w.loop(runCtx)
 	return nil
 }
 
@@ -209,8 +212,13 @@ func (w *Watcher) Close() error {
 		batch.timer.Stop()
 		delete(w.pending, libID)
 	}
+	runCancel := w.runCancel
 	close(w.stopCh)
 	w.mu.Unlock()
+
+	if runCancel != nil {
+		runCancel()
+	}
 
 	err := w.fsw.Close()
 	w.wg.Wait()
