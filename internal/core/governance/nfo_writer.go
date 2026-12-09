@@ -38,9 +38,10 @@ type nfoDocument struct {
 	SeasonNumber  *int       `xml:"seasonnumber,omitempty"`
 	Season        *int       `xml:"season,omitempty"`
 	Episode       *int       `xml:"episode,omitempty"`
-	TMDBID        string     `xml:"tmdbid,omitempty"`
-	IMDBID        string     `xml:"imdbid,omitempty"`
-	TVDBID        string     `xml:"tvdbid,omitempty"`
+	TMDBID           string     `xml:"tmdbid,omitempty"`
+	IMDBID           string     `xml:"imdbid,omitempty"`
+	TVDBID           string     `xml:"tvdbid,omitempty"`
+	TMDBEpisodeGroup string     `xml:"tmdbepisodegroup,omitempty"`
 	Studios       []string   `xml:"studio,omitempty"`
 	Genres        []string   `xml:"genre,omitempty"`
 	Tags          []string   `xml:"tag,omitempty"`
@@ -246,9 +247,10 @@ func (s *Service) WriteItemNFOAtomic(ctx context.Context, itemID string) (*NFOWr
 		Tagline:       tagline,
 		Plot:          strings.TrimSpace(plot),
 		MPAA:          strings.TrimSpace(officialRating.String),
-		TMDBID:        lookupProviderID(providerIDs, "Tmdb"),
-		IMDBID:        lookupProviderID(providerIDs, "Imdb"),
-		TVDBID:        lookupProviderID(providerIDs, "Tvdb"),
+		TMDBID:           lookupProviderID(providerIDs, "Tmdb"),
+		IMDBID:           lookupProviderID(providerIDs, "Imdb"),
+		TVDBID:           lookupProviderID(providerIDs, "Tvdb"),
+		TMDBEpisodeGroup: lookupProviderID(providerIDs, "TmdbEpisodeGroup"),
 		Studios:       studios,
 		Genres:        genres,
 		Tags:          tags,
@@ -588,6 +590,9 @@ func preserveMissingNFOFields(nfoPath string, doc *nfoDocument) {
 	}
 	if doc.TVDBID == "" && strings.TrimSpace(existing.TVDBID) != "" {
 		doc.TVDBID = strings.TrimSpace(existing.TVDBID)
+	}
+	if doc.TMDBEpisodeGroup == "" && strings.TrimSpace(existing.TMDBEpisodeGroup) != "" {
+		doc.TMDBEpisodeGroup = strings.TrimSpace(existing.TMDBEpisodeGroup)
 	}
 	if doc.Season == nil && existing.Season != nil {
 		v := *existing.Season

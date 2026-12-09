@@ -164,9 +164,62 @@ describe('ItemDetailPage TMDB Episode Group Modal', () => {
       expect(screen.queryByTestId('episode-group-modal')).toBeNull()
     })
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['item', 'series-aot'] })
-    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['seasons', 'series-aot'] })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['item', 'user-admin', 'series-aot'] })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['seasons'] })
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['episodes'] })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['nextUp'] })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['resumeItems'] })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['seriesEpisodeGroups', 'series-aot'] })
     expect(screen.getByText(/27/)).toBeTruthy()
+  })
+
+  it('shows background re-scrape toast when server responds with async: true', async () => {
+    const seriesItem: BaseItemDto = {
+      Id: 'series-large',
+      Name: 'One Piece',
+      Type: 'Series',
+      ProviderIds: { Tmdb: '37854' },
+    }
+    vi.spyOn(api, 'getItem').mockResolvedValue(seriesItem)
+    vi.spyOn(api, 'getSeriesEpisodeGroups').mockResolvedValue({
+      ...SAMPLE_GROUPS_RESPONSE,
+      tmdb_id: '37854',
+    })
+    const setGroupSpy = vi.spyOn(api, 'setSeriesEpisodeGroup').mockResolvedValue({
+      series_id: 'series-large',
+      group_id: 'eg-dvd-1',
+      refreshed_count: 0,
+      total_count: 120,
+      async: true,
+    })
+
+    const { invalidateSpy } = renderItemDetail('series-large')
+
+    await waitFor(() => {
+      expect(screen.getByTestId('item-episode-group-btn')).toBeTruthy()
+    })
+
+    fireEvent.click(screen.getByTestId('item-episode-group-btn'))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('episode-group-option-eg-dvd-1')).toBeTruthy()
+    })
+
+    fireEvent.click(screen.getByTestId('episode-group-option-eg-dvd-1'))
+    fireEvent.click(screen.getByTestId('episode-group-apply-btn'))
+
+    await waitFor(() => {
+      expect(setGroupSpy).toHaveBeenCalledWith('series-large', 'eg-dvd-1', true)
+    })
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('episode-group-modal')).toBeNull()
+    })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['nextUp'] })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['resumeItems'] })
+    expect(
+      screen.getByText('Episode group updated (re-scraping 120 items in background)'),
+    ).toBeTruthy()
   })
 
   it('shows active badge when TmdbEpisodeGroup is set and resets back to Default Aired Order', async () => {

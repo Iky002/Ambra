@@ -21,6 +21,8 @@ import (
 
 var episodeGroupIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
+const asyncRefreshThreshold = 40
+
 type episodeGroupFetcher interface {
 	FetchEpisodeGroups(ctx context.Context, tmdbID, lang string) ([]tmdb.EpisodeGroupSummary, error)
 }
@@ -119,6 +121,45 @@ func (h *Handler) handleSetEpisodeGroup(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if groupID != "" {
+		tmdbID := lookupProviderID(rec.Extra.ProviderIDs, "tmdb")
+		if tmdbID == "" {
+			httpx.Error(w, http.StatusBadRequest, "series has no TMDB ID")
+			return
+		}
+		if h.registry != nil {
+			for _, p := range h.registry.MetadataProviders() {
+				if !p.Manifest().Enabled {
+					continue
+				}
+				f, ok := p.(episodeGroupFetcher)
+				if !ok {
+					continue
+				}
+				groups, fErr := f.FetchEpisodeGroups(r.Context(), tmdbID, "")
+				if fErr != nil {
+					slog.Error("failed to verify TMDB episode group", "item_id", itemID, "tmdb_id", tmdbID, "group_id", groupID, "error", fErr)
+					httpx.Error(w, http.StatusBadGateway, "failed to verify episode group with TMDB")
+					return
+				}
+				if groups != nil {
+					found := false
+					for _, g := range groups {
+						if g.ID == groupID {
+							found = true
+							break
+						}
+					}
+					if !found {
+						httpx.Error(w, http.StatusBadRequest, "episode group does not belong to this series")
+						return
+					}
+				}
+				break
+			}
+		}
+	}
+
 	if rec.Extra.ProviderIDs == nil && groupID != "" {
 		rec.Extra.ProviderIDs = make(map[string]string)
 	}
@@ -139,6 +180,8 @@ func (h *Handler) handleSetEpisodeGroup(w http.ResponseWriter, r *http.Request) 
 	}
 
 	refreshedCount := 0
+	totalCount := 0
+	timedOut := false
 	if req.RefreshChildren && h.scanner != nil {
 		refreshCtx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 		defer cancel()
@@ -178,13 +221,53 @@ func (h *Handler) handleSetEpisodeGroup(w http.ResponseWriter, r *http.Request) 
 			collect(directSeasons)
 		}
 
+		allIDs := append(seasonIDs, episodeIDs...)
+		unlocked := make([]string, 0, len(allIDs))
+		for _, childID := range allIDs {
+			child, gErr := h.repo.GetItemRecordByID(refreshCtx, childID)
+			if gErr != nil || child == nil || child.Extra.LockData {
+				continue
+			}
+			unlocked = append(unlocked, childID)
+		}
+		totalCount = len(unlocked)
+
 		opts := scanner.RefreshOptions{
 			ReplaceMetadata: true,
 			ReplaceImages:   true,
 		}
-		for _, childID := range append(seasonIDs, episodeIDs...) {
+		if len(unlocked) > asyncRefreshThreshold {
+			go func(ids []string) {
+				bgCtx, bgCancel := context.WithTimeout(context.Background(), 10*time.Minute)
+				defer bgCancel()
+				for _, childID := range ids {
+					if bgCtx.Err() != nil {
+						break
+					}
+					_ = h.scanner.RefreshItemWithOptions(bgCtx, childID, opts)
+				}
+			}(unlocked)
+
+			httpx.JSON(w, http.StatusOK, map[string]any{
+				"series_id":       rec.ID,
+				"group_id":        groupID,
+				"refreshed_count": 0,
+				"total_count":     len(unlocked),
+				"async":           true,
+			})
+			return
+		}
+
+		for _, childID := range unlocked {
+			if refreshCtx.Err() != nil {
+				timedOut = true
+				break
+			}
 			if rErr := h.scanner.RefreshItemWithOptions(refreshCtx, childID, opts); rErr == nil {
 				refreshedCount++
+			} else if refreshCtx.Err() != nil {
+				timedOut = true
+				break
 			}
 		}
 	}
@@ -193,5 +276,7 @@ func (h *Handler) handleSetEpisodeGroup(w http.ResponseWriter, r *http.Request) 
 		"series_id":       rec.ID,
 		"group_id":        groupID,
 		"refreshed_count": refreshedCount,
+		"total_count":     totalCount,
+		"timed_out":       timedOut,
 	})
 }

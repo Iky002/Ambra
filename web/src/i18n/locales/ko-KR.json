@@ -2707,5 +2707,6 @@
   "itemDetailUi.episodeGroupApplyBtn": "Apply",
   "itemDetailUi.episodeGroupSavedRefreshed": "Episode group updated ({{count}} items re-scraped)",
   "itemDetailUi.episodeGroupSavedNoRefresh": "Episode group updated",
-  "itemDetailUi.episodeGroupSaveFailed": "Failed to update episode group"
+  "itemDetailUi.episodeGroupSaveFailed": "Failed to update episode group",
+  "itemDetailUi.episodeGroupSavedAsync": "Episode group updated (re-scraping {{count}} items in background)"
 }
