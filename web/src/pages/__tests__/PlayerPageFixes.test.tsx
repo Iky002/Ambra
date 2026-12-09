@@ -15,6 +15,8 @@ import {
   pickPreferredSubtitleIndex,
   savePlaybackPrefs,
 } from '../../player/playbackPrefs'
+import { StreamMkvRemuxer } from '../../player/streamMkvRemuxer'
+import * as wasmRemuxerMod from '../../player/wasmRemuxer'
 import { PlayerPage } from '../PlayerPage'
 
 function jsonRes(data: unknown, status = 200) {
@@ -1515,5 +1517,487 @@ describe('Stream C: PlayerPage 综合修复 (P0-1/P0-2/P0-3/P1-10/P1-11/P0-5)', 
     })
 
     unmount()
+  })
+
+  it('gates Server HLS on video/audio transcode & remux permissions across Step 4, needsTrackSwitchRemux, WASM catch, StreamMkv fallback, and video onError', async () => {
+    vi.spyOn(Hls, 'isSupported').mockReturnValue(true)
+    const hlsLoadSpy = vi.spyOn(Hls.prototype, 'loadSource').mockImplementation(() => undefined)
+    vi.spyOn(Hls.prototype, 'attachMedia').mockImplementation(() => undefined)
+    vi.spyOn(Hls.prototype, 'on').mockImplementation(() => Hls.prototype)
+    vi.spyOn(Hls.prototype, 'destroy').mockImplementation(() => undefined)
+
+    saveAuth({
+      accessToken: 'tok-member',
+      userId: 'u-member',
+      serverId: 'srv-1',
+      userName: 'Member',
+      isAdmin: false,
+      deviceId: 'dev-member',
+    })
+
+    const renderPlayer = (
+      route: string,
+      policy: Record<string, boolean>,
+      mediaSource: Record<string, unknown>,
+    ) => {
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = String(input)
+        if (url === '/emby/Users/u-member') {
+          return jsonRes({ Id: 'u-member', Name: 'Member', Policy: policy })
+        }
+        if (url.startsWith('/emby/Users/u-member/Items/')) {
+          return jsonRes({ Id: 'vid-1', Name: '测试影片', Type: 'Movie' })
+        }
+        if (url.includes('/PlaybackInfo')) {
+          return jsonRes({ PlaySessionId: 'ps-gate-1', MediaSources: [mediaSource] })
+        }
+        if (url.startsWith('/emby/Sessions/Playing')) {
+          return {
+            ok: true,
+            status: 204,
+            headers: new Headers(),
+            json: async () => undefined,
+            text: async () => '',
+          } as Response
+        }
+        return jsonRes({})
+      })
+
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      return render(
+        <QueryClientProvider client={qc}>
+          <AuthProvider>
+            <AudioPlayerProvider>
+              <MemoryRouter initialEntries={[route]}>
+                <Routes>
+                  <Route path="/play/:id" element={<PlayerPage />} />
+                </Routes>
+              </MemoryRouter>
+            </AudioPlayerProvider>
+          </AuthProvider>
+        </QueryClientProvider>,
+      )
+    }
+
+    // 1. Step 4 (large TS needing HLS) with all transcode/remux permissions disabled -> blocked, no master.m3u8
+    hlsLoadSpy.mockClear()
+    const r1 = renderPlayer(
+      '/play/vid-1',
+      {
+        IsAdministrator: false,
+        EnableVideoPlaybackTranscoding: false,
+        EnableAudioPlaybackTranscoding: false,
+        EnablePlaybackRemuxing: false,
+      },
+      {
+        Id: 'ms-ts',
+        Container: 'ts',
+        Size: 500 * 1024 * 1024,
+        SupportsDirectPlay: false,
+        MediaStreams: [
+          { Index: 0, Type: 'Video', Codec: 'h264' },
+          { Index: 1, Type: 'Audio', Codec: 'aac' },
+        ],
+      },
+    )
+    expect(await screen.findByText(/需要管理员开启转码权限|Requires admin transcoding permission/i)).toBeInTheDocument()
+    expect(hlsLoadSpy).not.toHaveBeenCalled()
+    r1.unmount()
+
+    // 2. needsTrackSwitchRemux (MP4 ?audio=2) without remux/transcode permission -> blocked, no master.m3u8
+    hlsLoadSpy.mockClear()
+    const r2 = renderPlayer(
+      '/play/vid-1?audio=2',
+      {
+        IsAdministrator: false,
+        EnableVideoPlaybackTranscoding: false,
+        EnableAudioPlaybackTranscoding: false,
+        EnablePlaybackRemuxing: false,
+      },
+      {
+        Id: 'ms-mp4',
+        Container: 'mp4',
+        SupportsDirectPlay: true,
+        DefaultAudioStreamIndex: 1,
+        MediaStreams: [
+          { Index: 0, Type: 'Video', Codec: 'h264' },
+          { Index: 1, Type: 'Audio', Codec: 'aac', Language: 'eng' },
+          { Index: 2, Type: 'Audio', Codec: 'aac', Language: 'jpn' },
+        ],
+      },
+    )
+    expect(await screen.findByText(/需要管理员开启转码权限|Requires admin transcoding permission/i)).toBeInTheDocument()
+    expect(hlsLoadSpy).not.toHaveBeenCalled()
+    r2.unmount()
+
+    // 3. Remux-only user (EnablePlaybackRemuxing=true, transcoding=false):
+    //    - H.264 + AAC MKV (preferWasmRemux=false) -> ALLOWED with VideoCodec=copy
+    //    - H.264 + AC3 MKV (audio transcode needed, !canAudioTranscode) -> BLOCKED
+    //    - MPEG2 + MP3 AVI (video transcode needed, !canServerTranscode) -> BLOCKED
+    wasmRemuxerMod.setPreferWasmRemux(false)
+    hlsLoadSpy.mockClear()
+    const r3a = renderPlayer(
+      '/play/vid-1',
+      {
+        IsAdministrator: false,
+        EnableVideoPlaybackTranscoding: false,
+        EnableAudioPlaybackTranscoding: false,
+        EnablePlaybackRemuxing: true,
+      },
+      {
+        Id: 'ms-mkv-aac',
+        Container: 'mkv',
+        Size: 500 * 1024 * 1024,
+        SupportsDirectPlay: false,
+        MediaStreams: [
+          { Index: 0, Type: 'Video', Codec: 'h264' },
+          { Index: 1, Type: 'Audio', Codec: 'aac' },
+        ],
+      },
+    )
+    await waitFor(() => {
+      expect(hlsLoadSpy).toHaveBeenCalledTimes(1)
+    })
+    expect(hlsLoadSpy.mock.calls[0][0]).toContain('VideoCodec=copy')
+    r3a.unmount()
+
+    hlsLoadSpy.mockClear()
+    const r3b = renderPlayer(
+      '/play/vid-1',
+      {
+        IsAdministrator: false,
+        EnableVideoPlaybackTranscoding: false,
+        EnableAudioPlaybackTranscoding: false,
+        EnablePlaybackRemuxing: true,
+      },
+      {
+        Id: 'ms-mkv-ac3',
+        Container: 'mkv',
+        Size: 500 * 1024 * 1024,
+        SupportsDirectPlay: false,
+        MediaStreams: [
+          { Index: 0, Type: 'Video', Codec: 'h264' },
+          { Index: 1, Type: 'Audio', Codec: 'ac3' },
+        ],
+      },
+    )
+    expect(await screen.findByText(/需要管理员开启转码权限|Requires admin transcoding permission/i)).toBeInTheDocument()
+    expect(hlsLoadSpy).not.toHaveBeenCalled()
+    r3b.unmount()
+
+    hlsLoadSpy.mockClear()
+    const r3c = renderPlayer(
+      '/play/vid-1',
+      {
+        IsAdministrator: false,
+        EnableVideoPlaybackTranscoding: false,
+        EnableAudioPlaybackTranscoding: false,
+        EnablePlaybackRemuxing: true,
+      },
+      {
+        Id: 'ms-avi-mpeg2',
+        Container: 'avi',
+        Size: 500 * 1024 * 1024,
+        SupportsDirectPlay: false,
+        MediaStreams: [
+          { Index: 0, Type: 'Video', Codec: 'mpeg2video' },
+          { Index: 1, Type: 'Audio', Codec: 'mp3' },
+        ],
+      },
+    )
+    expect(await screen.findByText(/需要管理员开启转码权限|Requires admin transcoding permission/i)).toBeInTheDocument()
+    expect(hlsLoadSpy).not.toHaveBeenCalled()
+    r3c.unmount()
+
+    // 4. mountWasmRemux().catch without transcode/remux permission -> aborts cleanly, no master.m3u8
+    wasmRemuxerMod.setPreferWasmRemux(true)
+    vi.spyOn(wasmRemuxerMod, 'canUseWasmRemux').mockReturnValue(true)
+    vi.spyOn(wasmRemuxerMod.WasmRemuxer.prototype, 'remuxToMP4').mockRejectedValue(
+      new Error('WASM boom'),
+    )
+    hlsLoadSpy.mockClear()
+    const r4 = renderPlayer(
+      '/play/vid-1',
+      {
+        IsAdministrator: false,
+        EnableVideoPlaybackTranscoding: false,
+        EnableAudioPlaybackTranscoding: false,
+        EnablePlaybackRemuxing: false,
+      },
+      {
+        Id: 'ms-small-ts',
+        Container: 'ts',
+        Size: 10 * 1024 * 1024,
+        SupportsDirectPlay: false,
+        MediaStreams: [
+          { Index: 0, Type: 'Video', Codec: 'h264' },
+          { Index: 1, Type: 'Audio', Codec: 'aac' },
+        ],
+      },
+    )
+    expect(await screen.findByText(/需要管理员开启转码权限|Requires admin transcoding permission/i)).toBeInTheDocument()
+    expect(hlsLoadSpy).not.toHaveBeenCalled()
+    r4.unmount()
+
+    // 5. fallbackFromStreamMkv without transcode/remux permission -> aborts cleanly, no master.m3u8
+    const origMS = globalThis.MediaSource
+    // @ts-expect-error mock MediaSource
+    globalThis.MediaSource = {
+      isTypeSupported: vi.fn(() => true),
+    }
+    vi.spyOn(StreamMkvRemuxer.prototype, 'attach').mockRejectedValue(new Error('MKV demux fail'))
+    hlsLoadSpy.mockClear()
+    try {
+      const r5 = renderPlayer(
+        '/play/vid-1',
+        {
+          IsAdministrator: false,
+          EnableVideoPlaybackTranscoding: false,
+          EnableAudioPlaybackTranscoding: false,
+          EnablePlaybackRemuxing: false,
+        },
+        {
+          Id: 'ms-big-mkv',
+          Container: 'mkv',
+          Size: 500 * 1024 * 1024,
+          SupportsDirectPlay: false,
+          MediaStreams: [
+            { Index: 0, Type: 'Video', Codec: 'h264' },
+            { Index: 1, Type: 'Audio', Codec: 'aac' },
+          ],
+        },
+      )
+      expect(await screen.findByText(/需要管理员开启转码权限|Requires admin transcoding permission/i)).toBeInTheDocument()
+      expect(hlsLoadSpy).not.toHaveBeenCalled()
+      r5.unmount()
+    } finally {
+      globalThis.MediaSource = origMS
+    }
+
+    // 6. <video onError> during DirectPlay without video transcode permission -> aborts cleanly, no master.m3u8
+    hlsLoadSpy.mockClear()
+    const r6 = renderPlayer(
+      '/play/vid-1',
+      {
+        IsAdministrator: false,
+        EnableVideoPlaybackTranscoding: false,
+        EnableAudioPlaybackTranscoding: false,
+        EnablePlaybackRemuxing: true,
+      },
+      {
+        Id: 'ms-direct-mp4',
+        Container: 'mp4',
+        SupportsDirectPlay: true,
+        MediaStreams: [
+          { Index: 0, Type: 'Video', Codec: 'h264' },
+          { Index: 1, Type: 'Audio', Codec: 'aac' },
+        ],
+      },
+    )
+    const videoEl = r6.container.querySelector('video') as HTMLVideoElement
+    await waitFor(() => {
+      expect(videoEl.src).toContain('MediaSourceId=ms-direct-mp4')
+    })
+    fireEvent.error(videoEl)
+    expect(await screen.findByText(/需要管理员开启转码权限|Requires admin transcoding permission/i)).toBeInTheDocument()
+    expect(hlsLoadSpy).not.toHaveBeenCalled()
+    r6.unmount()
+  })
+
+  it('does not retry HTTP 401/403 in Hls.Events.ERROR and immediately shows permission error on 403', async () => {
+    let hlsErrorHandler:
+      | ((
+          evt: string,
+          data: { fatal: boolean; type: string; details: string; response?: { code: number } },
+        ) => void)
+      | null = null
+
+    vi.spyOn(Hls, 'isSupported').mockReturnValue(true)
+    vi.spyOn(Hls.prototype, 'loadSource').mockImplementation(() => undefined)
+    vi.spyOn(Hls.prototype, 'attachMedia').mockImplementation(() => undefined)
+    const startLoadSpy = vi.spyOn(Hls.prototype, 'startLoad').mockImplementation(() => undefined)
+    const destroySpy = vi.spyOn(Hls.prototype, 'destroy').mockImplementation(() => undefined)
+    vi.spyOn(Hls.prototype, 'on').mockImplementation(function (
+      this: Hls,
+      event: string,
+      cb: (...args: unknown[]) => void,
+    ) {
+      if (event === Hls.Events.ERROR) {
+        hlsErrorHandler = cb as typeof hlsErrorHandler
+      }
+      return this
+    } as unknown as Hls['on'])
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input)
+      if (url === '/emby/Users/u-1') {
+        return jsonRes({ Id: 'u-1', Name: 'Tester', Policy: { IsAdministrator: true } })
+      }
+      if (url === '/emby/Users/u-1/Items/hls-403-1') {
+        return jsonRes({ Id: 'hls-403-1', Name: 'HLS 403 测试片', Type: 'Movie' })
+      }
+      if (url.startsWith('/emby/Items/hls-403-1/PlaybackInfo')) {
+        return jsonRes({
+          PlaySessionId: 'ps-403',
+          MediaSources: [
+            {
+              Id: 'src-403',
+              Container: 'ts',
+              SupportsDirectPlay: false,
+              TranscodingUrl: '/emby/Videos/hls-403-1/master.m3u8?MediaSourceId=src-403',
+              MediaStreams: [{ Index: 0, Type: 'Video', Codec: 'hevc' }],
+            },
+          ],
+        })
+      }
+      if (url.startsWith('/emby/Sessions/Playing')) {
+        return {
+          ok: true,
+          status: 204,
+          headers: new Headers(),
+          json: async () => undefined,
+          text: async () => '',
+        } as Response
+      }
+      return jsonRes({})
+    })
+
+    const renderHlsTest = () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      return render(
+        <QueryClientProvider client={qc}>
+          <AuthProvider>
+            <AudioPlayerProvider>
+              <MemoryRouter initialEntries={['/play/hls-403-1']}>
+                <Routes>
+                  <Route path="/play/:id" element={<PlayerPage />} />
+                </Routes>
+              </MemoryRouter>
+            </AudioPlayerProvider>
+          </AuthProvider>
+        </QueryClientProvider>,
+      )
+    }
+
+    // HTTP 403 -> zero startLoad retries, immediate destroy, shows transcodePermissionRequired
+    const r403 = renderHlsTest()
+    await waitFor(() => {
+      expect(hlsErrorHandler).not.toBeNull()
+    })
+    act(() => {
+      hlsErrorHandler!(Hls.Events.ERROR, {
+        fatal: true,
+        type: Hls.ErrorTypes.NETWORK_ERROR,
+        details: 'manifestLoadError',
+        response: { code: 403 },
+      })
+    })
+    expect(startLoadSpy).not.toHaveBeenCalled()
+    expect(destroySpy).toHaveBeenCalledTimes(1)
+    expect(
+      await screen.findByText(/需要管理员开启转码权限|Requires admin transcoding permission/i),
+    ).toBeInTheDocument()
+    r403.unmount()
+
+    // HTTP 401 -> zero startLoad retries, immediate destroy
+    hlsErrorHandler = null
+    startLoadSpy.mockClear()
+    destroySpy.mockClear()
+    const r401 = renderHlsTest()
+    await waitFor(() => {
+      expect(hlsErrorHandler).not.toBeNull()
+    })
+    act(() => {
+      hlsErrorHandler!(Hls.Events.ERROR, {
+        fatal: true,
+        type: Hls.ErrorTypes.NETWORK_ERROR,
+        details: 'manifestLoadError',
+        response: { code: 401 },
+      })
+    })
+    expect(startLoadSpy).not.toHaveBeenCalled()
+    expect(destroySpy).toHaveBeenCalledTimes(1)
+    expect(await screen.findByText(/无法播放该媒体|Unable to play media/i)).toBeInTheDocument()
+    r401.unmount()
+  })
+
+  it('excludes Audio, AudioBook, Book, and Photo from PlayerPage playlistVideoItems queue', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input)
+      if (url === '/emby/Users/u-1') {
+        return jsonRes({ Id: 'u-1', Name: 'Tester', Policy: { IsAdministrator: true } })
+      }
+      if (url === '/emby/Users/u-1/Items/vid-first') {
+        return jsonRes({ Id: 'vid-first', Name: '第一部影片', Type: 'Movie' })
+      }
+      if (url.startsWith('/emby/Items/vid-first/PlaybackInfo')) {
+        return jsonRes({
+          PlaySessionId: 'ps-pl-filter',
+          MediaSources: [
+            {
+              Id: 'src-first',
+              Container: 'mp4',
+              SupportsDirectPlay: true,
+              MediaStreams: [
+                { Index: 0, Type: 'Video', Codec: 'h264' },
+                { Index: 1, Type: 'Audio', Codec: 'aac' },
+              ],
+            },
+          ],
+        })
+      }
+      if (url.startsWith('/emby/Playlists/pl-mixed/Items')) {
+        return jsonRes({
+          Items: [
+            { Id: 'vid-first', Name: '第一部影片', Type: 'Movie', MediaType: 'Video' },
+            { Id: 'song-1', Name: '插曲', Type: 'Audio', MediaType: 'Audio' },
+            { Id: 'ab-1', Name: '有声书', Type: 'AudioBook', MediaType: 'Audio' },
+            { Id: 'book-1', Name: '原著电子书', Type: 'Book' },
+            { Id: 'photo-1', Name: '剧照', Type: 'Photo' },
+            { Id: 'vid-second', Name: '第二部影片', Type: 'Movie', MediaType: 'Video' },
+          ],
+          TotalRecordCount: 6,
+        })
+      }
+      if (url.startsWith('/emby/Sessions/Playing')) {
+        return {
+          ok: true,
+          status: 204,
+          headers: new Headers(),
+          json: async () => undefined,
+          text: async () => '',
+        } as Response
+      }
+      return jsonRes({})
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <AuthProvider>
+          <AudioPlayerProvider>
+            <MemoryRouter initialEntries={['/play/vid-first?playlistId=pl-mixed']}>
+              <Routes>
+                <Route path="/play/:id" element={<PlayerPage />} />
+              </Routes>
+              <LocationProbe />
+            </MemoryRouter>
+          </AudioPlayerProvider>
+        </AuthProvider>
+      </QueryClientProvider>,
+    )
+
+    const video = container.querySelector('video') as HTMLVideoElement
+    await waitFor(() => {
+      expect(video.src).toContain('MediaSourceId=src-first')
+    })
+
+    // Trigger video ended -> nextUpCountdown should target vid-second (skipping Audio/AudioBook/Book/Photo)
+    fireEvent.ended(video)
+    expect(await screen.findByText('第二部影片')).toBeInTheDocument()
+    expect(screen.queryByText('插曲')).not.toBeInTheDocument()
+    expect(screen.queryByText('有声书')).not.toBeInTheDocument()
+    expect(screen.queryByText('原著电子书')).not.toBeInTheDocument()
+    expect(screen.queryByText('剧照')).not.toBeInTheDocument()
   })
 })

@@ -343,3 +343,56 @@ func TestWatcherSymlinkPolicyAndEscapeBlocked(t *testing.T) {
 		t.Fatalf("expected SymlinkIgnore to drop symlink event, got %v", gotEvents2)
 	}
 }
+
+func TestWatcherCloseCancelsInFlightCallbackWithoutDeadlock(t *testing.T) {
+	root := t.TempDir()
+	entered := make(chan struct{})
+	exited := make(chan struct{})
+
+	w, err := New(func(ctx context.Context, _ string, _ []string) {
+		close(entered)
+		<-ctx.Done()
+		close(exited)
+	}, WithDebounce(20*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := w.WatchLibrary("lib-cancel", []string{root}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trigger a debounced callback directly via scheduleDebounceLocked.
+	w.mu.Lock()
+	w.scheduleDebounceLocked("lib-cancel", filepath.Join(root, "paused.mkv"))
+	w.mu.Unlock()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for in-flight callback to start")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- w.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Watcher.Close returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Watcher.Close deadlocked waiting on in-flight callback")
+	}
+
+	select {
+	case <-exited:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("expected in-flight callback ctx.Done() to cancel and exit")
+	}
+}

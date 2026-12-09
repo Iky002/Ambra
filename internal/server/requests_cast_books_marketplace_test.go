@@ -115,12 +115,57 @@ func TestRequestsCastBooksAndMarketplaceWiring(t *testing.T) {
 		t.Fatalf("GET /Cast/Devices failed: %d %s", castRec.Code, castRec.Body.String())
 	}
 
-	// 7. /Books/{Id}/Manifest is wired (returns 404 for unknown ID)
-	bookReq := httptest.NewRequest(http.MethodGet, "/Books/nonexistent-book/Manifest", nil)
+	// 7. /Books/{Id}/Manifest & /emby/Books/{Id}/Resource/* are wired (returns 404 for unknown ID)
+	bookReq := httptest.NewRequest(http.MethodGet, "/emby/Books/nonexistent-book/Manifest", nil)
 	bookReq.Header.Set("X-Emby-Token", authRes.AccessToken)
 	bookRec := httptest.NewRecorder()
 	srv.Handler.ServeHTTP(bookRec, bookReq)
 	if bookRec.Code != http.StatusNotFound {
-		t.Fatalf("GET /Books/nonexistent-book/Manifest expected 404, got %d %s", bookRec.Code, bookRec.Body.String())
+		t.Fatalf("GET /emby/Books/nonexistent-book/Manifest expected 404, got %d %s", bookRec.Code, bookRec.Body.String())
+	}
+
+	bookResReq := httptest.NewRequest(http.MethodGet, "/emby/Books/nonexistent-book/Resource/OEBPS/images/pic.jpg", nil)
+	bookResReq.Header.Set("X-Emby-Token", authRes.AccessToken)
+	bookResRec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(bookResRec, bookResReq)
+	if bookResRec.Code != http.StatusNotFound {
+		t.Fatalf("GET /emby/Books/.../Resource/... expected 404, got %d %s", bookResRec.Code, bookResRec.Body.String())
+	}
+
+	// 8. POST /emby/Cast/Control must reach cast.Handler (400 bad request for empty body, NEVER 404 from EmbyPrefixAndCase lowercasing Control)
+	castCtrlReq := httptest.NewRequest(http.MethodPost, "/emby/Cast/Control", bytes.NewReader([]byte(`{}`)))
+	castCtrlReq.Header.Set("Content-Type", "application/json")
+	castCtrlReq.Header.Set("X-Emby-Token", authRes.AccessToken)
+	castCtrlRec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(castCtrlRec, castCtrlReq)
+	if castCtrlRec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /emby/Cast/Control expected 400 (routed to cast handler), got %d %s", castCtrlRec.Code, castCtrlRec.Body.String())
+	}
+
+	// 9. /emby/Cast/Devices/{Id}/Status & DELETE /emby/Cast/Devices/{Id} preserve dynamic ID matching canonicalSegments ("default")
+	castStatusReq := httptest.NewRequest(http.MethodGet, "/emby/Cast/Devices/default/Status", nil)
+	castStatusReq.Header.Set("X-Emby-Token", authRes.AccessToken)
+	castStatusRec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(castStatusRec, castStatusReq)
+	if castStatusRec.Code != http.StatusNotFound {
+		t.Fatalf("GET /emby/Cast/Devices/default/Status expected 404 (unknown device), got %d %s", castStatusRec.Code, castStatusRec.Body.String())
+	}
+
+	// 10. POST /emby/Requests/SyncAvailable & POST /emby/Requests/Arr/Test route through /emby/
+	syncAvailReq := httptest.NewRequest(http.MethodPost, "/emby/Requests/SyncAvailable", nil)
+	syncAvailReq.Header.Set("X-Emby-Token", authRes.AccessToken)
+	syncAvailRec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(syncAvailRec, syncAvailReq)
+	if syncAvailRec.Code != http.StatusOK {
+		t.Fatalf("POST /emby/Requests/SyncAvailable expected 200, got %d %s", syncAvailRec.Code, syncAvailRec.Body.String())
+	}
+
+	arrTestReq := httptest.NewRequest(http.MethodPost, "/emby/Requests/Arr/Test", bytes.NewReader([]byte(`{"target":"sonarr"}`)))
+	arrTestReq.Header.Set("Content-Type", "application/json")
+	arrTestReq.Header.Set("X-Emby-Token", authRes.AccessToken)
+	arrTestRec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(arrTestRec, arrTestReq)
+	if arrTestRec.Code != http.StatusBadGateway && arrTestRec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /emby/Requests/Arr/Test expected 502/400 (routed to requests handler), got %d %s", arrTestRec.Code, arrTestRec.Body.String())
 	}
 }

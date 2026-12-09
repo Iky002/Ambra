@@ -400,15 +400,55 @@ func (h *Handler) expireStreamLease(key string, target *liveStreamLease) {
 	}
 }
 
+func effectiveLiveTVStreamLimit(globalLimit, userLimit int) int {
+	if globalLimit > 0 && userLimit > 0 {
+		if userLimit < globalLimit {
+			return userLimit
+		}
+		return globalLimit
+	}
+	if userLimit > 0 {
+		return userLimit
+	}
+	return globalLimit
+}
+
+func (h *Handler) effectiveStreamLimitForRequest(r *http.Request, fallbackUID string) int {
+	globalLimit := 0
+	if h != nil && h.cfg != nil {
+		globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
+	}
+	userLimit := 0
+	if h != nil {
+		pol, isAdmin, hasAuth := h.callerUserPolicy(r)
+		if hasAuth {
+			if !isAdmin {
+				userLimit = pol.SimultaneousStreamLimit
+			}
+		} else if strings.TrimSpace(fallbackUID) != "" {
+			if ur := h.getUserRepo(); ur != nil {
+				ctx := context.Background()
+				if r != nil {
+					ctx = r.Context()
+				}
+				if u, err := ur.GetUserByID(ctx, guid.Normalize(fallbackUID)); err == nil && u != nil && !u.IsAdmin && !u.Policy.IsAdministrator {
+					userLimit = u.Policy.SimultaneousStreamLimit
+				}
+			}
+		}
+	}
+	return effectiveLiveTVStreamLimit(globalLimit, userLimit)
+}
+
 func (h *Handler) touchOrAcquireLiveStreamLease(r *http.Request, channelID string, sessionIAT int64, uid string) bool {
-	if h == nil || h.cfg == nil {
+	if h == nil {
 		return true
 	}
 	mgr := h.getTranscodeManager()
 	if mgr == nil {
 		return true
 	}
-	limit := h.cfg.Snapshot().SimultaneousStreamLimit
+	limit := h.effectiveStreamLimitForRequest(r, uid)
 	if limit <= 0 {
 		return true
 	}
@@ -510,14 +550,14 @@ func (h *Handler) getTranscodeManager() *transcode.Manager {
 
 func (h *Handler) tryAcquireLiveStreamSlot(r *http.Request, channelID string) (func(), bool) {
 	noop := func() {}
-	if h == nil || h.cfg == nil {
+	if h == nil {
 		return noop, true
 	}
 	mgr := h.getTranscodeManager()
 	if mgr == nil {
 		return noop, true
 	}
-	limit := h.cfg.Snapshot().SimultaneousStreamLimit
+	limit := h.effectiveStreamLimitForRequest(r, "")
 	if limit <= 0 {
 		return noop, true
 	}
@@ -2103,6 +2143,31 @@ func (h *Handler) canCallerTranscodeVideo(r *http.Request) bool {
 	return pol.EnableVideoPlaybackTranscoding
 }
 
+func (h *Handler) canCallerTranscodeAudio(r *http.Request) bool {
+	pol, isAdmin, hasAuth := h.callerUserPolicy(r)
+	if !hasAuth || isAdmin {
+		return true
+	}
+	return pol.EnableAudioPlaybackTranscoding
+}
+
+func isExplicitAudioTranscodeRequest(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	q := r.URL.Query()
+	if v := strings.TrimSpace(q.Get("AudioOnly")); v == "1" || strings.EqualFold(v, "true") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(q.Get("VideoCodec")), "none") {
+		return true
+	}
+	if ac := strings.TrimSpace(q.Get("AudioCodec")); ac != "" && !strings.EqualFold(ac, "copy") {
+		return true
+	}
+	return false
+}
+
 func (h *Handler) handleChannelHLSMaster(w http.ResponseWriter, r *http.Request) {
 	if !isTranscodeRequested(r) || h.transcodeMgr == nil {
 		h.handleStreamChannel(w, r)
@@ -2139,6 +2204,10 @@ func (h *Handler) prepareChannelTranscodeRequest(w http.ResponseWriter, r *http.
 		httpx.Error(w, http.StatusForbidden, "Video transcoding is disabled for this user")
 		return nil, transcode.SessionParams{}, nil, nil, false
 	}
+	if !h.canCallerTranscodeAudio(r) && isExplicitAudioTranscodeRequest(r) {
+		httpx.Error(w, http.StatusForbidden, "Audio transcoding is disabled for this user")
+		return nil, transcode.SessionParams{}, nil, nil, false
+	}
 
 	if isCatchupTranscodeRequested(r) {
 		catchupURL, start, end, now, allowPrivateLAN, errMsg := h.parseAndValidateCatchupRequest(r, ch)
@@ -2173,15 +2242,13 @@ func (h *Handler) prepareChannelTranscodeRequest(w http.ResponseWriter, r *http.
 		params, childQ := h.buildChannelTranscodeParams(r, cand)
 		sessKey := transcode.SessionKey(params)
 		releaseSlot := func() {}
-		if h.cfg != nil {
-			if limit := h.cfg.Snapshot().SimultaneousStreamLimit; limit > 0 {
-				rel, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, sessKey)
-				if !allowed {
-					httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
-					return nil, transcode.SessionParams{}, nil, nil, false
-				}
-				releaseSlot = rel
+		if limit := h.effectiveStreamLimitForRequest(r, ""); limit > 0 {
+			rel, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, sessKey)
+			if !allowed {
+				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
+				return nil, transcode.SessionParams{}, nil, nil, false
 			}
+			releaseSlot = rel
 		}
 		if _, acquired := h.tryAcquireTunerLease(cand.TunerHostId, "transcode:"+sessKey, leaseTTL, false); acquired {
 			h.transcodeMgr.TouchSession(sessKey)
@@ -2223,6 +2290,18 @@ func (h *Handler) buildChannelTranscodeParams(r *http.Request, ch *ChannelInfo) 
 			aBitrate = v
 		}
 	}
+	audioCodec := "aac"
+	rawAudioCodec := strings.TrimSpace(q.Get("AudioCodec"))
+	if !h.canCallerTranscodeAudio(r) {
+		audioCodec = "copy"
+	} else if rawAudioCodec != "" {
+		switch strings.ToLower(rawAudioCodec) {
+		case "copy", "aac", "mp3", "opus", "ac3", "eac3", "flac":
+			audioCodec = strings.ToLower(rawAudioCodec)
+		default:
+			audioCodec = "aac"
+		}
+	}
 	allowLAN := h.channelAllowsPrivateLANForChannel(ch)
 	params := transcode.SessionParams{
 		PlaySessionID:      playSessionID,
@@ -2232,7 +2311,7 @@ func (h *Handler) buildChannelTranscodeParams(r *http.Request, ch *ChannelInfo) 
 		MediaSourceID:      ch.Id,
 		InputPath:          strings.TrimSpace(ch.StreamUrl),
 		VideoCodec:         "h264",
-		AudioCodec:         "aac",
+		AudioCodec:         audioCodec,
 		VideoBitrate:       vBitrate,
 		AudioBitrate:       aBitrate,
 		AudioChannels:      2,
@@ -2249,6 +2328,9 @@ func (h *Handler) buildChannelTranscodeParams(r *http.Request, ch *ChannelInfo) 
 	childQ.Set("transcode", "true")
 	childQ.Set("PlaySessionId", playSessionID)
 	childQ.Set("DeviceId", deviceID)
+	if rawAudioCodec != "" {
+		childQ.Set("AudioCodec", audioCodec)
+	}
 	if raw := strings.TrimSpace(q.Get("VideoBitrate")); raw != "" {
 		childQ.Set("VideoBitrate", raw)
 	}
@@ -3743,24 +3825,36 @@ func (h *Handler) handleUpdateTimer(w http.ResponseWriter, r *http.Request) {
 			if existingStatus == "" {
 				existingStatus = "New"
 			}
+			switch strings.ToLower(existingStatus) {
+			case "inprogress", "completed", "failed", "cancelled":
+				h.mu.Unlock()
+				httpx.Error(w, http.StatusConflict, "cannot modify an in-progress or terminal timer")
+				return
+			}
 			requestedStatus := strings.TrimSpace(upd.Status)
-			if requestedStatus == "" {
-				upd.Status = existing.Status
-			} else if strings.EqualFold(requestedStatus, existingStatus) {
-				upd.Status = existing.Status
+			if strings.EqualFold(existingStatus, "New") {
+				switch strings.ToLower(requestedStatus) {
+				case "":
+					upd.Status = existingStatus
+				case "new":
+					upd.Status = "New"
+				case "cancelled":
+					upd.Status = "Cancelled"
+				default:
+					h.mu.Unlock()
+					httpx.Error(w, http.StatusBadRequest, "invalid status transition for pending timer")
+					return
+				}
 			} else {
-				switch strings.ToLower(existingStatus) {
-				case "inprogress", "completed", "failed", "cancelled":
+				if requestedStatus == "" || strings.EqualFold(requestedStatus, existingStatus) {
+					upd.Status = existing.Status
+				} else if strings.EqualFold(requestedStatus, "Cancelled") {
+					upd.Status = "Cancelled"
+				} else {
 					h.mu.Unlock()
-					httpx.Error(w, http.StatusConflict, "cannot mutate status of an in-progress or terminal timer")
+					httpx.Error(w, http.StatusBadRequest, "invalid timer status transition")
 					return
 				}
-				if strings.EqualFold(requestedStatus, "New") {
-					h.mu.Unlock()
-					httpx.Error(w, http.StatusBadRequest, "cannot transition timer status back to New")
-					return
-				}
-				upd.Status = requestedStatus
 			}
 			if upd.StartDate.IsZero() {
 				upd.StartDate = existing.StartDate

@@ -5,6 +5,7 @@ import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { saveAuth } from '../../api/client'
 import { AddToCollectionModal } from '../../components/media/AddToCollectionModal'
+import { AudioPlayerProvider } from '../../context/AudioPlayerContext'
 import { AuthProvider, useAuth } from '../../context/AuthContext'
 import { loadPlaybackPrefs } from '../../player/playbackPrefs'
 import { canEditPlaylist, CollectionsPage } from '../CollectionsPage'
@@ -548,5 +549,102 @@ describe('Batch 3B Web UI 功能测试 (P1-3 / P1-4 / P1-6 / P2-3)', () => {
     expect(await screen.findByText('Alice 的专属片单')).toBeInTheDocument()
     expect(screen.queryByText('系统遗留无主片单')).not.toBeInTheDocument()
     expect(screen.queryByText('Bob 的公开片单')).not.toBeInTheDocument()
+  })
+
+  it('CollectionsPage Play All routes AudioBook playlists to AudioPlayer and excludes Book/Photo/audio when picking firstVideo', async () => {
+    const user = userEvent.setup()
+    const audioPlaySpy = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
+    vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => undefined)
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input)
+      if (url === '/emby/Users/u-1') {
+        return jsonRes({ Id: 'u-1', Name: 'Alice', Policy: { IsAdministrator: false } })
+      }
+      if (url === '/emby/Users/u-1/Items/pl-audiobook') {
+        return jsonRes({ Id: 'pl-audiobook', Name: '有声书清单', Type: 'Playlist' })
+      }
+      if (url.startsWith('/emby/Playlists/pl-audiobook/Items')) {
+        return jsonRes({
+          Items: [
+            { Id: 'ab-1', Name: '三体有声书', Type: 'AudioBook', MediaType: 'Audio' },
+            { Id: 'ab-2', Name: '黑暗森林有声书', Type: 'AudioBook', MediaType: 'Audio' },
+          ],
+          TotalRecordCount: 2,
+        })
+      }
+      if (url === '/emby/Users/u-1/Items/pl-mixed-video') {
+        return jsonRes({ Id: 'pl-mixed-video', Name: '混合片单', Type: 'Playlist' })
+      }
+      if (url.startsWith('/emby/Playlists/pl-mixed-video/Items')) {
+        return jsonRes({
+          Items: [
+            { Id: 'book-1', Name: '原著小说', Type: 'Book' },
+            { Id: 'photo-1', Name: '剧照', Type: 'Photo' },
+            { Id: 'ab-mid', Name: '有声导读', Type: 'AudioBook', MediaType: 'Audio' },
+            { Id: 'movie-real', Name: '正片电影', Type: 'Movie', MediaType: 'Video' },
+          ],
+          TotalRecordCount: 4,
+        })
+      }
+      if (url === '/emby/Users/u-1/Items/pl-books-only') {
+        return jsonRes({ Id: 'pl-books-only', Name: '纯图文清单', Type: 'Playlist' })
+      }
+      if (url.startsWith('/emby/Playlists/pl-books-only/Items')) {
+        return jsonRes({
+          Items: [
+            { Id: 'book-only', Name: '电子书', Type: 'Book' },
+            { Id: 'photo-only', Name: '照片', Type: 'Photo' },
+          ],
+          TotalRecordCount: 2,
+        })
+      }
+      return jsonRes({ Items: [], TotalRecordCount: 0 })
+    })
+
+    const renderCollectionRoute = (initialPath: string) => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      return render(
+        <QueryClientProvider client={qc}>
+          <AuthProvider>
+            <AudioPlayerProvider>
+              <MemoryRouter initialEntries={[initialPath]}>
+                <Routes>
+                  <Route path="/collections/:id" element={<CollectionsPage />} />
+                  <Route path="/play/:id" element={<LocationProbe />} />
+                </Routes>
+              </MemoryRouter>
+            </AudioPlayerProvider>
+          </AuthProvider>
+        </QueryClientProvider>,
+      )
+    }
+
+    // 1. AudioBook playlist -> plays via AudioPlayer instead of navigating to /play/
+    const r1 = renderCollectionRoute('/collections/pl-audiobook')
+    expect(await screen.findByText('三体有声书')).toBeInTheDocument()
+    audioPlaySpy.mockClear()
+    await user.click(screen.getByRole('button', { name: '播放全部' }))
+    await waitFor(() => {
+      expect(audioPlaySpy).toHaveBeenCalled()
+    })
+    expect(screen.queryByTestId('location-probe')).not.toBeInTheDocument()
+    r1.unmount()
+
+    // 2. Mixed [Book, Photo, AudioBook, Movie] -> skips Book/Photo/AudioBook and navigates to Movie
+    const r2 = renderCollectionRoute('/collections/pl-mixed-video')
+    expect(await screen.findByText('正片电影')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '播放全部' }))
+    expect(await screen.findByTestId('location-probe')).toHaveTextContent(
+      '/play/movie-real?playlistId=pl-mixed-video',
+    )
+    r2.unmount()
+
+    // 3. Pure [Book, Photo] playlist -> must NOT navigate to /play/book-only
+    const r3 = renderCollectionRoute('/collections/pl-books-only')
+    expect(await screen.findByText('电子书')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '播放全部' }))
+    expect(screen.queryByTestId('location-probe')).not.toBeInTheDocument()
+    r3.unmount()
   })
 })

@@ -290,9 +290,11 @@ func (h *Handler) Verify2FA(w http.ResponseWriter, r *http.Request) {
 
 type disable2FARequest struct {
 	CurrentPw string `json:"CurrentPw"`
+	Code      string `json:"Code"`
+	TotpCode  string `json:"TotpCode"`
 }
 
-// Disable2FA handles POST /Users/{Id}/2FA/Disable (self with CurrentPw OR admin).
+// Disable2FA handles POST /Users/{Id}/2FA/Disable (self with CurrentPw or live 2FA/recovery code, OR admin acting on another user).
 func (h *Handler) Disable2FA(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	ac, ok := middleware.AuthFromContext(r.Context())
@@ -317,14 +319,11 @@ func (h *Handler) Disable2FA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if isSelf || !ac.IsAdmin() {
-		var req disable2FARequest
+	requireCurrentPw := isSelf || !ac.IsAdmin()
+	var req disable2FARequest
+	if requireCurrentPw {
 		if err := httpx.DecodeJSONLimit(r, &req, 16<<10); err != nil {
 			httpx.Error(w, http.StatusBadRequest, "invalid request body")
-			return
-		}
-		if !verifyUserPassword(u, req.CurrentPw, "") {
-			httpx.Error(w, http.StatusBadRequest, "Current password is incorrect")
 			return
 		}
 	} else if r.Body != nil {
@@ -332,12 +331,42 @@ func (h *Handler) Disable2FA(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 16<<10))
 	}
 
+	now := h.now()
 	h.twoFAMu.Lock()
+	defer h.twoFAMu.Unlock()
+
+	if requireCurrentPw && !verifyUserPassword(u, req.CurrentPw, "") {
+		code := strings.TrimSpace(req.Code)
+		if code == "" {
+			code = strings.TrimSpace(req.TotpCode)
+		}
+		codeOK := false
+		if code != "" {
+			st, loadErr := h.load2FAStateLocked(r.Context(), targetID)
+			if loadErr != nil {
+				httpx.Error(w, http.StatusInternalServerError, "failed to load 2FA state")
+				return
+			}
+			if st.Enabled && strings.TrimSpace(st.Secret) != "" {
+				if step, matched := auth.VerifyTOTPCodeStep(st.Secret, code, now); matched {
+					if st.LastUsedStep == 0 || step > st.LastUsedStep {
+						codeOK = true
+					}
+				} else if _, matched := auth.VerifyRecoveryCode(code, st.RecoveryCodeHashes); matched {
+					codeOK = true
+				}
+			}
+		}
+		if !codeOK {
+			httpx.Error(w, http.StatusBadRequest, "Current password or valid two-factor code is required")
+			return
+		}
+	}
+
 	err = h.save2FAStateLocked(r.Context(), targetID, user2FAState{
 		Enabled:   false,
-		UpdatedAt: h.now().Unix(),
+		UpdatedAt: now.Unix(),
 	})
-	h.twoFAMu.Unlock()
 	if err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "failed to disable 2FA")
 		return

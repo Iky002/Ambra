@@ -755,7 +755,8 @@ func (h *Handler) serveLiveRecordingDynamicHLS(
 		segContainer = "ts"
 	}
 	vCodec := sanitizeLiveRecVideoCodec(q.Get("VideoCodec"))
-	aCodec := sanitizeLiveRecAudioCodec(q.Get("AudioCodec"))
+	rawAudioCodec := strings.TrimSpace(q.Get("AudioCodec"))
+	aCodec := sanitizeLiveRecAudioCodec(rawAudioCodec)
 
 	pol, isAdminCaller, hasAuth := h.callerPolicy(r)
 	if hasAuth && !isAdminCaller {
@@ -772,9 +773,13 @@ func (h *Handler) serveLiveRecordingDynamicHLS(
 			writeCompatExtForbidden(w, r, isHead, "Video playback transcoding is disabled for this user")
 			return
 		}
-		if !strings.EqualFold(aCodec, "copy") && !pol.EnableAudioPlaybackTranscoding {
-			writeCompatExtForbidden(w, r, isHead, "Audio playback transcoding is disabled for this user")
-			return
+		if !pol.EnableAudioPlaybackTranscoding {
+			if rawAudioCodec == "" {
+				aCodec = "copy"
+			} else if !strings.EqualFold(aCodec, "copy") {
+				writeCompatExtForbidden(w, r, isHead, "Audio playback transcoding is disabled for this user")
+				return
+			}
 		}
 	}
 

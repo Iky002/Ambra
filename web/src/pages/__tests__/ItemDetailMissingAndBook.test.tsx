@@ -154,6 +154,12 @@ describe('ItemDetailPage v0.19.0 features (Book Read Now, Missing Episodes, Miss
     expect(screen.getByTestId('missing-collection-list').textContent).toContain(
       'The Dark Knight Rises',
     )
+
+    // BoxSet pages must NOT render Play/Resume, Watch Together, Download, or Offline Transcode buttons
+    expect(screen.queryByRole('button', { name: /^(Play|Resume)$/i })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Watch Together/i })).toBeNull()
+    expect(screen.queryByRole('link', { name: /^Download$/i })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Offline Transcode/i })).toBeNull()
   })
 
   it('plays AudioBook via AudioPlayer instead of navigating to video player and hides Play/OfflineTranscode for Photo items', async () => {

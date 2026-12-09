@@ -358,16 +358,23 @@ func TestQuickConnectPerIPRateLimitAndEdgeCases(t *testing.T) {
 	xffWithRealIP.RemoteAddr = "10.0.0.1:4321"
 	xffWithRealIP.Header.Set("X-Forwarded-For", "not-an-ip, 203.0.113.55:8080, 10.0.0.2")
 	xffWithRealIP.Header.Set("X-Real-IP", "203.0.113.77")
-	if got := clientIP(xffWithRealIP); got != "203.0.113.77" {
-		t.Fatalf("clientIP X-Real-IP precedence = %q, want 203.0.113.77", got)
+	if got := clientIP(xffWithRealIP); got != "203.0.113.55" {
+		t.Fatalf("clientIP X-Forwarded-For precedence = %q, want 203.0.113.55", got)
 	}
 
 	xriReq := httptest.NewRequest(http.MethodPost, "/", nil)
 	xriReq.RemoteAddr = "10.0.0.1:4321"
-	xriReq.Header.Set("X-Forwarded-For", "invalid-only")
 	xriReq.Header.Set("X-Real-IP", "203.0.113.77:9000")
 	if got := clientIP(xriReq); got != "203.0.113.77" {
 		t.Fatalf("clientIP X-Real-IP = %q, want 203.0.113.77", got)
+	}
+
+	invalidXffReq := httptest.NewRequest(http.MethodPost, "/", nil)
+	invalidXffReq.RemoteAddr = "10.0.0.1:4321"
+	invalidXffReq.Header.Set("X-Forwarded-For", "invalid-only")
+	invalidXffReq.Header.Set("X-Real-IP", "203.0.113.77:9000")
+	if got := clientIP(invalidXffReq); got != "10.0.0.1" {
+		t.Fatalf("clientIP invalid XFF fail-closed = %q, want 10.0.0.1", got)
 	}
 }
 

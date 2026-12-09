@@ -152,11 +152,11 @@ func TestSetTrustedProxiesAndAdvancedHeaders(t *testing.T) {
 		t.Fatal("unparseable RemoteAddr must not be treated as LAN")
 	}
 
-	// Multiple X-Forwarded-For headers + invalid token inside XFF
+	// Multiple X-Forwarded-For headers with garbage to the LEFT of the real client IP still resolves cleanly
 	reqMulti := httptest.NewRequest(http.MethodGet, "/", nil)
 	reqMulti.RemoteAddr = "127.0.0.1:44321"
 	reqMulti.Header.Add("X-Forwarded-For", "1.1.1.1, garbage")
-	reqMulti.Header.Add("X-Forwarded-For", "198.51.100.99, 127.0.0.1, invalid")
+	reqMulti.Header.Add("X-Forwarded-For", "198.51.100.99, 127.0.0.1")
 	if got := ClientIP(reqMulti); got != "198.51.100.99" {
 		t.Fatalf("expected rightmost untrusted IP across multi XFF headers, got %q", got)
 	}
@@ -178,13 +178,21 @@ func TestSetTrustedProxiesAndAdvancedHeaders(t *testing.T) {
 		t.Fatalf("expected rightmost valid hop ::1, got %q", got)
 	}
 
-	// XFF has only invalid entries, falls back to X-Real-IP
+	// XFF with unparseable rightmost hop fails closed to remoteAddr (does not fall back to X-Real-IP)
 	reqInvalidXFF := httptest.NewRequest(http.MethodGet, "/", nil)
 	reqInvalidXFF.RemoteAddr = "127.0.0.1:1111"
 	reqInvalidXFF.Header.Set("X-Forwarded-For", "not-an-ip, ???")
 	reqInvalidXFF.Header.Set("X-Real-IP", "[2001:db8::9]")
-	if got := ClientIP(reqInvalidXFF); got != "2001:db8::9" {
-		t.Fatalf("expected fallback to X-Real-IP 2001:db8::9, got %q", got)
+	if got := ClientIP(reqInvalidXFF); got != "127.0.0.1" {
+		t.Fatalf("expected fail-closed remoteAddr 127.0.0.1 for invalid XFF, got %q", got)
+	}
+
+	// Without XFF/Forwarded, bracketed IPv6 X-Real-IP is resolved
+	reqRealIPv6 := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqRealIPv6.RemoteAddr = "127.0.0.1:1111"
+	reqRealIPv6.Header.Set("X-Real-IP", "[2001:db8::9]")
+	if got := ClientIP(reqRealIPv6); got != "2001:db8::9" {
+		t.Fatalf("expected X-Real-IP 2001:db8::9 when no XFF/Forwarded present, got %q", got)
 	}
 
 	// parseAddrString empty string check
@@ -329,3 +337,52 @@ func TestIsLocalOrLANRequestSpoofedCFConnectingIPWithWANXFF(t *testing.T) {
 		t.Fatal("expected IsLocalOrLANRequest=true when both CF-Connecting-IP and XFF rightmost non-trusted hop are LAN")
 	}
 }
+
+func TestClientIPXFFPrecedenceAndFailClosedUnparseableRightmostHop(t *testing.T) {
+	SetTrustedProxies([]string{"127.0.0.1"})
+	SetLocalNetworkSubnets(nil)
+	t.Cleanup(func() {
+		SetTrustedProxies(nil)
+		SetLocalNetworkSubnets(nil)
+	})
+
+	// (a) X-Forwarded-For takes precedence over spoofed X-Real-IP / CF-Connecting-IP in ClientIP(r).
+	reqXFFWins := httptest.NewRequest(http.MethodPost, "/Users/AuthenticateByName", nil)
+	reqXFFWins.RemoteAddr = "127.0.0.1:44330"
+	reqXFFWins.Header.Set("X-Real-IP", "192.168.1.10")
+	reqXFFWins.Header.Set("CF-Connecting-IP", "10.0.0.5")
+	reqXFFWins.Header.Set("X-Forwarded-For", "198.51.100.1, 203.0.113.42")
+	if got := ClientIP(reqXFFWins); got != "203.0.113.42" {
+		t.Fatalf("expected X-Forwarded-For 203.0.113.42 to beat spoofed X-Real-IP/CF-Connecting-IP, got %q", got)
+	}
+	if IsLocalOrLANRequest(reqXFFWins) {
+		t.Fatal("expected IsLocalOrLANRequest=false for WAN X-Forwarded-For")
+	}
+
+	// (b) Unparseable rightmost hop in X-Forwarded-For or Forwarded fails closed!
+	failClosedCases := []struct {
+		name string
+		hdr  string
+		val  string
+	}{
+		{"xff_unknown", "X-Forwarded-For", "192.168.1.50, unknown"},
+		{"xff_hidden_then_proxy", "X-Forwarded-For", "192.168.1.50, _hidden, 127.0.0.1"},
+		{"forwarded_unknown", "Forwarded", "for=192.168.1.50, for=unknown"},
+		{"forwarded_hidden_then_proxy", "Forwarded", "for=192.168.1.50, for=_hidden, for=127.0.0.1"},
+		{"forwarded_missing_for_param", "Forwarded", "for=192.168.1.50, proto=https"},
+	}
+	for _, tc := range failClosedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = "127.0.0.1:44331"
+			req.Header.Set(tc.hdr, tc.val)
+			if got := ClientIP(req); got != "127.0.0.1" {
+				t.Fatalf("%s: expected ClientIP to fail closed to proxy remoteAddr 127.0.0.1, got %q", tc.name, got)
+			}
+			if IsLocalOrLANRequest(req) {
+				t.Fatalf("%s: expected IsLocalOrLANRequest=false on unparseable rightmost hop", tc.name)
+			}
+		})
+	}
+}
+

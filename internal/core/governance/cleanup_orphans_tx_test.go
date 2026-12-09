@@ -103,3 +103,84 @@ func TestCleanupOrphansDoesNotHoldWriterLockDuringStatAndDeletesChildExtras(t *t
 		t.Fatalf("expected scrape_audit_queue entries for orphan and child extra removed, got %+v", audits)
 	}
 }
+
+func TestCleanupOrphansPhase2TOCTOUGuard(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := sqlite.Open(filepath.Join(tmpDir, "gov_cleanup_toctou.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	repo := sqlite.NewLibraryRepo(st)
+	svc, err := NewService(Options{Store: st, LibraryRepo: repo})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	libDir := filepath.Join(tmpDir, "movies")
+	if err := os.MkdirAll(libDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lib, err := repo.CreateLibrary(ctx, "Movies", "movies", []string{libDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	liveFile := filepath.Join(libDir, "reappeared.mkv")
+	if err := os.WriteFile(liveFile, []byte("live"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	itemPathChanged := &sqlite.ItemRecord{ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video", Name: "PathChanged", Path: filepath.Join(libDir, "missing1.mkv")}
+	itemSourcesChanged := &sqlite.ItemRecord{ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video", Name: "SourcesChanged", Path: filepath.Join(libDir, "missing2.mkv")}
+	itemBecameStrm := &sqlite.ItemRecord{ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video", Name: "BecameStrm", Path: filepath.Join(libDir, "missing3.mkv")}
+	itemBecameFolder := &sqlite.ItemRecord{ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video", Name: "BecameFolder", Path: filepath.Join(libDir, "missing4.mkv")}
+	itemStillOrphan := &sqlite.ItemRecord{ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video", Name: "StillOrphan", Path: filepath.Join(libDir, "missing5.mkv")}
+
+	for _, rec := range []*sqlite.ItemRecord{itemPathChanged, itemSourcesChanged, itemBecameStrm, itemBecameFolder, itemStillOrphan} {
+		if err := repo.UpsertItem(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Simulate concurrent mutations occurring AFTER Phase 1 scan and BEFORE Phase 2 delete tx!
+	svc.beforeOrphanDeleteTx = func() {
+		if _, err := st.Writer.ExecContext(ctx, `UPDATE items SET path = ? WHERE id = ?`, liveFile, itemPathChanged.ID); err != nil {
+			t.Errorf("mutate itemPathChanged: %v", err)
+		}
+		if _, err := st.Writer.ExecContext(ctx, `INSERT INTO item_media_sources (id, item_id, name, path, protocol, is_remote) VALUES (?, ?, 'live', ?, 'File', 0)`, guid.New(), itemSourcesChanged.ID, liveFile); err != nil {
+			t.Errorf("mutate itemSourcesChanged: %v", err)
+		}
+		if _, err := st.Writer.ExecContext(ctx, `UPDATE items SET is_strm = 1 WHERE id = ?`, itemBecameStrm.ID); err != nil {
+			t.Errorf("mutate itemBecameStrm: %v", err)
+		}
+		if _, err := st.Writer.ExecContext(ctx, `UPDATE items SET is_folder = 1 WHERE id = ?`, itemBecameFolder.ID); err != nil {
+			t.Errorf("mutate itemBecameFolder: %v", err)
+		}
+	}
+
+	res, err := svc.CleanupOrphans(ctx, []string{
+		itemPathChanged.ID,
+		itemSourcesChanged.ID,
+		itemBecameStrm.ID,
+		itemBecameFolder.ID,
+		itemStillOrphan.ID,
+	})
+	if err != nil {
+		t.Fatalf("CleanupOrphans: %v", err)
+	}
+	if res.Deleted != 1 || len(res.DeletedIDs) != 1 || res.DeletedIDs[0] != itemStillOrphan.ID {
+		t.Fatalf("expected ONLY itemStillOrphan deleted, got %+v", res)
+	}
+
+	for _, keep := range []*sqlite.ItemRecord{itemPathChanged, itemSourcesChanged, itemBecameStrm, itemBecameFolder} {
+		if _, err := repo.GetItemRecordByID(ctx, keep.ID); err != nil {
+			t.Fatalf("expected mutated item %s (%s) to be skipped cleanly and preserved, err=%v", keep.Name, keep.ID, err)
+		}
+	}
+	if _, err := repo.GetItemRecordByID(ctx, itemStillOrphan.ID); err == nil {
+		t.Fatalf("expected unchanged orphan itemStillOrphan to be deleted")
+	}
+}

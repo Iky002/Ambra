@@ -331,7 +331,7 @@ func (h *Handler) canPlayMedia(r *http.Request) bool {
 	return pol.EnableMediaPlayback
 }
 
-func (h *Handler) authorizeAndAcquireHLS(w http.ResponseWriter, r *http.Request, item *sqlite.ItemRecord, params transcode.SessionParams) (func(), bool) {
+func (h *Handler) authorizeAndAcquireHLS(w http.ResponseWriter, r *http.Request, item *sqlite.ItemRecord, params *transcode.SessionParams) (func(), bool) {
 	noop := func() {}
 	if pol, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
 		if !pol.EnableMediaPlayback {
@@ -358,10 +358,14 @@ func (h *Handler) authorizeAndAcquireHLS(w http.ResponseWriter, r *http.Request,
 				httpx.Error(w, http.StatusForbidden, "video playback transcoding is disabled for this user")
 				return nil, false
 			}
-			audioCodec := strings.TrimSpace(params.AudioCodec)
-			if audioCodec != "" && !strings.EqualFold(audioCodec, "copy") && !pol.EnableAudioPlaybackTranscoding {
-				httpx.Error(w, http.StatusForbidden, "audio playback transcoding is disabled for this user")
-				return nil, false
+			if !pol.EnableAudioPlaybackTranscoding {
+				audioCodec := strings.TrimSpace(params.AudioCodec)
+				if audioCodec == "" {
+					params.AudioCodec = "copy"
+				} else if !strings.EqualFold(audioCodec, "copy") {
+					httpx.Error(w, http.StatusForbidden, "audio playback transcoding is disabled for this user")
+					return nil, false
+				}
 			}
 		}
 	}
@@ -375,7 +379,7 @@ func (h *Handler) authorizeAndAcquireHLS(w http.ResponseWriter, r *http.Request,
 			userLimit = pol.SimultaneousStreamLimit
 		}
 		if limit := effectiveStreamLimit(globalLimit, userLimit); limit > 0 {
-			release, ok := h.mgr.TryAcquireStreamSlot(limit, transcode.SessionKey(params))
+			release, ok := h.mgr.TryAcquireStreamSlot(limit, transcode.SessionKey(*params))
 			if !ok {
 				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
 				return nil, false
@@ -517,7 +521,7 @@ func (h *Handler) handleMasterPlaylist(w http.ResponseWriter, r *http.Request) {
 		params = h.mgr.ApplyEncodingOptions(params)
 	}
 	promoteAV1SegmentContainer(&params)
-	releaseSlot, ok := h.authorizeAndAcquireHLS(w, r, item, params)
+	releaseSlot, ok := h.authorizeAndAcquireHLS(w, r, item, &params)
 	if !ok {
 		return
 	}
@@ -619,7 +623,7 @@ func (h *Handler) handleMediaPlaylist(w http.ResponseWriter, r *http.Request) {
 		params = h.mgr.ApplyEncodingOptions(params)
 	}
 	promoteAV1SegmentContainer(&params)
-	releaseSlot, ok := h.authorizeAndAcquireHLS(w, r, item, params)
+	releaseSlot, ok := h.authorizeAndAcquireHLS(w, r, item, &params)
 	if !ok {
 		return
 	}
@@ -803,7 +807,7 @@ func (h *Handler) handleSegment(w http.ResponseWriter, r *http.Request) {
 		writeHLSSourceError(w, item, strmErr)
 		return
 	}
-	releaseSlot, ok := h.authorizeAndAcquireHLS(w, r, item, params)
+	releaseSlot, ok := h.authorizeAndAcquireHLS(w, r, item, &params)
 	if !ok {
 		return
 	}
@@ -872,7 +876,7 @@ func (h *Handler) handleInitSegment(w http.ResponseWriter, r *http.Request) {
 		writeHLSSourceError(w, item, strmErr)
 		return
 	}
-	releaseSlot, ok := h.authorizeAndAcquireHLS(w, r, item, params)
+	releaseSlot, ok := h.authorizeAndAcquireHLS(w, r, item, &params)
 	if !ok {
 		return
 	}

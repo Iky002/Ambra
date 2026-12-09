@@ -610,7 +610,7 @@ func ensureManifestWithOptions(stageDir string, plugin CatalogPlugin, wasmFile s
 	// Remove all case-insensitive colliding keys to prevent Go encoding/json case-variant shadowing.
 	for k := range m {
 		switch strings.ToLower(k) {
-		case "id", "builtin", "permissions", "name", "version", "description", "author", "wasmfile", "kinds", "enabled", "endpoint", "noloopback":
+		case "id", "builtin", "permissions", "name", "version", "description", "author", "wasmfile", "kinds", "enabled", "endpoint", "noloopback", "blockprivatelan":
 			delete(m, k)
 		}
 	}
@@ -624,6 +624,7 @@ func ensureManifestWithOptions(stageDir string, plugin CatalogPlugin, wasmFile s
 		}
 		m["Endpoint"] = existingEndpoint
 		m["NoLoopback"] = true
+		m["BlockPrivateLAN"] = !allowPrivateLAN
 	}
 
 	m["Id"] = plugin.ID

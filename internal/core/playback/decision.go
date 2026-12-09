@@ -155,6 +155,8 @@ func (e *Engine) ResolveStream(ctx context.Context, rawPath string) (*plugins.St
 // Decide evaluates the 5-tier playback strategy for all (or the requested) MediaSources of an item.
 func (e *Engine) Decide(ctx context.Context, itemID string, req PlaybackInfoRequest) (*dto.PlaybackInfoResponse, []DecisionDetail, error) {
 	var userCfg *dto.UserConfiguration
+	var userPol *dto.UserPolicy
+	var userIsAdmin bool
 	var userData *sqlite.UserItemDataRecord
 	if e.userRepo != nil && strings.TrimSpace(req.UserID) != "" {
 		if u, uErr := e.userRepo.GetUserByID(ctx, req.UserID); uErr == nil && u != nil {
@@ -163,6 +165,9 @@ func (e *Engine) Decide(ctx context.Context, itemID string, req PlaybackInfoRequ
 			}
 			cfgCopy := u.Config
 			userCfg = &cfgCopy
+			polCopy := u.Policy
+			userPol = &polCopy
+			userIsAdmin = u.IsAdmin || u.Policy.IsAdministrator
 		}
 	}
 
@@ -208,7 +213,7 @@ func (e *Engine) Decide(ctx context.Context, itemID string, req PlaybackInfoRequ
 		if req.MediaSourceID != "" && !strings.EqualFold(guid.Normalize(req.MediaSourceID), guid.Normalize(src.ID)) {
 			continue
 		}
-		msDTO, detail := e.decideOne(ctx, item, src, req, sessionID, userCfg, userData, serverDefaultLang)
+		msDTO, detail := e.decideOne(ctx, item, src, req, sessionID, userCfg, userPol, userIsAdmin, userData, serverDefaultLang)
 		outSources = append(outSources, msDTO)
 		details = append(details, detail)
 	}
@@ -260,6 +265,8 @@ func (e *Engine) decideOne(
 	req PlaybackInfoRequest,
 	sessionID string,
 	userCfg *dto.UserConfiguration,
+	userPol *dto.UserPolicy,
+	userIsAdmin bool,
 	userData *sqlite.UserItemDataRecord,
 	serverDefaultLang string,
 ) (dto.MediaSourceInfo, DecisionDetail) {
@@ -369,6 +376,9 @@ func (e *Engine) decideOne(
 	allowDirectPlay := req.EnableDirectPlay == nil || *req.EnableDirectPlay
 	allowDirectStream := req.EnableDirectStream == nil || *req.EnableDirectStream
 	allowTranscoding := req.EnableTranscoding == nil || *req.EnableTranscoding
+	allowAudioTranscode := userPol == nil || userIsAdmin || userPol.EnableAudioPlaybackTranscoding
+	allowVideoTranscode := userPol == nil || userIsAdmin || userPol.EnableVideoPlaybackTranscoding
+	allowRemux := userPol == nil || userIsAdmin || userPol.EnablePlaybackRemuxing
 
 	maxBitrate := req.MaxStreamingBitrate
 	if maxBitrate == 0 && req.DeviceProfile != nil {
@@ -399,7 +409,7 @@ func (e *Engine) decideOne(
 			}
 			msDTO.SupportsDirectPlay = true
 			msDTO.SupportsDirectStream = true
-			msDTO.SupportsTranscoding = allowTranscoding
+			msDTO.SupportsTranscoding = allowTranscoding && allowAudioTranscode
 			dsURL := buildDirectStreamURL("Audio", item.ID, src.Container, msDTO.Id, sessionID)
 			if resolved != nil {
 				msDTO.Protocol = "Http"
@@ -413,15 +423,19 @@ func (e *Engine) decideOne(
 				Reason:        "Native audio direct play",
 			}
 		}
-		if !allowTranscoding {
+		if !allowTranscoding || !allowAudioTranscode {
 			msDTO.SupportsDirectPlay = false
 			msDTO.SupportsDirectStream = false
 			msDTO.SupportsTranscoding = false
 			msDTO.TranscodingUrl = ""
+			reason := "Transcoding disabled by request"
+			if !allowAudioTranscode {
+				reason = "Audio transcoding disabled by user policy"
+			}
 			return msDTO, DecisionDetail{
 				MediaSourceID: msDTO.Id,
 				PlayMethod:    "",
-				Reason:        "Transcoding disabled by request",
+				Reason:        reason,
 			}
 		}
 		if len(audioReasons) == 0 {
@@ -524,34 +538,50 @@ func (e *Engine) decideOne(
 		transcodeReasons = appendUniqueReason(transcodeReasons, "DirectPlayError")
 	}
 	tcSubProto, tcContainer, tcVideoCodec, tcAudioCodec := selectTranscodingProfile(req.DeviceProfile, "Video")
+	audioCopyOK := isHLSCopyCompatibleAudioCodec(audioCodec, tcContainer, audioStream, req.DeviceProfile)
+	dsAudioCodec := tcAudioCodec
+	if audioCopyOK {
+		dsAudioCodec = "copy"
+	}
+	canDirectStreamAudio := audioCopyOK || allowAudioTranscode
 
 	// Tier 4: Server DirectStream (video codec compatible, remux container or transcode audio only)
-	if allowDirectStream && bitrateOK && resOK && videoOK && !subtitleNeedsBurnIn {
+	if allowDirectStream && allowRemux && bitrateOK && resOK && videoOK && !subtitleNeedsBurnIn && canDirectStreamAudio {
 		msDTO.SupportsDirectPlay = false
 		msDTO.SupportsDirectStream = true
-		msDTO.SupportsTranscoding = allowTranscoding
+		msDTO.SupportsTranscoding = allowTranscoding && allowVideoTranscode && canDirectStreamAudio
 		msDTO.TranscodingSubProtocol = tcSubProto
 		msDTO.TranscodingContainer = tcContainer
 		msDTO.TranscodeReasons = transcodeReasons
-		baseURL := fmt.Sprintf("/Videos/%s/master.m3u8?MediaSourceId=%s&PlaySessionId=%s&VideoCodec=copy&AudioCodec=%s", item.ID, msDTO.Id, sessionID, tcAudioCodec)
+		baseURL := fmt.Sprintf("/Videos/%s/master.m3u8?MediaSourceId=%s&PlaySessionId=%s&VideoCodec=copy&AudioCodec=%s", item.ID, msDTO.Id, sessionID, dsAudioCodec)
 		msDTO.TranscodingUrl = appendTranscodeQueryParams(baseURL, req, msDTO.DefaultAudioStreamIndex, maxBitrate)
+		reason := "Video codec copy with server remux/audio transcode"
+		if audioCopyOK {
+			reason = "Video and audio codec copy with server container remux"
+		}
 		return msDTO, DecisionDetail{
 			MediaSourceID: msDTO.Id,
 			PlayMethod:    PlayMethodDirectStream,
-			Reason:        "Video codec copy with server remux/audio transcode",
+			Reason:        reason,
 		}
 	}
 
 	// Tier 5: Server Transcode (full HLS transcoding)
-	if !allowTranscoding {
+	if !allowTranscoding || !allowVideoTranscode || !canDirectStreamAudio {
 		msDTO.SupportsDirectPlay = false
 		msDTO.SupportsDirectStream = false
 		msDTO.SupportsTranscoding = false
 		msDTO.TranscodingUrl = ""
+		reason := "Transcoding disabled by request"
+		if !canDirectStreamAudio {
+			reason = "Audio transcoding disabled by user policy"
+		} else if !allowVideoTranscode {
+			reason = "Video transcoding disabled by user policy"
+		}
 		return msDTO, DecisionDetail{
 			MediaSourceID: msDTO.Id,
 			PlayMethod:    "",
-			Reason:        "Transcoding disabled by request",
+			Reason:        reason,
 		}
 	}
 	msDTO.SupportsDirectPlay = false
@@ -560,7 +590,7 @@ func (e *Engine) decideOne(
 	msDTO.TranscodingSubProtocol = tcSubProto
 	msDTO.TranscodingContainer = tcContainer
 	msDTO.TranscodeReasons = transcodeReasons
-	baseURL := fmt.Sprintf("/Videos/%s/master.m3u8?MediaSourceId=%s&PlaySessionId=%s&VideoCodec=%s&AudioCodec=%s", item.ID, msDTO.Id, sessionID, tcVideoCodec, tcAudioCodec)
+	baseURL := fmt.Sprintf("/Videos/%s/master.m3u8?MediaSourceId=%s&PlaySessionId=%s&VideoCodec=%s&AudioCodec=%s", item.ID, msDTO.Id, sessionID, tcVideoCodec, dsAudioCodec)
 	transcodingURL := appendTranscodeQueryParams(baseURL, req, msDTO.DefaultAudioStreamIndex, maxBitrate)
 	if subtitleNeedsBurnIn && selectedSub != nil {
 		transcodingURL += fmt.Sprintf("&SubtitleStreamIndex=%d&SubtitleMethod=Encode", selectedSub.Index)
@@ -577,6 +607,54 @@ func (e *Engine) decideOne(
 		PlayMethod:    PlayMethodTranscode,
 		Reason:        reason,
 	}
+}
+
+func isHLSCopyCompatibleAudioCodec(audioCodec, tcContainer string, audioSt *dto.MediaStream, profile *DeviceProfile) bool {
+	audioCodec = strings.ToLower(strings.TrimSpace(audioCodec))
+	if audioCodec == "" {
+		return audioSt == nil
+	}
+	switch audioCodec {
+	case "aac", "mp3", "ac3", "eac3":
+	default:
+		return false
+	}
+	if profile == nil {
+		return audioCodec == "aac" || audioCodec == "mp3"
+	}
+	_, audioCodecOK, _ := evaluateCodecProfiles("Video", tcContainer, "", audioCodec, nil, audioSt, profile.CodecProfiles)
+	if !audioCodecOK {
+		return false
+	}
+	hasVideoTP := false
+	for _, tp := range profile.TranscodingProfiles {
+		if tp.Type != "" && !strings.EqualFold(tp.Type, "Video") {
+			continue
+		}
+		if strings.TrimSpace(tp.AudioCodec) != "" {
+			hasVideoTP = true
+			if csvContains(tp.AudioCodec, audioCodec) {
+				return true
+			}
+		}
+	}
+	if hasVideoTP {
+		return false
+	}
+	hasVideoDP := false
+	for _, dp := range profile.DirectPlayProfiles {
+		if dp.Type != "" && !strings.EqualFold(dp.Type, "Video") {
+			continue
+		}
+		hasVideoDP = true
+		if dp.AudioCodec == "" || csvContains(dp.AudioCodec, audioCodec) {
+			return true
+		}
+	}
+	if hasVideoDP {
+		return false
+	}
+	return audioCodec == "aac" || audioCodec == "mp3"
 }
 
 func sanitizeContainerExt(container string) string {

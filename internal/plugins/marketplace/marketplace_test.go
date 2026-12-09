@@ -851,7 +851,9 @@ func TestMarketplaceNullManifestAndEndpointSSRF(t *testing.T) {
 		"Version": "1.0.0",
 		"Endpoint": "https://93.184.216.34/api",
 		"endpoint": "http://127.0.0.1:9999/shadow",
-		"noloopback": false
+		"noloopback": false,
+		"blockprivatelan": false,
+		"BLOCKPRIVATELAN": false
 	}`)
 	stageCanon := t.TempDir()
 	_ = os.WriteFile(filepath.Join(stageCanon, "manifest.json"), canonValidPkg, 0o644)
@@ -866,13 +868,31 @@ func TestMarketplaceNullManifestAndEndpointSSRF(t *testing.T) {
 	if err := json.Unmarshal(rawOut, &outMap); err != nil {
 		t.Fatal(err)
 	}
-	if outMap["Endpoint"] != "https://93.184.216.34/api" || outMap["NoLoopback"] != true {
-		t.Fatalf("expected canonical Endpoint and NoLoopback=true, got %+v", outMap)
+	if outMap["Endpoint"] != "https://93.184.216.34/api" || outMap["NoLoopback"] != true || outMap["BlockPrivateLAN"] != true {
+		t.Fatalf("expected canonical Endpoint, NoLoopback=true, and BlockPrivateLAN=true, got %+v", outMap)
 	}
-	for _, forbidden := range []string{"endpoint", "ENDPOINT", "noloopback"} {
+	for _, forbidden := range []string{"endpoint", "ENDPOINT", "noloopback", "blockprivatelan", "BLOCKPRIVATELAN"} {
 		if _, exists := outMap[forbidden]; exists {
 			t.Fatalf("expected case-variant key %q stripped, got %+v", forbidden, outMap)
 		}
+	}
+
+	// When allowPrivateLAN=true, BlockPrivateLAN is persisted as false while NoLoopback stays true.
+	stageLAN := t.TempDir()
+	_ = os.WriteFile(filepath.Join(stageLAN, "manifest.json"), lanHTTPPkg, 0o644)
+	if err := ensureManifestWithOptions(stageLAN, CatalogPlugin{ID: "ext.lan"}, "", true, true); err != nil {
+		t.Fatalf("ensureManifestWithOptions allowPrivateLAN=true failed: %v", err)
+	}
+	rawLANOut, err := os.ReadFile(filepath.Join(stageLAN, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lanOutMap map[string]any
+	if err := json.Unmarshal(rawLANOut, &lanOutMap); err != nil {
+		t.Fatal(err)
+	}
+	if lanOutMap["NoLoopback"] != true || lanOutMap["BlockPrivateLAN"] != false {
+		t.Fatalf("expected NoLoopback=true and BlockPrivateLAN=false when allowPrivateLAN=true, got %+v", lanOutMap)
 	}
 
 	// Also verify lowercase-only endpoint gets promoted to canonical Endpoint and fails if ENDPOINT is unsafe!
@@ -884,4 +904,5 @@ func TestMarketplaceNullManifestAndEndpointSSRF(t *testing.T) {
 		t.Fatalf("expected ErrInvalidURL when sorted ENDPOINT variant is loopback, got %v", err)
 	}
 }
+
 

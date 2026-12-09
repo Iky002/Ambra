@@ -1049,9 +1049,37 @@ func (h *Handler) handleInstantMixByQuery(w http.ResponseWriter, r *http.Request
 		candidateCap := min(max(limit*4, 300), 1200)
 		candidateSet := make(map[string]bool)
 		if h.store != nil {
+			var (
+				polConds []string
+				polArgs  []any
+			)
+			if h.repo != nil {
+				var noLibraries bool
+				polConds, polArgs, noLibraries = h.repo.BuildLibraryAndPolicyWhere(r.Context(), "i", allowed, pol)
+				if noLibraries {
+					httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{
+						Items:            []dto.BaseItemDto{},
+						TotalRecordCount: 0,
+					})
+					return
+				}
+			}
+			polWhereSuffix := ""
+			if len(polConds) > 0 {
+				polWhereSuffix = " AND " + strings.Join(polConds, " AND ")
+			}
+
 			for aid := range targetArtistIDs {
-				rows, qErr := h.store.Reader.QueryContext(r.Context(),
-					`SELECT descendant_id FROM item_ancestors WHERE ancestor_id = ? LIMIT ?`, aid, candidateCap)
+				ancArgs := make([]any, 0, len(polArgs)+2)
+				ancArgs = append(ancArgs, aid)
+				ancArgs = append(ancArgs, polArgs...)
+				ancArgs = append(ancArgs, candidateCap)
+				rows, qErr := h.store.Reader.QueryContext(r.Context(), `
+					SELECT ia.descendant_id
+					FROM item_ancestors ia
+					JOIN items i ON i.id = ia.descendant_id
+					WHERE ia.ancestor_id = ? AND LOWER(i.type) = 'audio'`+polWhereSuffix+`
+					LIMIT ?`, ancArgs...)
 				if qErr != nil {
 					slog.Error("internal error in compatmedia encoding handler", "error", qErr)
 					httpx.Error(w, http.StatusInternalServerError, "internal server error")
@@ -1064,8 +1092,15 @@ func (h *Handler) handleInstantMixByQuery(w http.ResponseWriter, r *http.Request
 					}
 				}
 				rows.Close()
-				pRows, pErr := h.store.Reader.QueryContext(r.Context(),
-					`SELECT id FROM items WHERE LOWER(type) = 'audio' AND parent_id = ? LIMIT ?`, aid, candidateCap)
+
+				pArgs := make([]any, 0, len(polArgs)+2)
+				pArgs = append(pArgs, aid)
+				pArgs = append(pArgs, polArgs...)
+				pArgs = append(pArgs, candidateCap)
+				pRows, pErr := h.store.Reader.QueryContext(r.Context(), `
+					SELECT i.id FROM items i
+					WHERE LOWER(i.type) = 'audio' AND i.parent_id = ?`+polWhereSuffix+`
+					LIMIT ?`, pArgs...)
 				if pErr != nil {
 					slog.Error("internal error in compatmedia encoding handler", "error", pErr)
 					httpx.Error(w, http.StatusInternalServerError, "internal server error")
@@ -1083,21 +1118,34 @@ func (h *Handler) handleInstantMixByQuery(w http.ResponseWriter, r *http.Request
 				if len(candidateSet) >= candidateCap {
 					break
 				}
+				nArgs := make([]any, 0, len(polArgs)+5)
+				nArgs = append(nArgs, aName, aName, aName, aName)
+				nArgs = append(nArgs, polArgs...)
+				nArgs = append(nArgs, candidateCap)
 				nRows, nErr := h.store.Reader.QueryContext(r.Context(), `
 					SELECT i.id FROM items i
 					WHERE LOWER(i.type) = 'audio'
 					  AND (
-						LOWER(TRIM(COALESCE(CASE WHEN json_valid(i.extra_json) = 1 THEN json_extract(i.extra_json, '$.AlbumArtist') ELSE '' END, ''))) = ?
+						LOWER(TRIM(COALESCE(CASE WHEN json_valid(i.extra_json) = 1 THEN json_extract(i.extra_json, '$.album_artist') ELSE '' END, ''))) = ?
+						OR LOWER(TRIM(COALESCE(CASE WHEN json_valid(i.extra_json) = 1 THEN json_extract(i.extra_json, '$.AlbumArtist') ELSE '' END, ''))) = ?
+						OR EXISTS (
+							SELECT 1 FROM json_each(
+								CASE WHEN json_valid(i.extra_json) = 1 AND json_type(i.extra_json, '$.artists') = 'array'
+									THEN json_extract(i.extra_json, '$.artists')
+									ELSE '[]'
+								END
+							) je WHERE LOWER(TRIM(COALESCE(je.value, ''))) = ?
+						)
 						OR EXISTS (
 							SELECT 1 FROM json_each(
 								CASE WHEN json_valid(i.extra_json) = 1 AND json_type(i.extra_json, '$.Artists') = 'array'
 									THEN json_extract(i.extra_json, '$.Artists')
 									ELSE '[]'
 								END
-							) je WHERE LOWER(TRIM(je.value)) = ?
+							) je WHERE LOWER(TRIM(COALESCE(je.value, ''))) = ?
 						)
-					  )
-					LIMIT ?`, aName, aName, candidateCap)
+					  )`+polWhereSuffix+`
+					LIMIT ?`, nArgs...)
 				if nErr != nil {
 					slog.Error("internal error in compatmedia encoding handler", "error", nErr)
 					httpx.Error(w, http.StatusInternalServerError, "internal server error")
@@ -1202,13 +1250,38 @@ func (h *Handler) handleInstantMixByQuery(w http.ResponseWriter, r *http.Request
 		candidateCap := min(max(limit*4, 300), 1200)
 		matchedItemIDs := make(map[string]bool)
 		if h.store != nil {
+			var (
+				polConds []string
+				polArgs  []any
+			)
+			if h.repo != nil {
+				var noLibraries bool
+				polConds, polArgs, noLibraries = h.repo.BuildLibraryAndPolicyWhere(r.Context(), "i", allowed, pol)
+				if noLibraries {
+					httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{
+						Items:            []dto.BaseItemDto{},
+						TotalRecordCount: 0,
+					})
+					return
+				}
+			}
+			polWhereSuffix := ""
+			if len(polConds) > 0 {
+				polWhereSuffix = " AND " + strings.Join(polConds, " AND ")
+			}
+
 			for gid := range targetGenreIDs {
+				gArgs := make([]any, 0, len(polArgs)+2)
+				gArgs = append(gArgs, gid)
+				gArgs = append(gArgs, polArgs...)
+				gArgs = append(gArgs, candidateCap)
 				rows, qErr := h.store.Reader.QueryContext(r.Context(), `
 					SELECT it.item_id
 					FROM item_taxonomies it
 					JOIN taxonomies tx ON tx.id = it.taxonomy_id
-					WHERE LOWER(tx.kind) IN ('genre', 'musicgenre') AND tx.id = ?
-					LIMIT ?`, gid, candidateCap)
+					JOIN items i ON i.id = it.item_id
+					WHERE LOWER(tx.kind) IN ('genre', 'musicgenre') AND tx.id = ? AND LOWER(i.type) = 'audio'`+polWhereSuffix+`
+					LIMIT ?`, gArgs...)
 				if qErr != nil {
 					slog.Error("internal error in compatmedia encoding handler", "error", qErr)
 					httpx.Error(w, http.StatusInternalServerError, "internal server error")
@@ -1226,12 +1299,17 @@ func (h *Handler) handleInstantMixByQuery(w http.ResponseWriter, r *http.Request
 				if len(matchedItemIDs) >= candidateCap {
 					break
 				}
+				gnArgs := make([]any, 0, len(polArgs)+2)
+				gnArgs = append(gnArgs, gName)
+				gnArgs = append(gnArgs, polArgs...)
+				gnArgs = append(gnArgs, candidateCap)
 				rows, qErr := h.store.Reader.QueryContext(r.Context(), `
 					SELECT it.item_id
 					FROM item_taxonomies it
 					JOIN taxonomies tx ON tx.id = it.taxonomy_id
-					WHERE LOWER(tx.kind) IN ('genre', 'musicgenre') AND LOWER(TRIM(tx.name)) = ?
-					LIMIT ?`, gName, candidateCap)
+					JOIN items i ON i.id = it.item_id
+					WHERE LOWER(tx.kind) IN ('genre', 'musicgenre') AND LOWER(TRIM(tx.name)) = ? AND LOWER(i.type) = 'audio'`+polWhereSuffix+`
+					LIMIT ?`, gnArgs...)
 				if qErr != nil {
 					slog.Error("internal error in compatmedia encoding handler", "error", qErr)
 					httpx.Error(w, http.StatusInternalServerError, "internal server error")

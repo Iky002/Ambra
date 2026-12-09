@@ -60,6 +60,7 @@ type HTTPPlugin struct {
 	timeout           time.Duration
 	client            *http.Client
 	runtimeNoLoopback bool
+	blockPrivateLAN   bool
 	customClient      bool
 
 	failureThreshold int
@@ -83,12 +84,14 @@ func NewHTTPPlugin(m ExternalManifest) (*HTTPPlugin, error) {
 	if name == "" {
 		return nil, errors.New("manifest Name is required")
 	}
+	noLoopback := m.NoLoopback || m.BlockPrivateLAN
+	allowPrivateLAN := !m.BlockPrivateLAN
 	var (
 		endpoint string
 		err      error
 	)
-	if m.NoLoopback {
-		endpoint, err = validateRuntimeEndpointNoLoopback(m.Endpoint)
+	if noLoopback {
+		endpoint, err = validateRuntimeEndpointNoLoopback(m.Endpoint, allowPrivateLAN)
 	} else {
 		endpoint, err = validateEndpoint(m.Endpoint)
 	}
@@ -115,9 +118,9 @@ func NewHTTPPlugin(m ExternalManifest) (*HTTPPlugin, error) {
 		kinds = []plugins.Kind{plugins.KindMetadata, plugins.KindStream}
 	}
 
-	httpClient := netutil.NewSafeHTTPClient(timeout, true)
-	if m.NoLoopback {
-		httpClient = netutil.NewSafeHTTPClientNoLoopback(timeout, true)
+	httpClient := netutil.NewSafeHTTPClient(timeout, allowPrivateLAN)
+	if noLoopback {
+		httpClient = netutil.NewSafeHTTPClientNoLoopback(timeout, allowPrivateLAN)
 	}
 
 	return &HTTPPlugin{
@@ -133,7 +136,8 @@ func NewHTTPPlugin(m ExternalManifest) (*HTTPPlugin, error) {
 		kinds:             kinds,
 		timeout:           timeout,
 		client:            httpClient,
-		runtimeNoLoopback: m.NoLoopback,
+		runtimeNoLoopback: noLoopback,
+		blockPrivateLAN:   m.BlockPrivateLAN,
 		failureThreshold:  defaultFailureThreshold,
 		resetTimeout:      defaultResetTimeout,
 		nowFunc:           time.Now,
@@ -189,12 +193,12 @@ func urlHostLower(raw string) string {
 	return strings.ToLower(strings.TrimSpace(u.Host))
 }
 
-func validateRuntimeEndpointNoLoopback(raw string) (string, error) {
+func validateRuntimeEndpointNoLoopback(raw string, allowPrivateLAN bool) (string, error) {
 	trimmed, err := validateEndpoint(raw)
 	if err != nil {
 		return "", err
 	}
-	if err := netutil.ValidateRemoteURLNoLoopback(trimmed, true); err != nil {
+	if err := netutil.ValidateRemoteURLNoLoopback(trimmed, allowPrivateLAN); err != nil {
 		var dnsErr *net.DNSError
 		// Allow unresolved synthetic hostnames during offline configuration;
 		// SafeHTTPClientNoLoopback re-validates all resolved IPs before dialing.
@@ -206,7 +210,8 @@ func validateRuntimeEndpointNoLoopback(raw string) (string, error) {
 }
 
 // Configure dynamically updates Endpoint, APIKey, Enabled, Priority, and TimeoutMs.
-// Runtime Endpoint updates strictly forbid loopback addresses (127.0.0.1, ::1, localhost).
+// Runtime Endpoint updates strictly forbid loopback addresses (127.0.0.1, ::1, localhost),
+// and also forbid private LAN addresses when BlockPrivateLAN is enabled on the plugin.
 func (p *HTTPPlugin) Configure(cfg map[string]any) error {
 	if cfg == nil {
 		return nil
@@ -221,6 +226,7 @@ func (p *HTTPPlugin) Configure(cfg map[string]any) error {
 	nextTimeout := p.timeout
 	timeoutChanged := false
 	endpointChanged := false
+	allowPrivateLAN := !p.blockPrivateLAN
 
 	hasNewAPIKey := false
 	if raw, ok := lookupString(cfg, "APIKey", "ApiKey", "api_key"); ok {
@@ -232,7 +238,7 @@ func (p *HTTPPlugin) Configure(cfg map[string]any) error {
 		// unless it is unchanged from the initial disk manifest endpoint.
 		trimmedCandidate := strings.TrimRight(strings.TrimSpace(raw), "/")
 		if trimmedCandidate != p.endpoint {
-			ep, err := validateRuntimeEndpointNoLoopback(raw)
+			ep, err := validateRuntimeEndpointNoLoopback(raw, allowPrivateLAN)
 			if err != nil {
 				return err
 			}
@@ -276,15 +282,15 @@ func (p *HTTPPlugin) Configure(cfg map[string]any) error {
 		p.runtimeNoLoopback = true
 		p.timeout = nextTimeout
 		if !p.customClient {
-			p.client = netutil.NewSafeHTTPClientNoLoopback(p.timeout, true)
+			p.client = netutil.NewSafeHTTPClientNoLoopback(p.timeout, allowPrivateLAN)
 		}
 	} else if timeoutChanged {
 		p.timeout = nextTimeout
 		if !p.customClient {
 			if p.runtimeNoLoopback {
-				p.client = netutil.NewSafeHTTPClientNoLoopback(p.timeout, true)
+				p.client = netutil.NewSafeHTTPClientNoLoopback(p.timeout, allowPrivateLAN)
 			} else {
-				p.client = netutil.NewSafeHTTPClient(p.timeout, true)
+				p.client = netutil.NewSafeHTTPClient(p.timeout, allowPrivateLAN)
 			}
 		}
 	}
@@ -321,12 +327,13 @@ func (p *HTTPPlugin) ResolveStream(ctx context.Context, rawPath string) (*plugin
 	}
 	p.mu.RLock()
 	noLoopback := p.runtimeNoLoopback || !p.customClient
+	allowPrivateLAN := !p.blockPrivateLAN
 	p.mu.RUnlock()
 	var valErr error
 	if noLoopback {
-		valErr = netutil.ValidateRemoteURLNoLoopback(resolvedURL, true)
+		valErr = netutil.ValidateRemoteURLNoLoopback(resolvedURL, allowPrivateLAN)
 	} else {
-		valErr = netutil.ValidateRemoteURL(resolvedURL, true)
+		valErr = netutil.ValidateRemoteURL(resolvedURL, allowPrivateLAN)
 	}
 	if valErr != nil {
 		return nil, fmt.Errorf("plugin %s returned unsafe stream url: %w", p.id, valErr)

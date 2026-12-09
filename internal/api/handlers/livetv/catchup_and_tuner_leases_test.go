@@ -1068,12 +1068,12 @@ func TestLiveTVSecretRedactionTimerGuardsAndLeaseRelease(t *testing.T) {
 	if recBackToNew.Code != http.StatusBadRequest {
 		t.Fatalf("transitioning timer back to New expected 400 Bad Request, got %d body=%s", recBackToNew.Code, recBackToNew.Body.String())
 	}
-	// Non-status metadata update on InProgress timer still succeeds
+	// Any update on InProgress timer (even omitting Status) is rejected with 409 Conflict
 	recMetaUpd := doLiveTVAuthReq(t, mux, adminAC, http.MethodPost, "/LiveTv/Timers/t-inprog", map[string]any{
 		"Name": "Rec1 Updated",
 	})
-	if recMetaUpd.Code != http.StatusOK {
-		t.Fatalf("non-status metadata update on InProgress timer expected 200, got %d body=%s", recMetaUpd.Code, recMetaUpd.Body.String())
+	if recMetaUpd.Code != http.StatusConflict {
+		t.Fatalf("metadata update on InProgress timer expected 409 Conflict, got %d body=%s", recMetaUpd.Code, recMetaUpd.Body.String())
 	}
 
 	// 3. DeleteSeriesTimer releases recording tuner leases for cancelled InProgress timers

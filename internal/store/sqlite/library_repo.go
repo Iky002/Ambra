@@ -598,10 +598,10 @@ func appendParentalPolicySQL(alias string, p parentalPolicy) ([]string, []any) {
 			maxVal = 0
 		}
 		clauses = append(clauses, fmt.Sprintf(
-			`(%s.parental_rating_value <= ? AND (COALESCE(%s.series_id, '') = '' OR NOT EXISTS (SELECT 1 FROM items ps WHERE ps.id = %s.series_id AND ps.parental_rating_value > ?)))`,
-			alias, alias, alias,
+			`(%s.parental_rating_value <= ? AND (COALESCE(%s.series_id, '') = '' OR NOT EXISTS (SELECT 1 FROM items ps WHERE ps.id = %s.series_id AND ps.parental_rating_value > ?)) AND (COALESCE(TRIM(%s.extra_type), '') = '' OR COALESCE(TRIM(%s.parent_id), '') = '' OR NOT EXISTS (SELECT 1 FROM items pe WHERE pe.id = %s.parent_id AND (pe.parental_rating_value > ? OR (COALESCE(pe.series_id, '') != '' AND EXISTS (SELECT 1 FROM items pes WHERE pes.id = pe.series_id AND pes.parental_rating_value > ?))))))`,
+			alias, alias, alias, alias, alias, alias,
 		))
-		args = append(args, maxVal, maxVal)
+		args = append(args, maxVal, maxVal, maxVal, maxVal)
 	}
 	if uClauses, uArgs := appendBlockUnratedSQL(alias, p.BlockUnratedItems); len(uClauses) > 0 {
 		clauses = append(clauses, uClauses...)
@@ -616,24 +616,52 @@ func appendParentalPolicySQL(alias string, p parentalPolicy) ([]string, []any) {
 		clauses = append(clauses, fmt.Sprintf(`NOT EXISTS (
 			SELECT 1 FROM item_taxonomies it
 			JOIN taxonomies t ON t.id = it.taxonomy_id
-			WHERE it.item_id IN (%s.id, COALESCE(%s.series_id, ''))
+			WHERE (
+				it.item_id IN (%s.id, COALESCE(%s.series_id, ''))
+				OR (
+					COALESCE(TRIM(%s.extra_type), '') != ''
+					AND COALESCE(TRIM(%s.parent_id), '') != ''
+					AND (
+						it.item_id = %s.parent_id
+						OR EXISTS (SELECT 1 FROM items pe WHERE pe.id = %s.parent_id AND COALESCE(pe.series_id, '') != '' AND it.item_id = pe.series_id)
+					)
+				)
+			)
 			  AND lower(t.kind) = 'tag'
 			  AND lower(t.name) IN (%s)
-		)`, alias, alias, strings.Join(ph, ",")))
+		)`, alias, alias, alias, alias, alias, alias, strings.Join(ph, ",")))
 	}
 	if normAllowed := normalizeBlockedTags(p.AllowedTags); len(normAllowed) > 0 {
 		ph := make([]string, len(normAllowed))
+		tagArgs := make([]any, len(normAllowed))
 		for i, t := range normAllowed {
 			ph[i] = "?"
-			args = append(args, t)
+			tagArgs[i] = t
 		}
-		clauses = append(clauses, fmt.Sprintf(`EXISTS (
+		inClause := strings.Join(ph, ",")
+		args = append(args, tagArgs...)
+		args = append(args, tagArgs...)
+		clauses = append(clauses, fmt.Sprintf(`(EXISTS (
 			SELECT 1 FROM item_taxonomies it
 			JOIN taxonomies t ON t.id = it.taxonomy_id
 			WHERE it.item_id IN (%s.id, COALESCE(%s.series_id, ''))
 			  AND lower(t.kind) = 'tag'
 			  AND lower(t.name) IN (%s)
-		)`, alias, alias, strings.Join(ph, ",")))
+		) AND (
+			COALESCE(TRIM(%s.extra_type), '') = ''
+			OR COALESCE(TRIM(%s.parent_id), '') = ''
+			OR NOT EXISTS (SELECT 1 FROM items pe WHERE pe.id = %s.parent_id)
+			OR EXISTS (
+				SELECT 1 FROM item_taxonomies itp
+				JOIN taxonomies tp ON tp.id = itp.taxonomy_id
+				WHERE (
+					itp.item_id = %s.parent_id
+					OR EXISTS (SELECT 1 FROM items pe WHERE pe.id = %s.parent_id AND COALESCE(pe.series_id, '') != '' AND itp.item_id = pe.series_id)
+				)
+				  AND lower(tp.kind) = 'tag'
+				  AND lower(tp.name) IN (%s)
+			)
+		))`, alias, alias, inClause, alias, alias, alias, alias, alias, inClause))
 	}
 	return clauses, args
 }
@@ -824,7 +852,7 @@ func (r *LibraryRepo) hasAccessibleLinkedItem(
 	publicOnly bool,
 ) (bool, error) {
 	effectiveAllowed := r.excludeLiveTvFromAllowedLibraries(ctx, allowedLibraryIDs, policy)
-	conds := []string{linkWhere}
+	conds := []string{linkWhere, `COALESCE(TRIM(i.extra_type), '') = ''`}
 	args := []any{linkID}
 
 	polConds, polArgs := buildLibraryAndPolicyWhere("i", effectiveAllowed, policyFromUserPolicy(policy))

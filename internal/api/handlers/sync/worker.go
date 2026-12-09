@@ -619,15 +619,22 @@ func (h *Handler) processQueuedSyncItem(ctx context.Context, work *queuedSyncWor
 		inputHeaders = res.Headers
 	}
 	if isSyncHTTPURL(ffInput) {
-		if err := netutil.ValidateRemoteURLNoLoopback(ffInput, true); err != nil {
-			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, err.Error())
+		allowLoopback := h.isAllowedStrmLoopback(ffInput)
+		var valErr error
+		if allowLoopback {
+			valErr = netutil.ValidateRemoteURL(ffInput, true)
+		} else {
+			valErr = netutil.ValidateRemoteURLNoLoopback(ffInput, true)
+		}
+		if valErr != nil {
+			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, valErr.Error())
 			return
 		}
 		proxy, pErr := transcode.StartLoopbackStreamProxy(transcode.LoopbackProxyOptions{
 			TargetURL:        ffInput,
 			Headers:          inputHeaders,
 			AllowPrivateLAN:  true,
-			DisallowLoopback: true,
+			DisallowLoopback: !allowLoopback,
 		})
 		if pErr != nil {
 			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, pErr.Error())

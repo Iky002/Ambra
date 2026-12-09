@@ -158,11 +158,16 @@ type syncState struct {
 	JobItems []SyncJobItem `json:"job_items"`
 }
 
+type strmLoopbackAllowlister interface {
+	IsAllowedLoopbackHost(rawURL string) bool
+}
+
 type Handler struct {
 	store                     *sqlite.Store
 	cfg                       *config.Config
 	libRepo                   *sqlite.LibraryRepo
 	userRepo                  *sqlite.UserRepo
+	registry                  *plugins.Registry
 	budgetPool                *budget.Pool
 	transcodeMgr              *transcode.Manager
 	hwCaps                    *transcode.HWCapabilities
@@ -190,6 +195,34 @@ func New(store *sqlite.Store, cfg *config.Config) *Handler {
 	}
 	h.loadState(context.Background())
 	return h
+}
+
+// SetPluginRegistry attaches the plugin registry so STRM loopback allowlists can be consulted.
+func (h *Handler) SetPluginRegistry(reg *plugins.Registry) {
+	h.mu.Lock()
+	h.registry = reg
+	h.mu.Unlock()
+}
+
+func (h *Handler) isAllowedStrmLoopback(targetURL string) bool {
+	if h == nil {
+		return false
+	}
+	h.mu.RLock()
+	reg := h.registry
+	h.mu.RUnlock()
+	if reg == nil {
+		return false
+	}
+	p, ok := reg.Get("ambra.builtin.strm")
+	if !ok || p == nil {
+		return false
+	}
+	checker, ok := p.(strmLoopbackAllowlister)
+	if !ok {
+		return false
+	}
+	return checker.IsAllowedLoopbackHost(targetURL)
 }
 
 // SetTranscodeTimeout configures the per-item FFmpeg execution timeout for offline sync transcodes.

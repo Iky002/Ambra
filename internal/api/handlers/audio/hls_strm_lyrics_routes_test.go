@@ -100,18 +100,14 @@ func TestCovV0112_AudioPureHelpersAndRBACBranches(t *testing.T) {
 	if isLocalOrSubnetAudioRequest(pubR, nil) {
 		t.Fatal("expected public false without subnets")
 	}
-	if !isLocalOrSubnetAudioRequest(pubR, []string{"", "8.8.8.0/24"}) {
-		t.Fatal("expected CIDR match true")
+	if isLocalOrSubnetAudioRequest(pubR, []string{"", "8.8.8.0/24"}) {
+		t.Fatal("expected legacy customSubnets argument ignored when delegating to netutil.IsLocalOrLANRequest")
 	}
-	exactR := httptest.NewRequest(http.MethodGet, "/", nil)
-	exactR.RemoteAddr = "9.9.9.9:9000"
-	if !isLocalOrSubnetAudioRequest(exactR, []string{"9.9.9.9"}) {
-		t.Fatal("expected exact IP match true")
-	}
-	missR := httptest.NewRequest(http.MethodGet, "/", nil)
-	missR.RemoteAddr = "1.1.1.1:9000"
-	if isLocalOrSubnetAudioRequest(missR, []string{"8.8.8.0/24", "9.9.9.9"}) {
-		t.Fatal("expected non-matching public IP false")
+	spoofedLAN := httptest.NewRequest(http.MethodGet, "/", nil)
+	spoofedLAN.RemoteAddr = "192.168.1.50:9000"
+	spoofedLAN.Header.Set("X-Forwarded-For", "8.8.8.8")
+	if isLocalOrSubnetAudioRequest(spoofedLAN, []string{"192.168.1.0/24"}) {
+		t.Fatal("expected untrusted forwarding header from non-proxy LAN peer to be treated as non-local")
 	}
 
 	// CanAccessLibrary & canAccessItem fallback branches (nil repo / nil userRepo)
