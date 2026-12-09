@@ -44,6 +44,7 @@ type Handler struct {
 	store    *sqlite.Store
 	auth     AuthFuncs
 
+	lifecycleMu               sync.Mutex
 	cfgMu                     sync.RWMutex
 	mu                        sync.RWMutex
 	pluginsDir                string
@@ -344,16 +345,27 @@ func (h *Handler) handleUpdateConfiguration(w http.ResponseWriter, r *http.Reque
 	}
 	prevForMerge := prev
 	baselinePrev := prev
+	var defCfg map[string]any
 	if exporter, hasDefaults := p.(plugins.DefaultConfigExporter); hasDefaults {
-		baselinePrev = seedDefaultURLHostKeys(exporter.DefaultConfig(), prev)
+		defCfg = exporter.DefaultConfig()
+		if filter, ok := p.(plugins.ServerConfigFilter); ok {
+			defCfg = filter.FilterServerConfig(defCfg)
+		}
+		baselinePrev = seedDefaultURLHostKeys(defCfg, prev)
 	}
 	clearAll, changedPrefixes := changedURLHostPrefixes(baselinePrev, incoming)
 	hostChanged := clearAll || len(changedPrefixes) > 0
-	var clearedSensitiveKeys []string
-	if clearAll {
-		prevForMerge, clearedSensitiveKeys = stripSensitiveKeys(prev)
-	} else if len(changedPrefixes) > 0 {
-		prevForMerge, clearedSensitiveKeys = stripSensitiveKeysForPrefixes(prev, changedPrefixes)
+	var clearedPaths []clearedSensitivePath
+	if hostChanged {
+		var prefixFilter map[string]bool
+		if !clearAll {
+			prefixFilter = changedPrefixes
+		}
+		prevForMerge, clearedPaths = stripSensitiveMapWithPaths(prev, prefixFilter, nil)
+		if len(defCfg) > 0 {
+			_, defClearedPaths := stripSensitiveMapWithPaths(defCfg, prefixFilter, nil)
+			clearedPaths = append(clearedPaths, defClearedPaths...)
+		}
 	}
 	merged := mergePluginConfig(prevForMerge, incoming)
 	if filter, ok := p.(plugins.ServerConfigFilter); ok {
@@ -361,11 +373,9 @@ func (h *Handler) handleUpdateConfiguration(w http.ResponseWriter, r *http.Reque
 	}
 
 	cfgForConfigure := cloneMap(merged)
-	if hostChanged && len(clearedSensitiveKeys) > 0 {
-		for _, sk := range clearedSensitiveKeys {
-			if _, exists := cfgForConfigure[sk]; !exists {
-				cfgForConfigure[sk] = ""
-			}
+	if hostChanged && len(clearedPaths) > 0 {
+		for _, path := range clearedPaths {
+			applyClearedSensitivePath(cfgForConfigure, path)
 		}
 	}
 
@@ -489,8 +499,11 @@ func (h *Handler) UninstallPlugin(ctx context.Context, rawID string) error {
 	if !isValidPluginLookupID(id) {
 		return ErrInvalidPluginID
 	}
+
+	h.lifecycleMu.Lock()
 	p, ok := h.findPlugin(id)
 	if !ok {
+		h.lifecycleMu.Unlock()
 		return sqlite.ErrNotFound
 	}
 	canonicalID := p.Manifest().ID
@@ -509,6 +522,7 @@ func (h *Handler) UninstallPlugin(ctx context.Context, rawID string) error {
 	if err := p.Configure(cloneMap(merged)); err != nil {
 		_ = p.Configure(cloneMap(prev))
 		h.cfgMu.Unlock()
+		h.lifecycleMu.Unlock()
 		return err
 	}
 
@@ -520,6 +534,7 @@ func (h *Handler) UninstallPlugin(ctx context.Context, rawID string) error {
 		if err := h.removeExternalPluginBundle(canonicalID, id); err != nil {
 			_ = p.Configure(cloneMap(prev))
 			h.cfgMu.Unlock()
+			h.lifecycleMu.Unlock()
 			return err
 		}
 		if h.store != nil {
@@ -530,6 +545,7 @@ func (h *Handler) UninstallPlugin(ctx context.Context, rawID string) error {
 			); err != nil {
 				_ = p.Configure(cloneMap(prev))
 				h.cfgMu.Unlock()
+				h.lifecycleMu.Unlock()
 				return err
 			}
 		}
@@ -552,15 +568,21 @@ func (h *Handler) UninstallPlugin(ctx context.Context, rawID string) error {
 		}
 		h.mu.Unlock()
 		h.cfgMu.Unlock()
+		h.lifecycleMu.Unlock()
+		if closer, ok := p.(interface{ Close(context.Context) error }); ok {
+			_ = closer.Close(ctx)
+		}
 		return nil
 	}
 
 	if err := h.saveConfig(ctx, canonicalID, merged); err != nil {
 		_ = p.Configure(cloneMap(prev))
 		h.cfgMu.Unlock()
+		h.lifecycleMu.Unlock()
 		return err
 	}
 	h.cfgMu.Unlock()
+	h.lifecycleMu.Unlock()
 
 	h.notifyConfigSaved(canonicalID, merged, map[string]any{"enabled": false})
 	return nil
@@ -809,6 +831,14 @@ func seedDefaultURLHostKeys(defaults, prev map[string]any) map[string]any {
 			}
 			continue
 		}
+		if arrDef, ok := v.([]any); ok {
+			seededArr := seedDefaultURLHostSlice(arrDef, nil)
+			if len(seededArr) > 0 {
+				out[k] = seededArr
+				normToDefKey[normalizeConfigKeyLookup(k)] = k
+			}
+			continue
+		}
 		if isURLOrHostConfigKey(k) {
 			out[k] = cloneValue(v)
 			normToDefKey[normalizeConfigKeyLookup(k)] = k
@@ -827,6 +857,17 @@ func seedDefaultURLHostKeys(defaults, prev map[string]any) map[string]any {
 			out[k] = seedDefaultURLHostKeys(subDef, subPrev)
 			continue
 		}
+		if arrPrev, ok := v.([]any); ok {
+			var arrDef []any
+			if defKey, hasDef := normToDefKey[norm]; hasDef {
+				arrDef, _ = out[defKey].([]any)
+				if defKey != k {
+					delete(out, defKey)
+				}
+			}
+			out[k] = seedDefaultURLHostSlice(arrDef, arrPrev)
+			continue
+		}
 		if s, isStr := v.(string); isStr && strings.TrimSpace(s) == "" {
 			if defKey, hasDef := normToDefKey[norm]; hasDef {
 				if defStr, okDef := out[defKey].(string); okDef && strings.TrimSpace(defStr) != "" {
@@ -838,6 +879,52 @@ func seedDefaultURLHostKeys(defaults, prev map[string]any) map[string]any {
 			delete(out, defKey)
 		}
 		out[k] = cloneValue(v)
+	}
+	return out
+}
+
+func seedDefaultURLHostSlice(defaults, prev []any) []any {
+	if len(defaults) == 0 {
+		return cloneSlice(prev)
+	}
+	maxLen := len(defaults)
+	if len(prev) > maxLen {
+		maxLen = len(prev)
+	}
+	out := make([]any, maxLen)
+	hasSeeded := len(prev) > 0
+	for i := 0; i < maxLen; i++ {
+		var defElem, prevElem any
+		if i < len(defaults) {
+			defElem = defaults[i]
+		}
+		if i < len(prev) {
+			prevElem = prev[i]
+		}
+		if defMap, okDef := defElem.(map[string]any); okDef {
+			prevMap, _ := prevElem.(map[string]any)
+			seeded := seedDefaultURLHostKeys(defMap, prevMap)
+			if len(seeded) > 0 {
+				hasSeeded = true
+			}
+			out[i] = seeded
+			continue
+		}
+		if defSub, okDef := defElem.([]any); okDef {
+			prevSub, _ := prevElem.([]any)
+			seeded := seedDefaultURLHostSlice(defSub, prevSub)
+			if len(seeded) > 0 {
+				hasSeeded = true
+			}
+			out[i] = seeded
+			continue
+		}
+		if i < len(prev) {
+			out[i] = cloneValue(prevElem)
+		}
+	}
+	if !hasSeeded {
+		return nil
 	}
 	return out
 }
@@ -883,6 +970,16 @@ func changedURLHostPrefixes(prev, incoming map[string]any) (bool, map[string]boo
 			}
 			continue
 		}
+		if arrIn, ok := v.([]any); ok {
+			var arrPrev []any
+			if hasPrev {
+				arrPrev, _ = prevVal.([]any)
+			}
+			if sliceURLHostChanged(arrPrev, arrIn) {
+				clearAll = true
+			}
+			continue
+		}
 		if !isURLOrHostConfigKey(k) {
 			continue
 		}
@@ -915,6 +1012,28 @@ func changedURLHostPrefixes(prev, incoming map[string]any) (bool, map[string]boo
 	return clearAll, prefixes
 }
 
+func sliceURLHostChanged(prev, incoming []any) bool {
+	for i, elem := range incoming {
+		var prevElem any
+		if i < len(prev) {
+			prevElem = prev[i]
+		}
+		switch val := elem.(type) {
+		case map[string]any:
+			prevMap, _ := prevElem.(map[string]any)
+			if configURLHostChanged(prevMap, val) {
+				return true
+			}
+		case []any:
+			prevSub, _ := prevElem.([]any)
+			if sliceURLHostChanged(prevSub, val) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func configURLHostChanged(prev, incoming map[string]any) bool {
 	clearAll, prefixes := changedURLHostPrefixes(prev, incoming)
 	return clearAll || len(prefixes) > 0
@@ -930,24 +1049,99 @@ func keyMatchesServicePrefix(k string, prefixes map[string]bool) bool {
 	return false
 }
 
-func stripSensitiveKeysForPrefixes(src map[string]any, prefixes map[string]bool) (map[string]any, []string) {
+type configPathStep struct {
+	key     string
+	index   int
+	isIndex bool
+}
+
+type clearedSensitivePath []configPathStep
+
+func appendConfigPathStep(prefix []configPathStep, step configPathStep) clearedSensitivePath {
+	out := make(clearedSensitivePath, len(prefix)+1)
+	copy(out, prefix)
+	out[len(prefix)] = step
+	return out
+}
+
+func findMapKeyByNorm(m map[string]any, want string) (string, bool) {
+	if _, ok := m[want]; ok {
+		return want, true
+	}
+	wantNorm := normalizeConfigKeyLookup(want)
+	for k := range m {
+		if normalizeConfigKeyLookup(k) == wantNorm {
+			return k, true
+		}
+	}
+	return "", false
+}
+
+func applyClearedSensitivePath(root map[string]any, path clearedSensitivePath) {
+	if root == nil || len(path) == 0 {
+		return
+	}
+	applyClearedSensitiveSteps(root, path)
+}
+
+func applyClearedSensitiveSteps(curr any, steps []configPathStep) {
+	if len(steps) == 0 {
+		return
+	}
+	step := steps[0]
+	if !step.isIndex {
+		m, ok := curr.(map[string]any)
+		if !ok || m == nil {
+			return
+		}
+		if len(steps) == 1 {
+			if _, exists := findMapKeyByNorm(m, step.key); !exists {
+				m[step.key] = ""
+			}
+			return
+		}
+		nextStep := steps[1]
+		if existingKey, exists := findMapKeyByNorm(m, step.key); exists {
+			applyClearedSensitiveSteps(m[existingKey], steps[1:])
+			return
+		}
+		if !nextStep.isIndex {
+			sub := make(map[string]any)
+			m[step.key] = sub
+			applyClearedSensitiveSteps(sub, steps[1:])
+		}
+		return
+	}
+	arr, ok := curr.([]any)
+	if !ok || step.index < 0 || step.index >= len(arr) {
+		return
+	}
+	applyClearedSensitiveSteps(arr[step.index], steps[1:])
+}
+
+func stripSensitiveMapWithPaths(src map[string]any, prefixes map[string]bool, prefixPath []configPathStep) (map[string]any, []clearedSensitivePath) {
 	out := make(map[string]any, len(src))
-	var cleared []string
+	var cleared []clearedSensitivePath
 	for k, v := range src {
-		if isSensitiveConfigKey(k) && keyMatchesServicePrefix(k, prefixes) {
+		childPath := appendConfigPathStep(prefixPath, configPathStep{key: k})
+		matched := isSensitiveConfigKey(k)
+		if matched && prefixes != nil {
+			matched = keyMatchesServicePrefix(k, prefixes)
+		}
+		if matched {
 			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-				cleared = append(cleared, k)
+				cleared = append(cleared, childPath)
 			}
 			continue
 		}
 		if sub, ok := v.(map[string]any); ok {
-			cleanedSub, subCleared := stripSensitiveKeysForPrefixes(sub, prefixes)
+			cleanedSub, subCleared := stripSensitiveMapWithPaths(sub, prefixes, childPath)
 			cleared = append(cleared, subCleared...)
 			out[k] = cleanedSub
 			continue
 		}
 		if arr, ok := v.([]any); ok {
-			cleanedArr, arrCleared := stripSensitiveSliceForPrefixes(arr, prefixes)
+			cleanedArr, arrCleared := stripSensitiveSliceWithPaths(arr, prefixes, childPath)
 			cleared = append(cleared, arrCleared...)
 			out[k] = cleanedArr
 			continue
@@ -957,17 +1151,18 @@ func stripSensitiveKeysForPrefixes(src map[string]any, prefixes map[string]bool)
 	return out, cleared
 }
 
-func stripSensitiveSliceForPrefixes(src []any, prefixes map[string]bool) ([]any, []string) {
+func stripSensitiveSliceWithPaths(src []any, prefixes map[string]bool, prefixPath []configPathStep) ([]any, []clearedSensitivePath) {
 	out := make([]any, len(src))
-	var cleared []string
+	var cleared []clearedSensitivePath
 	for i, elem := range src {
+		elemPath := appendConfigPathStep(prefixPath, configPathStep{index: i, isIndex: true})
 		switch val := elem.(type) {
 		case map[string]any:
-			cleanedMap, mapCleared := stripSensitiveKeysForPrefixes(val, prefixes)
+			cleanedMap, mapCleared := stripSensitiveMapWithPaths(val, prefixes, elemPath)
 			cleared = append(cleared, mapCleared...)
 			out[i] = cleanedMap
 		case []any:
-			cleanedSub, subCleared := stripSensitiveSliceForPrefixes(val, prefixes)
+			cleanedSub, subCleared := stripSensitiveSliceWithPaths(val, prefixes, elemPath)
 			cleared = append(cleared, subCleared...)
 			out[i] = cleanedSub
 		default:
@@ -975,53 +1170,29 @@ func stripSensitiveSliceForPrefixes(src []any, prefixes map[string]bool) ([]any,
 		}
 	}
 	return out, cleared
+}
+
+func flattenClearedKeyNames(paths []clearedSensitivePath) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if len(p) > 0 {
+			out = append(out, p[len(p)-1].key)
+		}
+	}
+	return out
+}
+
+func stripSensitiveKeysForPrefixes(src map[string]any, prefixes map[string]bool) (map[string]any, []string) {
+	cleaned, paths := stripSensitiveMapWithPaths(src, prefixes, nil)
+	return cleaned, flattenClearedKeyNames(paths)
 }
 
 func stripSensitiveKeys(src map[string]any) (map[string]any, []string) {
-	out := make(map[string]any, len(src))
-	var cleared []string
-	for k, v := range src {
-		if isSensitiveConfigKey(k) {
-			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-				cleared = append(cleared, k)
-			}
-			continue
-		}
-		if sub, ok := v.(map[string]any); ok {
-			cleanedSub, subCleared := stripSensitiveKeys(sub)
-			cleared = append(cleared, subCleared...)
-			out[k] = cleanedSub
-			continue
-		}
-		if arr, ok := v.([]any); ok {
-			cleanedArr, arrCleared := stripSensitiveSlice(arr)
-			cleared = append(cleared, arrCleared...)
-			out[k] = cleanedArr
-			continue
-		}
-		out[k] = cloneValue(v)
-	}
-	return out, cleared
-}
-
-func stripSensitiveSlice(src []any) ([]any, []string) {
-	out := make([]any, len(src))
-	var cleared []string
-	for i, elem := range src {
-		switch val := elem.(type) {
-		case map[string]any:
-			cleanedMap, mapCleared := stripSensitiveKeys(val)
-			cleared = append(cleared, mapCleared...)
-			out[i] = cleanedMap
-		case []any:
-			cleanedSub, subCleared := stripSensitiveSlice(val)
-			cleared = append(cleared, subCleared...)
-			out[i] = cleanedSub
-		default:
-			out[i] = cloneValue(elem)
-		}
-	}
-	return out, cleared
+	cleaned, paths := stripSensitiveMapWithPaths(src, nil, nil)
+	return cleaned, flattenClearedKeyNames(paths)
 }
 
 func normalizeConfigKeyLookup(k string) string {

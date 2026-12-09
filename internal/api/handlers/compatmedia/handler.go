@@ -41,22 +41,32 @@ const (
 // Handler implements the remaining Emby 4.10.2.0 media, item, metadata, image,
 // encoding, library, taxonomy, audio, and video compatibility endpoints.
 type Handler struct {
-	repo              *sqlite.LibraryRepo
-	userRepo          *sqlite.UserRepo
-	scanner           *scanner.Scanner
-	watcher           *watcher.Watcher
-	imaging           *imaging.Service
-	registry          *plugins.Registry
-	store             *sqlite.Store
-	cfg               *config.Config
+	repo                      *sqlite.LibraryRepo
+	userRepo                  *sqlite.UserRepo
+	scanner                   *scanner.Scanner
+	watcher                   *watcher.Watcher
+	imaging                   *imaging.Service
+	registry                  *plugins.Registry
+	store                     *sqlite.Store
+	cfg                       *config.Config
 	extractor                 *transcode.Extractor
 	transcodeMgr              *transcode.Manager
 	streamResolver            func(ctx context.Context, rawPath string) (string, error)
 	streamResolverWithHeaders func(ctx context.Context, rawPath string) (*plugins.StreamResolveResult, error)
 	httpClient                *http.Client
-	defaultHTTPClient *http.Client
-	clientOnce        sync.Once
-	auth              AuthFuncs
+	defaultHTTPClient         *http.Client
+	clientOnce                sync.Once
+	auth                      AuthFuncs
+
+	bgMu      sync.Mutex
+	bgCtx     context.Context
+	bgCancel  context.CancelFunc
+	bgClosed  bool
+	bgWG      sync.WaitGroup
+	egMu      sync.Mutex
+	egCancels map[string]context.CancelFunc
+	egSeq     map[string]uint64
+	egNextSeq uint64
 }
 
 // New creates a new compatmedia Handler.
@@ -68,6 +78,7 @@ func New(
 	store *sqlite.Store,
 	cfg *config.Config,
 ) *Handler {
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &Handler{
 		repo:              repo,
 		scanner:           sc,
@@ -77,7 +88,81 @@ func New(
 		cfg:               cfg,
 		extractor:         transcode.NewExtractor(cfg),
 		defaultHTTPClient: netutil.NewSafeHTTPClient(15*time.Second, false),
+		bgCtx:             bgCtx,
+		bgCancel:          bgCancel,
+		egCancels:         make(map[string]context.CancelFunc),
+		egSeq:             make(map[string]uint64),
 	}
+}
+
+// Close cancels all background tasks owned by Handler and waits for them to exit.
+func (h *Handler) Close() {
+	if h == nil {
+		return
+	}
+	h.bgMu.Lock()
+	h.bgClosed = true
+	cancel := h.bgCancel
+	h.bgMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	h.egMu.Lock()
+	for seriesID, c := range h.egCancels {
+		if c != nil {
+			c()
+		}
+		delete(h.egCancels, seriesID)
+		delete(h.egSeq, seriesID)
+	}
+	h.egMu.Unlock()
+	h.bgWG.Wait()
+}
+
+// startEpisodeGroupRefresh registers a managed background refresh for seriesID,
+// cancelling any previously in-flight refresh for the same series.
+func (h *Handler) startEpisodeGroupRefresh(seriesID string, timeout time.Duration) (context.Context, func(), bool) {
+	h.bgMu.Lock()
+	if h.bgClosed {
+		h.bgMu.Unlock()
+		return nil, nil, false
+	}
+	if h.bgCtx == nil || h.bgCancel == nil {
+		h.bgCtx, h.bgCancel = context.WithCancel(context.Background())
+	}
+	parentCtx := h.bgCtx
+	h.bgWG.Add(1)
+	h.bgMu.Unlock()
+
+	runCtx, runCancel := context.WithTimeout(parentCtx, timeout)
+
+	h.egMu.Lock()
+	if h.egCancels == nil {
+		h.egCancels = make(map[string]context.CancelFunc)
+	}
+	if h.egSeq == nil {
+		h.egSeq = make(map[string]uint64)
+	}
+	if prev, ok := h.egCancels[seriesID]; ok && prev != nil {
+		prev()
+	}
+	h.egNextSeq++
+	seq := h.egNextSeq
+	h.egCancels[seriesID] = runCancel
+	h.egSeq[seriesID] = seq
+	h.egMu.Unlock()
+
+	done := func() {
+		runCancel()
+		h.egMu.Lock()
+		if h.egSeq[seriesID] == seq {
+			delete(h.egCancels, seriesID)
+			delete(h.egSeq, seriesID)
+		}
+		h.egMu.Unlock()
+		h.bgWG.Done()
+	}
+	return runCtx, done, true
 }
 
 // SetWatcher attaches a filesystem Watcher so library path edits and deletions dynamically update watches.
@@ -607,6 +692,22 @@ func (h *Handler) canViewPlaylist(r *http.Request, playlistID, parentID string) 
 		}
 	}
 	return true
+}
+
+func (h *Handler) playlistViewerPolicy(r *http.Request, fallbackUserID string, pol dto.UserPolicy) (viewerUID string, viewerIsAdmin bool, publicOnly bool) {
+	viewerUID, viewerIsAdmin = h.callerIdentity(r)
+	if viewerUID == "" {
+		viewerUID = guid.Normalize(fallbackUserID)
+	}
+	if pol.IsAdministrator {
+		viewerIsAdmin = true
+	}
+	if !viewerIsAdmin && viewerUID == "" {
+		if ac, ok := middleware.AuthFromContext(r.Context()); ok && ac != nil && (ac.User != nil || ac.IsAPIKey) {
+			publicOnly = true
+		}
+	}
+	return viewerUID, viewerIsAdmin, publicOnly
 }
 
 func (h *Handler) getConfigJSON(ctx context.Context, key string, dst any) (bool, error) {

@@ -293,3 +293,39 @@ func TestDockerBridgeGatewayNATAndLocalNetworkSubnets(t *testing.T) {
 	_ = detectLocalInterfacePrefixes()
 	_ = detectLinuxDefaultRouteGateways()
 }
+
+func TestIsLocalOrLANRequestSpoofedCFConnectingIPWithWANXFF(t *testing.T) {
+	SetTrustedProxies([]string{"127.0.0.1"})
+	SetLocalNetworkSubnets(nil)
+	t.Cleanup(func() {
+		SetTrustedProxies(nil)
+		SetLocalNetworkSubnets(nil)
+	})
+
+	// Spoofed CF-Connecting-IP: fe80::1 alongside real WAN peer in X-Forwarded-For MUST return false.
+	reqSpoofCF := httptest.NewRequest(http.MethodPost, "/Users/ForgotPassword", nil)
+	reqSpoofCF.RemoteAddr = "127.0.0.1:44321"
+	reqSpoofCF.Header.Set("CF-Connecting-IP", "fe80::1")
+	reqSpoofCF.Header.Set("X-Forwarded-For", "203.0.113.5")
+	if IsLocalOrLANRequest(reqSpoofCF) {
+		t.Fatal("expected IsLocalOrLANRequest=false when CF-Connecting-IP is spoofed as fe80::1 but X-Forwarded-For carries WAN IP 203.0.113.5")
+	}
+
+	// Same with trailing trusted proxy hop in X-Forwarded-For and spoofed X-Real-IP.
+	reqSpoofXRI := httptest.NewRequest(http.MethodPost, "/Users/ForgotPassword", nil)
+	reqSpoofXRI.RemoteAddr = "127.0.0.1:44322"
+	reqSpoofXRI.Header.Set("X-Real-IP", "192.168.1.10")
+	reqSpoofXRI.Header.Set("X-Forwarded-For", "192.168.1.10, 203.0.113.5, 127.0.0.1")
+	if IsLocalOrLANRequest(reqSpoofXRI) {
+		t.Fatal("expected IsLocalOrLANRequest=false when rightmost non-trusted XFF hop is WAN IP 203.0.113.5")
+	}
+
+	// When both CF-Connecting-IP and rightmost non-trusted XFF hop are LAN IPs, return true.
+	reqLegitLAN := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqLegitLAN.RemoteAddr = "127.0.0.1:44323"
+	reqLegitLAN.Header.Set("CF-Connecting-IP", "fe80::1")
+	reqLegitLAN.Header.Set("X-Forwarded-For", "192.168.1.50, 127.0.0.1")
+	if !IsLocalOrLANRequest(reqLegitLAN) {
+		t.Fatal("expected IsLocalOrLANRequest=true when both CF-Connecting-IP and XFF rightmost non-trusted hop are LAN")
+	}
+}

@@ -351,8 +351,8 @@ func TestCompatMediaCoverageBoostV0103(t *testing.T) {
 			{noPathMovie.ID, `{"Format":"srt","Language":"en","Data":"` + unpaddedB64 + `"}`, http.StatusBadRequest},
 			{outsideMovie.ID, `{"Format":"srt","Language":"en","Data":"` + unpaddedB64 + `"}`, http.StatusForbidden},
 			{missingSubDirMovie.ID, `{"Format":"srt","Language":"en","Data":"` + unpaddedB64 + `"}`, http.StatusInternalServerError},
-			// No item_media_sources row -> mediaSourceID falls back to itemID and FK insert returns 500
-			{noMSMovie.ID, `{"Format":"srt","Language":"en","Data":"` + unpaddedB64 + `"}`, http.StatusInternalServerError},
+			// No item_media_sources row -> ensureMinimalMediaSourceTx creates minimal source row and returns 204
+			{noMSMovie.ID, `{"Format":"srt","Language":"en","Data":"` + unpaddedB64 + `"}`, http.StatusNoContent},
 			// Success with RawStdEncoding and valid media source + second upload overwrites existing stream
 			{safeMovie.ID, `{"Format":"srt","Language":"en","Data":"` + unpaddedB64 + `"}`, http.StatusNoContent},
 			{safeMovie.ID, `{"Format":"srt","Language":"en","Data":"` + unpaddedB64 + `"}`, http.StatusNoContent},

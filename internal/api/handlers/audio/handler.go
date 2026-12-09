@@ -68,17 +68,25 @@ type LyricDto struct {
 	Lyrics   []LyricLine   `json:"Lyrics"`
 }
 
+var errAudioPathForbidden = errors.New("audio file path outside configured libraries")
+
+type strmLoopbackAllowlister interface {
+	IsAllowedLoopbackHost(rawURL string) bool
+}
+
 // Handler serves audio direct streams, universal audio streaming/transcoding, dynamic audio HLS, and lyrics.
 type Handler struct {
 	repo                      *sqlite.LibraryRepo
 	userRepo                  *sqlite.UserRepo
 	cfg                       *config.Config
 	transcodeMgr              *transcode.Manager
+	registry                  *plugins.Registry
 	auth                      AuthFuncs
 	streamResolver            func(ctx context.Context, rawPath string) (string, error)
 	streamResolverFull        func(ctx context.Context, rawPath string) (string, bool, error)
 	streamResolverWithHeaders func(ctx context.Context, rawPath string) (*plugins.StreamResolveResult, error)
 	httpClient                *http.Client
+	customProxyClient         bool
 	transcodeSem              chan struct{}
 	activePipeStreams         atomic.Int64
 }
@@ -88,9 +96,36 @@ func New(repo *sqlite.LibraryRepo, cfg *config.Config) *Handler {
 	return &Handler{
 		repo:         repo,
 		cfg:          cfg,
-		httpClient:   netutil.NewSafeHTTPClient(0, true),
+		httpClient:   netutil.NewSafeHTTPClientNoLoopback(0, true),
 		transcodeSem: make(chan struct{}, maxConcurrentAudioTranscodes),
 	}
+}
+
+// SetPluginRegistry attaches the plugin registry so STRM loopback allowlists can be consulted.
+func (h *Handler) SetPluginRegistry(reg *plugins.Registry) {
+	h.registry = reg
+}
+
+func (h *Handler) isAllowedStrmLoopback(targetURL string) bool {
+	if h == nil || h.registry == nil {
+		return false
+	}
+	p, ok := h.registry.Get("ambra.builtin.strm")
+	if !ok || p == nil {
+		return false
+	}
+	checker, ok := p.(strmLoopbackAllowlister)
+	if !ok {
+		return false
+	}
+	return checker.IsAllowedLoopbackHost(targetURL)
+}
+
+func (h *Handler) validateRemoteAudioURL(targetURL string) error {
+	if h != nil && (h.customProxyClient || h.isAllowedStrmLoopback(targetURL)) {
+		return netutil.ValidateRemoteURL(targetURL, true)
+	}
+	return netutil.ValidateRemoteURLNoLoopback(targetURL, true)
 }
 
 // SetUserRepo attaches a UserRepo for per-user library access control on audio streams and lyrics.
@@ -122,6 +157,7 @@ func (h *Handler) SetStreamResolverWithHeaders(fn func(ctx context.Context, rawP
 func (h *Handler) SetProxyClient(client *http.Client) {
 	if client != nil {
 		h.httpClient = client
+		h.customProxyClient = true
 	}
 }
 
@@ -638,14 +674,18 @@ func (h *Handler) streamTranscodeAudioWithHeaders(w http.ResponseWriter, r *http
 	}
 
 	if isHTTPURL(mediaPath) {
-		if err := netutil.ValidateRemoteURL(mediaPath, true); err != nil {
+		if err := h.validateRemoteAudioURL(mediaPath); err != nil {
 			slog.Error("blocked upstream audio url", "url", mediaPath, "error", err)
 			httpx.Error(w, http.StatusBadGateway, "blocked upstream audio url")
 			return
 		}
 	} else {
-		fi, err := os.Stat(mediaPath)
+		realPath, err := h.resolveSafeLocalAudioPath(r.Context(), mediaPath, false)
 		if err != nil {
+			if errors.Is(err, errAudioPathForbidden) {
+				httpx.Error(w, http.StatusForbidden, "audio file path outside configured libraries")
+				return
+			}
 			if errors.Is(err, os.ErrPermission) {
 				logAndWritePermissionDenied(w, mediaPath, err)
 				return
@@ -658,10 +698,7 @@ func (h *Handler) streamTranscodeAudioWithHeaders(w http.ResponseWriter, r *http
 			httpx.Error(w, http.StatusInternalServerError, "failed to access audio file")
 			return
 		}
-		if fi.IsDir() || !fi.Mode().IsRegular() {
-			httpx.Error(w, http.StatusNotFound, "audio file missing on disk")
-			return
-		}
+		mediaPath = realPath
 	}
 
 	ct, muxFmt, encoder := resolveAudioTranscodeTarget(targetContainer, targetCodec)
@@ -714,9 +751,10 @@ func (h *Handler) streamTranscodeAudioWithHeaders(w http.ResponseWriter, r *http
 	ffmpegInput := mediaPath
 	if isHTTPURL(mediaPath) {
 		proxy, proxyErr := transcode.StartLoopbackStreamProxy(transcode.LoopbackProxyOptions{
-			TargetURL:       mediaPath,
-			Headers:         inputHeaders,
-			AllowPrivateLAN: true,
+			TargetURL:        mediaPath,
+			Headers:          inputHeaders,
+			AllowPrivateLAN:  true,
+			DisallowLoopback: !(h.customProxyClient || h.isAllowedStrmLoopback(mediaPath)),
 		})
 		if proxyErr != nil {
 			slog.Error("failed to start loopback proxy for audio transcoding", "url", mediaPath, "error", proxyErr)
@@ -894,9 +932,14 @@ func (h *Handler) handleLyrics(w http.ResponseWriter, r *http.Request) {
 
 	// Fallback: pure-Go embedded lyrics extraction from local FLAC / MP3 / M4A header tags.
 	if !isHTTPURL(mediaPath) && !strings.EqualFold(filepath.Ext(mediaPath), ".strm") {
-		if embedded, embErr := ExtractEmbeddedLyrics(mediaPath); embErr == nil && strings.TrimSpace(embedded) != "" {
-			lyricDTO := ParseLRC(embedded)
-			httpx.JSON(w, http.StatusOK, lyricDTO)
+		if realPath, safeErr := h.resolveSafeLocalAudioPath(r.Context(), mediaPath, false); safeErr == nil {
+			if embedded, embErr := ExtractEmbeddedLyrics(realPath); embErr == nil && strings.TrimSpace(embedded) != "" {
+				lyricDTO := ParseLRC(embedded)
+				httpx.JSON(w, http.StatusOK, lyricDTO)
+				return
+			}
+		} else if errors.Is(safeErr, errAudioPathForbidden) {
+			httpx.Error(w, http.StatusForbidden, "audio file path outside configured libraries")
 			return
 		}
 	}
@@ -985,9 +1028,14 @@ func (h *Handler) buildAudioHLSSessionParams(r *http.Request, itemID string) (tr
 		mediaPath = resolved
 		headers = hdrs
 	} else if !isHTTPURL(mediaPath) {
-		if fi, stErr := os.Stat(mediaPath); stErr != nil || fi.IsDir() || !fi.Mode().IsRegular() {
+		realPath, stErr := h.resolveSafeLocalAudioPath(r.Context(), mediaPath, false)
+		if stErr != nil {
+			if errors.Is(stErr, errAudioPathForbidden) {
+				return transcode.SessionParams{}, nil, errAudioPathForbidden
+			}
 			return transcode.SessionParams{}, nil, sqlite.ErrNotFound
 		}
+		mediaPath = realPath
 	}
 	rec, _ := h.repo.GetItemRecordByID(r.Context(), itemID)
 	_, callerID, isAdmin := h.callerPolicy(r)
@@ -1110,6 +1158,10 @@ func (h *Handler) handleAudioHLSPlaylist(w http.ResponseWriter, r *http.Request,
 		}
 	}
 	params, _, err := h.buildAudioHLSSessionParams(r, itemID)
+	if errors.Is(err, errAudioPathForbidden) {
+		httpx.Error(w, http.StatusForbidden, "audio file path outside configured libraries")
+		return
+	}
 	if errors.Is(err, sqlite.ErrNotFound) {
 		httpx.Error(w, http.StatusNotFound, "audio item not found")
 		return
@@ -1222,6 +1274,10 @@ func (h *Handler) handleAudioHLSSegment(w http.ResponseWriter, r *http.Request) 
 	}
 
 	params, _, err := h.buildAudioHLSSessionParams(r, itemID)
+	if errors.Is(err, errAudioPathForbidden) {
+		httpx.Error(w, http.StatusForbidden, "audio file path outside configured libraries")
+		return
+	}
 	if errors.Is(err, sqlite.ErrNotFound) {
 		httpx.Error(w, http.StatusNotFound, "audio item not found")
 		return
@@ -1727,6 +1783,63 @@ func ParseLRC(content string) *LyricDto {
 	return out
 }
 
+func (h *Handler) resolveSafeLocalAudioPath(ctx context.Context, mediaPath string, allowStrm bool) (string, error) {
+	lfi, err := os.Lstat(mediaPath)
+	if err != nil {
+		return "", err
+	}
+	if lfi.IsDir() {
+		return "", os.ErrNotExist
+	}
+	isSymlink := lfi.Mode()&os.ModeSymlink != 0
+
+	realPath, err := filepath.EvalSymlinks(mediaPath)
+	if err != nil {
+		return "", err
+	}
+	realPath = filepath.Clean(realPath)
+	if !allowStrm && strings.EqualFold(filepath.Ext(realPath), ".strm") {
+		return "", errAudioPathForbidden
+	}
+
+	if h != nil && h.repo != nil {
+		if libs, lErr := h.repo.ListLibraries(ctx); lErr == nil && len(libs) > 0 {
+			if !h.isPathWithinRegisteredLibraries(ctx, realPath) {
+				return "", errAudioPathForbidden
+			}
+		} else if isSymlink {
+			var origDir string
+			if d, dErr := filepath.EvalSymlinks(filepath.Dir(mediaPath)); dErr == nil {
+				origDir = filepath.Clean(d)
+			} else if d, dErr := filepath.Abs(filepath.Dir(mediaPath)); dErr == nil {
+				origDir = filepath.Clean(d)
+			}
+			if origDir == "" || !isAudioPathWithinDir(origDir, realPath) {
+				return "", errAudioPathForbidden
+			}
+		}
+	} else if isSymlink {
+		var origDir string
+		if d, dErr := filepath.EvalSymlinks(filepath.Dir(mediaPath)); dErr == nil {
+			origDir = filepath.Clean(d)
+		} else if d, dErr := filepath.Abs(filepath.Dir(mediaPath)); dErr == nil {
+			origDir = filepath.Clean(d)
+		}
+		if origDir == "" || !isAudioPathWithinDir(origDir, realPath) {
+			return "", errAudioPathForbidden
+		}
+	}
+
+	fi, err := os.Stat(realPath)
+	if err != nil {
+		return "", err
+	}
+	if fi.IsDir() || !fi.Mode().IsRegular() {
+		return "", os.ErrNotExist
+	}
+	return realPath, nil
+}
+
 func (h *Handler) resolveStrmAudio(ctx context.Context, strmPath string) (string, error) {
 	u, _, err := h.resolveStrmAudioFull(ctx, strmPath)
 	return u, err
@@ -1767,7 +1880,11 @@ func (h *Handler) resolveStrmAudioWithHeaders(ctx context.Context, strmPath stri
 		}
 		resolved = strings.TrimSpace(u)
 	} else {
-		resolved = readFirstLineAudioURL(strmPath)
+		realStrm, sErr := h.resolveSafeLocalAudioPath(ctx, strmPath, true)
+		if sErr != nil {
+			return "", nil, false, sErr
+		}
+		resolved = readFirstLineAudioURL(realStrm)
 		if h.cfg != nil && h.cfg.Snapshot().EnableSTRM302 {
 			is302 = true
 		}
@@ -1778,14 +1895,39 @@ func (h *Handler) resolveStrmAudioWithHeaders(ctx context.Context, strmPath stri
 	if !isHTTPURL(resolved) {
 		return "", nil, false, errors.New("strm target must be an http/https url")
 	}
-	if err := netutil.ValidateRemoteURL(resolved, true); err != nil {
+	if err := h.validateRemoteAudioURL(resolved); err != nil {
 		return "", nil, false, err
 	}
 	return resolved, headers, is302, nil
 }
 
 func readFirstLineAudioURL(strmPath string) string {
-	f, err := os.Open(strmPath)
+	lfi, err := os.Lstat(strmPath)
+	if err != nil || lfi.IsDir() {
+		return ""
+	}
+	isSymlink := lfi.Mode()&os.ModeSymlink != 0
+	realPath, err := filepath.EvalSymlinks(strmPath)
+	if err != nil {
+		return ""
+	}
+	realPath = filepath.Clean(realPath)
+	if isSymlink {
+		var origDir string
+		if d, dErr := filepath.EvalSymlinks(filepath.Dir(strmPath)); dErr == nil {
+			origDir = filepath.Clean(d)
+		} else if d, dErr := filepath.Abs(filepath.Dir(strmPath)); dErr == nil {
+			origDir = filepath.Clean(d)
+		}
+		if origDir == "" || !isAudioPathWithinDir(origDir, realPath) {
+			return ""
+		}
+	}
+	fi, err := os.Stat(realPath)
+	if err != nil || fi.IsDir() || !fi.Mode().IsRegular() {
+		return ""
+	}
+	f, err := os.Open(realPath)
 	if err != nil {
 		return ""
 	}
@@ -1810,7 +1952,7 @@ func (h *Handler) proxyRemoteAudio(w http.ResponseWriter, r *http.Request, targe
 }
 
 func (h *Handler) proxyRemoteAudioWithHeaders(w http.ResponseWriter, r *http.Request, targetURL string, customHeaders map[string]string) {
-	if err := netutil.ValidateRemoteURL(targetURL, true); err != nil {
+	if err := h.validateRemoteAudioURL(targetURL); err != nil {
 		slog.Error("blocked upstream audio url", "url", targetURL, "error", err)
 		httpx.Error(w, http.StatusBadGateway, "blocked upstream audio url")
 		return
@@ -1846,10 +1988,28 @@ func (h *Handler) proxyRemoteAudioWithHeaders(w http.ResponseWriter, r *http.Req
 		upReq.Header.Set("User-Agent", ua)
 	}
 
-	client := h.httpClient
-	if client == nil {
+	var client *http.Client
+	if h.customProxyClient {
+		client = h.httpClient
+	} else if h.isAllowedStrmLoopback(targetURL) {
 		client = netutil.NewSafeHTTPClient(0, true)
+		baseRedirect := client.CheckRedirect
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if err := h.validateRemoteAudioURL(req.URL.String()); err != nil {
+				return err
+			}
+			if baseRedirect != nil {
+				return baseRedirect(req, via)
+			}
+			return nil
+		}
 		defer client.CloseIdleConnections()
+	} else {
+		client = h.httpClient
+		if client == nil {
+			client = netutil.NewSafeHTTPClientNoLoopback(0, true)
+			defer client.CloseIdleConnections()
+		}
 	}
 	resp, err := client.Do(upReq)
 	if err != nil {

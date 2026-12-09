@@ -24,6 +24,7 @@ type ExternalManifest struct {
 	Description string         `json:"Description"`
 	Author      string         `json:"Author,omitempty"`
 	Endpoint    string         `json:"Endpoint"`
+	NoLoopback  bool           `json:"NoLoopback,omitempty"`
 	WasmFile    string         `json:"WasmFile,omitempty"`
 	APIKey      string         `json:"ApiKey,omitempty"`
 	TimeoutMs   int            `json:"TimeoutMs,omitempty"`

@@ -52,6 +52,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
     clearAuth()
     queryClient?.clear()
+    if (typeof caches !== 'undefined' && typeof caches.keys === 'function') {
+      void caches
+        .keys()
+        .then((keys) =>
+          Promise.all(
+            keys.filter((key) => key.startsWith('ambra-')).map((key) => caches.delete(key)),
+          ),
+        )
+        .catch(() => undefined)
+    }
     setAuth(null)
     setUser(null)
     setUserError(null)

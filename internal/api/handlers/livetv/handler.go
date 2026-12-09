@@ -1677,6 +1677,8 @@ func (h *Handler) handleListChannels(w http.ResponseWriter, r *http.Request) {
 		ch.IsHls, ch.StreamFormat = detectStreamFormat(ch.StreamUrl)
 		if hideStreamURL {
 			ch.StreamUrl = ""
+			ch.BackupURLs = nil
+			ch.CatchupSource = ""
 		}
 		filtered = append(filtered, ch)
 	}
@@ -1703,6 +1705,8 @@ func (h *Handler) handleGetChannel(w http.ResponseWriter, r *http.Request) {
 	ch.IsHls, ch.StreamFormat = detectStreamFormat(ch.StreamUrl)
 	if _, isAdmin, hasAuth := h.callerAuthInfo(r); hasAuth && !isAdmin {
 		ch.StreamUrl = ""
+		ch.BackupURLs = nil
+		ch.CatchupSource = ""
 	}
 	httpx.JSON(w, http.StatusOK, ch)
 }
@@ -3732,8 +3736,31 @@ func (h *Handler) handleUpdateTimer(w http.ResponseWriter, r *http.Request) {
 				httpx.Error(w, http.StatusBadRequest, "valid existing ChannelId is required")
 				return
 			}
-			if upd.Status == "" {
+			if strings.TrimSpace(upd.SeriesTimerId) == "" {
+				upd.SeriesTimerId = existing.SeriesTimerId
+			}
+			existingStatus := strings.TrimSpace(existing.Status)
+			if existingStatus == "" {
+				existingStatus = "New"
+			}
+			requestedStatus := strings.TrimSpace(upd.Status)
+			if requestedStatus == "" {
 				upd.Status = existing.Status
+			} else if strings.EqualFold(requestedStatus, existingStatus) {
+				upd.Status = existing.Status
+			} else {
+				switch strings.ToLower(existingStatus) {
+				case "inprogress", "completed", "failed", "cancelled":
+					h.mu.Unlock()
+					httpx.Error(w, http.StatusConflict, "cannot mutate status of an in-progress or terminal timer")
+					return
+				}
+				if strings.EqualFold(requestedStatus, "New") {
+					h.mu.Unlock()
+					httpx.Error(w, http.StatusBadRequest, "cannot transition timer status back to New")
+					return
+				}
+				upd.Status = requestedStatus
 			}
 			if upd.StartDate.IsZero() {
 				upd.StartDate = existing.StartDate
@@ -4162,8 +4189,9 @@ func (h *Handler) DeleteSeriesTimer(ctx context.Context, id string) bool {
 	h.saveStateLocked(ctx)
 	h.mu.Unlock()
 
-	if recorder != nil {
-		for _, tid := range cancelIDs {
+	for _, tid := range cancelIDs {
+		h.releaseRecordingTunerLease(tid)
+		if recorder != nil {
 			_ = recorder.CancelRecording(tid)
 		}
 	}
@@ -4771,8 +4799,9 @@ func (h *Handler) DeleteTunerHost(ctx context.Context, id string) bool {
 	}
 	h.mu.Unlock()
 
-	if recorder != nil {
-		for _, tid := range cancelTimerIDs {
+	for _, tid := range cancelTimerIDs {
+		h.releaseRecordingTunerLease(tid)
+		if recorder != nil {
 			_ = recorder.CancelRecording(tid)
 		}
 	}

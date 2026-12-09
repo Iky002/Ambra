@@ -313,6 +313,9 @@ func TestCompatCoreV0104SecurityRemediations(t *testing.T) {
 
 func TestAuthByIDIPAggregateAndDeterministicCap(t *testing.T) {
 	env := newTestEnv(t)
+	fixedSprayTime := time.Now().UTC()
+	env.handler.setNowFn(func() time.Time { return fixedSprayTime })
+	t.Cleanup(func() { env.handler.setNowFn(nil) })
 
 	// 1. Single IP spraying arbitrary distinct user IDs MUST hit 429 at authByIDIPRateLimit (60).
 	sprayIP := "198.51.100.222:40000"

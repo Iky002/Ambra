@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -591,3 +592,115 @@ func TestSyncWorkerFailClosedStrmAndLocalInputValidation(t *testing.T) {
 		t.Fatalf("expected FFmpeg never invoked for rejected inputs, stat err=%v", err)
 	}
 }
+
+func TestSyncWorkerSymlinkContainment(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink test skipped on windows")
+	}
+	h, _, store, _ := setupSyncTest(t)
+	libRepo := sqlite.NewLibraryRepo(store)
+	h.SetLibraryRepo(libRepo)
+	ctx := context.Background()
+
+	tmp := t.TempDir()
+	libDir := filepath.Join(tmp, "library")
+	outsideDir := filepath.Join(tmp, "outside")
+	for _, d := range []string{libDir, outsideDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := libRepo.CreateLibrary(ctx, "Movies", "movies", []string{libDir}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Secret files outside registered library
+	secretVideo := filepath.Join(outsideDir, "secret.mp4")
+	if err := os.WriteFile(secretVideo, []byte("SECRET_VIDEO"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	secretStrm := filepath.Join(outsideDir, "secret.strm")
+	if err := os.WriteFile(secretStrm, []byte("https://93.184.216.34/secret.mp4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Escaping symlinks inside registered library
+	escVideoLink := filepath.Join(libDir, "escape.mp4")
+	if err := os.Symlink(secretVideo, escVideoLink); err != nil {
+		t.Fatal(err)
+	}
+	escStrmLink := filepath.Join(libDir, "escape.strm")
+	if err := os.Symlink(secretStrm, escStrmLink); err != nil {
+		t.Fatal(err)
+	}
+	// Legitimate file inside library
+	legitVideo := filepath.Join(libDir, "legit.mp4")
+	if err := os.WriteFile(legitVideo, []byte("LEGIT_VIDEO"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	invokedLog := filepath.Join(tmp, "ffmpeg-inputs.log")
+	fakeFFmpeg := filepath.Join(tmp, "fake-ffmpeg.sh")
+	script := "#!/bin/sh\n" +
+		"echo \"$@\" >> " + invokedLog + "\n" +
+		"last=\"\"\nfor a in \"$@\"; do last=\"$a\"; done\n" +
+		"echo TRANSCODED > \"$last\"\n"
+	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h.SetFFmpegPath(fakeFFmpeg)
+
+	resolverCalled := false
+	h.SetStreamResolverWithHeaders(func(_ context.Context, _ string) (*plugins.StreamResolveResult, error) {
+		resolverCalled = true
+		return &plugins.StreamResolveResult{URL: "https://93.184.216.34/resolved.mp4"}, nil
+	})
+
+	h.mu.Lock()
+	h.state.Jobs = []SyncJob{{Id: "job-sym", Name: "Sym", Quality: "medium", Status: "Queued", UserId: "u1", TargetId: "d1"}}
+	h.state.JobItems = []SyncJobItem{
+		{Id: "ji-esc-vid", JobId: "job-sym", ItemId: "i-esc-vid", SourcePath: escVideoLink, MediaType: "Video", Status: "Queued", TargetId: "d1"},
+		{Id: "ji-esc-strm", JobId: "job-sym", ItemId: "i-esc-strm", SourcePath: escStrmLink, MediaType: "Video", Status: "Queued", TargetId: "d1"},
+		{Id: "ji-legit", JobId: "job-sym", ItemId: "i-legit", SourcePath: legitVideo, MediaType: "Video", Status: "Queued", TargetId: "d1"},
+	}
+	h.mu.Unlock()
+
+	h.StartWorker(ctx)
+	defer h.StopWorker()
+
+	waitTerminal := func(id string) *SyncJobItem {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			it, _, _ := h.GetJobItemForCaller(id, "u1", true)
+			if it != nil && it.Status != "Queued" && it.Status != "Converting" {
+				return it
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		it, _, _ := h.GetJobItemForCaller(id, "u1", true)
+		return it
+	}
+
+	for _, id := range []string{"ji-esc-vid", "ji-esc-strm"} {
+		it := waitTerminal(id)
+		if it == nil || it.Status != "Failed" {
+			t.Fatalf("%s: expected Failed for escaping symlink, got %+v", id, it)
+		}
+	}
+	legitItem := waitTerminal("ji-legit")
+	if legitItem == nil || legitItem.Status != "ReadyToTransfer" {
+		t.Fatalf("ji-legit: expected ReadyToTransfer for valid in-library file, got %+v", legitItem)
+	}
+	if resolverCalled {
+		t.Fatal("stream resolver must NOT be invoked for escaping .strm symlink")
+	}
+	logData, err := os.ReadFile(invokedLog)
+	if err != nil {
+		t.Fatalf("expected FFmpeg log for legit video: %v", err)
+	}
+	if strings.Contains(string(logData), "secret.mp4") || strings.Contains(string(logData), "escape.mp4") {
+		t.Fatalf("FFmpeg was invoked with escaping symlink input: %s", string(logData))
+	}
+}
+

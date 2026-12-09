@@ -495,7 +495,7 @@ func (h *Handler) ensureMapsLocked() {
 
 func (h *Handler) serverID() string {
 	if h.cfg != nil {
-		return h.cfg.ServerID
+		return h.cfg.Snapshot().ServerID
 	}
 	return ""
 }

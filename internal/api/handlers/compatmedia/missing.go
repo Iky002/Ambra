@@ -1,7 +1,6 @@
 package compatmedia
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -66,7 +65,18 @@ func (h *Handler) handleShowsMissing(w http.ResponseWriter, r *http.Request) {
 		conds = append(conds, "i.series_id = ?")
 		args = append(args, seriesID)
 	}
-	if len(allowed) > 0 {
+	if h.repo != nil {
+		polConds, polArgs, noLibraries := h.repo.BuildLibraryAndPolicyWhere(r.Context(), "i", allowed, pol)
+		if noLibraries {
+			httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{
+				Items:            []dto.BaseItemDto{},
+				TotalRecordCount: 0,
+			})
+			return
+		}
+		conds = append(conds, polConds...)
+		args = append(args, polArgs...)
+	} else if len(allowed) > 0 {
 		ph := make([]string, len(allowed))
 		for i, lid := range allowed {
 			ph[i] = "?"
@@ -77,16 +87,11 @@ func (h *Handler) handleShowsMissing(w http.ResponseWriter, r *http.Request) {
 
 	query := `
 		SELECT
-			i.id,
-			COALESCE(i.library_id, ''),
-			COALESCE(i.parent_id, ''),
 			COALESCE(i.series_id, ''),
 			COALESCE(NULLIF(json_extract(i.extra_json, '$.series_name'), ''), s.name, ''),
 			COALESCE(i.season_id, ''),
 			i.parent_index_number,
-			i.index_number,
-			COALESCE(i.official_rating, ''),
-			COALESCE(i.extra_json, '')
+			i.index_number
 		FROM items i
 		LEFT JOIN items s ON s.id = i.series_id
 		WHERE ` + strings.Join(conds, " AND ") + `
@@ -113,45 +118,19 @@ func (h *Handler) handleShowsMissing(w http.ResponseWriter, r *http.Request) {
 		present    map[int]bool
 	}
 
-	needsPolicyCheck := hasPolicyItemRestriction(pol) && h.repo != nil
 	groups := make(map[seasonKey]*seasonGroup)
 	for rows.Next() {
 		var (
-			epID, libID, parentID, seriesID, seriesName, seasonID, officialRating, extraJSON string
-			seasonNum, epNum                                                                 int
+			seriesID, seriesName, seasonID string
+			seasonNum, epNum               int
 		)
 		if scanErr := rows.Scan(
-			&epID, &libID, &parentID, &seriesID, &seriesName, &seasonID,
-			&seasonNum, &epNum, &officialRating, &extraJSON,
+			&seriesID, &seriesName, &seasonID,
+			&seasonNum, &epNum,
 		); scanErr != nil {
 			slog.Error("compatmedia: failed to scan episode for missing scan", "error", scanErr)
 			httpx.Error(w, http.StatusInternalServerError, "internal server error")
 			return
-		}
-		if needsPolicyCheck {
-			var extra sqlite.ItemExtra
-			if extraJSON != "" {
-				_ = json.Unmarshal([]byte(extraJSON), &extra)
-			}
-			rec := &sqlite.ItemRecord{
-				ID:             epID,
-				LibraryID:      libID,
-				ParentID:       parentID,
-				SeriesID:       seriesID,
-				SeasonID:       seasonID,
-				Type:           "Episode",
-				OfficialRating: officialRating,
-				Extra:          extra,
-			}
-			blocked, bErr := h.repo.IsItemBlockedByPolicy(r.Context(), rec, pol)
-			if bErr != nil {
-				slog.Error("compatmedia: failed to verify episode parental policy", "item_id", epID, "error", bErr)
-				httpx.Error(w, http.StatusInternalServerError, "failed to verify item access")
-				return
-			}
-			if blocked {
-				continue
-			}
 		}
 
 		key := seasonKey{seriesID: seriesID, seasonNum: seasonNum}
@@ -268,11 +247,11 @@ func (h *Handler) handleCollectionMissing(w http.ResponseWriter, r *http.Request
 	userID := h.resolveUserID(r, q)
 	allowed := h.allowedLibrariesForRequest(r, userID)
 	pol := h.userExtendedPolicyForRequest(r, userID)
-	if allowed != nil && containerRec.LibraryID != "" && !isLibraryAllowed(containerRec.LibraryID, allowed) {
+	if allowed != nil && containerRec.LibraryID != "" && !strings.EqualFold(containerRec.LibraryID, "collections") && !isLibraryAllowed(containerRec.LibraryID, allowed) {
 		httpx.Error(w, http.StatusForbidden, "access denied")
 		return
 	}
-	if hasPolicyItemRestriction(pol) {
+	if !pol.IsAdministrator && (hasPolicyItemRestriction(pol) || allowed != nil) {
 		blocked, bErr := h.repo.IsItemBlockedByPolicy(r.Context(), containerRec, pol)
 		if bErr != nil {
 			slog.Error("compatmedia: failed to verify collection parental policy", "container_id", containerID, "error", bErr)

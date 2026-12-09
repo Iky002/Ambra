@@ -346,3 +346,55 @@ func nopReadCloser(s string) stringReadCloser {
 	return stringReadCloser{bytes.NewReader([]byte(s))}
 }
 
+func TestHTTPPluginManifestNoLoopbackEnforcement(t *testing.T) {
+	// 1. When NoLoopback=true, NewHTTPPlugin MUST reject loopback and cloud metadata endpoints.
+	for _, bad := range []string{
+		"http://127.0.0.1:8096/api",
+		"http://localhost:8096/api",
+		"http://[::1]:8096/api",
+		"http://169.254.169.254/latest/meta-data",
+	} {
+		if _, err := NewHTTPPlugin(ExternalManifest{
+			ID:         "ext.mkt.bad",
+			Name:       "Bad Marketplace HTTP",
+			Endpoint:   bad,
+			NoLoopback: true,
+		}); err == nil {
+			t.Fatalf("expected NewHTTPPlugin(NoLoopback=true) to reject %q", bad)
+		}
+	}
+
+	// 2. When NoLoopback=true with a valid public IP, NewHTTPPlugin succeeds and sets runtimeNoLoopback=true.
+	p, err := NewHTTPPlugin(ExternalManifest{
+		ID:         "ext.mkt.ok",
+		Name:       "OK Marketplace HTTP",
+		Endpoint:   "https://93.184.216.34/api",
+		NoLoopback: true,
+		TimeoutMs:  2000,
+	})
+	if err != nil {
+		t.Fatalf("expected valid public IP with NoLoopback=true to succeed, got %v", err)
+	}
+	if !p.runtimeNoLoopback {
+		t.Fatal("expected runtimeNoLoopback=true when ExternalManifest.NoLoopback=true")
+	}
+
+	// 3. Loader.LoadFromDir respects "NoLoopback": true from manifest.json on disk.
+	dir := t.TempDir()
+	badDir := filepath.Join(dir, "mkt-loopback")
+	_ = os.MkdirAll(badDir, 0o755)
+	_ = os.WriteFile(filepath.Join(badDir, "manifest.json"), []byte(`{
+		"Id": "ext.mkt.loop",
+		"Name": "Marketplace Loopback",
+		"Endpoint": "http://127.0.0.1:8096",
+		"NoLoopback": true
+	}`), 0o644)
+
+	loader := NewLoader()
+	reg := plugins.NewRegistry()
+	n, loadErr := loader.LoadFromDir(dir, reg)
+	if n != 0 || loadErr == nil {
+		t.Fatalf("expected NoLoopback=true loopback manifest rejected by Loader, got n=%d err=%v", n, loadErr)
+	}
+}
+

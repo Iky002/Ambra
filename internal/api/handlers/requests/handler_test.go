@@ -86,6 +86,11 @@ func newTestEnv(t *testing.T) *testEnv {
 		IsAdmin: false,
 		Policy:  sqlite.DefaultUserPolicy(false),
 	}
+	for _, u := range []*sqlite.UserRecord{adminUser, regularUser, otherUser} {
+		if err := users.CreateUser(context.Background(), u); err != nil {
+			t.Fatalf("create test user %s: %v", u.Name, err)
+		}
+	}
 
 	h := New(st, repo, users, arrPlugin, rankingsSvc, notif)
 	mux := http.NewServeMux()

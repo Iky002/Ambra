@@ -237,16 +237,17 @@ func (h *Handler) handleSetEpisodeGroup(w http.ResponseWriter, r *http.Request) 
 			ReplaceImages:   true,
 		}
 		if len(unlocked) > asyncRefreshThreshold {
-			go func(ids []string) {
-				bgCtx, bgCancel := context.WithTimeout(context.Background(), 10*time.Minute)
-				defer bgCancel()
-				for _, childID := range ids {
-					if bgCtx.Err() != nil {
-						break
+			if runCtx, done, ok := h.startEpisodeGroupRefresh(rec.ID, 10*time.Minute); ok {
+				go func(ctx context.Context, ids []string) {
+					defer done()
+					for _, childID := range ids {
+						if ctx.Err() != nil {
+							break
+						}
+						_ = h.scanner.RefreshItemWithOptions(ctx, childID, opts)
 					}
-					_ = h.scanner.RefreshItemWithOptions(bgCtx, childID, opts)
-				}
-			}(unlocked)
+				}(runCtx, unlocked)
+			}
 
 			httpx.JSON(w, http.StatusOK, map[string]any{
 				"series_id":       rec.ID,

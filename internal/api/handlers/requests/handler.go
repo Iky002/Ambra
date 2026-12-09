@@ -725,12 +725,57 @@ func (h *Handler) SyncAvailable(ctx context.Context) (int, error) {
 		return 0, err
 	}
 
+	policyCache := make(map[string]*dto.UserPolicy)
+	resolveUserPolicy := func(rawUserID string) *dto.UserPolicy {
+		if h.users == nil || h.repo == nil {
+			return nil
+		}
+		trimmed := strings.TrimSpace(rawUserID)
+		if trimmed == "" || strings.EqualFold(trimmed, "apikey") {
+			return nil
+		}
+		uid := guid.Normalize(trimmed)
+		if uid == "" {
+			return nil
+		}
+		if pol, cached := policyCache[uid]; cached {
+			return pol
+		}
+		u, uErr := h.users.GetUserByID(ctx, uid)
+		if uErr == nil && u != nil {
+			if u.IsAdmin || u.Policy.IsAdministrator {
+				policyCache[uid] = nil
+				return nil
+			}
+			pol := u.Policy
+			policyCache[uid] = &pol
+			return &pol
+		}
+		// Unknown or deleted requester: fail closed to no library access.
+		closed := &dto.UserPolicy{EnableAllFolders: false}
+		policyCache[uid] = closed
+		return closed
+	}
+
 	updated := 0
 	for i := range active {
 		req := active[i]
 		itemID := idx.match(req.MediaType, req.TMDBID, req.TVDBID, req.IMDbID, req.DoubanID, req.Title, req.OriginalTitle, req.Year)
 		if itemID == "" {
 			continue
+		}
+		if pol := resolveUserPolicy(req.UserID); pol != nil && h.repo != nil {
+			itemRec := idx.itemsByID[itemID]
+			if itemRec == nil {
+				continue
+			}
+			if itemRec.LibraryID != "" && !h.repo.CanUserAccessLibrary(ctx, *pol, itemRec.LibraryID) {
+				continue
+			}
+			blocked, bErr := h.repo.IsItemBlockedByPolicy(ctx, itemRec, *pol)
+			if bErr != nil || blocked {
+				continue
+			}
 		}
 		req.Status = sqlite.RequestStatusAvailable
 		req.AvailableItemID = itemID
@@ -996,6 +1041,7 @@ type libraryIndex struct {
 	byTitleYear     map[string]string
 	byTitleYearZero map[string]string
 	byTitleNoYr     map[string]string
+	itemsByID       map[string]*sqlite.ItemRecord
 }
 
 func (h *Handler) buildLibraryIndex(ctx context.Context) (*libraryIndex, error) {
@@ -1011,6 +1057,7 @@ func (h *Handler) buildLibraryIndexForPolicy(ctx context.Context, policy *dto.Us
 		byTitleYear:     make(map[string]string),
 		byTitleYearZero: make(map[string]string),
 		byTitleNoYr:     make(map[string]string),
+		itemsByID:       make(map[string]*sqlite.ItemRecord),
 	}
 	if h.store == nil || h.store.Reader == nil {
 		return idx, nil
@@ -1036,19 +1083,19 @@ func (h *Handler) buildLibraryIndexForPolicy(ctx context.Context, policy *dto.Us
 		if extraJSON != "" {
 			_ = json.Unmarshal([]byte(extraJSON), &extra)
 		}
+		rec := &sqlite.ItemRecord{
+			ID:             id,
+			LibraryID:      libID,
+			ParentID:       parentID,
+			Type:           itemType,
+			Name:           name,
+			OriginalTitle:  origTitle,
+			OfficialRating: officialRating,
+			Extra:          extra,
+		}
 		if enforcePolicy {
 			if libID != "" && !h.repo.CanUserAccessLibrary(ctx, *policy, libID) {
 				continue
-			}
-			rec := &sqlite.ItemRecord{
-				ID:             id,
-				LibraryID:      libID,
-				ParentID:       parentID,
-				Type:           itemType,
-				Name:           name,
-				OriginalTitle:  origTitle,
-				OfficialRating: officialRating,
-				Extra:          extra,
 			}
 			blocked, bErr := h.repo.IsItemBlockedByPolicy(ctx, rec, *policy)
 			if bErr != nil {
@@ -1058,6 +1105,7 @@ func (h *Handler) buildLibraryIndexForPolicy(ctx context.Context, policy *dto.Us
 				continue
 			}
 		}
+		idx.itemsByID[id] = rec
 
 		mt := "movie"
 		if strings.EqualFold(itemType, "Series") {

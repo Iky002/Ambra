@@ -5,26 +5,15 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ambra-media/ambra/internal/api/httpx"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/plugins/marketplace"
 )
-
-var handlerInstallMu sync.Map // map[*Handler]*sync.Mutex
-
-func (h *Handler) installMutex() *sync.Mutex {
-	if v, ok := handlerInstallMu.Load(h); ok {
-		return v.(*sync.Mutex)
-	}
-	mu := &sync.Mutex{}
-	actual, _ := handlerInstallMu.LoadOrStore(h, mu)
-	return actual.(*sync.Mutex)
-}
 
 // SetMarketplaceClient overrides the marketplace client (e.g. for tests using httptest).
 func (h *Handler) SetMarketplaceClient(c *marketplace.Client) {
@@ -323,9 +312,8 @@ func (h *Handler) handleInstallMarketplacePlugin(w http.ResponseWriter, r *http.
 		return
 	}
 
-	installMu := h.installMutex()
-	installMu.Lock()
-	defer installMu.Unlock()
+	h.lifecycleMu.Lock()
+	defer h.lifecycleMu.Unlock()
 
 	installedDir, err := client.Install(r.Context(), *selected, pluginsDir, h.registry, body.AcceptPermissions)
 	if err != nil {
@@ -352,6 +340,9 @@ func (h *Handler) handleInstallMarketplacePlugin(w http.ResponseWriter, r *http.
 			return
 		}
 		h.syncFromRegistry()
+		if err := h.ApplySavedConfigs(r.Context()); err != nil {
+			slog.Warn("pluginadmin: reapply saved configs after marketplace install", "plugin_id", selected.ID, "err", err)
+		}
 	}
 
 	selected.Installed = true

@@ -24,10 +24,11 @@ const (
 	defaultSmartPlaylistLimit     = 50
 	maxSmartPlaylistLimit         = 500
 	smartPlaylistPostFetchCap     = 2000
-	maxSmartPlaylistNameRunes     = 200
-	maxSmartPlaylistListItems     = 50
-	maxSmartPlaylistListItemRunes = 100
-	maxSmartPlaylistBodyBytes     = 32 << 10 // 32 KiB
+	maxSmartPlaylistNameRunes        = 200
+	maxSmartPlaylistDescriptionRunes = 500
+	maxSmartPlaylistListItems        = 50
+	maxSmartPlaylistListItemRunes    = 100
+	maxSmartPlaylistBodyBytes        = 32 << 10 // 32 KiB
 )
 
 // SmartPlaylistRule defines dynamic filter and sort criteria for a smart playlist.
@@ -47,12 +48,13 @@ type SmartPlaylistRule struct {
 
 // SmartPlaylist represents a persisted per-user dynamic rule-based playlist.
 type SmartPlaylist struct {
-	ID        string            `json:"Id"`
-	Name      string            `json:"Name"`
-	UserID    string            `json:"UserId"`
-	Rule      SmartPlaylistRule `json:"Rule"`
-	CreatedAt int64             `json:"CreatedAt"`
-	UpdatedAt int64             `json:"UpdatedAt"`
+	ID          string            `json:"Id"`
+	Name        string            `json:"Name"`
+	Description string            `json:"Description,omitempty"`
+	UserID      string            `json:"UserId"`
+	Rule        SmartPlaylistRule `json:"Rule"`
+	CreatedAt   int64             `json:"CreatedAt"`
+	UpdatedAt   int64             `json:"UpdatedAt"`
 }
 
 func smartPlaylistsConfigKey(userID string) string {
@@ -221,9 +223,10 @@ func (h *Handler) handleUpsertSmartPlaylist(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	var body struct {
-		ID   string            `json:"Id"`
-		Name string            `json:"Name"`
-		Rule SmartPlaylistRule `json:"Rule"`
+		ID          string            `json:"Id"`
+		Name        string            `json:"Name"`
+		Description string            `json:"Description"`
+		Rule        SmartPlaylistRule `json:"Rule"`
 	}
 	if r.Body == nil || httpx.DecodeJSONLimit(r, &body, maxSmartPlaylistBodyBytes) != nil {
 		httpx.Error(w, http.StatusBadRequest, "invalid request body")
@@ -236,6 +239,11 @@ func (h *Handler) handleUpsertSmartPlaylist(w http.ResponseWriter, r *http.Reque
 	}
 	if utf8.RuneCountInString(name) > maxSmartPlaylistNameRunes {
 		httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("smart playlist name exceeds maximum length of %d characters", maxSmartPlaylistNameRunes))
+		return
+	}
+	description := strings.TrimSpace(body.Description)
+	if utf8.RuneCountInString(description) > maxSmartPlaylistDescriptionRunes {
+		httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("smart playlist description exceeds maximum length of %d characters", maxSmartPlaylistDescriptionRunes))
 		return
 	}
 	normRule, err := normalizeSmartPlaylistRule(body.Rule)
@@ -260,6 +268,7 @@ func (h *Handler) handleUpsertSmartPlaylist(w http.ResponseWriter, r *http.Reque
 		for i := range playlists {
 			if guid.Normalize(playlists[i].ID) == targetID {
 				playlists[i].Name = name
+				playlists[i].Description = description
 				playlists[i].Rule = normRule
 				playlists[i].UpdatedAt = now
 				if err := h.saveSmartPlaylists(r.Context(), userID, playlists); err != nil {
@@ -282,12 +291,13 @@ func (h *Handler) handleUpsertSmartPlaylist(w http.ResponseWriter, r *http.Reque
 		targetID = guid.New()
 	}
 	created := SmartPlaylist{
-		ID:        targetID,
-		Name:      name,
-		UserID:    userID,
-		Rule:      normRule,
-		CreatedAt: now,
-		UpdatedAt: now,
+		ID:          targetID,
+		Name:        name,
+		Description: description,
+		UserID:      userID,
+		Rule:        normRule,
+		CreatedAt:   now,
+		UpdatedAt:   now,
 	}
 	playlists = append(playlists, created)
 	if err := h.saveSmartPlaylists(r.Context(), userID, playlists); err != nil {

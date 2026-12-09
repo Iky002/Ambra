@@ -228,9 +228,17 @@ func (r *Registry) Register(p Plugin) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if existing, ok := r.plugins[id]; ok && existing.Manifest().BuiltIn && !m.BuiltIn {
-		slog.Warn("plugins: refusing external plugin attempt to overwrite built-in plugin", "plugin_id", id)
-		return
+	for k, existing := range r.plugins {
+		if strings.EqualFold(k, id) {
+			if existing.Manifest().BuiltIn && !m.BuiltIn {
+				slog.Warn("plugins: refusing external plugin attempt to overwrite built-in plugin", "plugin_id", id, "existing_id", k)
+				return
+			}
+			if k != id {
+				delete(r.plugins, k)
+			}
+			break
+		}
 	}
 	r.plugins[id] = p
 }

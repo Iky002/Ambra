@@ -86,3 +86,35 @@ func TestChangePasswordEmptyInitialPasswordAndAvatarTag(t *testing.T) {
 		t.Fatalf("expected PrimaryImageTag to update from metadata/users/<id>/primary_0.img, got %q", dtoPrimary.PrimaryImageTag)
 	}
 }
+
+func TestAdminEmptyPasswordRejectedInChangePasswordAndRecoveryWorks(t *testing.T) {
+	ctx := context.Background()
+	svc, repo := setupAuthTest(t)
+
+	admin, err := svc.CreateUser(ctx, "secadmin", "StrongAdminPass1!", true)
+	if err != nil {
+		t.Fatalf("CreateUser admin: %v", err)
+	}
+	// Reject empty/whitespace newPw for admin in ChangePasswordKeepToken (both self and admin action).
+	if err := svc.ChangePasswordKeepToken(ctx, admin.ID, "StrongAdminPass1!", "", false, ""); !errors.Is(err, ErrWeakPassword) {
+		t.Fatalf("expected ErrWeakPassword clearing admin password (self), got %v", err)
+	}
+	if err := svc.ChangePasswordKeepToken(ctx, admin.ID, "", "   ", true, ""); !errors.Is(err, ErrWeakPassword) {
+		t.Fatalf("expected ErrWeakPassword clearing admin password (admin action), got %v", err)
+	}
+	// Dedicated LAN recovery method still clears password and revokes tokens.
+	res, err := svc.AuthenticateByName(ctx, "secadmin", "StrongAdminPass1!", "", ClientInfo{DeviceID: "d-rec"})
+	if err != nil {
+		t.Fatalf("AuthenticateByName: %v", err)
+	}
+	if err := svc.ResetPasswordForRecovery(ctx, admin.ID); err != nil {
+		t.Fatalf("ResetPasswordForRecovery: %v", err)
+	}
+	if _, err := svc.ValidateToken(ctx, res.AccessToken); err == nil {
+		t.Fatal("expected token revoked after ResetPasswordForRecovery")
+	}
+	reloaded, err := repo.GetUserByID(ctx, admin.ID)
+	if err != nil || reloaded.PasswordHash != "" {
+		t.Fatalf("expected cleared password hash after ResetPasswordForRecovery, got hash=%q err=%v", reloaded.PasswordHash, err)
+	}
+}

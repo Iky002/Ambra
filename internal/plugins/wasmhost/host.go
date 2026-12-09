@@ -147,6 +147,7 @@ type Host struct {
 	httpClient *http.Client
 	customHTTP bool
 	logHook    func(pluginID string, level uint32, msg string)
+	loaded     map[string]*WasmPlugin
 	closed     bool
 }
 
@@ -157,6 +158,7 @@ var wasmSensitiveRedirectHeaders = []string{
 	"Cookie2",
 	"Api-Key",
 	"X-Api-Key",
+	"Client-Key",
 	"trakt-api-key",
 	"X-Emby-Token",
 	"X-MediaBrowser-Token",
@@ -177,8 +179,8 @@ func wrapWasmHTTPClient(base *http.Client, customHTTP bool) *http.Client {
 		if req == nil || req.URL == nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") || req.URL.Hostname() == "" {
 			return errRedirectHostForbidden
 		}
-		if cc, ok := req.Context().Value(wasmCallCtxKey{}).(wasmCallContext); ok && len(cc.allowedHosts) > 0 {
-			if !matchAllowedHost(req.URL.Hostname(), cc.allowedHosts) {
+		if cc, ok := req.Context().Value(wasmCallCtxKey{}).(wasmCallContext); ok {
+			if len(cc.allowedHosts) == 0 || !matchAllowedHost(req.URL.Hostname(), cc.allowedHosts) {
 				return fmt.Errorf("%w: %s", errRedirectHostForbidden, req.URL.Hostname())
 			}
 		}
@@ -244,6 +246,7 @@ func NewHost(ctx context.Context) (*Host, error) {
 		defaultTimeout: DefaultTimeout,
 		sem:            make(chan struct{}, defaultMaxConcurrentCalls),
 		httpClient:     wrapWasmHTTPClient(netutil.NewSafeHTTPClientNoLoopback(10*time.Second, false), false),
+		loaded:         make(map[string]*WasmPlugin),
 	}
 
 	if _, err := rt.NewHostModuleBuilder("ambra").
@@ -356,7 +359,7 @@ func (h *Host) hostHTTPRequest(ctx context.Context, m api.Module, reqPtr uint32,
 	}
 
 	cc, _ := ctx.Value(wasmCallCtxKey{}).(wasmCallContext)
-	if len(cc.allowedHosts) > 0 && !matchAllowedHost(parsedURL.Hostname(), cc.allowedHosts) {
+	if len(cc.allowedHosts) == 0 || !matchAllowedHost(parsedURL.Hostname(), cc.allowedHosts) {
 		return HostHTTPErrForbidden
 	}
 
@@ -449,7 +452,17 @@ func (h *Host) Close(ctx context.Context) error {
 		return nil
 	}
 	h.closed = true
+	toClose := make([]*WasmPlugin, 0, len(h.loaded))
+	for k, wp := range h.loaded {
+		if wp != nil {
+			toClose = append(toClose, wp)
+		}
+		delete(h.loaded, k)
+	}
 	h.mu.Unlock()
+	for _, wp := range toClose {
+		_ = wp.Close(ctx)
+	}
 	return h.runtime.Close(ctx)
 }
 
@@ -648,6 +661,19 @@ func (h *Host) LoadFromDir(ctx context.Context, dir string, reg *plugins.Registr
 		if reg != nil {
 			reg.Register(wp)
 		}
+		loadKey := strings.ToLower(strings.TrimSpace(pm.ID))
+		h.mu.Lock()
+		if h.loaded == nil {
+			h.loaded = make(map[string]*WasmPlugin)
+		}
+		replaced := h.loaded[loadKey]
+		h.loaded[loadKey] = wp
+		h.mu.Unlock()
+		if replaced != nil && replaced != wp {
+			if closeErr := replaced.Close(ctx); closeErr != nil {
+				slog.Warn("wasmhost: close replaced plugin failed", "plugin_id", pm.ID, "err", closeErr)
+			}
+		}
 		loaded++
 	}
 	return loaded, nil
@@ -665,6 +691,32 @@ type WasmPlugin struct {
 	enabled  bool
 	priority int
 	config   map[string]any
+
+	execMu sync.RWMutex
+	closed bool
+}
+
+// Close waits for in-flight invocations to complete and releases the compiled WASM module.
+func (p *WasmPlugin) Close(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	p.execMu.Lock()
+	if p.closed {
+		p.execMu.Unlock()
+		return nil
+	}
+	p.closed = true
+	compiled := p.compiled
+	p.compiled = nil
+	p.execMu.Unlock()
+	if compiled == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return compiled.Close(ctx)
 }
 
 var (
@@ -803,7 +855,7 @@ func (p *WasmPlugin) ResolveStream(ctx context.Context, rawPath string) (*plugin
 		if err != nil || (!strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https")) || parsed.Hostname() == "" {
 			return nil, fmt.Errorf("wasmhost: plugin %q returned unsafe stream url: invalid url", p.manifest.ID)
 		}
-		if len(p.allowedHosts) > 0 && !matchAllowedHost(parsed.Hostname(), p.allowedHosts) {
+		if len(p.allowedHosts) == 0 || !matchAllowedHost(parsed.Hostname(), p.allowedHosts) {
 			return nil, fmt.Errorf("wasmhost: plugin %q returned stream url host %q not in AllowedHosts", p.manifest.ID, parsed.Hostname())
 		}
 		p.host.mu.RLock()
@@ -930,12 +982,22 @@ func (p *WasmPlugin) DownloadSubtitle(ctx context.Context, subtitleID string) (*
 // function when present (forwarding the JSON notification envelope via WASI stdin and/or linear memory).
 // Modules that do not export "ambra_notify" (or disabled plugins) return nil cleanly.
 func (p *WasmPlugin) Notify(ctx context.Context, event plugins.NotificationPayload) error {
-	if !p.supports(plugins.KindNotifier) || p.compiled == nil {
+	if !p.supports(plugins.KindNotifier) {
 		return nil
 	}
 
-	exported := p.compiled.ExportedFunctions()
-	if _, ok := exported["ambra_notify"]; !ok {
+	p.execMu.RLock()
+	if p.closed {
+		p.execMu.RUnlock()
+		return fmt.Errorf("wasmhost: plugin %q is closed", p.manifest.ID)
+	}
+	if p.compiled == nil {
+		p.execMu.RUnlock()
+		return nil
+	}
+	_, hasNotify := p.compiled.ExportedFunctions()["ambra_notify"]
+	p.execMu.RUnlock()
+	if !hasNotify {
 		return nil
 	}
 
@@ -958,6 +1020,14 @@ func (p *WasmPlugin) Notify(ctx context.Context, event plugins.NotificationPaylo
 		}
 	}
 
+	p.execMu.RLock()
+	if p.closed || p.compiled == nil {
+		p.execMu.RUnlock()
+		return fmt.Errorf("wasmhost: plugin %q is closed", p.manifest.ID)
+	}
+	compiled := p.compiled
+	defer p.execMu.RUnlock()
+
 	ctxWithMeta := context.WithValue(ctx, wasmCallCtxKey{}, wasmCallContext{
 		pluginID:     p.manifest.ID,
 		allowedHosts: p.allowedHosts,
@@ -974,7 +1044,7 @@ func (p *WasmPlugin) Notify(ctx context.Context, event plugins.NotificationPaylo
 		WithStdout(stdout).
 		WithStderr(stderr)
 
-	mod, err := p.host.runtime.InstantiateModule(callCtx, p.compiled, modCfg)
+	mod, err := p.host.runtime.InstantiateModule(callCtx, compiled, modCfg)
 	if err != nil {
 		return fmt.Errorf("wasmhost: instantiate module %q for ambra_notify: %w", p.manifest.ID, err)
 	}
@@ -1067,6 +1137,14 @@ func (p *WasmPlugin) invoke(ctx context.Context, req Request) ([]byte, error) {
 		}
 	}
 
+	p.execMu.RLock()
+	if p.closed || p.compiled == nil {
+		p.execMu.RUnlock()
+		return nil, fmt.Errorf("wasmhost: plugin %q is closed", p.manifest.ID)
+	}
+	compiled := p.compiled
+	defer p.execMu.RUnlock()
+
 	ctxWithMeta := context.WithValue(ctx, wasmCallCtxKey{}, wasmCallContext{
 		pluginID:     p.manifest.ID,
 		allowedHosts: p.allowedHosts,
@@ -1082,7 +1160,7 @@ func (p *WasmPlugin) invoke(ctx context.Context, req Request) ([]byte, error) {
 		WithStdout(stdout).
 		WithStderr(stderr)
 
-	mod, err := p.host.runtime.InstantiateModule(callCtx, p.compiled, modCfg)
+	mod, err := p.host.runtime.InstantiateModule(callCtx, compiled, modCfg)
 	if mod != nil {
 		_ = mod.Close(context.Background())
 	}

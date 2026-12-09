@@ -801,19 +801,14 @@ func (s *Service) CleanupOrphans(ctx context.Context, itemIDs []string) (*Orphan
 		return res, nil
 	}
 
-	tx, err := s.store.Writer.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-
+	var orphanIDs []string
 	for _, id := range unique {
 		var (
 			isStrmInt   int
 			isFolderInt int
 			pathNull    sql.NullString
 		)
-		err := tx.QueryRowContext(ctx, `SELECT is_strm, is_folder, path FROM items WHERE id = ?`, id).Scan(&isStrmInt, &isFolderInt, &pathNull)
+		err := s.store.Reader.QueryRowContext(ctx, `SELECT is_strm, is_folder, path FROM items WHERE id = ?`, id).Scan(&isStrmInt, &isFolderInt, &pathNull)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
@@ -824,7 +819,7 @@ func (s *Service) CleanupOrphans(ctx context.Context, itemIDs []string) (*Orphan
 		if !isEligibleOrphanCandidate(isStrmInt != 0, isFolderInt != 0, itemPath) {
 			continue
 		}
-		msRows, msErr := tx.QueryContext(ctx, `SELECT path, is_remote FROM item_media_sources WHERE item_id = ?`, id)
+		msRows, msErr := s.store.Reader.QueryContext(ctx, `SELECT path, is_remote FROM item_media_sources WHERE item_id = ?`, id)
 		if msErr != nil {
 			return nil, msErr
 		}
@@ -849,42 +844,34 @@ func (s *Service) CleanupOrphans(ctx context.Context, itemIDs []string) (*Orphan
 		if !allPhysicalPathsMissing(itemPath, sources) {
 			continue
 		}
+		orphanIDs = append(orphanIDs, id)
+	}
 
-		extraRows, exErr := tx.QueryContext(ctx, `SELECT id FROM items WHERE parent_id = ? AND extra_type != ''`, id)
-		if exErr != nil {
-			return nil, exErr
-		}
-		var childExtraIDs []string
-		for extraRows.Next() {
-			var eid string
-			if scanErr := extraRows.Scan(&eid); scanErr != nil {
-				_ = extraRows.Close()
-				return nil, scanErr
-			}
-			childExtraIDs = append(childExtraIDs, eid)
-		}
-		if err := extraRows.Err(); err != nil {
-			_ = extraRows.Close()
+	if len(orphanIDs) == 0 {
+		return res, nil
+	}
+
+	tx, err := s.store.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	for _, id := range orphanIDs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM item_images WHERE item_id IN (SELECT id FROM items WHERE parent_id = ? AND extra_type != '')`, id); err != nil {
 			return nil, err
 		}
-		_ = extraRows.Close()
-
-		for _, eid := range childExtraIDs {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM item_images WHERE item_id = ?`, eid); err != nil {
-				return nil, err
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM item_search_fts WHERE item_id = ?`, eid); err != nil {
-				return nil, err
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM item_ancestors WHERE ancestor_id = ? OR descendant_id = ?`, eid, eid); err != nil {
-				return nil, err
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM scrape_audit_queue WHERE item_id = ?`, eid); err != nil {
-				return nil, err
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM items WHERE id = ?`, eid); err != nil {
-				return nil, err
-			}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM item_search_fts WHERE item_id IN (SELECT id FROM items WHERE parent_id = ? AND extra_type != '')`, id); err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM item_ancestors WHERE ancestor_id IN (SELECT id FROM items WHERE parent_id = ? AND extra_type != '') OR descendant_id IN (SELECT id FROM items WHERE parent_id = ? AND extra_type != '')`, id, id); err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM scrape_audit_queue WHERE item_id IN (SELECT id FROM items WHERE parent_id = ? AND extra_type != '')`, id); err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM items WHERE parent_id = ? AND extra_type != ''`, id); err != nil {
+			return nil, err
 		}
 
 		if _, err := tx.ExecContext(ctx, `DELETE FROM item_images WHERE item_id = ?`, id); err != nil {

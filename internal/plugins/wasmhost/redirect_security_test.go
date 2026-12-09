@@ -302,7 +302,7 @@ func TestWasmResolveStreamAllowedHostsNoLoopbackAndRedirectHeaderStrip(t *testin
 	}
 	defer host.Close(ctx)
 
-	// 1. Production mode (!customHTTP): ResolveStream blocks loopback and private LAN IPs while allowing public IP in AllowedHosts
+	// 1. Production mode (!customHTTP): ResolveStream blocks loopback and private LAN IPs even with wildcard AllowedHosts
 	for _, blockedURL := range []string{
 		"http://127.0.0.1:8096/System/Info",
 		"http://[::1]:8096/System/Info",
@@ -311,9 +311,10 @@ func TestWasmResolveStreamAllowedHostsNoLoopbackAndRedirectHeaderStrip(t *testin
 		"ftp://93.184.216.34/video.mp4",
 	} {
 		outJSON := `{"URL":"` + blockedURL + `","Is302":true}`
-		plug, err := host.LoadModule(
+		plug, err := host.LoadModuleWithAllowedHosts(
 			ctx,
 			plugins.Manifest{ID: "ext.stream.ssrf", Enabled: true, Kinds: []plugins.Kind{plugins.KindStream}},
+			[]string{"*"},
 			buildWasiOutputModule(1, outJSON, false, 0),
 			2*time.Second,
 		)
@@ -325,8 +326,21 @@ func TestWasmResolveStreamAllowedHostsNoLoopbackAndRedirectHeaderStrip(t *testin
 		}
 	}
 
-	// 2. ResolveStream enforces AllowedHosts when non-empty
+	// 2. ResolveStream enforces AllowedHosts (both non-empty mismatch and empty fail-closed!)
 	pubStreamJSON := `{"URL":"https://93.184.216.34/movie.mkv","Is302":true}`
+	emptyAllowedPlug, err := host.LoadModule(
+		ctx,
+		plugins.Manifest{ID: "ext.stream.emptyhosts", Enabled: true, Kinds: []plugins.Kind{plugins.KindStream}},
+		buildWasiOutputModule(1, pubStreamJSON, false, 0),
+		2*time.Second,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := emptyAllowedPlug.ResolveStream(ctx, "/media/test.strm"); err == nil || !strings.Contains(err.Error(), "AllowedHosts") {
+		t.Fatalf("expected ResolveStream to fail closed when AllowedHosts is empty, got res=%+v err=%v", res, err)
+	}
+
 	disallowedPlug, err := host.LoadModuleWithAllowedHosts(
 		ctx,
 		plugins.Manifest{ID: "ext.stream.hostcheck", Enabled: true, Kinds: []plugins.Kind{plugins.KindStream}},
@@ -355,7 +369,7 @@ func TestWasmResolveStreamAllowedHostsNoLoopbackAndRedirectHeaderStrip(t *testin
 		t.Fatalf("expected ResolveStream to allow matching host, got res=%+v err=%v", res, err)
 	}
 
-	// 3. wrapWasmHTTPClient strips sensitive headers & Referer BEFORE calling prevCheck, and denies cross-origin body redirects
+	// 3. wrapWasmHTTPClient strips sensitive headers (including Client-Key) & Referer BEFORE calling prevCheck, and denies cross-origin body redirects
 	var sawAtPrevCheck http.Header
 	baseWithPrev := &http.Client{
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -370,6 +384,7 @@ func TestWasmResolveStreamAllowedHostsNoLoopbackAndRedirectHeaderStrip(t *testin
 	for _, hdr := range wasmSensitiveRedirectHeaders {
 		nextReq.Header.Set(hdr, "secret-"+hdr)
 	}
+	nextReq.Header.Set("Client-Key", "secret-client-key")
 	nextReq.Header.Set("X-Keep", "ok")
 	if err := wrapped.CheckRedirect(nextReq, []*http.Request{prevReq}); err != nil {
 		t.Fatalf("CheckRedirect failed: %v", err)
@@ -379,6 +394,9 @@ func TestWasmResolveStreamAllowedHostsNoLoopbackAndRedirectHeaderStrip(t *testin
 			t.Fatalf("expected %s stripped BEFORE prevCheck ran, got %q", hdr, got)
 		}
 	}
+	if got := sawAtPrevCheck.Get("Client-Key"); got != "" {
+		t.Fatalf("expected Client-Key stripped on cross-origin redirect, got %q", got)
+	}
 	if sawAtPrevCheck.Get("X-Keep") != "ok" {
 		t.Fatal("expected non-sensitive header preserved")
 	}
@@ -386,6 +404,165 @@ func TestWasmResolveStreamAllowedHostsNoLoopbackAndRedirectHeaderStrip(t *testin
 	bodyNextReq, _ := http.NewRequest(http.MethodPost, "https://cdn.example.com/login", strings.NewReader("secret"))
 	if err := wrapped.CheckRedirect(bodyNextReq, []*http.Request{prevReq}); err == nil || !strings.Contains(err.Error(), "cross-origin redirect with request body denied") {
 		t.Fatalf("expected cross-origin body redirect denied in wrapWasmHTTPClient, got %v", err)
+	}
+}
+
+func TestWasmSandboxEmptyAllowedHostsFailClosedAndCompiledModuleCleanup(t *testing.T) {
+	ctx := context.Background()
+	host, err := NewHost(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close(ctx)
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"Name":"ShouldNotReach"}`))
+	}))
+	defer srv.Close()
+	host.SetHTTPClient(srv.Client())
+
+	// 1. hostHTTPRequest MUST fail closed with HostHTTPErrForbidden (-3) when AllowedHosts is empty.
+	reqJSON, _ := json.Marshal(hostHTTPRequestPayload{Method: http.MethodGet, URL: srv.URL + "/probe"})
+	emptyPlug, err := host.LoadModule(
+		ctx,
+		plugins.Manifest{ID: "ext.empty.allowed", Enabled: true, Kinds: []plugins.Kind{plugins.KindMetadata}},
+		buildAmbraHTTPAndLogModule("empty-allowed", string(reqJSON), 4096),
+		2*time.Second,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = emptyPlug.FetchMetadata(ctx, plugins.MediaQuery{Title: "FailClosed"})
+	var exitErr *sys.ExitError
+	if !errors.As(err, &exitErr) || int32(exitErr.ExitCode()) != -HostHTTPErrForbidden {
+		t.Fatalf("expected HostHTTPErrForbidden (%d) when AllowedHosts is empty, got err=%v", -HostHTTPErrForbidden, err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected zero outbound HTTP hits when AllowedHosts is empty, got %d", hits.Load())
+	}
+
+	// 2. wrapWasmHTTPClient CheckRedirect MUST fail closed when wasmCallContext has empty allowedHosts.
+	wrapped := wrapWasmHTTPClient(&http.Client{}, true)
+	emptyCallCtx := context.WithValue(ctx, wasmCallCtxKey{}, wasmCallContext{pluginID: "ext.empty", allowedHosts: nil})
+	redirReq, _ := http.NewRequestWithContext(emptyCallCtx, http.MethodGet, "https://93.184.216.34/next", nil)
+	if err := wrapped.CheckRedirect(redirReq, nil); !errors.Is(err, errRedirectHostForbidden) {
+		t.Fatalf("expected errRedirectHostForbidden for empty allowedHosts in CheckRedirect, got %v", err)
+	}
+
+	// 3. WasmPlugin.Close waits for in-flight invocation and rejects subsequent invoke/Notify calls;
+	//    Host.LoadFromDir closes replaced WasmPlugin cleanly when reloading a plugin dir.
+	pluginsDir := t.TempDir()
+	plugDir := filepath.Join(pluginsDir, "reloadable")
+	if err := os.MkdirAll(plugDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(plugDir, "manifest.json"), []byte(`{
+		"Id": "ext.reloadable",
+		"Name": "Reloadable",
+		"Version": "1.0.0",
+		"Enabled": true,
+		"Kinds": ["metadata", "notifier"],
+		"WasmFile": "plugin.wasm"
+	}`), 0o644)
+	_ = os.WriteFile(filepath.Join(plugDir, "plugin.wasm"), buildWasiOutputModule(1, `{"Name":"V1"}`, false, 0), 0o644)
+
+	reg := plugins.NewRegistry()
+	if n, err := host.LoadFromDir(ctx, pluginsDir, reg); err != nil || n != 1 {
+		t.Fatalf("first LoadFromDir failed: n=%d err=%v", n, err)
+	}
+	firstRaw, ok := reg.Get("ext.reloadable")
+	if !ok {
+		t.Fatal("expected ext.reloadable registered")
+	}
+	firstPlug := firstRaw.(*WasmPlugin)
+
+	// Reload with V2 -> firstPlug must be replaced and closed cleanly!
+	_ = os.WriteFile(filepath.Join(plugDir, "plugin.wasm"), buildWasiOutputModule(1, `{"Name":"V2"}`, false, 0), 0o644)
+	if n, err := host.LoadFromDir(ctx, pluginsDir, reg); err != nil || n != 1 {
+		t.Fatalf("second LoadFromDir failed: n=%d err=%v", n, err)
+	}
+	secondRaw, ok := reg.Get("ext.reloadable")
+	if !ok {
+		t.Fatal("expected reloaded ext.reloadable registered")
+	}
+	secondPlug := secondRaw.(*WasmPlugin)
+	if secondPlug == firstPlug {
+		t.Fatal("expected new WasmPlugin instance after reload")
+	}
+
+	// Replaced plugin must reject subsequent invocations cleanly and second Close is idempotent.
+	if _, err := firstPlug.FetchMetadata(ctx, plugins.MediaQuery{Title: "Old"}); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("expected closed error on replaced plugin FetchMetadata, got %v", err)
+	}
+	if err := firstPlug.Notify(ctx, plugins.NotificationPayload{Event: "old"}); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("expected closed error on replaced plugin Notify, got %v", err)
+	}
+	if err := firstPlug.Close(nil); err != nil {
+		t.Fatalf("expected idempotent second Close to return nil, got %v", err)
+	}
+	var nilPlug *WasmPlugin
+	if err := nilPlug.Close(ctx); err != nil {
+		t.Fatalf("expected nil WasmPlugin.Close to return nil, got %v", err)
+	}
+
+	// New plugin executes V2 cleanly!
+	res, err := secondPlug.FetchMetadata(ctx, plugins.MediaQuery{Title: "New"})
+	if err != nil || res == nil || res.Name != "V2" {
+		t.Fatalf("expected V2 result from reloaded plugin, got (%+v, %v)", res, err)
+	}
+
+	// Concurrent in-flight invocation + Close finishes cleanly without race!
+	inFlightEntered := make(chan struct{})
+	releaseInFlight := make(chan struct{})
+	slowHost, err := NewHost(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slowHost.Close(ctx)
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(inFlightEntered)
+		<-releaseInFlight
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"Name":"InFlightOK"}`))
+	}))
+	defer slowSrv.Close()
+	slowHost.SetHTTPClient(slowSrv.Client())
+
+	slowReqJSON, _ := json.Marshal(hostHTTPRequestPayload{Method: http.MethodGet, URL: slowSrv.URL + "/slow"})
+	inFlightPlug, err := slowHost.LoadModuleWithAllowedHosts(
+		ctx,
+		plugins.Manifest{ID: "ext.inflight", Enabled: true, Kinds: []plugins.Kind{plugins.KindMetadata}},
+		[]string{"127.0.0.1"},
+		buildAmbraHTTPAndLogModule("inflight", string(slowReqJSON), 4096),
+		5*time.Second,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	invokeDone := make(chan error, 1)
+	go func() {
+		_, callErr := inFlightPlug.FetchMetadata(ctx, plugins.MediaQuery{Title: "Wait"})
+		invokeDone <- callErr
+	}()
+	<-inFlightEntered
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- inFlightPlug.Close(ctx)
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	close(releaseInFlight)
+
+	if err := <-invokeDone; err != nil {
+		t.Fatalf("expected in-flight invocation to complete cleanly before Close freed module, got %v", err)
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatalf("expected Close to succeed cleanly, got %v", err)
 	}
 }
 

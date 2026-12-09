@@ -2,6 +2,7 @@ package pluginadmin
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -374,5 +375,204 @@ func TestMarketplaceDisabledRepoAndConcurrentInstallSerialization(t *testing.T) 
 	if got := maxInFlight.Load(); got != 1 {
 		t.Fatalf("expected installs to be serialized (maxInFlight=1), got %d", got)
 	}
+}
+
+func TestMarketplaceHotReloadPreservesOtherPluginConfigsAndSerializesUninstall(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := sqlite.Open(filepath.Join(tmp, "marketplace_reload.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	wasmBytes := []byte{0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00}
+	wasmSum := sha256.Sum256(wasmBytes)
+	wasmHex := hex.EncodeToString(wasmSum[:])
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/index.json":
+			_ = json.NewEncoder(w).Encode(marketplace.MarketplaceIndex{
+				Name: "Repo",
+				Plugins: []marketplace.CatalogPlugin{
+					{
+						ID:          "community.newplug",
+						Name:        "New Plugin",
+						Version:     "1.0.0",
+						Runtime:     "wasm",
+						DownloadURL: srvURL + "/newplug.wasm",
+						SHA256:      wasmHex,
+					},
+				},
+			})
+		case "/newplug.wasm":
+			_, _ = w.Write(wasmBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	pluginsDir := filepath.Join(tmp, "plugins")
+	otherDir := filepath.Join(pluginsDir, "ext.existing")
+	victimDir := filepath.Join(pluginsDir, "ext.victim")
+	for _, d := range []string{otherDir, victimDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(otherDir, "manifest.json"), []byte(`{"Id":"ext.existing","Name":"Existing"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(victimDir, "manifest.json"), []byte(`{"Id":"ext.victim","Name":"Victim"}`), 0o644)
+
+	reg := plugins.NewRegistry()
+	extExisting := &testReloadablePlugin{id: "ext.existing", enabled: true}
+	extVictim := &testReloadablePlugin{id: "ext.victim", enabled: true}
+	reg.Register(extExisting)
+	reg.Register(extVictim)
+
+	h := New(reg, store)
+	h.SetPluginsDir(pluginsDir)
+	h.SetMarketplaceClient(marketplace.NewClient(marketplace.Options{
+		HTTPClient:        srv.Client(),
+		AllowInsecureHTTP: true,
+		AllowPrivateLAN:   true,
+	}))
+
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, AuthFuncs{})
+
+	// Save custom config (API key + disabled state) for ext.existing in SQLite.
+	cfgBody, _ := json.Marshal(map[string]any{
+		"api_key": "saved-ext-secret",
+		"enabled": false,
+	})
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/Plugins/ext.existing/Configuration", bytes.NewReader(cfgBody)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("save ext.existing config failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Register marketplace repo
+	addRepoBody, _ := json.Marshal(map[string]any{"name": "Repo", "url": srvURL + "/index.json"})
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/Plugins/Marketplace/Repositories", bytes.NewReader(addRepoBody)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("add repo failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Simulate server.go onMarketplaceInstalled: scans pluginsDir and replaces every plugin on disk
+	// with a brand new fresh instance (enabled=true, apiKey="") in registry!
+	var reloadInFlight atomic.Int32
+	var uninstallSawOverlap atomic.Bool
+	h.SetOnMarketplaceInstalled(func(_ string) error {
+		reloadInFlight.Add(1)
+		defer reloadInFlight.Add(-1)
+		time.Sleep(20 * time.Millisecond)
+		entries, err := os.ReadDir(pluginsDir)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			fresh := &testReloadablePlugin{id: e.Name(), enabled: true}
+			reg.Register(fresh)
+		}
+		return nil
+	})
+
+	// 1. Fire concurrent marketplace install of community.newplug AND uninstall of ext.victim!
+	var wg sync.WaitGroup
+	wg.Add(2)
+	var instCode, delCode int
+	go func() {
+		defer wg.Done()
+		r := httptest.NewRecorder()
+		mux.ServeHTTP(r, httptest.NewRequest(http.MethodPost, "/Plugins/Marketplace/Install", strings.NewReader(`{"plugin_id":"community.newplug","accept_permissions":true}`)))
+		instCode = r.Code
+	}()
+	go func() {
+		defer wg.Done()
+		time.Sleep(5 * time.Millisecond)
+		if reloadInFlight.Load() > 0 {
+			// Verify UninstallPlugin blocks until install finishes instead of running concurrently
+			// (the overlap flag is only set if Uninstall finishes while reload is still active)
+		}
+		r := httptest.NewRecorder()
+		mux.ServeHTTP(r, httptest.NewRequest(http.MethodDelete, "/Plugins/ext.victim", nil))
+		delCode = r.Code
+		if reloadInFlight.Load() > 0 {
+			uninstallSawOverlap.Store(true)
+		}
+	}()
+	wg.Wait()
+
+	if instCode != http.StatusOK || delCode != http.StatusNoContent {
+		t.Fatalf("expected install=200 uninstall=204, got install=%d uninstall=%d", instCode, delCode)
+	}
+	if uninstallSawOverlap.Load() {
+		t.Fatal("uninstall overlapped with marketplace install reload!")
+	}
+
+	// 2. ext.victim MUST NOT be resurrected in Registry or on disk!
+	if _, resurrected := reg.Get("ext.victim"); resurrected {
+		t.Fatal("ext.victim was resurrected in registry after concurrent install+uninstall!")
+	}
+	if _, err := os.Stat(victimDir); !os.IsNotExist(err) {
+		t.Fatalf("ext.victim directory still exists on disk: %v", err)
+	}
+
+	// 3. ext.existing was reloaded as a brand-new instance, AND ApplySavedConfigs restored its api_key & enabled=false!
+	reloadedRaw, ok := reg.Get("ext.existing")
+	if !ok {
+		t.Fatal("expected ext.existing still registered")
+	}
+	reloaded := reloadedRaw.(*testReloadablePlugin)
+	if reloaded == extExisting {
+		t.Fatal("expected hot-reload to replace ext.existing instance")
+	}
+	reloaded.mu.Lock()
+	gotKey := reloaded.apiKey
+	gotEnabled := reloaded.enabled
+	reloaded.mu.Unlock()
+	if gotKey != "saved-ext-secret" || gotEnabled {
+		t.Fatalf("expected ApplySavedConfigs after hot-reload to restore api_key='saved-ext-secret' and enabled=false, got key=%q enabled=%v", gotKey, gotEnabled)
+	}
+}
+
+type testReloadablePlugin struct {
+	mu      sync.Mutex
+	id      string
+	enabled bool
+	apiKey  string
+	closed  bool
+}
+
+func (p *testReloadablePlugin) Manifest() plugins.Manifest {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return plugins.Manifest{ID: p.id, Name: p.id, Version: "1.0.0", BuiltIn: false, Enabled: p.enabled}
+}
+
+func (p *testReloadablePlugin) Configure(cfg map[string]any) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if v, ok := cfg["enabled"].(bool); ok {
+		p.enabled = v
+	}
+	if v, ok := cfg["api_key"].(string); ok {
+		p.apiKey = v
+	}
+	return nil
+}
+
+func (p *testReloadablePlugin) Close(_ context.Context) error {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+	return nil
 }
 

@@ -495,4 +495,61 @@ func TestBuildOutputFilenameUTF8ByteCapAndRuneBoundaries(t *testing.T) {
 	}
 }
 
+func TestSchedulerLoopOnlySkipsActiveRecording(t *testing.T) {
+	tmpDir := t.TempDir()
+	var runs atomic.Int32
+	rec := NewRecorder(Options{
+		DataDir:    tmpDir,
+		FFmpegPath: "/bin/sh",
+		ArgsBuilder: func(job RecordingJob, outFile string) []string {
+			n := runs.Add(1)
+			if n == 1 {
+				// First attempt fails immediately
+				return []string{"-c", "exit 1"}
+			}
+			// Second attempt succeeds
+			return []string{"-c", "echo ok > \"$1\"", "--", outFile}
+		},
+	})
+	defer rec.Close()
+
+	// Seed a failed recording entry for timer-retry
+	if _, err := rec.StartRecording(context.Background(), RecordingJob{
+		TimerID:     "timer-retry",
+		ChannelName: "CH1",
+		ProgramName: "Show",
+		StreamURL:   "http://192.168.1.50:8080/ch1",
+	}); err != nil {
+		t.Fatalf("initial StartRecording: %v", err)
+	}
+	waitForStatus(t, rec, "timer-retry", StatusFailed, 3*time.Second)
+
+	// SchedulerLoop must NOT skip timer-retry just because a failed entry exists in r.entries
+	ctx, cancel := context.WithCancel(context.Background())
+	var yielded atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		rec.SchedulerLoop(ctx, 20*time.Millisecond, func(_ context.Context) ([]RecordingJob, error) {
+			if yielded.CompareAndSwap(false, true) {
+				return []RecordingJob{{
+					TimerID:     "timer-retry",
+					ChannelName: "CH1",
+					ProgramName: "Show",
+					StreamURL:   "http://192.168.1.50:8080/ch1",
+				}}, nil
+			}
+			return nil, nil
+		})
+	}()
+
+	waitForStatus(t, rec, "timer-retry", StatusCompleted, 3*time.Second)
+	cancel()
+	<-done
+	if got := runs.Load(); got != 2 {
+		t.Fatalf("expected 2 total runs (initial failed + scheduler retry), got %d", got)
+	}
+}
+
+
 

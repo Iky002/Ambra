@@ -280,74 +280,87 @@ func (h *Handler) handleUpdateStartupUser(w http.ResponseWriter, r *http.Request
 	}
 
 	if h.userRepo != nil {
-		h.setupMu.Lock()
-		defer h.setupMu.Unlock()
-
-		count, err := h.userRepo.CountUsers(r.Context())
-		if err != nil {
-			httpx.Error(w, http.StatusInternalServerError, "failed to check existing users")
-			return
-		}
-		if count > 0 && (h.auth.RequireAdmin != nil || h.auth.RequireAuth != nil) {
-			ac, ok := middleware.AuthFromContext(r.Context())
-			if !ok || ac == nil || !ac.IsAdmin() {
-				httpx.Error(w, http.StatusForbidden, "initial setup already completed")
+		authSvc := h.getAuthService()
+		ok := false
+		runSetupUser := func() {
+			count, err := h.userRepo.CountUsers(r.Context())
+			if err != nil {
+				httpx.Error(w, http.StatusInternalServerError, "failed to check existing users")
 				return
 			}
+			if count > 0 && (h.auth.RequireAdmin != nil || h.auth.RequireAuth != nil) {
+				ac, hasAC := middleware.AuthFromContext(r.Context())
+				if !hasAC || ac == nil || !ac.IsAdmin() {
+					httpx.Error(w, http.StatusForbidden, "initial setup already completed")
+					return
+				}
+			}
+
+			existing, err := h.userRepo.GetUserByName(r.Context(), name)
+			if err == nil && existing != nil {
+				if authSvc != nil {
+					if err := authSvc.ChangePassword(r.Context(), existing.ID, "", req.Password, true); err != nil {
+						httpx.Error(w, http.StatusInternalServerError, "failed to update user password")
+						return
+					}
+					authSvc.InvalidateUserCache(existing.ID)
+				} else {
+					hash, hashErr := auth.HashPassword(req.Password)
+					if hashErr != nil {
+						httpx.Error(w, http.StatusInternalServerError, "failed to hash password")
+						return
+					}
+					if err := h.userRepo.UpdateUserPassword(r.Context(), existing.ID, hash); err != nil {
+						httpx.Error(w, http.StatusInternalServerError, "failed to update user password")
+						return
+					}
+					_ = h.userRepo.DeleteTokensByUser(r.Context(), existing.ID)
+				}
+				if sm := h.getSessionManager(); sm != nil {
+					sm.RemoveSessionsByUser(existing.ID)
+				}
+				if hub := h.getWSHub(); hub != nil {
+					hub.DisconnectUser(existing.ID)
+				}
+			} else if errors.Is(err, sqlite.ErrNotFound) {
+				if authSvc != nil {
+					if _, cErr := authSvc.CreateUser(r.Context(), name, req.Password, true); cErr != nil {
+						httpx.Error(w, http.StatusInternalServerError, "failed to create startup admin user")
+						return
+					}
+				} else {
+					hash, hashErr := auth.HashPassword(req.Password)
+					if hashErr != nil {
+						httpx.Error(w, http.StatusInternalServerError, "failed to hash password")
+						return
+					}
+					u := &sqlite.UserRecord{
+						Name:         name,
+						PasswordHash: hash,
+						IsAdmin:      true,
+						Policy:       sqlite.DefaultUserPolicy(true),
+						Config:       sqlite.DefaultUserConfig(),
+					}
+					if err := h.userRepo.CreateUser(r.Context(), u); err != nil {
+						httpx.Error(w, http.StatusInternalServerError, "failed to create startup admin user")
+						return
+					}
+				}
+			} else if err != nil {
+				httpx.Error(w, http.StatusInternalServerError, "failed to lookup user")
+				return
+			}
+			ok = true
 		}
 
-		existing, err := h.userRepo.GetUserByName(r.Context(), name)
-		if err == nil && existing != nil {
-			if authSvc := h.getAuthService(); authSvc != nil {
-				if err := authSvc.ChangePassword(r.Context(), existing.ID, "", req.Password, true); err != nil {
-					httpx.Error(w, http.StatusInternalServerError, "failed to update user password")
-					return
-				}
-				authSvc.InvalidateUserCache(existing.ID)
-			} else {
-				hash, hashErr := auth.HashPassword(req.Password)
-				if hashErr != nil {
-					httpx.Error(w, http.StatusInternalServerError, "failed to hash password")
-					return
-				}
-				if err := h.userRepo.UpdateUserPassword(r.Context(), existing.ID, hash); err != nil {
-					httpx.Error(w, http.StatusInternalServerError, "failed to update user password")
-					return
-				}
-				_ = h.userRepo.DeleteTokensByUser(r.Context(), existing.ID)
-			}
-			if sm := h.getSessionManager(); sm != nil {
-				sm.RemoveSessionsByUser(existing.ID)
-			}
-			if hub := h.getWSHub(); hub != nil {
-				hub.DisconnectUser(existing.ID)
-			}
-		} else if errors.Is(err, sqlite.ErrNotFound) {
-			if authSvc := h.getAuthService(); authSvc != nil {
-				if _, cErr := authSvc.CreateUser(r.Context(), name, req.Password, true); cErr != nil {
-					httpx.Error(w, http.StatusInternalServerError, "failed to create startup admin user")
-					return
-				}
-			} else {
-				hash, hashErr := auth.HashPassword(req.Password)
-				if hashErr != nil {
-					httpx.Error(w, http.StatusInternalServerError, "failed to hash password")
-					return
-				}
-				u := &sqlite.UserRecord{
-					Name:         name,
-					PasswordHash: hash,
-					IsAdmin:      true,
-					Policy:       sqlite.DefaultUserPolicy(true),
-					Config:       sqlite.DefaultUserConfig(),
-				}
-				if err := h.userRepo.CreateUser(r.Context(), u); err != nil {
-					httpx.Error(w, http.StatusInternalServerError, "failed to create startup admin user")
-					return
-				}
-			}
-		} else if err != nil {
-			httpx.Error(w, http.StatusInternalServerError, "failed to lookup user")
+		if authSvc != nil {
+			authSvc.WithSetupLock(runSetupUser)
+		} else {
+			h.setupMu.Lock()
+			runSetupUser()
+			h.setupMu.Unlock()
+		}
+		if !ok {
 			return
 		}
 	}

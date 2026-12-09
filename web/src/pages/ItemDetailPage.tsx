@@ -196,8 +196,9 @@ export function ItemDetailPage() {
   const isSeries = item?.Type === 'Series'
   const isMusicAlbum = item?.Type === 'MusicAlbum'
   const isMusicArtist = item?.Type === 'MusicArtist'
-  const isAudio = item?.Type === 'Audio'
+  const isAudio = item?.Type === 'Audio' || item?.Type === 'AudioBook'
   const isBook = item?.Type === 'Book'
+  const isPhoto = item?.Type === 'Photo'
   const isBoxSet = item?.Type === 'BoxSet'
 
   const [missingEpisodesOpen, setMissingEpisodesOpen] = useState(false)
@@ -871,13 +872,20 @@ export function ItemDetailPage() {
     !isMusicAlbum &&
     !isMusicArtist &&
     (isAdmin || Boolean(user?.Policy?.EnableContentDownloading))
+  const canTranscodeItemMedia =
+    isAudio || item.MediaType === 'Audio'
+      ? Boolean(user?.Policy?.EnableAudioPlaybackTranscoding)
+      : Boolean(user?.Policy?.EnableVideoPlaybackTranscoding)
   const canOfflineTranscode =
     !isSeries &&
     !isMusicAlbum &&
     !isMusicArtist &&
+    !isBook &&
+    !isPhoto &&
     (isAdmin ||
       (Boolean(user?.Policy?.EnableSyncTranscoding) &&
-        Boolean(user?.Policy?.EnableContentDownloading)))
+        Boolean(user?.Policy?.EnableContentDownloading) &&
+        canTranscodeItemMedia))
   const canDeleteItem = Boolean(user?.Policy?.IsAdministrator || user?.Policy?.EnableContentDeletion)
   const canIdentifyItem = item.Type !== 'Audio'
   const canMergeVersions =
@@ -1273,7 +1281,7 @@ export function ItemDetailPage() {
                     <Play className="h-4 w-4 fill-current" />
                     <span>{t('detail.play')}</span>
                   </button>
-                ) : !isSeries ? (
+                ) : !isSeries && !isPhoto ? (
                   <>
                     <button
                       type="button"
@@ -1293,7 +1301,7 @@ export function ItemDetailPage() {
                       </button>
                     )}
                   </>
-                ) : primarySeriesTarget ? (
+                ) : isSeries && primarySeriesTarget ? (
                   <button
                     type="button"
                     onClick={() =>
@@ -1379,6 +1387,7 @@ export function ItemDetailPage() {
                 )}
 
                 {!isBook &&
+                  !isPhoto &&
                   !isMusicAlbum &&
                   !isMusicArtist &&
                   !isAudio &&

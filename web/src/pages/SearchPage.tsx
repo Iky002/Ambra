@@ -47,7 +47,7 @@ const TYPE_PILLS: Array<{
     id: 'all',
     labelKey: 'common.all',
     includeItemTypes:
-      'Movie,Series,Episode,BoxSet,Person,MusicArtist,MusicAlbum,Audio,Playlist,Photo,LiveTvChannel',
+      'Movie,Series,Episode,BoxSet,Person,MusicArtist,MusicAlbum,Audio,AudioBook,Book,Playlist,Photo,LiveTvChannel',
   },
   { id: 'Movie', labelKey: 'search.typeMovie', includeItemTypes: 'Movie' },
   { id: 'Series', labelKey: 'search.typeSeries', includeItemTypes: 'Series,Episode' },

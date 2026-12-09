@@ -64,6 +64,7 @@ func TestPerUserLiveRecordingQuotas(t *testing.T) {
 	pol := sqlite.DefaultUserPolicy(false)
 	pol.EnableLiveTvAccess = true
 	pol.EnableVideoPlaybackTranscoding = true
+	pol.EnableAudioPlaybackTranscoding = true
 	pol.SimultaneousStreamLimit = 1
 	pol.RemoteClientBitrateLimit = 1_000_000
 	if err := userRepo.UpdateUserPolicy(ctx, u.ID, pol); err != nil {

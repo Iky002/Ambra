@@ -557,9 +557,6 @@ func (h *Handler) handleLiveRecordingStream(w http.ResponseWriter, r *http.Reque
 		globalLimit := 0
 		if h.cfg != nil {
 			globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
-			if globalLimit <= 0 {
-				globalLimit = h.cfg.SimultaneousStreamLimit
-			}
 		}
 		userLimit := 0
 		if pol, isAdmin, hasAuth := h.callerPolicy(r); hasAuth && !isAdmin {
@@ -598,8 +595,10 @@ func (h *Handler) recordingsDir() string {
 	if rec != nil && strings.TrimSpace(rec.RecordingsDir()) != "" {
 		return rec.RecordingsDir()
 	}
-	if h.cfg != nil && strings.TrimSpace(h.cfg.DataDir) != "" {
-		return filepath.Join(h.cfg.DataDir, "recordings")
+	if h.cfg != nil {
+		if dataDir := strings.TrimSpace(h.cfg.Snapshot().DataDir); dataDir != "" {
+			return filepath.Join(dataDir, "recordings")
+		}
 	}
 	return ""
 }
@@ -765,12 +764,16 @@ func (h *Handler) serveLiveRecordingDynamicHLS(
 			return
 		}
 		if vCodec == "copy" {
-			if !pol.EnablePlaybackRemuxing && !pol.EnableVideoPlaybackTranscoding {
+			if !pol.EnablePlaybackRemuxing {
 				writeCompatExtForbidden(w, r, isHead, "Playback remuxing is disabled for this user")
 				return
 			}
 		} else if !pol.EnableVideoPlaybackTranscoding {
 			writeCompatExtForbidden(w, r, isHead, "Video playback transcoding is disabled for this user")
+			return
+		}
+		if !strings.EqualFold(aCodec, "copy") && !pol.EnableAudioPlaybackTranscoding {
+			writeCompatExtForbidden(w, r, isHead, "Audio playback transcoding is disabled for this user")
 			return
 		}
 	}
@@ -828,14 +831,13 @@ func (h *Handler) serveLiveRecordingDynamicHLS(
 		durSec = 60
 	}
 
+	var cfgSnap config.Config
+	if h.cfg != nil {
+		cfgSnap = h.cfg.Snapshot()
+	}
+
 	{
-		globalRemote := 0
-		if h.cfg != nil {
-			globalRemote = h.cfg.Snapshot().RemoteClientBitrateLimit
-			if globalRemote <= 0 {
-				globalRemote = h.cfg.RemoteClientBitrateLimit
-			}
-		}
+		globalRemote := cfgSnap.RemoteClientBitrateLimit
 		userRemote := 0
 		if hasAuth && !isAdminCaller {
 			userRemote = pol.RemoteClientBitrateLimit
@@ -943,13 +945,7 @@ func (h *Handler) serveLiveRecordingDynamicHLS(
 			return
 		}
 		{
-			globalLimit := 0
-			if h.cfg != nil {
-				globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
-				if globalLimit <= 0 {
-					globalLimit = h.cfg.SimultaneousStreamLimit
-				}
-			}
+			globalLimit := cfgSnap.SimultaneousStreamLimit
 			userLimit := 0
 			if hasAuth && !isAdminCaller {
 				userLimit = pol.SimultaneousStreamLimit
@@ -980,13 +976,7 @@ func (h *Handler) serveLiveRecordingDynamicHLS(
 			return
 		}
 		{
-			globalLimit := 0
-			if h.cfg != nil {
-				globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
-				if globalLimit <= 0 {
-					globalLimit = h.cfg.SimultaneousStreamLimit
-				}
-			}
+			globalLimit := cfgSnap.SimultaneousStreamLimit
 			userLimit := 0
 			if hasAuth && !isAdminCaller {
 				userLimit = pol.SimultaneousStreamLimit
@@ -1033,13 +1023,7 @@ func (h *Handler) serveLiveRecordingDynamicHLS(
 		return
 	}
 	{
-		globalLimit := 0
-		if h.cfg != nil {
-			globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
-			if globalLimit <= 0 {
-				globalLimit = h.cfg.SimultaneousStreamLimit
-			}
-		}
+		globalLimit := cfgSnap.SimultaneousStreamLimit
 		userLimit := 0
 		if hasAuth && !isAdminCaller {
 			userLimit = pol.SimultaneousStreamLimit
@@ -1066,8 +1050,10 @@ func (h *Handler) serveLiveRecordingDynamicHLS(
 
 func (h *Handler) handleAvailableRecordingOptions(w http.ResponseWriter, r *http.Request) {
 	baseDir := ""
-	if !h.isNonAdminCaller(r) && h.cfg != nil && h.cfg.DataDir != "" {
-		baseDir = filepath.Join(h.cfg.DataDir, "recordings")
+	if !h.isNonAdminCaller(r) && h.cfg != nil {
+		if dataDir := h.cfg.Snapshot().DataDir; dataDir != "" {
+			baseDir = filepath.Join(dataDir, "recordings")
+		}
 	}
 	httpx.JSON(w, http.StatusOK, map[string]any{
 		"DefaultRecordingPath":      baseDir,

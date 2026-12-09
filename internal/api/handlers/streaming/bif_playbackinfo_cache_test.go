@@ -162,3 +162,104 @@ func TestStreamingV0107AuditBIFPrivateCachePlaybackInfoQueryAndPermSanitize(t *t
 		}
 	}
 }
+
+func TestHandleVideoBIFSymlinkContainment(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink test skipped on windows")
+	}
+	tmp := t.TempDir()
+	libDir := filepath.Join(tmp, "library")
+	outsideDir := filepath.Join(tmp, "outside")
+	dataDir := filepath.Join(tmp, "data")
+	for _, d := range []string{libDir, outsideDir, dataDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st, err := sqlite.Open(filepath.Join(dataDir, "stream_bif_sec.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	repo := sqlite.NewLibraryRepo(st)
+	cfg := config.Default(dataDir)
+	engine := playback.New(repo, plugins.NewRegistry(), cfg)
+	imgSvc := imaging.New(repo).WithCacheDir(cfg.ImageCacheDir())
+	ext := transcode.NewExtractor(cfg)
+
+	lib, err := repo.CreateLibrary(ctx, "Movies", "movies", []string{libDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Secret file outside library and BIF cache
+	secretFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(secretFile, []byte("SECRET_HOST_DATA"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Item 1: escaping sidecar .bif symlink -> MUST be rejected (403)
+	movieEsc := filepath.Join(libDir, "escape.mp4")
+	if err := os.WriteFile(movieEsc, []byte("MP4"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sidecarEsc := filepath.Join(libDir, "escape-320-10.bif")
+	if err := os.Symlink(secretFile, sidecarEsc); err != nil {
+		t.Fatal(err)
+	}
+	itemEscID := guid.New()
+	if err := repo.UpsertItem(ctx, &sqlite.ItemRecord{
+		ID: itemEscID, LibraryID: lib.ID, ParentID: lib.ID,
+		Type: "Movie", MediaType: "Video", Name: "Escape Movie", Path: movieEsc, Container: "mp4",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Item 2: cached BIF inside BifCacheDir -> MUST be allowed (200)
+	movieCached := filepath.Join(libDir, "cached.mp4")
+	if err := os.WriteFile(movieCached, []byte("MP4"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	itemCachedID := guid.New()
+	if err := repo.UpsertItem(ctx, &sqlite.ItemRecord{
+		ID: itemCachedID, LibraryID: lib.ID, ParentID: lib.ID,
+		Type: "Movie", MediaType: "Video", Name: "Cached Movie", Path: movieCached, Container: "mp4",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var jpgBuf bytes.Buffer
+	im := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	im.Set(0, 0, color.RGBA{G: 200, A: 255})
+	_ = jpeg.Encode(&jpgBuf, im, nil)
+	cachedBIF := ext.BifCachePath(itemCachedID, 320)
+	if err := os.MkdirAll(filepath.Dir(cachedBIF), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcode.WriteBIF(cachedBIF, 10000, [][]byte{jpgBuf.Bytes()}); err != nil {
+		t.Fatal(err)
+	}
+
+	h := New(repo, engine, imgSvc)
+	h.SetExtractor(ext)
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, AuthFuncs{})
+
+	recEsc := httptest.NewRecorder()
+	mux.ServeHTTP(recEsc, httptest.NewRequest(http.MethodGet, "/Videos/"+itemEscID+"/index.bif?Width=320", nil))
+	if recEsc.Code != http.StatusForbidden && recEsc.Code != http.StatusNotFound {
+		t.Fatalf("expected 403/404 for escaping sidecar .bif symlink, got %d body=%q", recEsc.Code, recEsc.Body.String())
+	}
+	if strings.Contains(recEsc.Body.String(), "SECRET_HOST_DATA") {
+		t.Fatal("escaping sidecar .bif symlink leaked secret file contents")
+	}
+
+	recCached := httptest.NewRecorder()
+	mux.ServeHTTP(recCached, httptest.NewRequest(http.MethodGet, "/Videos/"+itemCachedID+"/index.bif?Width=320", nil))
+	if recCached.Code != http.StatusOK {
+		t.Fatalf("expected 200 for cached BIF inside BifCacheDir, got %d body=%q", recCached.Code, recCached.Body.String())
+	}
+}
+

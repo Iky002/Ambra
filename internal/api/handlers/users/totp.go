@@ -317,7 +317,7 @@ func (h *Handler) Disable2FA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !ac.IsAdmin() {
+	if isSelf || !ac.IsAdmin() {
 		var req disable2FARequest
 		if err := httpx.DecodeJSONLimit(r, &req, 16<<10); err != nil {
 			httpx.Error(w, http.StatusBadRequest, "invalid request body")
@@ -328,7 +328,7 @@ func (h *Handler) Disable2FA(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if r.Body != nil {
-		// Drain optional body cleanly if provided by admin.
+		// Drain optional body cleanly if provided by admin acting on another user.
 		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 16<<10))
 	}
 

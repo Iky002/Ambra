@@ -184,16 +184,31 @@ func TestAuditWave1_CompatExtHardeningAndRBAC(t *testing.T) {
 			t.Fatalf("H-07: HEAD %s expected 200 with 0 sessions, got code=%d sessions=%d", ep, rec.Code, tcMgr.ActiveSessionCount())
 		}
 	}
-	// Transcoding disabled user gets 403 on h264 transcode, 200 on local LAN VideoCodec=copy (since EnablePlaybackRemuxing=true),
-	// and 403 on remote WAN VideoCodec=copy when RemoteClientBitrateLimit requires transcoding!
-	if code := call(noTCLogin.AccessToken, "127.0.0.1:51234", http.MethodGet, "/LiveTv/LiveRecordings/"+addedRec.Id+"/hls/master.m3u8?VideoCodec=h264", "").Code; code != http.StatusForbidden {
+	// Transcoding disabled user gets 403 on h264 transcode, 403 on implicit aac audio transcode,
+	// 200 on local LAN VideoCodec=copy&AudioCodec=copy (since EnablePlaybackRemuxing=true),
+	// and 403 on remote WAN VideoCodec=copy&AudioCodec=copy when RemoteClientBitrateLimit requires transcoding!
+	if code := call(noTCLogin.AccessToken, "127.0.0.1:51234", http.MethodGet, "/LiveTv/LiveRecordings/"+addedRec.Id+"/hls/master.m3u8?VideoCodec=h264&AudioCodec=copy", "").Code; code != http.StatusForbidden {
 		t.Fatalf("H-07: expected 403 when EnableVideoPlaybackTranscoding=false, got %d", code)
 	}
-	if code := call(noTCLogin.AccessToken, "127.0.0.1:51234", http.MethodGet, "/LiveTv/LiveRecordings/"+addedRec.Id+"/hls/master.m3u8?VideoCodec=copy", "").Code; code != http.StatusOK {
-		t.Fatalf("H-07: expected 200 on LAN when VideoCodec=copy and EnablePlaybackRemuxing=true, got %d", code)
+	if code := call(noTCLogin.AccessToken, "127.0.0.1:51234", http.MethodGet, "/LiveTv/LiveRecordings/"+addedRec.Id+"/hls/master.m3u8?VideoCodec=copy&AudioCodec=aac", "").Code; code != http.StatusForbidden {
+		t.Fatalf("expected 403 when EnableAudioPlaybackTranscoding=false and AudioCodec=aac, got %d", code)
 	}
-	if code := call(noTCLogin.AccessToken, "8.8.8.8:51234", http.MethodGet, "/LiveTv/LiveRecordings/"+addedRec.Id+"/hls/master.m3u8?VideoCodec=copy", "").Code; code != http.StatusForbidden {
+	if code := call(noTCLogin.AccessToken, "127.0.0.1:51234", http.MethodGet, "/LiveTv/LiveRecordings/"+addedRec.Id+"/hls/master.m3u8?VideoCodec=copy&AudioCodec=copy", "").Code; code != http.StatusOK {
+		t.Fatalf("H-07: expected 200 on LAN when VideoCodec=copy&AudioCodec=copy and EnablePlaybackRemuxing=true, got %d", code)
+	}
+	if code := call(noTCLogin.AccessToken, "8.8.8.8:51234", http.MethodGet, "/LiveTv/LiveRecordings/"+addedRec.Id+"/hls/master.m3u8?VideoCodec=copy&AudioCodec=copy", "").Code; code != http.StatusForbidden {
 		t.Fatalf("M-02: expected 403 on WAN when VideoCodec=copy exceeds/unknown under RemoteClientBitrateLimit and transcoding is disabled, got %d", code)
+	}
+	// EnablePlaybackRemuxing=false must block VideoCodec=copy directly even if EnableVideoPlaybackTranscoding=true.
+	noRemuxUser, _ := authSvc.CreateUser(ctx, "noremux", "noremux123", false)
+	noRemuxPol := noRemuxUser.Policy
+	noRemuxPol.EnableVideoPlaybackTranscoding = true
+	noRemuxPol.EnableAudioPlaybackTranscoding = true
+	noRemuxPol.EnablePlaybackRemuxing = false
+	_ = userRepo.UpdateUserPolicy(ctx, noRemuxUser.ID, noRemuxPol)
+	noRemuxLogin, _ := authSvc.AuthenticateByName(ctx, "noremux", "noremux123", "", auth.ClientInfo{DeviceID: "d-nr"})
+	if code := call(noRemuxLogin.AccessToken, "127.0.0.1:51234", http.MethodGet, "/LiveTv/LiveRecordings/"+addedRec.Id+"/hls/master.m3u8?VideoCodec=copy&AudioCodec=copy", "").Code; code != http.StatusForbidden {
+		t.Fatalf("expected 403 when EnablePlaybackRemuxing=false and VideoCodec=copy even with EnableVideoPlaybackTranscoding=true, got %d", code)
 	}
 	// Remote non-LAN IP clamps master.m3u8 BANDWIDTH to RemoteClientBitrateLimit (1,200,000) and never overflows on huge VideoBitrate!
 	remoteMaster := call(dvrMgrLogin.AccessToken, "8.8.8.8:51234", http.MethodGet,

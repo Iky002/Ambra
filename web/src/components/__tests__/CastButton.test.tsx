@@ -1,7 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { api } from '../../api/client'
+import { api, saveAuth } from '../../api/client'
 import type { CastDevice, CastPlaybackStatus } from '../../api/types'
+import { AuthProvider } from '../../context/AuthContext'
 import { I18nProvider } from '../../i18n/I18nContext'
 import { CastButton } from '../CastButton'
 
@@ -23,6 +24,23 @@ const MOCK_STATUS: CastPlaybackStatus = {
   duration_seconds: 3600,
 }
 
+function seedCastUser(isAdmin: boolean) {
+  saveAuth({
+    accessToken: isAdmin ? 'admin-tok' : 'member-tok',
+    userId: isAdmin ? 'u-admin' : 'u-member',
+    serverId: 'srv-1',
+    userName: isAdmin ? 'admin' : 'member',
+    isAdmin,
+    deviceId: 'dev-cast-1',
+  })
+  vi.spyOn(api, 'getUser').mockResolvedValue({
+    Id: isAdmin ? 'u-admin' : 'u-member',
+    Name: isAdmin ? 'admin' : 'member',
+    ServerId: 'srv-1',
+    Policy: { IsAdministrator: isAdmin },
+  })
+}
+
 describe('CastButton', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
@@ -32,10 +50,12 @@ describe('CastButton', () => {
 
   afterEach(() => {
     cleanup()
+    localStorage.clear()
     delete (window as unknown as { chrome?: unknown }).chrome
   })
 
-  it('lists DLNA devices, scans LAN, adds manual URL, casts item, and sends remote controls', async () => {
+  it('lists DLNA devices, scans LAN, adds manual URL (admin), casts item, and sends remote controls', async () => {
+    seedCastUser(true)
     const getDevicesSpy = vi.spyOn(api, 'getCastDevices').mockResolvedValue([MOCK_DEVICE])
     const discoverSpy = vi.spyOn(api, 'discoverCastDevices').mockResolvedValue([
       MOCK_DEVICE,
@@ -64,7 +84,9 @@ describe('CastButton', () => {
 
     render(
       <I18nProvider initialLocale="en-US">
-        <CastButton itemId="movie-42" itemName="Interstellar" currentPositionTicks={600_000_000} />
+        <AuthProvider>
+          <CastButton itemId="movie-42" itemName="Interstellar" currentPositionTicks={600_000_000} />
+        </AuthProvider>
       </I18nProvider>,
     )
 
@@ -72,6 +94,7 @@ describe('CastButton', () => {
     await waitFor(() => {
       expect(getDevicesSpy).toHaveBeenCalledTimes(1)
       expect(screen.getByTestId('cast-device-dlna-tv-1')).toBeTruthy()
+      expect(screen.getByTestId('cast-manual-toggle')).toBeTruthy()
     })
 
     // Scan LAN
@@ -81,7 +104,7 @@ describe('CastButton', () => {
       expect(screen.getByTestId('cast-device-dlna-speaker-2')).toBeTruthy()
     })
 
-    // Add manual URL
+    // Add manual URL (admin)
     fireEvent.click(screen.getByTestId('cast-manual-toggle'))
     fireEvent.change(screen.getByTestId('cast-manual-url-input'), {
       target: { value: 'http://192.168.1.99:49152/desc.xml' },
@@ -137,7 +160,36 @@ describe('CastButton', () => {
     })
   })
 
+  it('hides Add Manual URL form and manual device delete button for non-admin users', async () => {
+    seedCastUser(false)
+    vi.spyOn(api, 'getCastDevices').mockResolvedValue([
+      {
+        ...MOCK_DEVICE,
+        id: 'dlna-manual-1',
+        name: 'Manual TV',
+        manual: true,
+      },
+    ])
+
+    render(
+      <I18nProvider initialLocale="en-US">
+        <AuthProvider>
+          <CastButton itemId="movie-42" itemName="Interstellar" />
+        </AuthProvider>
+      </I18nProvider>,
+    )
+
+    fireEvent.click(screen.getByTestId('cast-button'))
+    await waitFor(() => {
+      expect(screen.getByTestId('cast-device-dlna-manual-1')).toBeTruthy()
+    })
+
+    expect(screen.queryByTestId('cast-manual-toggle')).toBeNull()
+    expect(screen.queryByLabelText(/Remove device/i)).toBeNull()
+  })
+
   it('detects Safari AirPlay webkitShowPlaybackTargetPicker and invokes it', async () => {
+    seedCastUser(false)
     vi.spyOn(api, 'getCastDevices').mockResolvedValue([])
     const videoEl = document.createElement('video')
     const pickerSpy = vi.fn()
@@ -146,7 +198,9 @@ describe('CastButton', () => {
 
     render(
       <I18nProvider initialLocale="en-US">
-        <CastButton itemId="movie-1" videoElement={videoEl} />
+        <AuthProvider>
+          <CastButton itemId="movie-1" videoElement={videoEl} />
+        </AuthProvider>
       </I18nProvider>,
     )
 
@@ -160,11 +214,14 @@ describe('CastButton', () => {
   })
 
   it('shows Chromecast unavailable hint when Cast SDK is absent and invokes requestSession when available', async () => {
+    seedCastUser(false)
     vi.spyOn(api, 'getCastDevices').mockResolvedValue([])
 
     const { rerender } = render(
       <I18nProvider initialLocale="en-US">
-        <CastButton itemId="movie-1" />
+        <AuthProvider>
+          <CastButton itemId="movie-1" />
+        </AuthProvider>
       </I18nProvider>,
     )
 
@@ -183,7 +240,9 @@ describe('CastButton', () => {
 
     rerender(
       <I18nProvider initialLocale="en-US">
-        <CastButton itemId="movie-1" itemName="Test" />
+        <AuthProvider>
+          <CastButton itemId="movie-1" itemName="Test" />
+        </AuthProvider>
       </I18nProvider>,
     )
 
@@ -192,6 +251,7 @@ describe('CastButton', () => {
   })
 
   it('preserves activeItemName across itemId changes and clears activeDevice when status polling fails with 404', async () => {
+    seedCastUser(false)
     const secondDevice: CastDevice = {
       ...MOCK_DEVICE,
       id: 'dlna-tv-2',
@@ -215,7 +275,9 @@ describe('CastButton', () => {
 
     const { rerender } = render(
       <I18nProvider initialLocale="en-US">
-        <CastButton itemId="track-1" itemName="First Track" />
+        <AuthProvider>
+          <CastButton itemId="track-1" itemName="First Track" />
+        </AuthProvider>
       </I18nProvider>,
     )
 
@@ -233,7 +295,9 @@ describe('CastButton', () => {
     // Changing itemId/itemName while mounted should still display what is actually casting
     rerender(
       <I18nProvider initialLocale="en-US">
-        <CastButton itemId="track-2" itemName="Second Track" />
+        <AuthProvider>
+          <CastButton itemId="track-2" itemName="Second Track" />
+        </AuthProvider>
       </I18nProvider>,
     )
     expect(screen.getByTestId('cast-active-item-name').textContent).toBe('First Track')

@@ -759,6 +759,211 @@ func buildLibraryAndPolicyWhere(alias string, allowedLibraryIDs []string, p pare
 	return where, args
 }
 
+// BuildLibraryAndPolicyWhere builds SQL WHERE predicates and bind arguments enforcing
+// library RBAC (including LiveTV exclusion) and parental policy rules on table alias.
+// The third return value is true when the user has zero allowed non-virtual libraries
+// (e.g. non-nil empty AllowedLibraryIDs), allowing callers querying non-playlist/non-boxset
+// types like Episodes to short-circuit cleanly.
+func (r *LibraryRepo) BuildLibraryAndPolicyWhere(
+	ctx context.Context,
+	alias string,
+	allowedLibraryIDs []string,
+	policy dto.UserPolicy,
+) ([]string, []any, bool) {
+	effectiveAllowed := r.excludeLiveTvFromAllowedLibraries(ctx, allowedLibraryIDs, policy)
+	noLibraries := effectiveAllowed != nil && len(effectiveAllowed) == 0
+	conds, args := buildLibraryAndPolicyWhere(alias, effectiveAllowed, policyFromUserPolicy(policy))
+	return conds, args, noLibraries
+}
+
+// HasAccessibleTaxonomyItem reports whether at least one item linked to taxonomyID
+// is accessible under the given library RBAC, parental policy, and playlist visibility rules.
+func (r *LibraryRepo) HasAccessibleTaxonomyItem(
+	ctx context.Context,
+	taxonomyID string,
+	allowedLibraryIDs []string,
+	policy dto.UserPolicy,
+	viewerUserID string,
+	viewerIsAdmin bool,
+	publicOnly bool,
+) (bool, error) {
+	return r.hasAccessibleLinkedItem(ctx,
+		`item_taxonomies link ON link.item_id = i.id`,
+		`link.taxonomy_id = ?`,
+		taxonomyID,
+		allowedLibraryIDs, policy, viewerUserID, viewerIsAdmin, publicOnly,
+	)
+}
+
+// HasAccessiblePersonItem reports whether at least one item linked to personID
+// is accessible under the given library RBAC, parental policy, and playlist visibility rules.
+func (r *LibraryRepo) HasAccessiblePersonItem(
+	ctx context.Context,
+	personID string,
+	allowedLibraryIDs []string,
+	policy dto.UserPolicy,
+	viewerUserID string,
+	viewerIsAdmin bool,
+	publicOnly bool,
+) (bool, error) {
+	return r.hasAccessibleLinkedItem(ctx,
+		`item_people link ON link.item_id = i.id`,
+		`link.person_id = ?`,
+		personID,
+		allowedLibraryIDs, policy, viewerUserID, viewerIsAdmin, publicOnly,
+	)
+}
+
+func (r *LibraryRepo) hasAccessibleLinkedItem(
+	ctx context.Context,
+	joinClause, linkWhere, linkID string,
+	allowedLibraryIDs []string,
+	policy dto.UserPolicy,
+	viewerUserID string,
+	viewerIsAdmin bool,
+	publicOnly bool,
+) (bool, error) {
+	effectiveAllowed := r.excludeLiveTvFromAllowedLibraries(ctx, allowedLibraryIDs, policy)
+	conds := []string{linkWhere}
+	args := []any{linkID}
+
+	polConds, polArgs := buildLibraryAndPolicyWhere("i", effectiveAllowed, policyFromUserPolicy(policy))
+	conds = append(conds, polConds...)
+	args = append(args, polArgs...)
+
+	if plClause, plArgs := appendPlaylistVisibilitySQL("i", viewerUserID, viewerIsAdmin || policy.IsAdministrator, publicOnly); plClause != "" {
+		conds = append(conds, plClause)
+		args = append(args, plArgs...)
+	}
+
+	var exists int
+	query := `SELECT EXISTS (
+		SELECT 1
+		FROM items i
+		JOIN ` + joinClause + `
+		WHERE ` + strings.Join(conds, " AND ") + `
+	)`
+	if err := r.store.Reader.QueryRowContext(ctx, query, args...).Scan(&exists); err != nil {
+		return false, err
+	}
+	return exists != 0, nil
+}
+
+// GetItemExtraJSONBatch batch-loads items.extra_json for the given item IDs in chunked IN queries.
+func (r *LibraryRepo) GetItemExtraJSONBatch(ctx context.Context, itemIDs []string) (map[string]string, error) {
+	out := make(map[string]string)
+	if len(itemIDs) == 0 {
+		return out, nil
+	}
+	seen := make(map[string]struct{}, len(itemIDs))
+	unique := make([]string, 0, len(itemIDs))
+	for _, raw := range itemIDs {
+		if id := guid.Normalize(raw); id != "" {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				unique = append(unique, id)
+			}
+		}
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	const batchSize = 500
+	for start := 0; start < len(unique); start += batchSize {
+		end := min(start+batchSize, len(unique))
+		batch := unique[start:end]
+		ph := make([]string, len(batch))
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			ph[i] = "?"
+			args[i] = id
+		}
+		rows, err := r.store.Reader.QueryContext(ctx,
+			`SELECT id, COALESCE(extra_json, '') FROM items WHERE id IN (`+strings.Join(ph, ",")+`)`,
+			args...,
+		)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id, extraRaw string
+			if scanErr := rows.Scan(&id, &extraRaw); scanErr != nil {
+				_ = rows.Close()
+				return nil, scanErr
+			}
+			out[guid.Normalize(id)] = extraRaw
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
+// GetPlaylistVisibilityBatch batch-loads IsPublic flags from server_config for the given playlist IDs.
+func (r *LibraryRepo) GetPlaylistVisibilityBatch(ctx context.Context, playlistIDs []string) (map[string]bool, error) {
+	out := make(map[string]bool)
+	if len(playlistIDs) == 0 {
+		return out, nil
+	}
+	seen := make(map[string]struct{}, len(playlistIDs))
+	unique := make([]string, 0, len(playlistIDs))
+	for _, raw := range playlistIDs {
+		if id := guid.Normalize(raw); id != "" {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				unique = append(unique, id)
+			}
+		}
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	const batchSize = 500
+	const keyPrefix = "item_visibility_"
+	for start := 0; start < len(unique); start += batchSize {
+		end := min(start+batchSize, len(unique))
+		batch := unique[start:end]
+		ph := make([]string, len(batch))
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			ph[i] = "?"
+			args[i] = keyPrefix + id
+		}
+		rows, err := r.store.Reader.QueryContext(ctx,
+			`SELECT key, value_json FROM server_config WHERE key IN (`+strings.Join(ph, ",")+`)`,
+			args...,
+		)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var key, raw string
+			if scanErr := rows.Scan(&key, &raw); scanErr != nil {
+				_ = rows.Close()
+				return nil, scanErr
+			}
+			normID := strings.TrimPrefix(key, keyPrefix)
+			var vis struct {
+				IsPublic bool `json:"IsPublic"`
+			}
+			if json.Unmarshal([]byte(raw), &vis) == nil {
+				out[normID] = vis.IsPublic
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
 // CanUserAccessLibrary reports whether a user with policy is permitted to access libraryID.
 // Administrators have unrestricted access. Non-administrators require policy.EnableLiveTvAccess
 // for any library with CollectionType == "livetv", even when policy.EnableAllFolders == true.

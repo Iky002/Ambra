@@ -221,7 +221,7 @@ func TestSafeURLSpecialPrefixesAndRedirectHardening(t *testing.T) {
 	sensitive := []string{
 		"Authorization", "Proxy-Authorization", "Cookie",
 		"X-Emby-Token", "X-MediaBrowser-Token",
-		"X-Emby-Authorization", "X-Api-Key", "trakt-api-key",
+		"X-Emby-Authorization", "X-Api-Key", "Client-Key", "trakt-api-key",
 	}
 	for _, h := range sensitive {
 		req.Header.Set(h, "secret-value")

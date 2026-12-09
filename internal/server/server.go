@@ -126,8 +126,9 @@ type Server struct {
 	stopTrakt        func()
 	opsHandler       *ops.Handler
 	notifHandler     *notifications.Handler
-	syncHandler      *syncapi.Handler
-	migrationHandler *migrationhandler.Handler
+	syncHandler        *syncapi.Handler
+	migrationHandler   *migrationhandler.Handler
+	compatMediaHandler *compatmedia.Handler
 }
 
 func New(ctx context.Context, cfg *config.Config) (*Server, error) {
@@ -560,6 +561,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		return res.URL, res.Is302, nil
 	})
 	audioH.SetStreamResolverWithHeaders(pb.ResolveStream)
+	audioH.SetPluginRegistry(registry)
 	audioH.RegisterRoutes(mediaMux, audio.AuthFuncs{
 		RequireAuth:   authMW.RequireAuth,
 		RequireAdmin:  authMW.RequireAdmin,
@@ -856,6 +858,8 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		BudgetPool:  bgBudget,
 	})
 	if err != nil {
+		reqSyncCancel()
+		<-reqSyncDone
 		wsHub.Close()
 		notifH.Close()
 		opsH.Close()
@@ -1039,8 +1043,9 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		stopTrakt:        stopTrakt,
 		opsHandler:       opsH,
 		notifHandler:     notifH,
-		syncHandler:      syncH,
-		migrationHandler: migrationH,
+		syncHandler:        syncH,
+		migrationHandler:   migrationH,
+		compatMediaHandler: compatMediaSvc,
 	}
 	srv.applyDLNAState(snap.EnableDLNA)
 	systemHandler.SetOnDLNAConfigChanged(func(enabled bool, defaultUserID string) {
@@ -1271,8 +1276,14 @@ func (s *Server) Close() error {
 		_ = s.Scheduler.Shutdown(shutdownCtx)
 		cancel()
 	}
+	if s.compatMediaHandler != nil {
+		s.compatMediaHandler.Close()
+	}
 	if s.Scanner != nil {
 		s.Scanner.CancelAll()
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 8*time.Second)
+		s.Scanner.WaitIdle(waitCtx)
+		waitCancel()
 	}
 	if s.WasmHost != nil {
 		_ = s.WasmHost.Close(context.Background())

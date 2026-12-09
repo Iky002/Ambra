@@ -605,6 +605,22 @@ func IsLocalOrLANRequest(r *http.Request) bool {
 			if cf, ok := lastHeaderAddr(r.Header.Values("CF-Connecting-IP")); ok && !IsTrustedProxyIP(cf) && !IsLANIP(cf) {
 				return false
 			}
+			if xffVals := r.Header.Values("X-Forwarded-For"); len(xffVals) > 0 {
+				merged := strings.Join(xffVals, ",")
+				parts := strings.Split(merged, ",")
+				for i := len(parts) - 1; i >= 0; i-- {
+					addr, valid := parseAddrString(parts[i])
+					if !valid {
+						continue
+					}
+					if !IsTrustedProxyIP(addr) {
+						if !IsLANIP(addr) {
+							return false
+						}
+						break
+					}
+				}
+			}
 			if fwdVals := r.Header.Values("Forwarded"); len(fwdVals) > 0 {
 				fwdAddrs := extractForwardedForAddrs(fwdVals)
 				for i := len(fwdAddrs) - 1; i >= 0; i-- {

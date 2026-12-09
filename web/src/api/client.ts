@@ -161,7 +161,7 @@ export function buildEmbyAuthHeader(token?: string): string {
     'Client="Ambra Web"',
     'Device="Web Browser"',
     `DeviceId="${deviceId}"`,
-    'Version="0.19.3"',
+    'Version="0.19.4"',
   ]
   if (token) {
     parts.push(`Token="${token}"`)
@@ -1657,6 +1657,35 @@ export const api = {
     limit = 100,
     options?: { minEndDate?: string; maxStartDate?: string },
   ) => {
+    type LiveTvProgramList = QueryResult<{
+      Id: string
+      ChannelId: string
+      Name: string
+      Overview?: string
+      StartDate?: string
+      EndDate?: string
+    }>
+    if (channelIds && channelIds.length > 50) {
+      const payload: {
+        ChannelIds: string[]
+        Limit: number
+        MinEndDate?: string
+        MaxStartDate?: string
+      } = {
+        ChannelIds: channelIds,
+        Limit: limit,
+      }
+      if (options?.minEndDate) {
+        payload.MinEndDate = options.minEndDate
+      }
+      if (options?.maxStartDate) {
+        payload.MaxStartDate = options.maxStartDate
+      }
+      return embyFetch<LiveTvProgramList>('/emby/LiveTv/Programs', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+    }
     const q = new URLSearchParams({ Limit: String(limit) })
     if (channelIds && channelIds.length > 0) {
       q.set('ChannelIds', channelIds.join(','))
@@ -1667,16 +1696,7 @@ export const api = {
     if (options?.maxStartDate) {
       q.set('MaxStartDate', options.maxStartDate)
     }
-    return embyFetch<
-      QueryResult<{
-        Id: string
-        ChannelId: string
-        Name: string
-        Overview?: string
-        StartDate?: string
-        EndDate?: string
-      }>
-    >(`/emby/LiveTv/Programs?${q.toString()}`)
+    return embyFetch<LiveTvProgramList>(`/emby/LiveTv/Programs?${q.toString()}`)
   },
 
   // ==================== v0.9.2 DVR, Webhooks, Parental & InstantMix APIs ====================
@@ -2266,44 +2286,44 @@ export const api = {
     if (params?.limit) q.set('limit', String(params.limit))
     if (params?.offset) q.set('offset', String(params.offset))
     const qs = q.toString()
-    return embyFetch<MediaRequestListResponse>(`/Requests${qs ? `?${qs}` : ''}`)
+    return embyFetch<MediaRequestListResponse>(`/emby/Requests${qs ? `?${qs}` : ''}`)
   },
 
   createMediaRequest: (payload: MediaRequestCreatePayload) =>
-    embyFetch<{ request: MediaRequest }>('/Requests', {
+    embyFetch<{ request: MediaRequest }>('/emby/Requests', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
   deleteMediaRequest: (id: string) =>
-    embyFetch<void>(`/Requests/${encodeURIComponent(id)}`, {
+    embyFetch<void>(`/emby/Requests/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
 
   approveMediaRequest: (id: string) =>
-    embyFetch<{ request: MediaRequest }>(`/Requests/${encodeURIComponent(id)}/Approve`, {
+    embyFetch<{ request: MediaRequest }>(`/emby/Requests/${encodeURIComponent(id)}/Approve`, {
       method: 'POST',
     }),
 
   declineMediaRequest: (id: string, reason?: string) =>
-    embyFetch<{ request: MediaRequest }>(`/Requests/${encodeURIComponent(id)}/Decline`, {
+    embyFetch<{ request: MediaRequest }>(`/emby/Requests/${encodeURIComponent(id)}/Decline`, {
       method: 'POST',
       body: JSON.stringify({ reason: reason ?? '' }),
     }),
 
   markMediaRequestAvailable: (id: string, itemId?: string) =>
-    embyFetch<{ request: MediaRequest }>(`/Requests/${encodeURIComponent(id)}/Available`, {
+    embyFetch<{ request: MediaRequest }>(`/emby/Requests/${encodeURIComponent(id)}/Available`, {
       method: 'POST',
       body: JSON.stringify({ item_id: itemId ?? '' }),
     }),
 
   syncAvailableMediaRequests: () =>
-    embyFetch<{ updated: number }>('/Requests/SyncAvailable', {
+    embyFetch<{ updated: number }>('/emby/Requests/SyncAvailable', {
       method: 'POST',
     }),
 
   testArrConnection: (target: 'sonarr' | 'radarr' | 'qbittorrent') =>
-    embyFetch<{ ok: boolean; version?: string; error?: string }>('/Requests/Arr/Test', {
+    embyFetch<{ ok: boolean; version?: string; error?: string }>('/emby/Requests/Arr/Test', {
       method: 'POST',
       body: JSON.stringify({ target }),
     }),
@@ -2314,7 +2334,7 @@ export const api = {
     if (params?.q) q.set('q', params.q)
     if (params?.media_type) q.set('media_type', params.media_type)
     const qs = q.toString()
-    return embyFetch<DiscoverResponse>(`/Discover${qs ? `?${qs}` : ''}`)
+    return embyFetch<DiscoverResponse>(`/emby/Discover${qs ? `?${qs}` : ''}`)
   },
 
   getMissingEpisodes: (params?: {
@@ -2380,30 +2400,30 @@ export const api = {
   // ==================== DLNA PlayTo Casting ====================
 
   getCastDevices: async (): Promise<CastDevice[]> => {
-    const res = await embyFetch<{ devices?: CastDevice[] }>('/Cast/Devices')
+    const res = await embyFetch<{ devices?: CastDevice[] }>('/emby/Cast/Devices')
     return res?.devices ?? []
   },
 
   discoverCastDevices: async (): Promise<CastDevice[]> => {
-    const res = await embyFetch<{ devices?: CastDevice[] }>('/Cast/Discover', {
+    const res = await embyFetch<{ devices?: CastDevice[] }>('/emby/Cast/Discover', {
       method: 'POST',
     })
     return res?.devices ?? []
   },
 
   addManualCastDevice: (descriptionUrl: string) =>
-    embyFetch<{ device: CastDevice }>('/Cast/Devices/Manual', {
+    embyFetch<{ device: CastDevice }>('/emby/Cast/Devices/Manual', {
       method: 'POST',
       body: JSON.stringify({ description_url: descriptionUrl }),
     }),
 
   deleteCastDevice: (id: string) =>
-    embyFetch<void>(`/Cast/Devices/${encodeURIComponent(id)}`, {
+    embyFetch<void>(`/emby/Cast/Devices/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
 
   castPlayItem: (deviceId: string, itemId: string, startPositionTicks = 0) =>
-    embyFetch<{ status: string; device_id: string; item_id: string }>('/Cast/Play', {
+    embyFetch<{ status: string; device_id: string; item_id: string }>('/emby/Cast/Play', {
       method: 'POST',
       body: JSON.stringify({
         device_id: deviceId,
@@ -2418,27 +2438,27 @@ export const api = {
     position_seconds?: number
     volume?: number
   }) =>
-    embyFetch<{ status: string }>('/Cast/Control', {
+    embyFetch<{ status: string }>('/emby/Cast/Control', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
   getCastDeviceStatus: (deviceId: string) =>
-    embyFetch<CastPlaybackStatus>(`/Cast/Devices/${encodeURIComponent(deviceId)}/Status`),
+    embyFetch<CastPlaybackStatus>(`/emby/Cast/Devices/${encodeURIComponent(deviceId)}/Status`),
 
   // ==================== Books / Comics / PDF Reader ====================
 
   getBookManifest: (bookId: string) =>
-    embyFetch<BookManifest>(`/Books/${encodeURIComponent(bookId)}/Manifest`),
+    embyFetch<BookManifest>(`/emby/Books/${encodeURIComponent(bookId)}/Manifest`),
 
   getBookEpubPage: (bookId: string, index: number) =>
-    embyFetch<BookEpubPageResponse>(`/Books/${encodeURIComponent(bookId)}/Page/${index}`),
+    embyFetch<BookEpubPageResponse>(`/emby/Books/${encodeURIComponent(bookId)}/Page/${index}`),
 
   saveBookProgress: (
     bookId: string,
     payload: { location: string; page_index: number; percent: number },
   ) =>
-    embyFetch<{ progress: BookProgress }>(`/Books/${encodeURIComponent(bookId)}/Progress`, {
+    embyFetch<{ progress: BookProgress }>(`/emby/Books/${encodeURIComponent(bookId)}/Progress`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -2591,11 +2611,12 @@ export function getChapterImageUrl(
 
 export function getBookPageImageUrl(bookId: string, pageIndex: number): string {
   if (!bookId) return ''
-  return resolveApiUrl(`/Books/${encodeURIComponent(bookId)}/Page/${pageIndex}`)
+  return resolveApiUrl(`/emby/Books/${encodeURIComponent(bookId)}/Page/${pageIndex}`)
 }
 
-export function getBookFileUrl(bookId: string): string {
+export function getBookFileUrl(bookId: string, options?: { download?: boolean }): string {
   if (!bookId) return ''
-  return resolveApiUrl(`/Books/${encodeURIComponent(bookId)}/File`)
+  const suffix = options?.download ? '?download=1' : ''
+  return resolveApiUrl(`/emby/Books/${encodeURIComponent(bookId)}/File${suffix}`)
 }
 

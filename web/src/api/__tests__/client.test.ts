@@ -7,6 +7,8 @@ import {
   embyFetch,
   getBackdropUrl,
   getBifUrl,
+  getBookFileUrl,
+  getBookPageImageUrl,
   getChapterImageUrl,
   getDeviceId,
   getImageUrl,
@@ -535,5 +537,81 @@ describe('api/client - 管理控制台全部 API 方法', () => {
     } finally {
       window.removeEventListener('ambra:unauthorized', onUnauthorized)
     }
+  })
+
+  it('Requests / Discover / Cast / Books 接口均携带 /emby/ 前缀，getBookFileUrl 支持 download=1，且 >50 频道 EPG 自动使用 POST', async () => {
+    saveAuth(TEST_AUTH)
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => mockJsonResponse({ Items: [], TotalRecordCount: 0, devices: [] }))
+
+    await api.getMediaRequests({ status: 'pending', mine: true })
+    await api.createMediaRequest({ media_type: 'movie', title: 'Dune' })
+    await api.deleteMediaRequest('req-1')
+    await api.approveMediaRequest('req-1')
+    await api.declineMediaRequest('req-1', 'duplicate')
+    await api.markMediaRequestAvailable('req-1', 'item-1')
+    await api.syncAvailableMediaRequests()
+    await api.testArrConnection('radarr')
+    await api.discoverMedia({ source: 'tmdb', q: 'dune', media_type: 'movie' })
+    await api.getCastDevices()
+    await api.discoverCastDevices()
+    await api.addManualCastDevice('http://192.168.1.50:49152/desc.xml')
+    await api.deleteCastDevice('dev-1')
+    await api.castPlayItem('dev-1', 'item-1', 0)
+    await api.castControl({ device_id: 'dev-1', command: 'pause' })
+    await api.getCastDeviceStatus('dev-1')
+    await api.getBookManifest('book-1')
+    await api.getBookEpubPage('book-1', 0)
+    await api.saveBookProgress('book-1', { location: 'ch0', page_index: 0, percent: 0 })
+
+    const endpoints = fetchSpy.mock.calls.map(([u, init]) => `${init?.method || 'GET'} ${u}`)
+    expect(endpoints).toEqual([
+      'GET /emby/Requests?status=pending&mine=true',
+      'POST /emby/Requests',
+      'DELETE /emby/Requests/req-1',
+      'POST /emby/Requests/req-1/Approve',
+      'POST /emby/Requests/req-1/Decline',
+      'POST /emby/Requests/req-1/Available',
+      'POST /emby/Requests/SyncAvailable',
+      'POST /emby/Requests/Arr/Test',
+      'GET /emby/Discover?source=tmdb&q=dune&media_type=movie',
+      'GET /emby/Cast/Devices',
+      'POST /emby/Cast/Discover',
+      'POST /emby/Cast/Devices/Manual',
+      'DELETE /emby/Cast/Devices/dev-1',
+      'POST /emby/Cast/Play',
+      'POST /emby/Cast/Control',
+      'GET /emby/Cast/Devices/dev-1/Status',
+      'GET /emby/Books/book-1/Manifest',
+      'GET /emby/Books/book-1/Page/0',
+      'POST /emby/Books/book-1/Progress',
+    ])
+
+    expect(getBookPageImageUrl('book-1', 3)).toBe(
+      '/emby/Books/book-1/Page/3?api_key=secret-token-123',
+    )
+    expect(getBookFileUrl('book-1')).toBe('/emby/Books/book-1/File?api_key=secret-token-123')
+    expect(getBookFileUrl('book-1', { download: true })).toBe(
+      '/emby/Books/book-1/File?download=1&api_key=secret-token-123',
+    )
+
+    // >50 个频道时切换为 POST /emby/LiveTv/Programs，避免 HTTP 414
+    fetchSpy.mockClear()
+    const manyChannels = Array.from({ length: 55 }, (_, i) => `ch-${i + 1}`)
+    await api.getLiveTvPrograms(manyChannels, 2000, {
+      minEndDate: '2026-11-27T00:00:00.000Z',
+      maxStartDate: '2026-11-28T00:00:00.000Z',
+    })
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+    const [postUrl, postInit] = fetchSpy.mock.calls[0]
+    expect(postUrl).toBe('/emby/LiveTv/Programs')
+    expect(postInit?.method).toBe('POST')
+    expect(JSON.parse(String(postInit?.body))).toEqual({
+      ChannelIds: manyChannels,
+      Limit: 2000,
+      MinEndDate: '2026-11-27T00:00:00.000Z',
+      MaxStartDate: '2026-11-28T00:00:00.000Z',
+    })
   })
 })

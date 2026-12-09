@@ -56,6 +56,7 @@ var (
 		"Cookie2",
 		"Api-Key",
 		"X-Api-Key",
+		"Client-Key",
 		"trakt-api-key",
 		"X-Emby-Token",
 		"X-MediaBrowser-Token",

@@ -564,22 +564,23 @@ func TestWasmhostCovV0112_RedirectClientAndFSChecks(t *testing.T) {
 	host.SetHTTPClient(hugeSrv.Client())
 
 	for _, tc := range []struct {
-		id      string
-		payload string
+		id           string
+		payload      string
+		allowedHosts []string
 	}{
-		{id: "ext.http.badjson", payload: `{not-json`},
-		{id: "ext.http.emptyurl", payload: `{"url":"   "}`},
-		{id: "ext.http.badscheme", payload: `{"url":"ftp://example.com/a"}`},
-		{id: "ext.http.metaip", payload: `{"url":"http://169.254.169.254/latest"}`},
-		{id: "ext.http.huge", payload: `{"method":"POST","url":"` + hugeSrv.URL + `/huge","headers":{"X-Test":"1"},"body":"hi"}`},
-		{id: "ext.http.neterr", payload: `{"url":"http://127.0.0.1:1/unreachable"}`},
+		{id: "ext.http.badjson", payload: `{not-json`, allowedHosts: []string{"127.0.0.1"}},
+		{id: "ext.http.emptyurl", payload: `{"url":"   "}`, allowedHosts: []string{"127.0.0.1"}},
+		{id: "ext.http.badscheme", payload: `{"url":"ftp://example.com/a"}`, allowedHosts: []string{"example.com"}},
+		{id: "ext.http.metaip", payload: `{"url":"http://169.254.169.254/latest"}`, allowedHosts: []string{"169.254.169.254"}},
+		{id: "ext.http.huge", payload: `{"method":"POST","url":"` + hugeSrv.URL + `/huge","headers":{"X-Test":"1"},"body":"hi"}`, allowedHosts: []string{"127.0.0.1"}},
+		{id: "ext.http.neterr", payload: `{"url":"http://127.0.0.1:1/unreachable"}`, allowedHosts: []string{"127.0.0.1"}},
 	} {
 		w := buildAmbraHTTPAndLogModule("http-edge", tc.payload, 4096)
-		plug, err := host.LoadModule(ctx, plugins.Manifest{
+		plug, err := host.LoadModuleWithAllowedHosts(ctx, plugins.Manifest{
 			ID:      tc.id,
 			Enabled: true,
 			Kinds:   []plugins.Kind{plugins.KindMetadata},
-		}, w, 2*time.Second)
+		}, tc.allowedHosts, w, 2*time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}

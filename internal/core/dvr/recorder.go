@@ -584,7 +584,7 @@ func (r *Recorder) SchedulerLoop(
 			return
 		}
 		for _, job := range jobs {
-			if _, exists := r.GetRecording(job.TimerID); exists {
+			if existing, exists := r.GetRecording(job.TimerID); exists && existing.Status == StatusRecording {
 				continue
 			}
 			if _, err := r.StartRecording(ctx, job); err != nil {

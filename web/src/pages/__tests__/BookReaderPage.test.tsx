@@ -3,9 +3,27 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api, saveAuth } from '../../api/client'
-import type { BookManifest } from '../../api/types'
+import type { BookManifest, UserDto } from '../../api/types'
+import { AuthProvider } from '../../context/AuthContext'
 import { I18nProvider } from '../../i18n/I18nContext'
 import { BookReaderPage } from '../BookReaderPage'
+
+function seedReaderAuth(policy: NonNullable<UserDto['Policy']> = {}) {
+  saveAuth({
+    accessToken: 'secret-token-123',
+    userId: 'user-1',
+    serverId: 'srv-1',
+    userName: 'reader',
+    isAdmin: Boolean(policy.IsAdministrator),
+    deviceId: 'dev-1',
+  })
+  vi.spyOn(api, 'getUser').mockResolvedValue({
+    Id: 'user-1',
+    Name: 'reader',
+    ServerId: 'srv-1',
+    Policy: policy,
+  })
+}
 
 function renderBookReader(bookId = 'book-1') {
   const qc = new QueryClient({
@@ -14,11 +32,13 @@ function renderBookReader(bookId = 'book-1') {
   return render(
     <QueryClientProvider client={qc}>
       <I18nProvider initialLocale="en-US">
-        <MemoryRouter initialEntries={[`/book/${bookId}`]}>
-          <Routes>
-            <Route path="/book/:id" element={<BookReaderPage />} />
-          </Routes>
-        </MemoryRouter>
+        <AuthProvider>
+          <MemoryRouter initialEntries={[`/book/${bookId}`]}>
+            <Routes>
+              <Route path="/book/:id" element={<BookReaderPage />} />
+            </Routes>
+          </MemoryRouter>
+        </AuthProvider>
       </I18nProvider>
     </QueryClientProvider>,
   )
@@ -36,15 +56,8 @@ describe('BookReaderPage', () => {
     localStorage.clear()
   })
 
-  it('renders EPUB reader, rewrites embedded resource URLs with auth token, restores saved progress, switches theme & font size, navigates chapters, and auto-saves 0..1 percent', async () => {
-    saveAuth({
-      accessToken: 'secret-token-123',
-      userId: 'user-1',
-      serverId: 'srv-1',
-      userName: 'reader',
-      isAdmin: false,
-      deviceId: 'dev-1',
-    })
+  it('renders EPUB reader, rewrites embedded resource URLs to /emby/Books with auth token, restores saved progress, switches theme & font size, navigates chapters, and auto-saves 0..1 percent', async () => {
+    seedReaderAuth({ IsAdministrator: false })
 
     const manifest: BookManifest = {
       id: 'epub-1',
@@ -83,14 +96,14 @@ describe('BookReaderPage', () => {
     expect(epubPageSpy).toHaveBeenCalledWith('epub-1', 1)
     expect(screen.getByTestId('book-progress-badge').textContent).toContain('50%')
 
-    // Embedded /Books/.../Resource/... URLs should include api_key auth token while preserving query params
+    // Embedded /Books/.../Resource/... URLs should rewrite to /emby/Books/.../Resource/... with api_key auth token while preserving query params
     const epubImg = screen.getByTestId('epub-img') as HTMLImageElement
     expect(epubImg.getAttribute('src')).toBe(
-      '/Books/epub-1/Resource/images/fig1.png?size=lg&api_key=secret-token-123',
+      '/emby/Books/epub-1/Resource/images/fig1.png?size=lg&api_key=secret-token-123',
     )
     const epubLink = screen.getByTestId('epub-res-link') as HTMLAnchorElement
     expect(epubLink.getAttribute('href')).toBe(
-      '/Books/epub-1/Resource/notes.html?api_key=secret-token-123',
+      '/emby/Books/epub-1/Resource/notes.html?api_key=secret-token-123',
     )
     const extImg = screen.getByTestId('ext-img') as HTMLImageElement
     expect(extImg.getAttribute('src')).toBe('https://example.com/Books/epub-1/Resource/ext.png')
@@ -129,6 +142,7 @@ describe('BookReaderPage', () => {
   })
 
   it('renders CBZ comic reader with single, double, webtoon modes, fit toggle, and scrubber', async () => {
+    seedReaderAuth({ IsAdministrator: false })
     const manifest: BookManifest = {
       id: 'cbz-1',
       title: 'Akira Vol. 1',
@@ -154,7 +168,7 @@ describe('BookReaderPage', () => {
     })
 
     const primaryImg = screen.getByTestId('cbz-page-img-primary') as HTMLImageElement
-    expect(primaryImg.src).toContain('/Books/cbz-1/Page/2')
+    expect(primaryImg.src).toContain('/emby/Books/cbz-1/Page/2')
 
     // Switch to double page mode
     fireEvent.click(screen.getByTestId('cbz-mode-double'))
@@ -179,7 +193,8 @@ describe('BookReaderPage', () => {
     })
   })
 
-  it('renders PDF reader iframe, external open link, and manual progress save', async () => {
+  it('renders PDF reader iframe, hides download link when EnableContentDownloading is false, and saves progress', async () => {
+    seedReaderAuth({ IsAdministrator: false, EnableContentDownloading: false })
     const manifest: BookManifest = {
       id: 'pdf-1',
       title: 'System Design Manual',
@@ -200,9 +215,11 @@ describe('BookReaderPage', () => {
     })
 
     const iframe = screen.getByTestId('pdf-viewer-iframe') as HTMLIFrameElement
-    expect(iframe.src).toContain('/Books/pdf-1/File')
+    expect(iframe.src).toContain('/emby/Books/pdf-1/File')
+    expect(iframe.src).not.toContain('download=1')
     expect(iframe.title).toBe('System Design Manual')
     expect(screen.getByTestId('pdf-open-new-tab')).toBeTruthy()
+    expect(screen.queryByTestId('pdf-download-link')).toBeNull()
 
     fireEvent.change(screen.getByTestId('pdf-page-input'), { target: { value: '5' } })
     fireEvent.click(screen.getByTestId('pdf-save-progress-btn'))
@@ -214,5 +231,26 @@ describe('BookReaderPage', () => {
         percent: 0.2,
       })
     })
+  })
+
+  it('renders PDF download link with ?download=1 when user has EnableContentDownloading', async () => {
+    seedReaderAuth({ IsAdministrator: false, EnableContentDownloading: true })
+    const manifest: BookManifest = {
+      id: 'pdf-2',
+      title: 'Distributed Systems',
+      format: 'pdf',
+      page_count: 10,
+      chapters: [],
+    }
+    vi.spyOn(api, 'getBookManifest').mockResolvedValue(manifest)
+
+    renderBookReader('pdf-2')
+
+    const downloadLink = (await screen.findByTestId('pdf-download-link')) as HTMLAnchorElement
+    expect(downloadLink.getAttribute('href')).toBe(
+      '/emby/Books/pdf-2/File?download=1&api_key=secret-token-123',
+    )
+    const iframe = screen.getByTestId('pdf-viewer-iframe') as HTMLIFrameElement
+    expect(iframe.getAttribute('src')).toBe('/emby/Books/pdf-2/File?api_key=secret-token-123')
   })
 })

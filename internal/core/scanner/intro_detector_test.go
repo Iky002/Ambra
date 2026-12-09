@@ -295,6 +295,11 @@ func TestIntroDetector_SeasonAndAllSeriesMarkers(t *testing.T) {
 	ep3Path := filepath.Join(tmpDir, "s01e03.mkv")
 	epStrmPath := filepath.Join(tmpDir, "s01e04.strm")
 	epS2Path := filepath.Join(tmpDir, "s02e01.mkv")
+	for _, p := range []string{ep1Path, ep2Path, ep3Path, epStrmPath, epS2Path} {
+		if err := os.WriteFile(p, []byte("vid"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	ep1 := &sqlite.ItemRecord{
 		LibraryID: lib.ID, ParentID: season1.ID, SeriesID: series.ID, SeasonID: season1.ID,
@@ -466,6 +471,13 @@ exit 0
 	lines := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
 	if len(lines) != 2 || !strings.Contains(lines[0], "-nostdin") || !strings.Contains(lines[1], "-nostdin") {
 		t.Fatalf("expected -nostdin in both ffmpeg invocations, got:\n%s", string(rawArgs))
+	}
+	for idx, line := range lines {
+		wlPos := strings.Index(line, "-protocol_whitelist file,pipe")
+		inPos := strings.Index(line, " -i ")
+		if wlPos < 0 || inPos < 0 || wlPos > inPos {
+			t.Fatalf("ffmpeg invocation %d missing -protocol_whitelist file,pipe before -i: %s", idx, line)
+		}
 	}
 
 	// Short duration <= 60s skips credits detection

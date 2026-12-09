@@ -248,12 +248,17 @@ export function LibraryPage() {
 
   const collectionTypeLower = (libraryInfo?.CollectionType || '').toLowerCase()
   const isMusicLibrary = collectionTypeLower === 'music'
+  const isBookLibrary = collectionTypeLower === 'books' || collectionTypeLower === 'audiobooks'
   const isPhotoLibrary = collectionTypeLower === 'homevideos' || collectionTypeLower === 'photos'
   const includeItemTypes = isMusicLibrary
-    ? musicSubTab
-    : isPhotoLibrary
-      ? 'Photo,Video,Movie'
-      : 'Movie,Series,MusicAlbum,Video'
+    ? musicSubTab === 'Audio'
+      ? 'Audio,AudioBook'
+      : musicSubTab
+    : isBookLibrary
+      ? 'Book,AudioBook'
+      : isPhotoLibrary
+        ? 'Photo,Video,Movie'
+        : 'Movie,Series,MusicAlbum,Video,Book,AudioBook'
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null)
 
   const { data: filters2Data } = useQuery({
@@ -1465,7 +1470,10 @@ function LibraryListRow({
 }) {
   const { t } = useI18n()
   const isMusicItem =
-    item.Type === 'Audio' || item.Type === 'MusicAlbum' || item.Type === 'MusicArtist'
+    item.Type === 'Audio' ||
+    item.Type === 'AudioBook' ||
+    item.Type === 'MusicAlbum' ||
+    item.Type === 'MusicArtist'
   const imgUrl = item.ImageTags?.Primary
     ? getImageUrl(item.Id, 'Primary', { maxWidth: 160, tag: item.ImageTags.Primary })
     : item.SeriesId

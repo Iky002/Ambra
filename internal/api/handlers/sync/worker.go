@@ -598,6 +598,11 @@ func (h *Handler) processQueuedSyncItem(ctx context.Context, work *queuedSyncWor
 	ffInput := strings.TrimSpace(work.srcPath)
 	var inputHeaders map[string]string
 	if strings.EqualFold(filepath.Ext(ffInput), ".strm") {
+		realStrm, sErr := h.resolveSafeSyncLocalInput(itemCtx, ffInput, true)
+		if sErr != nil {
+			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, sErr.Error())
+			return
+		}
 		h.mu.RLock()
 		resolver := h.streamResolverWithHeaders
 		h.mu.RUnlock()
@@ -605,7 +610,7 @@ func (h *Handler) processQueuedSyncItem(ctx context.Context, work *queuedSyncWor
 			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, "no stream resolver configured for strm media")
 			return
 		}
-		res, rErr := resolver(itemCtx, ffInput)
+		res, rErr := resolver(itemCtx, realStrm)
 		if rErr != nil || res == nil || !isSyncHTTPURL(strings.TrimSpace(res.URL)) {
 			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, "failed to resolve strm media to remote http stream")
 			return
@@ -631,21 +636,12 @@ func (h *Handler) processQueuedSyncItem(ctx context.Context, work *queuedSyncWor
 		defer proxy.Close()
 		ffInput = proxy.URL()
 	} else {
-		if ffInput == "" || strings.Contains(ffInput, "://") || strings.HasPrefix(strings.ToLower(ffInput), "data:") {
-			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, "unsupported sync input scheme")
+		realLocal, lErr := h.resolveSafeSyncLocalInput(itemCtx, ffInput, false)
+		if lErr != nil {
+			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, lErr.Error())
 			return
 		}
-		absPath, absErr := filepath.Abs(ffInput)
-		if absErr != nil {
-			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, absErr.Error())
-			return
-		}
-		fi, stErr := os.Stat(absPath)
-		if stErr != nil || !fi.Mode().IsRegular() {
-			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, "sync source is not a regular file")
-			return
-		}
-		ffInput = absPath
+		ffInput = realLocal
 	}
 
 	isAudio := strings.EqualFold(strings.TrimSpace(work.mediaType), "Audio")
@@ -752,6 +748,77 @@ func (h *Handler) markSyncItemFailed(ctx context.Context, jobID, jobItemID, reas
 		}
 	}
 	h.mu.Unlock()
+}
+
+func isSyncPathWithinDir(rootDir, targetFile string) bool {
+	if rootDir == "" || targetFile == "" {
+		return false
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	cleanTarget := filepath.Clean(targetFile)
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func (h *Handler) resolveSafeSyncLocalInput(ctx context.Context, rawPath string, allowStrm bool) (string, error) {
+	rawPath = strings.TrimSpace(rawPath)
+	if rawPath == "" || strings.Contains(rawPath, "://") || strings.HasPrefix(strings.ToLower(rawPath), "data:") {
+		return "", errors.New("unsupported sync input scheme")
+	}
+	absPath, err := filepath.Abs(rawPath)
+	if err != nil {
+		return "", err
+	}
+	lfi, err := os.Lstat(absPath)
+	if err != nil || lfi.IsDir() {
+		return "", errors.New("sync source is not a regular file")
+	}
+	realPath, err := filepath.EvalSymlinks(absPath)
+	if err != nil {
+		return "", errors.New("sync source symlink could not be resolved")
+	}
+	realPath = filepath.Clean(realPath)
+	if !allowStrm && strings.EqualFold(filepath.Ext(realPath), ".strm") {
+		return "", errors.New("invalid sync source path")
+	}
+	fi, err := os.Stat(realPath)
+	if err != nil || fi.IsDir() || !fi.Mode().IsRegular() {
+		return "", errors.New("sync source is not a regular file")
+	}
+
+	libRepo := h.getLibraryRepo()
+	if libRepo == nil {
+		return "", errors.New("library repository is not configured")
+	}
+	libs, err := libRepo.ListLibraries(ctx)
+	if err != nil {
+		return "", fmt.Errorf("failed to list registered libraries: %w", err)
+	}
+	if len(libs) == 0 {
+		return "", errors.New("sync source path is outside registered libraries")
+	}
+	for _, lib := range libs {
+		for _, rawRoot := range lib.Paths {
+			rawRoot = strings.TrimSpace(rawRoot)
+			if rawRoot == "" {
+				continue
+			}
+			realRoot, rErr := filepath.EvalSymlinks(rawRoot)
+			if rErr != nil {
+				realRoot, rErr = filepath.Abs(rawRoot)
+				if rErr != nil {
+					continue
+				}
+			}
+			if isSyncPathWithinDir(realRoot, realPath) {
+				return realPath, nil
+			}
+		}
+	}
+	return "", errors.New("sync source path is outside registered libraries")
 }
 
 func syncSupportsSoftwareTonemap(caps *transcode.HWCapabilities) bool {

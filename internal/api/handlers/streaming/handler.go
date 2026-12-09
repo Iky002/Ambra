@@ -634,7 +634,29 @@ func (h *Handler) handleVideoBIF(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusNotFound, "bif not found")
 		return
 	}
-	fi, stErr := os.Stat(bifPath)
+	realBIF, evalErr := filepath.EvalSymlinks(bifPath)
+	if evalErr != nil {
+		if errors.Is(evalErr, os.ErrPermission) {
+			logAndWritePermissionDenied(w, bifPath, evalErr)
+			return
+		}
+		if os.IsNotExist(evalErr) {
+			httpx.Error(w, http.StatusNotFound, "bif not found")
+			return
+		}
+		httpx.Error(w, http.StatusForbidden, "bif path is not accessible")
+		return
+	}
+	realBIF = filepath.Clean(realBIF)
+	if strings.EqualFold(filepath.Ext(realBIF), ".strm") {
+		httpx.Error(w, http.StatusForbidden, "invalid bif path")
+		return
+	}
+	if !h.isAllowedBIFPath(r.Context(), realBIF, mediaPath) {
+		httpx.Error(w, http.StatusForbidden, "bif path outside allowed directories")
+		return
+	}
+	fi, stErr := os.Stat(realBIF)
 	if stErr != nil {
 		if errors.Is(stErr, os.ErrPermission) {
 			logAndWritePermissionDenied(w, bifPath, stErr)
@@ -647,7 +669,7 @@ func (h *Handler) handleVideoBIF(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusNotFound, "bif not found")
 		return
 	}
-	f, err := os.Open(bifPath)
+	f, err := os.Open(realBIF)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
 			logAndWritePermissionDenied(w, bifPath, err)
@@ -665,6 +687,66 @@ func (h *Handler) handleVideoBIF(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "private, max-age=86400")
 	http.ServeContent(w, r, "index.bif", stat.ModTime(), f)
+}
+
+func (h *Handler) isAllowedBIFPath(ctx context.Context, realBIF, itemMediaPath string) bool {
+	if realBIF == "" {
+		return false
+	}
+	realBIF = filepath.Clean(realBIF)
+
+	// 1. Server BIF cache directories (<BifCacheDir>, <DataDir>/cache/bif, <os.TempDir()>/ambra-bif).
+	var cacheDirs []string
+	cacheDirs = append(cacheDirs, filepath.Join(os.TempDir(), "ambra-bif"))
+	if h.engine != nil && h.engine.Config() != nil {
+		cfg := h.engine.Config()
+		cacheDirs = append(cacheDirs, cfg.BifCacheDir())
+		if snap := cfg.Snapshot(); strings.TrimSpace(snap.DataDir) != "" {
+			cacheDirs = append(cacheDirs, filepath.Join(snap.DataDir, "cache", "bif"))
+		}
+	}
+	if h.extractor != nil {
+		cacheDirs = append(cacheDirs, filepath.Dir(filepath.Dir(h.extractor.BifCachePath("probe", transcode.DefaultBIFWidth))))
+	}
+	for _, cd := range cacheDirs {
+		if dir := resolveAllowedDir(cd); dir != "" && isStreamingPathWithinDir(dir, realBIF) {
+			return true
+		}
+	}
+
+	// 2. Registered library roots when available.
+	hasRegisteredLibs := false
+	if h.repo != nil {
+		if libs, err := h.repo.ListLibraries(ctx); err == nil && len(libs) > 0 {
+			for _, lib := range libs {
+				for _, rawRoot := range lib.Paths {
+					if dir := resolveAllowedDir(rawRoot); dir != "" {
+						hasRegisteredLibs = true
+						if isStreamingPathWithinDir(dir, realBIF) {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	if hasRegisteredLibs {
+		return false
+	}
+
+	// 3. Fallback when no libraries are registered at all: only allow inside the item's own resolved media directory.
+	if strings.TrimSpace(itemMediaPath) != "" && !isHTTPURL(itemMediaPath) {
+		var mediaDir string
+		if realMedia, err := filepath.EvalSymlinks(itemMediaPath); err == nil {
+			mediaDir = filepath.Clean(filepath.Dir(realMedia))
+		} else if d := resolveAllowedDir(filepath.Dir(itemMediaPath)); d != "" {
+			mediaDir = d
+		}
+		if mediaDir != "" && isStreamingPathWithinDir(mediaDir, realBIF) {
+			return true
+		}
+	}
+	return false
 }
 
 func logAndWritePermissionDenied(w http.ResponseWriter, path string, err error) {

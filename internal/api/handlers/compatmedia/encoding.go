@@ -1354,38 +1354,12 @@ func (h *Handler) isTaxonomyAccessibleByPolicy(r *http.Request, taxonomyID strin
 	if h.store == nil || h.repo == nil {
 		return false
 	}
-	rows, err := h.store.Reader.QueryContext(r.Context(),
-		`SELECT item_id FROM item_taxonomies WHERE taxonomy_id = ?`, taxonomyID)
+	viewerUID, viewerIsAdmin, publicOnly := h.playlistViewerPolicy(r, "", pol)
+	ok, err := h.repo.HasAccessibleTaxonomyItem(r.Context(), taxonomyID, allowed, pol, viewerUID, viewerIsAdmin, publicOnly)
 	if err != nil {
 		return false
 	}
-	var itemIDs []string
-	for rows.Next() {
-		var iid string
-		if err := rows.Scan(&iid); err == nil {
-			itemIDs = append(itemIDs, iid)
-		}
-	}
-	_ = rows.Close()
-	for _, iid := range itemIDs {
-		rec, recErr := h.repo.GetItemRecordByID(r.Context(), iid)
-		if recErr != nil || rec == nil {
-			continue
-		}
-		if allowed != nil && rec.LibraryID != "" && !strings.EqualFold(rec.Type, "BoxSet") && !strings.EqualFold(rec.LibraryID, "collections") && !strings.EqualFold(rec.LibraryID, "playlists") && !isLibraryAllowed(rec.LibraryID, allowed) {
-			continue
-		}
-		if strings.EqualFold(rec.Type, "Playlist") && !h.canViewPlaylist(r, rec.ID, rec.ParentID) {
-			continue
-		}
-		if hasPolicyItemRestriction(pol) || strings.EqualFold(rec.Type, "BoxSet") {
-			if blocked, bErr := h.repo.IsItemBlockedByPolicy(r.Context(), rec, pol); bErr != nil || blocked {
-				continue
-			}
-		}
-		return true
-	}
-	return false
+	return ok
 }
 
 func (h *Handler) handleGetTaxonomyByName(kind, dtoType string) http.HandlerFunc {
@@ -1472,38 +1446,12 @@ func (h *Handler) isPersonAccessibleByPolicy(r *http.Request, personID string, a
 	if h.store == nil || h.repo == nil {
 		return false
 	}
-	rows, err := h.store.Reader.QueryContext(r.Context(),
-		`SELECT item_id FROM item_people WHERE person_id = ?`, personID)
+	viewerUID, viewerIsAdmin, publicOnly := h.playlistViewerPolicy(r, "", pol)
+	ok, err := h.repo.HasAccessiblePersonItem(r.Context(), personID, allowed, pol, viewerUID, viewerIsAdmin, publicOnly)
 	if err != nil {
 		return false
 	}
-	var itemIDs []string
-	for rows.Next() {
-		var iid string
-		if err := rows.Scan(&iid); err == nil {
-			itemIDs = append(itemIDs, iid)
-		}
-	}
-	_ = rows.Close()
-	for _, iid := range itemIDs {
-		rec, recErr := h.repo.GetItemRecordByID(r.Context(), iid)
-		if recErr != nil || rec == nil {
-			continue
-		}
-		if allowed != nil && rec.LibraryID != "" && !strings.EqualFold(rec.Type, "BoxSet") && !strings.EqualFold(rec.LibraryID, "collections") && !strings.EqualFold(rec.LibraryID, "playlists") && !isLibraryAllowed(rec.LibraryID, allowed) {
-			continue
-		}
-		if strings.EqualFold(rec.Type, "Playlist") && !h.canViewPlaylist(r, rec.ID, rec.ParentID) {
-			continue
-		}
-		if hasPolicyItemRestriction(pol) || strings.EqualFold(rec.Type, "BoxSet") {
-			if blocked, bErr := h.repo.IsItemBlockedByPolicy(r.Context(), rec, pol); bErr != nil || blocked {
-				continue
-			}
-		}
-		return true
-	}
-	return false
+	return ok
 }
 
 func (h *Handler) handleGetPersonByName(w http.ResponseWriter, r *http.Request) {
@@ -1810,21 +1758,20 @@ func (h *Handler) handleCollectionProviderItems(w http.ResponseWriter, r *http.R
 	}
 	startIndex := max(0, q.Int("StartIndex", 0))
 	limit := q.Int("Limit", 0)
-	needFilter := h.isNonAdminCaller(r) || allowed != nil || hasPolicyItemRestriction(pol)
-
-	fetchStart, fetchLimit := startIndex, limit
-	if needFilter {
-		fetchStart, fetchLimit = 0, 0
+	effectiveUserID := userID
+	if effectiveUserID == "" {
+		effectiveUserID, _ = h.callerIdentity(r)
 	}
-
-	items, total, err := h.repo.GetContainerItems(
+	items, total, err := h.repo.GetContainerItemsWithUserPolicy(
 		r.Context(),
 		h.serverID(),
-		userID,
+		effectiveUserID,
 		containerID,
-		fetchStart,
-		fetchLimit,
+		startIndex,
+		limit,
 		q.List("Fields"),
+		allowed,
+		pol,
 	)
 	if errors.Is(err, sqlite.ErrNotFound) {
 		httpx.JSON(w, http.StatusOK, dto.QueryResult[sqlite.PlaylistItemDto]{
@@ -1837,38 +1784,6 @@ func (h *Handler) handleCollectionProviderItems(w http.ResponseWriter, r *http.R
 		slog.Error("internal error in compatmedia encoding handler", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal server error")
 		return
-	}
-	if needFilter {
-		filtered := make([]sqlite.PlaylistItemDto, 0, len(items))
-		for _, it := range items {
-			rec, recErr := h.repo.GetItemRecordByID(r.Context(), it.Id)
-			if recErr != nil || rec == nil {
-				continue
-			}
-			if strings.EqualFold(rec.Type, "Playlist") {
-				if !h.canViewPlaylist(r, rec.ID, rec.ParentID) {
-					continue
-				}
-			} else if allowed != nil && rec.LibraryID != "" && !isLibraryAllowed(rec.LibraryID, allowed) {
-				continue
-			}
-			if hasPolicyItemRestriction(pol) {
-				if blocked, bErr := h.repo.IsItemBlockedByPolicy(r.Context(), rec, pol); bErr != nil || blocked {
-					continue
-				}
-			}
-			filtered = append(filtered, it)
-		}
-		total = len(filtered)
-		if startIndex > len(filtered) {
-			filtered = []sqlite.PlaylistItemDto{}
-		} else if startIndex > 0 {
-			filtered = filtered[startIndex:]
-		}
-		if limit > 0 && len(filtered) > limit {
-			filtered = filtered[:limit]
-		}
-		items = filtered
 	}
 	h.sanitizePlaylistItemsPathsForCaller(r, items)
 	httpx.JSON(w, http.StatusOK, dto.QueryResult[sqlite.PlaylistItemDto]{
@@ -1974,33 +1889,25 @@ func (h *Handler) handleAddToPlaylistInfo(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	items, _, err := h.repo.GetContainerItems(r.Context(), h.serverID(), userID, playlistID, 0, 0, nil)
-	existing := make(map[string]bool)
-	if err == nil {
-		needFilter := allowed != nil || hasPolicyItemRestriction(pol)
-		for _, it := range items {
-			if needFilter {
-				itemRec, recErr := h.repo.GetItemRecordByID(r.Context(), it.Id)
-				if recErr != nil || itemRec == nil {
-					continue
-				}
-				if allowed != nil && itemRec.LibraryID != "" && !isLibraryAllowed(itemRec.LibraryID, allowed) {
-					continue
-				}
-				if hasPolicyItemRestriction(pol) {
-					if blocked, bErr := h.repo.IsItemBlockedByPolicy(r.Context(), itemRec, pol); bErr != nil || blocked {
-						continue
-					}
-				}
-			}
-			existing[it.Id] = true
-		}
-	}
 	requested := q.List("Ids")
 	dups := 0
-	for _, id := range requested {
-		if existing[guid.Normalize(id)] {
-			dups++
+	if len(requested) > 0 {
+		viewerUID, viewerIsAdmin, publicOnly := h.playlistViewerPolicy(r, userID, pol)
+		if existing, mErr := h.repo.MatchAccessibleContainerItems(
+			r.Context(),
+			playlistID,
+			requested,
+			allowed,
+			pol,
+			viewerUID,
+			viewerIsAdmin,
+			publicOnly,
+		); mErr == nil {
+			for _, id := range requested {
+				if existing[guid.Normalize(id)] {
+					dups++
+				}
+			}
 		}
 	}
 	httpx.JSON(w, http.StatusOK, map[string]any{
