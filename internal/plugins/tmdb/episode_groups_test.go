@@ -264,11 +264,34 @@ func TestFetchSeasonAndEpisode_WithEpisodeGroupAndFallback(t *testing.T) {
 						},
 					},
 					{
-						// Order doesn't match 2 (e.g. 10), tests 1-based slice index fallback
-						// and all-zero episode orders
-						"id":    "g_arc2",
+						// Non-zero order gap (1, 3): Season 2 must NOT match Groups[1]
+						"id":    "g_arc3",
+						"name":  "Skypiea",
+						"order": 3,
+					},
+					{
+						// Empty group name -> season falls back to standard
+						"id":    "g_empty_name",
+						"name":  "",
+						"order": 4,
+					},
+				},
+			})
+		case "/tv/episode_group/grp_allzero":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":   "grp_allzero",
+				"name": "All Zero Orders",
+				"type": 5,
+				"groups": []map[string]any{
+					{
+						"id":    "g_z1",
+						"name":  "Zero Arc 1",
+						"order": 0,
+					},
+					{
+						"id":    "g_z2",
 						"name":  "Alabasta",
-						"order": 10,
+						"order": 0,
 						"episodes": []map[string]any{
 							{
 								"id":           10,
@@ -289,23 +312,23 @@ func TestFetchSeasonAndEpisode_WithEpisodeGroupAndFallback(t *testing.T) {
 							},
 						},
 					},
-					{
-						// Empty group name -> season falls back to standard
-						"id":    "g_empty_name",
-						"name":  "",
-						"order": 3,
-					},
 				},
 			})
 		case "/tv/episode_group/grp_err":
 			w.WriteHeader(http.StatusInternalServerError)
-		case "/tv/37854/season/3":
+		case "/tv/37854/season/2":
 			stdSeasonCalls.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"name":        "Standard Season 3",
+				"name":     "Standard Season 2",
+				"air_date": "2001-01-01",
+			})
+		case "/tv/37854/season/4":
+			stdSeasonCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name":        "Standard Season 4",
 				"overview":    "Std overview",
 				"air_date":    "2002-01-01",
-				"poster_path": "/s3.jpg",
+				"poster_path": "/s4.jpg",
 			})
 		case "/tv/37854/season/1":
 			stdSeasonCalls.Add(1)
@@ -348,11 +371,21 @@ func TestFetchSeasonAndEpisode_WithEpisodeGroupAndFallback(t *testing.T) {
 		t.Fatalf("unexpected S1 metadata: %+v", s1)
 	}
 
-	// 2. Season match by 1-based slice index fallback (SeasonNumber=2 -> Groups[1])
-	s2, err := p.FetchMetadata(ctx, plugins.MediaQuery{
+	// 2a. Non-zero order gap (1, 3): SeasonNumber=2 must NOT match Groups[1], falls back to Standard Season 2
+	s2Gap, err := p.FetchMetadata(ctx, plugins.MediaQuery{
 		ItemType:     "Season",
 		SeasonNumber: 2,
 		ProviderIDs:  map[string]string{"Tmdb": "37854", "TmdbEpisodeGroup": "grp_ok"},
+	})
+	if err != nil || s2Gap == nil || s2Gap.Name != "Standard Season 2" {
+		t.Fatalf("expected fallback to Standard Season 2 on order gap, got %+v, err=%v", s2Gap, err)
+	}
+
+	// 2b. Season match by 1-based slice index fallback when ALL groups have Order==0
+	s2, err := p.FetchMetadata(ctx, plugins.MediaQuery{
+		ItemType:     "Season",
+		SeasonNumber: 2,
+		ProviderIDs:  map[string]string{"Tmdb": "37854", "TmdbEpisodeGroup": "grp_allzero"},
 	})
 	if err != nil || s2 == nil || s2.Name != "Alabasta" || s2.Year != 2001 {
 		t.Fatalf("unexpected S2 metadata: %+v, err=%v", s2, err)
@@ -377,20 +410,20 @@ func TestFetchSeasonAndEpisode_WithEpisodeGroupAndFallback(t *testing.T) {
 		ItemType:      "Episode",
 		SeasonNumber:  2,
 		EpisodeNumber: 2,
-		ProviderIDs:   map[string]string{"Tmdb": "37854", "TmdbEpisodeGroup": "grp_ok"},
+		ProviderIDs:   map[string]string{"Tmdb": "37854", "TmdbEpisodeGroup": "grp_allzero"},
 	})
 	if err != nil || e2z == nil || e2z.Name != "ZeroOrder Ep2" || e2z.PosterURL != "" {
 		t.Fatalf("unexpected S2E2 metadata: %+v, err=%v", e2z, err)
 	}
 
 	// 5. Season fallback when group name is empty
-	s3, err := p.FetchMetadata(ctx, plugins.MediaQuery{
+	s4, err := p.FetchMetadata(ctx, plugins.MediaQuery{
 		ItemType:     "Season",
-		SeasonNumber: 3,
+		SeasonNumber: 4,
 		ProviderIDs:  map[string]string{"Tmdb": "37854", "TmdbEpisodeGroup": "grp_ok"},
 	})
-	if err != nil || s3 == nil || s3.Name != "Standard Season 3" {
-		t.Fatalf("expected fallback to Standard Season 3, got %+v, err=%v", s3, err)
+	if err != nil || s4 == nil || s4.Name != "Standard Season 4" {
+		t.Fatalf("expected fallback to Standard Season 4, got %+v, err=%v", s4, err)
 	}
 
 	// 6. Season fallback when episode group API errors
@@ -425,7 +458,293 @@ func TestFetchSeasonAndEpisode_WithEpisodeGroupAndFallback(t *testing.T) {
 		t.Fatalf("expected fallback to Standard Ep 1, got %+v, err=%v", ep1fb, err)
 	}
 
-	if stdSeasonCalls.Load() != 2 || stdEpCalls.Load() != 2 {
-		t.Fatalf("expected 2 std season calls and 2 std ep calls, got %d and %d", stdSeasonCalls.Load(), stdEpCalls.Load())
+	if stdSeasonCalls.Load() != 3 || stdEpCalls.Load() != 2 {
+		t.Fatalf("expected 3 std season calls and 2 std ep calls, got %d and %d", stdSeasonCalls.Load(), stdEpCalls.Load())
+	}
+}
+
+func TestMatchEpisodeGroupSeason_OrderGapAndSpecials(t *testing.T) {
+	if got := matchEpisodeGroupSeason(nil, 1); got != nil {
+		t.Fatalf("expected nil for nil detail, got %+v", got)
+	}
+	if got := matchEpisodeGroupSeason(&EpisodeGroupDetail{}, 1); got != nil {
+		t.Fatalf("expected nil for empty groups, got %+v", got)
+	}
+
+	// Specials (Order: 0) + Season 1 (Order: 1): Season 2 must return nil, NOT Season 1!
+	withSpecials := &EpisodeGroupDetail{
+		Groups: []EpisodeGroupSeason{
+			{ID: "sp", Name: "Specials", Order: 0},
+			{ID: "s1", Name: "Season 1", Order: 1},
+		},
+	}
+	if got := matchEpisodeGroupSeason(withSpecials, 0); got == nil || got.ID != "sp" {
+		t.Fatalf("season 0 = %+v, want sp", got)
+	}
+	if got := matchEpisodeGroupSeason(withSpecials, 1); got == nil || got.ID != "s1" {
+		t.Fatalf("season 1 = %+v, want s1", got)
+	}
+	if got := matchEpisodeGroupSeason(withSpecials, 2); got != nil {
+		t.Fatalf("season 2 with Specials+S1 must return nil, got %+v", got)
+	}
+
+	// Gap (Order: 1, 3): Season 2 must return nil
+	withGap := &EpisodeGroupDetail{
+		Groups: []EpisodeGroupSeason{
+			{ID: "s1", Name: "Arc 1", Order: 1},
+			{ID: "s3", Name: "Arc 3", Order: 3},
+		},
+	}
+	if got := matchEpisodeGroupSeason(withGap, 2); got != nil {
+		t.Fatalf("season 2 with gap 1,3 must return nil, got %+v", got)
+	}
+
+	// All zero orders: 1-based positional fallback works
+	allZero := &EpisodeGroupDetail{
+		Groups: []EpisodeGroupSeason{
+			{ID: "z1", Name: "Z1", Order: 0},
+			{ID: "z2", Name: "Z2", Order: 0},
+		},
+	}
+	if got := matchEpisodeGroupSeason(allZero, 1); got == nil || got.ID != "z1" {
+		t.Fatalf("allZero season 1 = %+v, want z1", got)
+	}
+	if got := matchEpisodeGroupSeason(allZero, 2); got == nil || got.ID != "z2" {
+		t.Fatalf("allZero season 2 = %+v, want z2", got)
+	}
+	if got := matchEpisodeGroupSeason(allZero, 3); got != nil {
+		t.Fatalf("allZero season 3 = %+v, want nil", got)
+	}
+}
+
+func TestFetchEpisodeGroupDetail_Validation(t *testing.T) {
+	var hits atomic.Int32
+	p, _ := newTestTMDBProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	ctx := context.Background()
+	invalidIDs := []string{
+		"..",
+		".",
+		"../secret",
+		"a/b",
+		"bad id",
+		"id?query=1",
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", // 65 chars
+	}
+	for _, id := range invalidIDs {
+		res, err := p.FetchEpisodeGroupDetail(ctx, id, "zh-CN")
+		if err == nil || res != nil {
+			t.Errorf("FetchEpisodeGroupDetail(%q) = (%v, %v), want (nil, error)", id, res, err)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP calls for invalid groupIDs, got %d", hits.Load())
+	}
+}
+
+func TestFetchEpisodeGroupDetail_Singleflight(t *testing.T) {
+	var hits atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	p, _ := newTestTMDBProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":   "sf_grp",
+			"name": "Coalesced",
+			"type": 5,
+			"groups": []map[string]any{
+				{"id": "s1", "name": "Arc 1", "order": 1, "episodes": []map[string]any{{"id": 1, "name": "Ep 1", "order": 0}}},
+			},
+		})
+	})
+
+	ctx := context.Background()
+	const workers = 10
+	results := make([]*EpisodeGroupDetail, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+
+	// Start leader
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		results[0], errs[0] = p.FetchEpisodeGroupDetail(ctx, "sf_grp", "zh-CN")
+	}()
+	<-started
+
+	// Launch waiters + one waiter with canceled context
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancelDone := make(chan error, 1)
+	go func() {
+		_, err := p.FetchEpisodeGroupDetail(cancelCtx, "sf_grp", "zh-CN")
+		cancelDone <- err
+	}()
+	// Give canceled waiter a moment to enter select, then cancel
+	time.Sleep(10 * time.Millisecond)
+	cancel()
+	if err := <-cancelDone; err != context.Canceled {
+		t.Fatalf("expected context.Canceled for canceled waiter, got %v", err)
+	}
+
+	for i := 1; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx], errs[idx] = p.FetchEpisodeGroupDetail(ctx, "sf_grp", "zh-CN")
+		}(i)
+	}
+	time.Sleep(15 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if hits.Load() != 1 {
+		t.Fatalf("expected singleflight to coalesce %d calls into 1 HTTP hit, got %d", workers, hits.Load())
+	}
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil || results[i] == nil || results[i].Name != "Coalesced" {
+			t.Fatalf("worker %d got (%+v, %v)", i, results[i], errs[i])
+		}
+	}
+	// Verify returned copies are distinct clones
+	results[0].Groups[0].Name = "MUTATED"
+	if results[1].Groups[0].Name != "Arc 1" {
+		t.Fatalf("singleflight waiters shared mutable slice: %q", results[1].Groups[0].Name)
+	}
+}
+
+func TestFetchEpisodeGroupDetail_NegativeCache(t *testing.T) {
+	var hits404, hits500 atomic.Int32
+	p, _ := newTestTMDBProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/tv/episode_group/missing_grp":
+			hits404.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		case "/tv/episode_group/err_grp":
+			hits500.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+
+	ctx := context.Background()
+	// 404 is negative-cached for 60s
+	for i := 0; i < 4; i++ {
+		if _, err := p.FetchEpisodeGroupDetail(ctx, "missing_grp", "zh-CN"); err == nil {
+			t.Fatalf("call %d: expected 404 error", i)
+		}
+	}
+	if hits404.Load() != 1 {
+		t.Fatalf("expected 404 to be negative-cached (1 HTTP hit), got %d", hits404.Load())
+	}
+
+	// Clearing cache removes negative cache entry
+	p.clearEpisodeGroupCache()
+	if _, err := p.FetchEpisodeGroupDetail(ctx, "missing_grp", "zh-CN"); err == nil {
+		t.Fatal("expected 404 after cache clear")
+	}
+	if hits404.Load() != 2 {
+		t.Fatalf("expected 2nd HTTP hit after cache clear, got %d", hits404.Load())
+	}
+
+	// 500 is NOT negative-cached
+	for i := 0; i < 2; i++ {
+		if _, err := p.FetchEpisodeGroupDetail(ctx, "err_grp", "zh-CN"); err == nil {
+			t.Fatalf("call %d: expected 500 error", i)
+		}
+	}
+	if hits500.Load() != 2 {
+		t.Fatalf("expected 500 not to be negative-cached (2 HTTP hits), got %d", hits500.Load())
+	}
+}
+
+func TestFetchEpisodeGroupDetail_EpochPreventsStaleCacheWrite(t *testing.T) {
+	var hits atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	p, _ := newTestTMDBProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		if n == 1 {
+			close(started)
+			<-release
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":   "epoch_grp",
+			"name": fmt.Sprintf("Version %d", n),
+			"type": 5,
+		})
+	})
+
+	ctx := context.Background()
+	var d1 *EpisodeGroupDetail
+	var err1 error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		d1, err1 = p.FetchEpisodeGroupDetail(ctx, "epoch_grp", "zh-CN")
+	}()
+	<-started
+
+	// Invalidate cache while first request is in flight
+	p.clearEpisodeGroupCache()
+	close(release)
+	wg.Wait()
+
+	if err1 != nil || d1 == nil || d1.Name != "Version 1" {
+		t.Fatalf("first fetch got (%+v, %v), want Version 1", d1, err1)
+	}
+
+	// Because epoch advanced during fetch 1, cache must NOT contain stale Version 1
+	d2, err2 := p.FetchEpisodeGroupDetail(ctx, "epoch_grp", "zh-CN")
+	if err2 != nil || d2 == nil || d2.Name != "Version 2" {
+		t.Fatalf("second fetch got (%+v, %v), want fresh Version 2", d2, err2)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected 2 HTTP hits, got %d", hits.Load())
+	}
+}
+
+func TestFetchEpisodeGroupDetail_DeepClone(t *testing.T) {
+	p, _ := newTestTMDBProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":   "clone_grp",
+			"name": "Original Name",
+			"type": 5,
+			"groups": []map[string]any{
+				{
+					"id":    "s1",
+					"name":  "Original Arc",
+					"order": 1,
+					"episodes": []map[string]any{
+						{"id": 1, "name": "Original Ep", "order": 0},
+					},
+				},
+			},
+		})
+	})
+
+	ctx := context.Background()
+	d1, err := p.FetchEpisodeGroupDetail(ctx, "clone_grp", "zh-CN")
+	if err != nil || d1 == nil {
+		t.Fatalf("first fetch: %v", err)
+	}
+	d1.Name = "Mutated Name"
+	d1.Groups[0].Name = "Mutated Arc"
+	d1.Groups[0].Episodes[0].Name = "Mutated Ep"
+
+	d2, err := p.FetchEpisodeGroupDetail(ctx, "clone_grp", "zh-CN")
+	if err != nil || d2 == nil {
+		t.Fatalf("second fetch: %v", err)
+	}
+	if d2.Name != "Original Name" || d2.Groups[0].Name != "Original Arc" || d2.Groups[0].Episodes[0].Name != "Original Ep" {
+		t.Fatalf("cache was mutated by caller: %+v", d2)
+	}
+	if cloneEpisodeGroupDetail(nil) != nil {
+		t.Fatal("cloneEpisodeGroupDetail(nil) must return nil")
 	}
 }

@@ -2707,5 +2707,6 @@
   "itemDetailUi.episodeGroupApplyBtn": "套用劇集組",
   "itemDetailUi.episodeGroupSavedRefreshed": "劇集組已更新（已重新刮削 {{count}} 個項目）",
   "itemDetailUi.episodeGroupSavedNoRefresh": "劇集組已更新",
-  "itemDetailUi.episodeGroupSaveFailed": "更新劇集組失敗"
+  "itemDetailUi.episodeGroupSaveFailed": "更新劇集組失敗",
+  "itemDetailUi.episodeGroupSavedAsync": "劇集組已更新（正在背景重新刮削 {{count}} 個項目）"
 }

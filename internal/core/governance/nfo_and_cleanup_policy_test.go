@@ -606,3 +606,81 @@ func TestValidateNFODirRejectsEmptyLibraryRootsOutsideTestMode(t *testing.T) {
 		t.Fatalf("expected ErrInvalidArgument when no library roots exist in production mode, got %v", err)
 	}
 }
+
+func TestWriteItemNFOAtomic_TMDBEpisodeGroupWriteAndPreserve(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := sqlite.Open(filepath.Join(tmp, "gov_eg.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	svc, err := NewService(Options{Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := sqlite.NewLibraryRepo(store)
+	ctx := context.Background()
+
+	// 1. Series with lowercase tmdbepisodegroup in provider_ids writes <tmdbepisodegroup>
+	showDir := filepath.Join(tmp, "One Piece")
+	if err := os.MkdirAll(showDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	series := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: "lib-tv", Type: "Series", IsFolder: true,
+		Name: "One Piece", Path: showDir,
+		Extra: sqlite.ItemExtra{
+			ProviderIDs: map[string]string{
+				"tmdb":             "37854",
+				"tmdbepisodegroup": "5acf93e60e0a26346d0000ce",
+			},
+		},
+	}
+	if err := repo.UpsertItem(ctx, series); err != nil {
+		t.Fatal(err)
+	}
+	res, err := svc.WriteItemNFOAtomic(ctx, series.ID)
+	if err != nil {
+		t.Fatalf("WriteItemNFOAtomic: %v", err)
+	}
+	raw, err := os.ReadFile(res.NFOPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "<tmdbepisodegroup>5acf93e60e0a26346d0000ce</tmdbepisodegroup>") {
+		t.Fatalf("expected <tmdbepisodegroup> in tvshow.nfo, got:\n%s", string(raw))
+	}
+
+	// 2. Existing tvshow.nfo <tmdbepisodegroup> is preserved when DB provider_ids lacks it
+	preserveDir := filepath.Join(tmp, "Preserve Show")
+	if err := os.MkdirAll(preserveDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	existingPath := filepath.Join(preserveDir, "tvshow.nfo")
+	if err := os.WriteFile(existingPath, []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<tvshow>
+  <title>Old Show</title>
+  <tmdbepisodegroup>preserved_arc_group_99</tmdbepisodegroup>
+</tvshow>`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	preserveSeries := &sqlite.ItemRecord{
+		ID: guid.New(), LibraryID: "lib-tv", Type: "Series", IsFolder: true,
+		Name: "Updated Show", Path: preserveDir,
+	}
+	if err := repo.UpsertItem(ctx, preserveSeries); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := svc.WriteItemNFOAtomic(ctx, preserveSeries.ID)
+	if err != nil {
+		t.Fatalf("WriteItemNFOAtomic preserve: %v", err)
+	}
+	raw2, err := os.ReadFile(res2.NFOPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw2), "<tmdbepisodegroup>preserved_arc_group_99</tmdbepisodegroup>") {
+		t.Fatalf("expected preserved <tmdbepisodegroup> in tvshow.nfo, got:\n%s", string(raw2))
+	}
+}

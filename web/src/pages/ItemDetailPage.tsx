@@ -146,6 +146,7 @@ export function ItemDetailPage() {
   const [selectedEpisodeGroupId, setSelectedEpisodeGroupId] = useState('')
   const [refreshEpisodeGroupChildren, setRefreshEpisodeGroupChildren] = useState(true)
   const [episodeGroupError, setEpisodeGroupError] = useState<string | null>(null)
+  const episodeGroupSyncedForOpenRef = useRef(false)
   const [mergeModalOpen, setMergeModalOpen] = useState(false)
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
   const [addToColOpen, setAddToColOpen] = useState(false)
@@ -658,15 +659,22 @@ export function ItemDetailPage() {
     queryKey: ['seriesEpisodeGroups', item?.Id],
     queryFn: () => api.getSeriesEpisodeGroups(item!.Id),
     enabled: Boolean(episodeGroupModalOpen && isAdmin && isSeries && item?.Id),
+    refetchOnWindowFocus: false,
   })
 
   useEffect(() => {
-    if (episodeGroupModalOpen && episodeGroupsQuery.data) {
+    if (!episodeGroupModalOpen) {
+      episodeGroupSyncedForOpenRef.current = false
+      return
+    }
+    if (episodeGroupsQuery.data && !episodeGroupSyncedForOpenRef.current) {
+      episodeGroupSyncedForOpenRef.current = true
       setSelectedEpisodeGroupId(episodeGroupsQuery.data.current_group_id || '')
     }
   }, [episodeGroupModalOpen, episodeGroupsQuery.data])
 
   const openEpisodeGroupModal = () => {
+    episodeGroupSyncedForOpenRef.current = false
     setEpisodeGroupError(null)
     setRefreshEpisodeGroupChildren(true)
     setSelectedEpisodeGroupId(
@@ -682,13 +690,20 @@ export function ItemDetailPage() {
       setEpisodeGroupError(null)
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['item', item!.Id] }),
-        queryClient.invalidateQueries({ queryKey: ['item', userId, id] }),
-        queryClient.invalidateQueries({ queryKey: ['seasons', item!.Id] }),
+        queryClient.invalidateQueries({ queryKey: ['item', auth?.userId, id] }),
+        queryClient.invalidateQueries({ queryKey: ['seasons'] }),
         queryClient.invalidateQueries({ queryKey: ['episodes'] }),
+        queryClient.invalidateQueries({ queryKey: ['nextUp'] }),
+        queryClient.invalidateQueries({ queryKey: ['resumeItems'] }),
         queryClient.invalidateQueries({ queryKey: ['seriesEpisodeGroups', item!.Id] }),
       ])
-      const message =
-        variables.refreshChildren || res.refreshed_count > 0
+      const message = res.async
+        ? tFallback(
+            'itemDetailUi.episodeGroupSavedAsync',
+            'Episode group updated (re-scraping {{count}} items in background)',
+            { count: res.total_count ?? res.refreshed_count },
+          )
+        : variables.refreshChildren || res.refreshed_count > 0
           ? tFallback(
               'itemDetailUi.episodeGroupSavedRefreshed',
               'Episode group updated ({{count}} items re-scraped)',

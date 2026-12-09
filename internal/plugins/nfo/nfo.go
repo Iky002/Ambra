@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -18,6 +19,8 @@ const (
 	maxNFOFileSize  = 2 << 20 // 2 MiB
 	defaultPriority = 10
 )
+
+var nfoEpisodeGroupIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
 var _ plugins.DefaultConfigExporter = (*Provider)(nil)
 
@@ -368,9 +371,9 @@ func ParseNFO(data []byte) (*plugins.MetadataResult, error) {
 	if v := strings.TrimSpace(doc.TVDBID); v != "" {
 		res.ProviderIDs["tvdb"] = v
 	}
-	if v := strings.TrimSpace(doc.TMDBEpisodeGroup); v != "" {
+	if v := strings.TrimSpace(doc.TMDBEpisodeGroup); v != "" && nfoEpisodeGroupIDRe.MatchString(v) {
 		res.ProviderIDs["TmdbEpisodeGroup"] = v
-	} else if v := strings.TrimSpace(doc.EpisodeGroup); v != "" {
+	} else if v := strings.TrimSpace(doc.EpisodeGroup); v != "" && nfoEpisodeGroupIDRe.MatchString(v) {
 		res.ProviderIDs["TmdbEpisodeGroup"] = v
 	}
 	if v := strings.TrimSpace(doc.ID); v != "" && strings.HasPrefix(v, "tt") {
@@ -381,9 +384,16 @@ func ParseNFO(data []byte) (*plugins.MetadataResult, error) {
 	for _, uid := range doc.UniqueIDs {
 		k := strings.ToLower(strings.TrimSpace(uid.Type))
 		v := strings.TrimSpace(uid.Value)
-		if k != "" && v != "" {
-			res.ProviderIDs[k] = v
+		if k == "" || v == "" {
+			continue
 		}
+		if k == "tmdbepisodegroup" {
+			if !nfoEpisodeGroupIDRe.MatchString(v) {
+				continue
+			}
+			k = "TmdbEpisodeGroup"
+		}
+		res.ProviderIDs[k] = v
 	}
 	return res, nil
 }

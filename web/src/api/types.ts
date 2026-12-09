@@ -1471,6 +1471,9 @@ export interface SetSeriesEpisodeGroupResponse {
   series_id: string
   group_id: string
   refreshed_count: number
+  total_count?: number
+  async?: boolean
+  timed_out?: boolean
 }
 
 
