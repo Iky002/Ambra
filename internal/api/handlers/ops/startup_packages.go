@@ -52,11 +52,17 @@ type PackageInfo struct {
 }
 
 type InstallationInfo struct {
-	Id          string  `json:"Id"`
-	Name        string  `json:"Name"`
-	Version     string  `json:"Version"`
-	PercentDone float64 `json:"PercentComplete"`
-	Status      string  `json:"Status"`
+	Id              string    `json:"Id"`
+	PackageId       string    `json:"PackageId,omitempty"`
+	Name            string    `json:"Name"`
+	Category        string    `json:"Category,omitempty"`
+	Version         string    `json:"Version"`
+	ResolvedVersion string    `json:"ResolvedVersion,omitempty"`
+	PercentDone     float64   `json:"PercentComplete"`
+	Status          string    `json:"Status"`
+	IsBuiltIn       bool      `json:"IsBuiltIn,omitempty"`
+	Message         string    `json:"Message,omitempty"`
+	DateCreated     time.Time `json:"DateCreated,omitempty"`
 }
 
 var builtinCatalog = []PackageInfo{
@@ -479,11 +485,14 @@ func (h *Handler) handlePackageUpdates(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleInstallPackage(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("Name")
+	name := strings.TrimSpace(r.PathValue("Name"))
 	q := httpx.ParseQuery(r)
-	version := q.Get("version")
-	if version == "" {
-		version = config.ServerVersion
+	version := strings.TrimSpace(q.Get("version"))
+	if version != "" {
+		if auth.ContainsControlChar(version) || len([]rune(version)) > 64 {
+			httpx.Error(w, http.StatusBadRequest, "invalid package version")
+			return
+		}
 	}
 
 	var matched *PackageInfo
@@ -498,12 +507,45 @@ func (h *Handler) handleInstallPackage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	catalogVersion := config.ServerVersion
+	if len(matched.Versions) > 0 && strings.TrimSpace(matched.Versions[0].VersionStr) != "" {
+		catalogVersion = matched.Versions[0].VersionStr
+	}
+
+	versionAvailable := version == ""
+	if !versionAvailable {
+		for _, v := range matched.Versions {
+			if strings.EqualFold(strings.TrimSpace(v.VersionStr), version) {
+				versionAvailable = true
+				catalogVersion = v.VersionStr
+				break
+			}
+		}
+	}
+
+	effectiveVersion := version
+	if effectiveVersion == "" {
+		effectiveVersion = catalogVersion
+	}
+
+	now := h.now()
 	inst := InstallationInfo{
-		Id:          guid.New(),
-		Name:        matched.Name,
-		Version:     version,
-		PercentDone: 100,
-		Status:      "Completed",
+		Id:              guid.New(),
+		PackageId:       matched.Id,
+		Name:            matched.Name,
+		Category:        matched.Category,
+		Version:         effectiveVersion,
+		ResolvedVersion: catalogVersion,
+		PercentDone:     100,
+		Status:          "Completed",
+		IsBuiltIn:       true,
+		Message:         "Built-in package verified",
+		DateCreated:     now,
+	}
+	if !versionAvailable {
+		inst.PercentDone = 0
+		inst.Status = "VersionUnavailable"
+		inst.Message = "Requested version is not in the built-in catalog; bundled version is " + catalogVersion
 	}
 
 	h.mu.Lock()
@@ -522,14 +564,7 @@ func (h *Handler) handleInstallPackage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	httpx.JSON(w, http.StatusOK, map[string]any{
-		"Id":              inst.Id,
-		"Name":            inst.Name,
-		"Version":         inst.Version,
-		"PercentComplete": inst.PercentDone,
-		"Status":          inst.Status,
-		"DateCreated":     time.Now().UTC(),
-	})
+	httpx.JSON(w, http.StatusOK, inst)
 }
 
 func (h *Handler) cancelPackageInstall(ctx context.Context, id string) (bool, error) {

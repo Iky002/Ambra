@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/ambra-media/ambra/internal/config"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
@@ -158,4 +159,78 @@ func TestAPIKeyAndRevokeDevice(t *testing.T) {
 	if _, err := svc.CreateUser(ctx, "bad\nname", "pw", false); err != ErrInvalidUsername {
 		t.Fatalf("expected ErrInvalidUsername for newline control char, got %v", err)
 	}
+}
+
+func TestValidateToken_WaitAndCloseDrainBackgroundTouchGoroutines(t *testing.T) {
+	dir := t.TempDir()
+	store, err := sqlite.Open(filepath.Join(dir, "auth_drain.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	cfg := config.Default(dir)
+	repo := sqlite.NewUserRepo(store)
+	svc := NewService(repo, cfg)
+	ctx := context.Background()
+
+	if _, err := svc.CreateUser(ctx, "drainuser", "secret123", false); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	res, err := svc.AuthenticateByName(ctx, "drainuser", "secret123", "", ClientInfo{
+		Client:   "Web",
+		Device:   "Browser",
+		DeviceID: "dev-drain-1",
+		Version:  "1.0",
+	})
+	if err != nil {
+		t.Fatalf("AuthenticateByName: %v", err)
+	}
+
+	origTok, err := repo.GetAccessToken(ctx, res.AccessToken)
+	if err != nil {
+		t.Fatalf("GetAccessToken: %v", err)
+	}
+
+	// Backdate cached lastFlush so ValidateToken schedules the async touch goroutine.
+	svc.mu.Lock()
+	entry := svc.cache[res.AccessToken]
+	entry.lastFlush = entry.lastFlush.Add(-(activityFlushWindow + time.Second))
+	svc.mu.Unlock()
+
+	if _, err := svc.ValidateToken(ctx, res.AccessToken); err != nil {
+		t.Fatalf("ValidateToken (1): %v", err)
+	}
+	// Wait() must block until the background touch goroutine finishes updating SQLite.
+	svc.Wait()
+
+	updatedTok, err := repo.GetAccessToken(ctx, res.AccessToken)
+	if err != nil {
+		t.Fatalf("GetAccessToken after Wait: %v", err)
+	}
+	if updatedTok.LastActiveAt.Before(origTok.LastActiveAt) {
+		t.Fatalf("expected LastActiveAt >= original (%v), got %v", origTok.LastActiveAt, updatedTok.LastActiveAt)
+	}
+
+	// Trigger another async touch and call Close() before closing SQLite to ensure clean drain without races.
+	svc.mu.Lock()
+	svc.cache[res.AccessToken].lastFlush = svc.cache[res.AccessToken].lastFlush.Add(-(activityFlushWindow + time.Second))
+	svc.mu.Unlock()
+
+	if _, err := svc.ValidateToken(ctx, res.AccessToken); err != nil {
+		t.Fatalf("ValidateToken (2): %v", err)
+	}
+	svc.Close()
+
+	// Closing the DB immediately after svc.Close() must not race with background goroutines.
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
+
+	// Calling ValidateToken on a cached token after Close() must not spawn new goroutines.
+	svc.mu.Lock()
+	svc.cache[res.AccessToken].lastFlush = svc.cache[res.AccessToken].lastFlush.Add(-(activityFlushWindow + time.Second))
+	svc.mu.Unlock()
+	if _, err := svc.ValidateToken(ctx, res.AccessToken); err != nil {
+		t.Fatalf("ValidateToken after Close: %v", err)
+	}
+	svc.Wait()
 }

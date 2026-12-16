@@ -172,9 +172,9 @@ func (p *Plugin) Configure(raw map[string]any) error {
 		return nil
 	}
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	prev := p.cfg
 	next := p.cfg
-	p.mu.Unlock()
 
 	var (
 		newSonarrKeySupplied bool
@@ -295,9 +295,7 @@ func (p *Plugin) Configure(raw map[string]any) error {
 		next.QBittorrentCategory = defaultQBitCategory
 	}
 
-	p.mu.Lock()
 	p.cfg = next
-	p.mu.Unlock()
 	return nil
 }
 
@@ -503,6 +501,9 @@ func (p *Plugin) PushTorrentToQBittorrent(ctx context.Context, magnetOrURL strin
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("qbittorrent returned HTTP %d: %s", resp.StatusCode, truncateErrBody(respBody))
+	}
+	if !strings.EqualFold(strings.TrimSpace(string(respBody)), "Ok.") {
+		return fmt.Errorf("qbittorrent add rejected: %s", truncateErrBody(respBody))
 	}
 	return nil
 }

@@ -27,6 +27,7 @@ export interface WatchTogetherDrawerProps {
   activeParty: Party | null
   onPartyChange: (party: Party | null) => void
   autoCreate?: boolean
+  initialPartyId?: string
 }
 
 export function WatchTogetherDrawer({
@@ -42,11 +43,12 @@ export function WatchTogetherDrawer({
   activeParty,
   onPartyChange,
   autoCreate = false,
+  initialPartyId,
 }: WatchTogetherDrawerProps) {
   const { t } = useI18n()
   const [roomName, setRoomName] = useState('')
   const [isPublic, setIsPublic] = useState(true)
-  const [joinInput, setJoinInput] = useState('')
+  const [joinInput, setJoinInput] = useState(() => initialPartyId ?? '')
   const [joinInviteCode, setJoinInviteCode] = useState('')
   const [chatText, setChatText] = useState('')
   const [messages, setMessages] = useState<PartyMessage[]>([])
@@ -55,7 +57,18 @@ export function WatchTogetherDrawer({
   const [error, setError] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
   const autoCreatedRef = useRef(false)
+  const autoJoinedIdRef = useRef<string | null>(null)
+  const copiedTimerRef = useRef<number | null>(null)
   const chatEndRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current)
+        copiedTimerRef.current = null
+      }
+    }
+  }, [])
 
   const isHost = Boolean(
     activeParty && (activeParty.HostUserId === currentUserId || isAdmin),
@@ -64,19 +77,20 @@ export function WatchTogetherDrawer({
   useEffect(() => {
     if (!open) return
     let cancelled = false
+    const partyId = activeParty?.Id
     const loadState = async () => {
       try {
-        if (activeParty) {
+        if (partyId) {
           let partyNotFound = false
           const [freshParty, msgRes] = await Promise.all([
-            api.getParty(activeParty.Id).catch((err: unknown) => {
+            api.getParty(partyId).catch((err: unknown) => {
               if (err instanceof ApiError && err.status === 404) {
                 partyNotFound = true
                 return null
               }
-              return activeParty
+              return undefined
             }),
-            api.getPartyMessages(activeParty.Id, 0, 100).catch(() => null),
+            api.getPartyMessages(partyId, 0, 100).catch(() => null),
           ])
           if (cancelled) return
           if (partyNotFound) {
@@ -122,6 +136,20 @@ export function WatchTogetherDrawer({
       void handleCreateRoom()
     }
   }, [open, autoCreate, activeParty, itemId])
+
+  useEffect(() => {
+    if (!initialPartyId) return
+    setJoinInput((prev) => prev || initialPartyId)
+    if (open && !activeParty && autoJoinedIdRef.current !== initialPartyId) {
+      autoJoinedIdRef.current = initialPartyId
+      if (initialPartyId.includes(':')) {
+        const [idPart, codePart] = initialPartyId.split(':', 2)
+        void handleJoinRoom(idPart.trim(), codePart.trim())
+      } else {
+        void handleJoinRoom(initialPartyId.trim())
+      }
+    }
+  }, [open, initialPartyId, activeParty])
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView?.({ behavior: 'smooth' })
@@ -241,7 +269,13 @@ export function WatchTogetherDrawer({
     try {
       await navigator.clipboard?.writeText(shareCode)
       setCopied(true)
-      window.setTimeout(() => setCopied(false), 2000)
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current)
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null
+        setCopied(false)
+      }, 2000)
     } catch {
       // ignore clipboard errors in restricted contexts
     }

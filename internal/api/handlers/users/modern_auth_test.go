@@ -521,6 +521,7 @@ func TestModernAuth_OIDCFullFlow(t *testing.T) {
 
 	// 2. OIDCLogin redirects 302 to mock IdP with state, PKCE challenge, and CSRF session cookie
 	loginReq := httptest.NewRequest(http.MethodGet, "/api/auth/oidc/login", nil)
+	loginReq.RemoteAddr = "127.0.0.1:1234"
 	loginReq.Header.Set("X-Forwarded-Proto", "https")
 	rec = httptest.NewRecorder()
 	env.router.ServeHTTP(rec, loginReq)
@@ -1097,9 +1098,16 @@ func TestModernAuth_OIDCBindingsAndHTTPSBranches(t *testing.T) {
 		t.Fatal("expected true when r.TLS is non-nil")
 	}
 	xfpReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	xfpReq.RemoteAddr = "127.0.0.1:1234"
 	xfpReq.Header.Set("X-Forwarded-Proto", "https, http")
 	if !isHTTPSRequest(xfpReq) {
-		t.Fatal("expected true for comma-separated https X-Forwarded-Proto")
+		t.Fatal("expected true for comma-separated https X-Forwarded-Proto from trusted proxy")
+	}
+	untrustedReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	untrustedReq.RemoteAddr = "198.51.100.10:4321"
+	untrustedReq.Header.Set("X-Forwarded-Proto", "https")
+	if isHTTPSRequest(untrustedReq) {
+		t.Fatal("expected false for X-Forwarded-Proto https from untrusted peer")
 	}
 
 	// 2. loadOIDCBindingsLocked / saveOIDCBindingsLocked edge cases

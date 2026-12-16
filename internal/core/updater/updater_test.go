@@ -659,3 +659,39 @@ func TestCheckNow_SingleflightForceDetachedContextAndConcurrentPreferences(t *te
 	}
 }
 
+
+func TestLoadState_DoesNotPoisonCacheOnTransientDBError(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	// Persist real update state using a first Service instance.
+	svc1 := New(st, "v0.15.0")
+	persisted := svc1.defaultInfo()
+	persisted.LatestVersion = "v0.20.0"
+	persisted.AutoCheckEnabled = false
+	persisted.IgnoredVersion = "v0.19.0"
+	persisted.ETag = `"etag-v0200"`
+	if err := svc1.saveState(ctx, persisted); err != nil {
+		t.Fatalf("saveState: %v", err)
+	}
+
+	// Fresh Service instance with empty in-memory cache.
+	svc2 := New(st, "v0.15.0")
+
+	// Simulate transient DB/context error on first read.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	errInfo := svc2.GetCachedInfo(canceledCtx)
+	if errInfo.LastError == "" {
+		t.Fatalf("expected LastError to be populated on canceled context DB read, got %+v", errInfo)
+	}
+
+	// Verify cache was NOT poisoned so a subsequent healthy read loads the persisted state.
+	recovered := svc2.GetCachedInfo(ctx)
+	if recovered.LastError != "" {
+		t.Fatalf("expected empty LastError on recovered read, got %q", recovered.LastError)
+	}
+	if recovered.LatestVersion != "v0.20.0" || recovered.AutoCheckEnabled != false || recovered.IgnoredVersion != "v0.19.0" || recovered.ETag != `"etag-v0200"` {
+		t.Fatalf("expected persisted state after transient error recovery, got %+v", recovered)
+	}
+}

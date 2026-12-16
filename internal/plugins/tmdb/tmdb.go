@@ -59,6 +59,7 @@ type Provider struct {
 	customClient  bool
 	egCacheMu     sync.Mutex
 	egCache       map[string]episodeGroupCacheEntry
+	egState       egProviderState
 }
 
 type providerConfig struct {
@@ -1016,7 +1017,8 @@ func (p *Provider) FetchImagesByTMDBID(ctx context.Context, itemType, tmdbID str
 		return nil, nil
 	}
 	endpoint := "/movie/" + url.PathEscape(tmdbID) + "/images"
-	if strings.EqualFold(itemType, "series") || strings.EqualFold(itemType, "tv") {
+	switch strings.ToLower(strings.TrimSpace(itemType)) {
+	case "series", "tv", "season", "episode":
 		endpoint = "/tv/" + url.PathEscape(tmdbID) + "/images"
 	}
 	params := url.Values{}
@@ -1245,16 +1247,36 @@ func extractSeriesContentRating(results []tmdbContentRating, lang string) string
 	return ""
 }
 
+type redactedSentinelErr struct {
+	msg      string
+	sentinel error
+}
+
+func (e *redactedSentinelErr) Error() string { return e.msg }
+func (e *redactedSentinelErr) Unwrap() error { return e.sentinel }
+
 func sanitizeAPIKeyError(err error, apiKey string) error {
 	if err == nil {
 		return nil
 	}
-	msg := err.Error()
+	orig := err.Error()
+	msg := orig
 	if apiKey != "" {
+		if esc := url.QueryEscape(apiKey); esc != "" && esc != apiKey {
+			msg = strings.ReplaceAll(msg, esc, "REDACTED")
+		}
 		msg = strings.ReplaceAll(msg, apiKey, "REDACTED")
-		msg = strings.ReplaceAll(msg, url.QueryEscape(apiKey), "REDACTED")
 	}
-	return fmt.Errorf("%s", msg)
+	if msg == orig {
+		return err
+	}
+	if errors.Is(err, context.Canceled) {
+		return &redactedSentinelErr{msg: msg, sentinel: context.Canceled}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &redactedSentinelErr{msg: msg, sentinel: context.DeadlineExceeded}
+	}
+	return errors.New(msg)
 }
 
 func (p *Provider) getJSON(ctx context.Context, endpoint string, params url.Values, dst any) error {

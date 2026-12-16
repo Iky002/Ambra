@@ -8,7 +8,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ambra-media/ambra/internal/plugins"
@@ -84,22 +83,9 @@ type egProviderState struct {
 	inflight map[string]*egCall
 }
 
-var (
-	egStatesMu sync.Mutex
-	egStates   = make(map[*Provider]*egProviderState)
-)
-
-func (p *Provider) episodeGroupState() *egProviderState {
-	egStatesMu.Lock()
-	st, ok := egStates[p]
-	if !ok {
-		st = &egProviderState{
-			inflight: make(map[string]*egCall),
-		}
-		egStates[p] = st
-	}
-	egStatesMu.Unlock()
-	return st
+func (p *Provider) clearEpisodeGroupStateLocked() {
+	p.egState.epoch++
+	p.egState.inflight = make(map[string]*egCall)
 }
 
 func cloneEpisodeGroupDetail(src *EpisodeGroupDetail) *EpisodeGroupDetail {
@@ -150,11 +136,9 @@ func EpisodeGroupTypeName(t int) string {
 }
 
 func (p *Provider) clearEpisodeGroupCache() {
-	st := p.episodeGroupState()
 	p.egCacheMu.Lock()
 	p.egCache = nil
-	st.epoch++
-	st.inflight = make(map[string]*egCall)
+	p.clearEpisodeGroupStateLocked()
 	p.egCacheMu.Unlock()
 }
 
@@ -288,9 +272,11 @@ func (p *Provider) FetchEpisodeGroupDetail(ctx context.Context, groupID, lang st
 	}
 
 	cacheKey := groupID + "|" + lang
-	st := p.episodeGroupState()
 
 	p.egCacheMu.Lock()
+	if p.egState.inflight == nil {
+		p.egState.inflight = make(map[string]*egCall)
+	}
 	now := time.Now()
 	if entry, ok := p.getCachedEpisodeGroupEntryLocked(cacheKey, now); ok {
 		p.egCacheMu.Unlock()
@@ -299,7 +285,7 @@ func (p *Provider) FetchEpisodeGroupDetail(ctx context.Context, groupID, lang st
 		}
 		return cloneEpisodeGroupDetail(entry.detail), nil
 	}
-	if call, ok := st.inflight[cacheKey]; ok {
+	if call, ok := p.egState.inflight[cacheKey]; ok {
 		p.egCacheMu.Unlock()
 		select {
 		case <-call.done:
@@ -311,9 +297,9 @@ func (p *Provider) FetchEpisodeGroupDetail(ctx context.Context, groupID, lang st
 			return nil, ctx.Err()
 		}
 	}
-	startEpoch := st.epoch
+	startEpoch := p.egState.epoch
 	call := &egCall{done: make(chan struct{})}
-	st.inflight[cacheKey] = call
+	p.egState.inflight[cacheKey] = call
 	p.egCacheMu.Unlock()
 
 	var (
@@ -322,7 +308,7 @@ func (p *Provider) FetchEpisodeGroupDetail(ctx context.Context, groupID, lang st
 	)
 	defer func() {
 		p.egCacheMu.Lock()
-		if st.epoch == startEpoch {
+		if p.egState.epoch == startEpoch {
 			now := time.Now()
 			if fetchErr == nil && result != nil {
 				p.putCachedEpisodeGroupEntryLocked(cacheKey, episodeGroupCacheEntry{
@@ -337,8 +323,8 @@ func (p *Provider) FetchEpisodeGroupDetail(ctx context.Context, groupID, lang st
 				}, now)
 			}
 		}
-		if st.inflight[cacheKey] == call {
-			delete(st.inflight, cacheKey)
+		if p.egState.inflight[cacheKey] == call {
+			delete(p.egState.inflight, cacheKey)
 		}
 		call.detail = result
 		call.err = fetchErr

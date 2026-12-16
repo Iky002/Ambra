@@ -311,7 +311,7 @@ describe('Stream 3 (v0.9.3): NotificationBell Center, DVR Playback & LiveTV/Webh
     fireEvent.error(video)
 
     const downloadLink = await within(player).findByRole('link', { name: '直接下载录制文件' })
-    expect(downloadLink.getAttribute('href')).toBe(getLiveTvRecordingStreamUrl('rec-done-1'))
+    expect(downloadLink.getAttribute('href')).toBe('/emby/LiveTv/LiveRecordings/rec-done-1/stream')
     expect(downloadLink.hasAttribute('download')).toBe(true)
 
     // 6. 点击关闭按钮关闭播放器

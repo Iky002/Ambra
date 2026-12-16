@@ -29,6 +29,7 @@ import { Link, useSearchParams } from 'react-router-dom'
 import {
   api,
   buildEmbyAuthHeader,
+  triggerNativeDownload,
   getDeviceId,
   getLiveTvChannelCatchupUrl,
   getLiveTvChannelStreamUrl,
@@ -2227,8 +2228,15 @@ export function LiveTvPage() {
                     <span>{recordingPlaybackError}</span>
                   </div>
                   <a
-                    href={getLiveTvRecordingStreamUrl(playingRecording.Id)}
+                    href={`/emby/LiveTv/LiveRecordings/${encodeURIComponent(playingRecording.Id)}/stream`}
                     download
+                    onClick={(e) => {
+                      e.preventDefault()
+                      triggerNativeDownload(
+                        `/emby/LiveTv/LiveRecordings/${encodeURIComponent(playingRecording.Id)}/stream`,
+                        playingRecording.Name || playingRecording.Id,
+                      )
+                    }}
                     className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/20 px-3 py-1 text-[11px] font-semibold text-amber-100 transition-colors hover:bg-amber-500/30"
                   >
                     <Download className="h-3.5 w-3.5" />

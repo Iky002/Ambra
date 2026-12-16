@@ -43,6 +43,7 @@ export function ScanProgressBar({
   const queryClient = useQueryClient()
   const wasRunningRef = useRef(false)
   const lastActiveRef = useRef<ScanProgressSnapshot | null>(null)
+  const canceledRef = useRef(false)
   const [completedSnapshot, setCompletedSnapshot] = useState<ScanProgressSnapshot | null>(null)
   const [localPaused, setLocalPaused] = useState(false)
   const [controlBusy, setControlBusy] = useState<'pause' | 'cancel' | null>(null)
@@ -62,6 +63,9 @@ export function ScanProgressBar({
     if (!progress) return
 
     if (progress.running) {
+      if (!wasRunningRef.current) {
+        canceledRef.current = false
+      }
       wasRunningRef.current = true
       lastActiveRef.current = progress
       setCompletedSnapshot(null)
@@ -74,23 +78,31 @@ export function ScanProgressBar({
     if (wasRunningRef.current && !progress.running) {
       wasRunningRef.current = false
       setLocalPaused(false)
-      const prev = lastActiveRef.current
-      setCompletedSnapshot(
-        prev
-          ? {
-              ...prev,
-              running: false,
-              phase: 'completed',
-              processed: prev.total > 0 ? prev.total : prev.processed,
-              percentage: 100,
-            }
-          : {
-              ...progress,
-              running: false,
-              phase: 'completed',
-              percentage: 100,
-            },
-      )
+      const wasCanceled =
+        canceledRef.current || progress.phase === 'canceled' || progress.phase === 'cancelled'
+      canceledRef.current = false
+      if (wasCanceled) {
+        lastActiveRef.current = null
+        setCompletedSnapshot(null)
+      } else {
+        const prev = lastActiveRef.current
+        setCompletedSnapshot(
+          prev
+            ? {
+                ...prev,
+                running: false,
+                phase: 'completed',
+                processed: prev.total > 0 ? prev.total : prev.processed,
+                percentage: 100,
+              }
+            : {
+                ...progress,
+                running: false,
+                phase: 'completed',
+                percentage: 100,
+              },
+        )
+      }
 
       void Promise.all([
         queryClient.invalidateQueries({ queryKey: ['libraryItems'] }),
@@ -139,11 +151,13 @@ export function ScanProgressBar({
 
   const handleCancelScan = async () => {
     setControlBusy('cancel')
+    canceledRef.current = true
     try {
       await api.cancelScan()
       setLocalPaused(false)
       await queryClient.invalidateQueries({ queryKey: ['scanProgress'] })
     } catch {
+      canceledRef.current = false
       // 忽略取消失败，等待下次轮询同步真实状态
     } finally {
       setControlBusy(null)

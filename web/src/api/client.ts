@@ -161,7 +161,7 @@ export function buildEmbyAuthHeader(token?: string): string {
     'Client="Ambra Web"',
     'Device="Web Browser"',
     `DeviceId="${deviceId}"`,
-    'Version="0.19.5"',
+    'Version="0.19.6"',
   ]
   if (token) {
     parts.push(`Token="${token}"`)
@@ -2618,5 +2618,127 @@ export function getBookFileUrl(bookId: string, options?: { download?: boolean })
   if (!bookId) return ''
   const suffix = options?.download ? '?download=1' : ''
   return resolveApiUrl(`/emby/Books/${encodeURIComponent(bookId)}/File${suffix}`)
+}
+
+function parseFilenameFromContentDisposition(header: string | null): string | null {
+  if (!header) return null
+  const utf8Match = header.match(/filename\*\s*=\s*UTF-8''([^;\r\n]+)/i)
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim().replace(/^["']|["']$/g, ''))
+    } catch {
+      return utf8Match[1].trim().replace(/^["']|["']$/g, '')
+    }
+  }
+  const plainMatch = header.match(/filename\s*=\s*(?:"([^"]+)"|'([^']+)'|([^;\r\n]+))/i)
+  const raw = plainMatch?.[1] ?? plainMatch?.[2] ?? plainMatch?.[3]
+  return raw ? raw.trim() : null
+}
+
+function stripApiKeyFromPath(rawUrl: string): string {
+  try {
+    const base =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'http://localhost'
+    const parsed = new URL(rawUrl, base)
+    parsed.searchParams.delete('api_key')
+    parsed.searchParams.delete('ApiKey')
+    return parsed.origin === base
+      ? `${parsed.pathname}${parsed.search}${parsed.hash}`
+      : parsed.toString()
+  } catch {
+    return rawUrl
+  }
+}
+
+export async function downloadAuthenticatedFile(
+  rawUrl: string,
+  fallbackFilename?: string,
+): Promise<void> {
+  const cleanUrl = stripApiKeyFromPath(rawUrl)
+  const auth = getStoredAuth()
+  const headers = new Headers()
+  if (auth?.accessToken) {
+    headers.set('Authorization', buildEmbyAuthHeader(auth.accessToken))
+  }
+  const res = await fetch(cleanUrl, { headers })
+  if (!res.ok) {
+    throw new ApiError(res.status, `Download failed (${res.status})`)
+  }
+  const blob = await res.blob()
+  const filename =
+    parseFilenameFromContentDisposition(res.headers.get('content-disposition')) ||
+    fallbackFilename ||
+    'download'
+  const objectUrl = URL.createObjectURL(blob)
+  try {
+    const anchor = document.createElement('a')
+    anchor.href = objectUrl
+    anchor.download = filename
+    document.body.appendChild(anchor)
+    anchor.click()
+    document.body.removeChild(anchor)
+  } finally {
+    window.setTimeout(() => {
+      URL.revokeObjectURL(objectUrl)
+    }, 1000)
+  }
+}
+
+export function triggerNativeDownload(rawUrl: string, filename?: string): void {
+  const authenticatedUrl = resolveApiUrl(stripApiKeyFromPath(rawUrl))
+  const anchor = document.createElement('a')
+  anchor.href = authenticatedUrl
+  anchor.download = filename || ''
+  anchor.rel = 'noopener noreferrer'
+  anchor.click()
+}
+
+export async function openAuthenticatedFileInNewTab(
+  rawUrl: string,
+  hashFragment?: string,
+): Promise<void> {
+  const popup = window.open('about:blank', '_blank')
+  if (!popup) {
+    throw new Error('Popup blocked by browser')
+  }
+  try {
+    popup.opener = null
+  } catch {
+    // Ignore read-only opener in restricted environments
+  }
+
+  let objectUrl: string | null = null
+  try {
+    const cleanUrl = stripApiKeyFromPath(rawUrl)
+    const auth = getStoredAuth()
+    const headers = new Headers()
+    if (auth?.accessToken) {
+      headers.set('Authorization', buildEmbyAuthHeader(auth.accessToken))
+    }
+    const res = await fetch(cleanUrl, { headers })
+    if (!res.ok) {
+      throw new ApiError(res.status, `Failed to open file (${res.status})`)
+    }
+    const blob = await res.blob()
+    objectUrl = URL.createObjectURL(blob)
+    const targetUrl = hashFragment ? `${objectUrl}${hashFragment}` : objectUrl
+    popup.location.replace(targetUrl)
+    const urlToRevoke = objectUrl
+    window.setTimeout(() => {
+      URL.revokeObjectURL(urlToRevoke)
+    }, 60_000)
+  } catch (err) {
+    if (objectUrl) {
+      URL.revokeObjectURL(objectUrl)
+    }
+    try {
+      popup.close()
+    } catch {
+      // Ignore close errors
+    }
+    throw err
+  }
 }
 

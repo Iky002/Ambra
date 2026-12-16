@@ -17,7 +17,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react'
-import { api, ApiError } from '../api/client'
+import { api, ApiError, resolveApiUrl } from '../api/client'
 import type { CastDevice, CastPlaybackStatus } from '../api/types'
 import { useAuth } from '../context/AuthContext'
 import { useI18n } from '../i18n/I18nContext'
@@ -35,14 +35,36 @@ interface WebkitAirplayVideo extends HTMLVideoElement {
   webkitShowPlaybackTargetPicker?: () => void
 }
 
+interface ChromeCastMediaInfo {
+  metadata?: { title?: string }
+}
+
+interface ChromeCastLoadRequest {
+  autoplay?: boolean
+  currentTime?: number
+}
+
+interface ChromeCastSession {
+  loadMedia?: (
+    request: ChromeCastLoadRequest,
+    onSuccess: (media: unknown) => void,
+    onError: (err: unknown) => void,
+  ) => void
+}
+
 interface ChromeCastWindow extends Window {
   chrome?: {
     cast?: {
       isAvailable?: boolean
       requestSession?: (
-        onSuccess: (session: unknown) => void,
+        onSuccess: (session: ChromeCastSession) => void,
         onError: (err: unknown) => void,
       ) => void
+      media?: {
+        MediaInfo?: new (contentId: string, contentType: string) => ChromeCastMediaInfo
+        LoadRequest?: new (mediaInfo: ChromeCastMediaInfo) => ChromeCastLoadRequest
+        GenericMediaMetadata?: new () => { title?: string }
+      }
     }
   }
 }
@@ -280,10 +302,71 @@ export function CastButton({
 
   const handleChromecast = () => {
     setChromecastMsg(null)
+    setErrorMsg(null)
     if (chromeCastApi?.isAvailable && typeof chromeCastApi.requestSession === 'function') {
       try {
         chromeCastApi.requestSession(
-          () => {
+          (session) => {
+            const mediaApi = chromeCastApi.media
+            if (
+              session &&
+              typeof session.loadMedia === 'function' &&
+              mediaApi?.MediaInfo &&
+              mediaApi?.LoadRequest &&
+              itemId
+            ) {
+              const rawSrc =
+                videoElement?.currentSrc && /^https?:\/\//i.test(videoElement.currentSrc)
+                  ? videoElement.currentSrc
+                  : resolveApiUrl(`/emby/Videos/${encodeURIComponent(itemId)}/stream?Static=true`)
+              let mediaUrl = rawSrc
+              try {
+                mediaUrl = new URL(rawSrc, window.location.origin).toString()
+              } catch {
+                // keep rawSrc
+              }
+              const contentType = /\.m3u8(\?|$)/i.test(mediaUrl)
+                ? 'application/x-mpegurl'
+                : 'video/mp4'
+              try {
+                const mediaInfo = new mediaApi.MediaInfo(mediaUrl, contentType)
+                if (itemName) {
+                  if (mediaApi.GenericMediaMetadata) {
+                    const metadata = new mediaApi.GenericMediaMetadata()
+                    metadata.title = itemName
+                    mediaInfo.metadata = metadata
+                  } else {
+                    mediaInfo.metadata = { title: itemName }
+                  }
+                }
+                const request = new mediaApi.LoadRequest(mediaInfo)
+                request.autoplay = true
+                if (currentPositionTicks > 0) {
+                  request.currentTime = Math.floor(currentPositionTicks / 10_000_000)
+                }
+                session.loadMedia(
+                  request,
+                  () => {
+                    setChromecastMsg(t('cast.chromecastConnected'))
+                  },
+                  (err) => {
+                    const rawDesc =
+                      err instanceof Error
+                        ? err.message
+                        : typeof err === 'object' &&
+                            err !== null &&
+                            'description' in err &&
+                            typeof (err as { description?: unknown }).description === 'string'
+                          ? (err as { description: string }).description
+                          : ''
+                    setErrorMsg(rawDesc.trim() || t('cast.playFailed'))
+                  },
+                )
+              } catch (err) {
+                setErrorMsg((err instanceof Error && err.message.trim()) || t('cast.playFailed'))
+              }
+              return
+            }
             setChromecastMsg(t('cast.chromecastConnected'))
           },
           () => {

@@ -887,7 +887,7 @@ func validateAndNormalizeMount(cfg MountConfig) (MountConfig, error) {
 
 	cfg.StreamURLPrefix = strings.TrimSpace(cfg.StreamURLPrefix)
 	if cfg.StreamURLPrefix != "" {
-		if err := validateHTTPURL(cfg.StreamURLPrefix, true); err != nil {
+		if err := validateHTTPURL(cfg.StreamURLPrefix, cfg.AllowPrivateLAN); err != nil {
 			return MountConfig{}, fmt.Errorf("%w: invalid stream_url_prefix: %v", ErrInvalidConfig, err)
 		}
 	}

@@ -45,6 +45,7 @@ import {
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import {
   api,
+  triggerNativeDownload,
   getAudioStreamUrl,
   getBackdropUrl,
   getChapterImageUrl,
@@ -1461,8 +1462,15 @@ export function ItemDetailPage() {
 
                 {canDownload && (
                   <a
-                    href={api.getDownloadUrl(item.Id)}
+                    href={`/emby/Items/${encodeURIComponent(item.Id)}/Download`}
                     download
+                    onClick={(e) => {
+                      e.preventDefault()
+                      triggerNativeDownload(
+                        `/emby/Items/${encodeURIComponent(item.Id)}/Download`,
+                        item.Name || item.Id,
+                      )
+                    }}
                     className="inline-flex items-center gap-2 rounded-xl border border-white/12 bg-white/[0.05] px-4 py-3 text-sm font-medium text-zinc-200 transition-all duration-200 hover:-translate-y-0.5 hover:border-amber-400/40 hover:bg-white/10 hover:text-amber-200 active:scale-[0.97]"
                   >
                     <Download className="h-4 w-4" />

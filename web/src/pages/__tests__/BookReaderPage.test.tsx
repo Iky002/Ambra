@@ -205,7 +205,7 @@ describe('BookReaderPage', () => {
 
     vi.spyOn(api, 'getBookManifest').mockResolvedValue(manifest)
     const saveProgressSpy = vi.spyOn(api, 'saveBookProgress').mockResolvedValue({
-      progress: { location: 'page:4', page_index: 4, percent: 0.2 },
+      progress: { location: 'page:4', page_index: 4, percent: 0.25 },
     })
 
     renderBookReader('pdf-1')
@@ -228,7 +228,7 @@ describe('BookReaderPage', () => {
       expect(saveProgressSpy).toHaveBeenCalledWith('pdf-1', {
         location: 'page:4',
         page_index: 4,
-        percent: 0.2,
+        percent: 0.25,
       })
     })
   })
@@ -247,9 +247,7 @@ describe('BookReaderPage', () => {
     renderBookReader('pdf-2')
 
     const downloadLink = (await screen.findByTestId('pdf-download-link')) as HTMLAnchorElement
-    expect(downloadLink.getAttribute('href')).toBe(
-      '/emby/Books/pdf-2/File?download=1&api_key=secret-token-123',
-    )
+    expect(downloadLink.getAttribute('href')).toBe('/emby/Books/pdf-2/File?download=1')
     const iframe = screen.getByTestId('pdf-viewer-iframe') as HTMLIFrameElement
     expect(iframe.getAttribute('src')).toBe('/emby/Books/pdf-2/File?api_key=secret-token-123')
   })

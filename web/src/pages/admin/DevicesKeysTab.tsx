@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Check,
@@ -54,6 +54,16 @@ export function DevicesKeysTab() {
   } | null>(null)
   const [revokeKeyModalError, setRevokeKeyModalError] = useState<string | null>(null)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
+  const copiedKeyTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (copiedKeyTimerRef.current !== null) {
+        window.clearTimeout(copiedKeyTimerRef.current)
+        copiedKeyTimerRef.current = null
+      }
+    }
+  }, [])
   const [revealedKeys, setRevealedKeys] = useState<Record<string, boolean>>({})
 
   const {
@@ -219,7 +229,11 @@ export function DevicesKeysTab() {
     }
     if (copied) {
       setCopiedKey(token)
-      window.setTimeout(() => {
+      if (copiedKeyTimerRef.current !== null) {
+        window.clearTimeout(copiedKeyTimerRef.current)
+      }
+      copiedKeyTimerRef.current = window.setTimeout(() => {
+        copiedKeyTimerRef.current = null
         setCopiedKey((prev) => (prev === token ? null : prev))
       }, 2000)
     } else {

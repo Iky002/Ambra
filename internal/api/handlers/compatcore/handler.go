@@ -358,6 +358,8 @@ func (h *Handler) BuildRouter(auth AuthFuncs) http.Handler {
 		// /System
 		ar.Get("/System/Info/Storage", h.getSystemStorageInfo)
 		ar.Get("/System/WakeOnLanInfo", h.getSystemWakeOnLanInfo)
+		// Intentionally shadowed by system.RegisterRoutes in full server wiring; retained on the
+		// standalone compatcore router for Emby route-table parity and standalone unit tests.
 		ar.Post("/System/Restart", h.postSystemRestart)
 		ar.Post("/System/Shutdown", h.postSystemShutdown)
 

@@ -116,9 +116,10 @@ func (h *Handler) handleListMarketplaceRepos(w http.ResponseWriter, r *http.Requ
 
 func (h *Handler) handleAddMarketplaceRepo(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Name    string `json:"name"`
-		URL     string `json:"url"`
-		Enabled *bool  `json:"enabled,omitempty"`
+		Name       string   `json:"name"`
+		URL        string   `json:"url"`
+		Enabled    *bool    `json:"enabled,omitempty"`
+		PublicKeys []string `json:"public_keys,omitempty"`
 	}
 	if err := httpx.DecodeJSONLimit(r, &body, 0); err != nil {
 		httpx.Error(w, http.StatusBadRequest, "invalid JSON payload")
@@ -134,6 +135,24 @@ func (h *Handler) handleAddMarketplaceRepo(w http.ResponseWriter, r *http.Reques
 	if err := client.ValidateURL(rawURL); err != nil {
 		httpx.Error(w, http.StatusBadRequest, err.Error())
 		return
+	}
+
+	var publicKeys []string
+	if len(body.PublicKeys) > 0 {
+		seen := make(map[string]struct{}, len(body.PublicKeys))
+		publicKeys = make([]string, 0, len(body.PublicKeys))
+		for _, rawKey := range body.PublicKeys {
+			trimmed := strings.TrimSpace(rawKey)
+			if _, err := marketplace.ParseEd25519PublicKey(trimmed); err != nil {
+				httpx.Error(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if _, dup := seen[trimmed]; dup {
+				continue
+			}
+			seen[trimmed] = struct{}{}
+			publicKeys = append(publicKeys, trimmed)
+		}
 	}
 
 	enabled := true
@@ -156,10 +175,11 @@ func (h *Handler) handleAddMarketplaceRepo(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	repo := marketplace.Repository{
-		ID:      guid.New(),
-		Name:    name,
-		URL:     rawURL,
-		Enabled: enabled,
+		ID:         guid.New(),
+		Name:       name,
+		URL:        rawURL,
+		Enabled:    enabled,
+		PublicKeys: publicKeys,
 	}
 	repos = append(repos, repo)
 	if err := h.saveMarketplaceRepos(r.Context(), repos); err != nil {
@@ -299,6 +319,7 @@ func (h *Handler) handleInstallMarketplacePlugin(w http.ResponseWriter, r *http.
 				cp := idx.Plugins[i]
 				cp.RepositoryID = repo.ID
 				cp.RepositoryName = repo.Name
+				cp.RepositoryPublicKeys = append([]string(nil), repo.PublicKeys...)
 				selected = &cp
 				break
 			}
@@ -326,7 +347,10 @@ func (h *Handler) handleInstallMarketplacePlugin(w http.ResponseWriter, r *http.
 			errors.Is(err, marketplace.ErrInvalidURL),
 			errors.Is(err, marketplace.ErrChecksumMismatch),
 			errors.Is(err, marketplace.ErrUnsafeArchive),
-			errors.Is(err, marketplace.ErrPackageTooLarge):
+			errors.Is(err, marketplace.ErrPackageTooLarge),
+			errors.Is(err, marketplace.ErrSignatureRequired),
+			errors.Is(err, marketplace.ErrInvalidSignature),
+			errors.Is(err, marketplace.ErrInvalidPublicKey):
 			httpx.Error(w, http.StatusBadRequest, err.Error())
 		default:
 			httpx.Error(w, http.StatusBadGateway, err.Error())

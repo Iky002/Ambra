@@ -24,9 +24,11 @@ import {
 import { useNavigate, useParams } from 'react-router-dom'
 import {
   api,
+  downloadAuthenticatedFile,
   getBookFileUrl,
   getBookPageImageUrl,
   isSameOriginUrl,
+  openAuthenticatedFileInNewTab,
   resolveApiUrl,
 } from '../api/client'
 import type { BookManifest } from '../api/types'
@@ -78,7 +80,7 @@ function computeBookPercent(
   totalCount: number,
 ): number {
   if (format === 'pdf') {
-    return totalCount > 0 ? Math.min(1, Math.max(0, targetIndex / totalCount)) : 0
+    return totalCount > 0 ? Math.min(1, Math.max(0, (targetIndex + 1) / totalCount)) : 0
   }
   if (totalCount <= 0) return 0
   if (totalCount === 1) return 1
@@ -160,6 +162,19 @@ export function BookReaderPage() {
   const [pdfPageInput, setPdfPageInput] = useState(1)
   const [savedNotice, setSavedNotice] = useState(false)
   const lastSavedKeyRef = useRef<string | null>(null)
+  const savedNoticeTimerRef = useRef<number | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (savedNoticeTimerRef.current !== null) {
+        window.clearTimeout(savedNoticeTimerRef.current)
+        savedNoticeTimerRef.current = null
+      }
+    }
+  }, [])
 
   const {
     data: manifest,
@@ -222,9 +237,17 @@ export function BookReaderPage() {
           percent,
         })
         .then(() => {
-          if (force) {
+          if (force && mountedRef.current) {
             setSavedNotice(true)
-            window.setTimeout(() => setSavedNotice(false), 1800)
+            if (savedNoticeTimerRef.current !== null) {
+              window.clearTimeout(savedNoticeTimerRef.current)
+            }
+            savedNoticeTimerRef.current = window.setTimeout(() => {
+              savedNoticeTimerRef.current = null
+              if (mountedRef.current) {
+                setSavedNotice(false)
+              }
+            }, 1800)
           }
         })
         .catch(() => undefined)
@@ -349,7 +372,10 @@ export function BookReaderPage() {
 
   const activeTheme = manifest.format === 'epub' ? THEME_STYLES[theme] : THEME_STYLES.dark
   const pdfUrl = getBookFileUrl(id)
-  const pdfDownloadUrl = getBookFileUrl(id, { download: true })
+  const pdfPageHash = pdfPageInput > 1 ? `#page=${pdfPageInput}` : ''
+  const pdfIframeUrl = `${pdfUrl}${pdfPageHash}`
+  const pdfOpenHref = `/emby/Books/${encodeURIComponent(id)}/File${pdfPageHash}`
+  const pdfDownloadPath = `/emby/Books/${encodeURIComponent(id)}/File?download=1`
 
   return (
     <div
@@ -590,10 +616,17 @@ export function BookReaderPage() {
                 </button>
               </div>
               <a
-                href={pdfUrl}
+                href={pdfOpenHref}
                 target="_blank"
                 rel="noopener noreferrer"
                 data-testid="pdf-open-new-tab"
+                onClick={(e) => {
+                  e.preventDefault()
+                  void openAuthenticatedFileInNewTab(
+                    `/emby/Books/${encodeURIComponent(id)}/File`,
+                    pdfPageHash || undefined,
+                  ).catch(() => undefined)
+                }}
                 className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-white/10"
                 title={t('bookReader.openInNewTab')}
               >
@@ -602,9 +635,16 @@ export function BookReaderPage() {
               </a>
               {canDownload && (
                 <a
-                  href={pdfDownloadUrl}
+                  href={pdfDownloadPath}
                   download
                   data-testid="pdf-download-link"
+                  onClick={(e) => {
+                    e.preventDefault()
+                    void downloadAuthenticatedFile(
+                      pdfDownloadPath,
+                      `${manifest.title || id}.pdf`,
+                    ).catch(() => undefined)
+                  }}
                   className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-white/10"
                   title={t('bookReader.download')}
                 >
@@ -847,7 +887,7 @@ export function BookReaderPage() {
           <div className="flex flex-1 flex-col">
             <iframe
               data-testid="pdf-viewer-iframe"
-              src={pdfUrl}
+              src={pdfIframeUrl}
               title={manifest.title}
               className="h-[calc(100vh-3.5rem)] w-full flex-1 border-0 bg-white"
             />

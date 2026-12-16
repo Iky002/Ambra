@@ -1080,18 +1080,151 @@ func (h *Handler) handleItemVisibility(isPublic bool) http.HandlerFunc {
 	}
 }
 
+func extractNormalizedIDs(body map[string]any, q httpx.Query) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	addID := func(raw string) {
+		for _, part := range strings.Split(raw, ",") {
+			norm := guid.Normalize(strings.TrimSpace(part))
+			if norm == "" {
+				continue
+			}
+			if _, exists := seen[norm]; !exists {
+				seen[norm] = struct{}{}
+				out = append(out, norm)
+			}
+		}
+	}
+	for _, key := range []string{"ItemIds", "Ids", "ItemId", "Id"} {
+		if v := q.Get(key); v != "" {
+			addID(v)
+		}
+	}
+	for _, key := range []string{"ItemIds", "Ids", "ItemId", "Id"} {
+		raw, ok := body[key]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case string:
+			addID(v)
+		case []any:
+			for _, elem := range v {
+				if s, ok := elem.(string); ok {
+					addID(s)
+				}
+			}
+		case []string:
+			for _, s := range v {
+				addID(s)
+			}
+		}
+	}
+	return out
+}
+
 func (h *Handler) handleItemsAccess(w http.ResponseWriter, r *http.Request) {
+	q := httpx.ParseQuery(r)
 	var body map[string]any
 	if r.Body != nil {
 		_ = httpx.DecodeJSONLimit(r, &body, 0)
 	}
-	if len(body) > 0 {
-		_ = h.setConfigJSON(r.Context(), "items_access_last", body)
+	itemIDs := extractNormalizedIDs(body, q)
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	if len(itemIDs) > 0 {
+		for _, itemID := range itemIDs {
+			rec := map[string]any{}
+			_, _ = h.getConfigJSON(r.Context(), "item_access:"+itemID, &rec)
+			for k, v := range body {
+				if k == "ItemIds" || k == "Ids" {
+					continue
+				}
+				rec[k] = v
+			}
+			rec["ItemId"] = itemID
+			rec["UpdatedAt"] = now
+			_ = h.setConfigJSON(r.Context(), "item_access:"+itemID, rec)
+
+			if pub, ok := body["Public"].(bool); ok {
+				_ = h.setConfigJSON(r.Context(), "item_visibility_"+itemID, map[string]any{"IsPublic": pub})
+			} else if pub, ok := body["IsPublic"].(bool); ok {
+				_ = h.setConfigJSON(r.Context(), "item_visibility_"+itemID, map[string]any{"IsPublic": pub})
+			}
+		}
+	} else if len(body) > 0 {
+		rec := map[string]any{}
+		for k, v := range body {
+			rec[k] = v
+		}
+		rec["UpdatedAt"] = now
+		_ = h.setConfigJSON(r.Context(), "items_access_default", rec)
 	}
 	httpx.NoContent(w)
 }
 
 func (h *Handler) handleSharedLeave(w http.ResponseWriter, r *http.Request) {
+	q := httpx.ParseQuery(r)
+	var body map[string]any
+	if r.Body != nil {
+		_ = httpx.DecodeJSONLimit(r, &body, 0)
+	}
+	callerID, _ := h.callerIdentity(r)
+	if callerID == "" {
+		callerID = guid.Normalize(strings.TrimSpace(q.Get("UserId")))
+	}
+	itemIDs := extractNormalizedIDs(body, q)
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	if callerID != "" && len(itemIDs) > 0 {
+		for _, itemID := range itemIDs {
+			rec := map[string]any{}
+			_, _ = h.getConfigJSON(r.Context(), "item_access:"+itemID, &rec)
+			if rawUsers, ok := rec["Users"].([]any); ok {
+				filtered := make([]any, 0, len(rawUsers))
+				for _, u := range rawUsers {
+					switch uv := u.(type) {
+					case string:
+						if guid.Normalize(uv) == callerID {
+							continue
+						}
+					case map[string]any:
+						uid, _ := uv["UserId"].(string)
+						if uid == "" {
+							uid, _ = uv["Id"].(string)
+						}
+						if guid.Normalize(uid) == callerID {
+							continue
+						}
+					}
+					filtered = append(filtered, u)
+				}
+				rec["Users"] = filtered
+			}
+			leftUsers := make([]string, 0, 1)
+			alreadyLeft := false
+			if rawLeft, ok := rec["LeftUserIds"].([]any); ok {
+				for _, u := range rawLeft {
+					if s, ok := u.(string); ok {
+						norm := guid.Normalize(s)
+						if norm == callerID {
+							alreadyLeft = true
+						}
+						if norm != "" {
+							leftUsers = append(leftUsers, norm)
+						}
+					}
+				}
+			}
+			if !alreadyLeft {
+				leftUsers = append(leftUsers, callerID)
+			}
+			rec["ItemId"] = itemID
+			rec["LeftUserIds"] = leftUsers
+			rec["UpdatedAt"] = now
+			_ = h.setConfigJSON(r.Context(), "item_access:"+itemID, rec)
+		}
+	}
 	httpx.NoContent(w)
 }
 

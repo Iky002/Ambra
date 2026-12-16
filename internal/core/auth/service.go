@@ -84,14 +84,46 @@ type Service struct {
 	mu          sync.RWMutex
 	cache       map[string]*cachedToken
 	revokeEpoch uint64
+
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgWg     sync.WaitGroup
+	closed   bool
 }
 
 func NewService(repo *sqlite.UserRepo, cfg *config.Config) *Service {
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &Service{
-		repo:  repo,
-		cfg:   cfg,
-		cache: make(map[string]*cachedToken),
+		repo:     repo,
+		cfg:      cfg,
+		cache:    make(map[string]*cachedToken),
+		bgCtx:    bgCtx,
+		bgCancel: bgCancel,
 	}
+}
+
+// Wait blocks until all background token-activity touch goroutines have completed.
+func (s *Service) Wait() {
+	if s == nil {
+		return
+	}
+	s.bgWg.Wait()
+}
+
+// Close stops scheduling new background token-activity touch goroutines, cancels any
+// in-flight touch contexts, and waits for all active goroutines to exit cleanly.
+func (s *Service) Close() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.closed = true
+	cancel := s.bgCancel
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.bgWg.Wait()
 }
 
 // WithSetupLock serializes initial administrator setup across all setup endpoints
@@ -362,15 +394,23 @@ func (s *Service) ValidateToken(ctx context.Context, token string) (*TokenIdenti
 		// Throttle DB last_active_at updates to once every 30s
 		if !identity.IsAPIKey && now.Sub(lastFlush) >= activityFlushWindow {
 			s.mu.Lock()
-			if cur, exists := s.cache[token]; exists && now.Sub(cur.lastFlush) >= activityFlushWindow {
-				cur.lastFlush = now
-				uid := cur.identity.User.ID
-				go func(tok, userID string, ts time.Time) {
-					bgCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-					defer cancel()
-					_ = s.repo.TouchAccessToken(bgCtx, tok, ts)
-					_ = s.repo.UpdateLastActive(bgCtx, userID, ts)
-				}(token, uid, now)
+			if !s.closed {
+				if cur, exists := s.cache[token]; exists && now.Sub(cur.lastFlush) >= activityFlushWindow {
+					cur.lastFlush = now
+					uid := cur.identity.User.ID
+					parentCtx := s.bgCtx
+					if parentCtx == nil {
+						parentCtx = context.Background()
+					}
+					s.bgWg.Add(1)
+					go func(tok, userID string, ts time.Time) {
+						defer s.bgWg.Done()
+						bgCtx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
+						defer cancel()
+						_ = s.repo.TouchAccessToken(bgCtx, tok, ts)
+						_ = s.repo.UpdateLastActive(bgCtx, userID, ts)
+					}(token, uid, now)
+				}
 			}
 			s.mu.Unlock()
 		}

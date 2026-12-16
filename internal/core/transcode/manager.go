@@ -2400,15 +2400,23 @@ func downloadRemoteSubtitleAtomic(rawURL, dst string, client *http.Client) error
 }
 
 func downloadRemoteSubtitleAtomicCtx(parentCtx context.Context, rawURL, dst string, client *http.Client) error {
+	return downloadRemoteSubtitleAtomicWithPolicy(parentCtx, rawURL, dst, client, true)
+}
+
+func downloadRemoteSubtitleAtomicWithPolicy(parentCtx context.Context, rawURL, dst string, client *http.Client, allowPrivateLAN bool) error {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 	if client == nil {
-		if err := netutil.ValidateRemoteURLNoLoopback(rawURL, true); err != nil {
+		if err := netutil.ValidateRemoteURLNoLoopback(rawURL, allowPrivateLAN); err != nil {
 			return err
 		}
-		client = netutil.NewSafeHTTPClientNoLoopback(remoteSubtitleDownloadTimeout, true)
+		client = netutil.NewSafeHTTPClientNoLoopback(remoteSubtitleDownloadTimeout, allowPrivateLAN)
 		defer client.CloseIdleConnections()
+	} else if !allowPrivateLAN {
+		if err := netutil.ValidateRemoteURL(rawURL, false); err != nil {
+			return err
+		}
 	}
 	ctx, cancel := context.WithTimeout(parentCtx, remoteSubtitleDownloadTimeout)
 	defer cancel()
@@ -2469,6 +2477,10 @@ func extractRemoteEmbeddedSubtitleCtx(parentCtx context.Context, ffmpegPath, med
 }
 
 func extractRemoteEmbeddedSubtitleWithClient(parentCtx context.Context, ffmpegPath, mediaURL string, headers map[string]string, streamIndex int, subCodec, dst string, httpClient *http.Client) error {
+	return extractRemoteEmbeddedSubtitleWithPolicy(parentCtx, ffmpegPath, mediaURL, headers, streamIndex, subCodec, dst, httpClient, true)
+}
+
+func extractRemoteEmbeddedSubtitleWithPolicy(parentCtx context.Context, ffmpegPath, mediaURL string, headers map[string]string, streamIndex int, subCodec, dst string, httpClient *http.Client, allowPrivateLAN bool) error {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
@@ -2476,11 +2488,11 @@ func extractRemoteEmbeddedSubtitleWithClient(parentCtx context.Context, ffmpegPa
 		ffmpegPath = "ffmpeg"
 	}
 	if httpClient != nil {
-		if err := netutil.ValidateRemoteURL(mediaURL, true); err != nil {
+		if err := netutil.ValidateRemoteURL(mediaURL, allowPrivateLAN); err != nil {
 			return err
 		}
 	} else {
-		if err := netutil.ValidateRemoteURLNoLoopback(mediaURL, true); err != nil {
+		if err := netutil.ValidateRemoteURLNoLoopback(mediaURL, allowPrivateLAN); err != nil {
 			return err
 		}
 	}
@@ -2493,7 +2505,7 @@ func extractRemoteEmbeddedSubtitleWithClient(parentCtx context.Context, ffmpegPa
 	_ = tmpFile.Close()
 	defer os.Remove(tmpPath)
 
-	ffInput, closeProxy, err := startExtractorInputProxyWithClient(mediaURL, headers, httpClient)
+	ffInput, closeProxy, err := startExtractorInputProxyWithOptions(mediaURL, headers, httpClient, allowPrivateLAN)
 	if err != nil {
 		return err
 	}
@@ -2538,6 +2550,7 @@ func stageBurnInFilesForManager(ctx context.Context, mgr *Manager, params Sessio
 	if isBitmap {
 		return params
 	}
+	allowPrivateLAN := !params.DisallowPrivateLAN
 
 	if subPath != "" {
 		if isHTTPInput(subPath) {
@@ -2546,7 +2559,7 @@ func stageBurnInFilesForManager(ctx context.Context, mgr *Manager, params Sessio
 				params.SubtitlePath = dst
 				return params
 			}
-			if err := downloadRemoteSubtitleAtomicCtx(ctx, subPath, dst, httpClient); err == nil {
+			if err := downloadRemoteSubtitleAtomicWithPolicy(ctx, subPath, dst, httpClient, allowPrivateLAN); err == nil {
 				params.SubtitlePath = dst
 				return params
 			}
@@ -2592,7 +2605,7 @@ func stageBurnInFilesForManager(ctx context.Context, mgr *Manager, params Sessio
 				params.SubtitlePath = dst
 				return params
 			}
-			if err := extractRemoteEmbeddedSubtitleWithClient(ctx, ffmpegPath, inputPath, params.InputHeaders, *params.SubtitleStreamIndex, params.SubtitleCodec, dst, httpClient); err == nil {
+			if err := extractRemoteEmbeddedSubtitleWithPolicy(ctx, ffmpegPath, inputPath, params.InputHeaders, *params.SubtitleStreamIndex, params.SubtitleCodec, dst, httpClient, allowPrivateLAN); err == nil {
 				params.SubtitlePath = dst
 				return params
 			}
