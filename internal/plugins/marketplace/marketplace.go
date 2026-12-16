@@ -4,8 +4,10 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -50,6 +52,9 @@ var (
 	ErrUnsafeArchive       = errors.New("marketplace: unsafe archive contents")
 	ErrNotFound            = errors.New("marketplace: not found")
 	ErrRepositoryExists    = errors.New("marketplace: repository already exists")
+	ErrSignatureRequired   = errors.New("marketplace: package signature is required")
+	ErrInvalidSignature    = errors.New("marketplace: invalid package signature")
+	ErrInvalidPublicKey    = errors.New("marketplace: invalid ed25519 public key")
 )
 
 var (
@@ -59,10 +64,11 @@ var (
 
 // Repository represents a configured remote plugin marketplace index source.
 type Repository struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	URL     string `json:"url"`
-	Enabled bool   `json:"enabled"`
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	URL        string   `json:"url"`
+	Enabled    bool     `json:"enabled"`
+	PublicKeys []string `json:"public_keys,omitempty"`
 }
 
 // MarketplaceIndex is the remote JSON schema served by a marketplace repository URL.
@@ -82,15 +88,17 @@ type CatalogPlugin struct {
 	Runtime          string   `json:"runtime"` // "wasm" or "http"
 	Kinds            []string `json:"kinds"`
 	Permissions      []string `json:"permissions"`
-	DownloadURL      string   `json:"download_url"`
-	SHA256           string   `json:"sha256"`
-	Homepage         string   `json:"homepage,omitempty"`
-	MinAmbraVersion  string   `json:"min_ambra_version,omitempty"`
-	RepositoryID     string   `json:"repository_id,omitempty"`
-	RepositoryName   string   `json:"repository_name,omitempty"`
-	Installed        bool     `json:"installed"`
-	InstalledVersion string   `json:"installed_version,omitempty"`
-	UpdateAvailable  bool     `json:"update_available"`
+	DownloadURL          string   `json:"download_url"`
+	SHA256               string   `json:"sha256"`
+	Signature            string   `json:"signature,omitempty"`
+	Homepage             string   `json:"homepage,omitempty"`
+	MinAmbraVersion      string   `json:"min_ambra_version,omitempty"`
+	RepositoryID         string   `json:"repository_id,omitempty"`
+	RepositoryName       string   `json:"repository_name,omitempty"`
+	RepositoryPublicKeys []string `json:"-"`
+	Installed            bool     `json:"installed"`
+	InstalledVersion     string   `json:"installed_version,omitempty"`
+	UpdateAvailable      bool     `json:"update_available"`
 }
 
 // Options configures a marketplace Client.
@@ -98,6 +106,7 @@ type Options struct {
 	HTTPClient        *http.Client
 	AllowInsecureHTTP bool
 	AllowPrivateLAN   bool
+	PublicKeys        []string
 }
 
 // Client fetches remote plugin catalogs and safely installs verified plugin packages.
@@ -105,6 +114,7 @@ type Client struct {
 	httpClient        *http.Client
 	allowInsecureHTTP bool
 	allowPrivateLAN   bool
+	publicKeys        []string
 }
 
 // NewClient creates a marketplace Client with SSRF-safe defaults.
@@ -117,10 +127,17 @@ func NewClient(opts Options) *Client {
 			hc = netutil.NewSafeHTTPClientNoLoopback(30*time.Second, false)
 		}
 	}
+	var pubKeys []string
+	for _, k := range opts.PublicKeys {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			pubKeys = append(pubKeys, trimmed)
+		}
+	}
 	return &Client{
 		httpClient:        hc,
 		allowInsecureHTTP: opts.AllowInsecureHTTP,
 		allowPrivateLAN:   opts.AllowPrivateLAN,
+		publicKeys:        pubKeys,
 	}
 }
 
@@ -263,6 +280,9 @@ func (c *Client) FetchCatalog(ctx context.Context, repos []Repository, reg *plug
 		for _, p := range idx.Plugins {
 			p.RepositoryID = repo.ID
 			p.RepositoryName = repoName
+			if len(repo.PublicKeys) > 0 {
+				p.RepositoryPublicKeys = append([]string(nil), repo.PublicKeys...)
+			}
 			if p.Kinds == nil {
 				p.Kinds = []string{}
 			}
@@ -283,14 +303,78 @@ func (c *Client) FetchCatalog(ctx context.Context, repos []Repository, reg *plug
 	return result, errs
 }
 
+func splitSemverParts(v string) (core string, prerelease string) {
+	// Strip optional SemVer build metadata (+...) which does not affect precedence.
+	if plus := strings.IndexByte(v, '+'); plus >= 0 {
+		v = v[:plus]
+	}
+	if dash := strings.IndexByte(v, '-'); dash >= 0 {
+		return v[:dash], v[dash+1:]
+	}
+	return v, ""
+}
+
+func comparePrerelease(cPre, iPre string) int {
+	if cPre == iPre {
+		return 0
+	}
+	if cPre == "" {
+		return 1 // release > prerelease
+	}
+	if iPre == "" {
+		return -1 // prerelease < release
+	}
+	cIDs := strings.Split(cPre, ".")
+	iIDs := strings.Split(iPre, ".")
+	minLen := len(cIDs)
+	if len(iIDs) < minLen {
+		minLen = len(iIDs)
+	}
+	for idx := 0; idx < minLen; idx++ {
+		ca, ia := cIDs[idx], iIDs[idx]
+		if ca == ia {
+			continue
+		}
+		cn, cerr := strconv.Atoi(ca)
+		in, ierr := strconv.Atoi(ia)
+		cNum := cerr == nil && cn >= 0
+		iNum := ierr == nil && in >= 0
+		switch {
+		case cNum && iNum:
+			if cn > in {
+				return 1
+			}
+			return -1
+		case cNum && !iNum:
+			return -1 // numeric identifiers always have lower precedence than non-numeric
+		case !cNum && iNum:
+			return 1
+		default:
+			if ca > ia {
+				return 1
+			}
+			return -1
+		}
+	}
+	if len(cIDs) > len(iIDs) {
+		return 1
+	}
+	if len(cIDs) < len(iIDs) {
+		return -1
+	}
+	return 0
+}
+
 func isUpdateAvailable(candidate, installed string) bool {
 	c := strings.TrimPrefix(strings.TrimSpace(candidate), "v")
 	i := strings.TrimPrefix(strings.TrimSpace(installed), "v")
 	if c == "" || i == "" || c == i {
 		return false
 	}
-	cParts := strings.Split(c, ".")
-	iParts := strings.Split(i, ".")
+	cCore, cPre := splitSemverParts(c)
+	iCore, iPre := splitSemverParts(i)
+	cParts := strings.Split(cCore, ".")
+	iParts := strings.Split(iCore, ".")
 	maxLen := len(cParts)
 	if len(iParts) > maxLen {
 		maxLen = len(iParts)
@@ -299,10 +383,10 @@ func isUpdateAvailable(candidate, installed string) bool {
 		var cv, iv int
 		var cerr, ierr error
 		if idx < len(cParts) {
-			cv, cerr = strconv.Atoi(strings.SplitN(cParts[idx], "-", 2)[0])
+			cv, cerr = strconv.Atoi(cParts[idx])
 		}
 		if idx < len(iParts) {
-			iv, ierr = strconv.Atoi(strings.SplitN(iParts[idx], "-", 2)[0])
+			iv, ierr = strconv.Atoi(iParts[idx])
 		}
 		if cerr != nil || ierr != nil {
 			return c != i
@@ -311,7 +395,7 @@ func isUpdateAvailable(candidate, installed string) bool {
 			return cv > iv
 		}
 	}
-	return false
+	return comparePrerelease(cPre, iPre) > 0
 }
 
 // Install downloads, SHA-256 verifies, unpacks, and atomically installs a marketplace plugin into pluginsDir.
@@ -338,7 +422,8 @@ func (c *Client) Install(ctx context.Context, plugin CatalogPlugin, pluginsDir s
 		return "", err
 	}
 
-	payload, err := c.downloadAndVerify(ctx, plugin.DownloadURL, expectedSHA)
+	trustedKeys := c.trustedPublicKeysFor(plugin)
+	payload, err := c.downloadAndVerify(ctx, plugin.DownloadURL, expectedSHA, plugin.Signature, trustedKeys)
 	if err != nil {
 		return "", err
 	}
@@ -370,7 +455,90 @@ func (c *Client) Install(ctx context.Context, plugin CatalogPlugin, pluginsDir s
 	return targetDir, nil
 }
 
-func (c *Client) downloadAndVerify(ctx context.Context, downloadURL, expectedSHA string) ([]byte, error) {
+func (c *Client) trustedPublicKeysFor(plugin CatalogPlugin) []string {
+	if len(c.publicKeys) == 0 && len(plugin.RepositoryPublicKeys) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(c.publicKeys)+len(plugin.RepositoryPublicKeys))
+	out := make([]string, 0, len(c.publicKeys)+len(plugin.RepositoryPublicKeys))
+	for _, raw := range append(append([]string(nil), c.publicKeys...), plugin.RepositoryPublicKeys...) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func decodeFixedBytes(raw string, wantLen int) ([]byte, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, errors.New("empty value")
+	}
+	if b, err := hex.DecodeString(trimmed); err == nil && len(b) == wantLen {
+		return b, nil
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	} {
+		if b, err := enc.DecodeString(trimmed); err == nil && len(b) == wantLen {
+			return b, nil
+		}
+	}
+	return nil, fmt.Errorf("expected %d-byte hex or base64 value", wantLen)
+}
+
+// ParseEd25519PublicKey parses a hex- or base64-encoded 32-byte Ed25519 public key.
+func ParseEd25519PublicKey(raw string) (ed25519.PublicKey, error) {
+	b, err := decodeFixedBytes(raw, ed25519.PublicKeySize)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidPublicKey, err)
+	}
+	return ed25519.PublicKey(b), nil
+}
+
+// VerifyPackageSignature verifies an Ed25519 signature over either the raw archive bytes
+// or its SHA-256 digest (32-byte binary digest or 64-char lowercase hex) against trustedKeys.
+func VerifyPackageSignature(data []byte, signature string, trustedKeys []string) error {
+	if len(trustedKeys) == 0 {
+		return nil
+	}
+	if strings.TrimSpace(signature) == "" {
+		return ErrSignatureRequired
+	}
+	sigBytes, err := decodeFixedBytes(signature, ed25519.SignatureSize)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidSignature, err)
+	}
+	keys := make([]ed25519.PublicKey, 0, len(trustedKeys))
+	for _, rawKey := range trustedKeys {
+		pub, err := ParseEd25519PublicKey(rawKey)
+		if err != nil {
+			return err
+		}
+		keys = append(keys, pub)
+	}
+	sum := sha256.Sum256(data)
+	hexSum := []byte(hex.EncodeToString(sum[:]))
+	for _, pub := range keys {
+		if ed25519.Verify(pub, data, sigBytes) ||
+			ed25519.Verify(pub, sum[:], sigBytes) ||
+			ed25519.Verify(pub, hexSum, sigBytes) {
+			return nil
+		}
+	}
+	return ErrInvalidSignature
+}
+
+func (c *Client) downloadAndVerify(ctx context.Context, downloadURL, expectedSHA, signature string, trustedKeys []string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(downloadURL), nil)
 	if err != nil {
 		return nil, fmt.Errorf("marketplace: build download request: %w", err)
@@ -397,6 +565,9 @@ func (c *Client) downloadAndVerify(ctx context.Context, downloadURL, expectedSHA
 	gotSHA := hex.EncodeToString(sum[:])
 	if subtle.ConstantTimeCompare([]byte(gotSHA), []byte(expectedSHA)) != 1 {
 		return nil, fmt.Errorf("%w: expected %s got %s", ErrChecksumMismatch, expectedSHA, gotSHA)
+	}
+	if err := VerifyPackageSignature(data, signature, trustedKeys); err != nil {
+		return nil, err
 	}
 	return data, nil
 }

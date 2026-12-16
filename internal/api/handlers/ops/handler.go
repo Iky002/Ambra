@@ -14,11 +14,13 @@ import (
 	"time"
 
 	"github.com/ambra-media/ambra/internal/api/httpx"
+	"github.com/ambra-media/ambra/internal/api/middleware"
 	"github.com/ambra-media/ambra/internal/api/ws"
 	"github.com/ambra-media/ambra/internal/config"
 	"github.com/ambra-media/ambra/internal/core/auth"
 	"github.com/ambra-media/ambra/internal/core/session"
 	"github.com/ambra-media/ambra/internal/pkg/eventbus"
+	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
@@ -459,15 +461,25 @@ func (h *Handler) handleRobotsTxt(w http.ResponseWriter, r *http.Request) {
 
 // --- GenericUI ---
 
+func (h *Handler) currentServerName() string {
+	if h.cfg != nil {
+		if name := strings.TrimSpace(h.cfg.Snapshot().ServerName); name != "" {
+			return name
+		}
+	}
+	h.mu.RLock()
+	name := strings.TrimSpace(h.state.Startup.ServerName)
+	h.mu.RUnlock()
+	return name
+}
+
 func (h *Handler) handleUIView(w http.ResponseWriter, r *http.Request) {
 	q := httpx.ParseQuery(r)
 	pageID := q.Get("PageId")
 	if pageID == "" {
 		pageID = "default"
 	}
-	h.mu.RLock()
-	serverName := h.state.Startup.ServerName
-	h.mu.RUnlock()
+	serverName := h.currentServerName()
 
 	httpx.JSON(w, http.StatusOK, UIView{
 		PageId:   pageID,
@@ -495,24 +507,183 @@ func (h *Handler) handleUICommand(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "invalid UI command payload")
 		return
 	}
-	if strings.TrimSpace(cmd.CommandId) == "" {
+	cmdID := strings.TrimSpace(cmd.CommandId)
+	if cmdID == "" {
 		httpx.Error(w, http.StatusBadRequest, "CommandId is required")
 		return
 	}
-	httpx.JSON(w, http.StatusOK, map[string]any{
+
+	applied := map[string]any{}
+	if len(cmd.Data) > 0 && !strings.EqualFold(cmdID, "cancel") {
+		rawName, hasName := cmd.Data["serverName"]
+		if !hasName {
+			rawName, hasName = cmd.Data["ServerName"]
+		}
+		if hasName {
+			nameStr, ok := rawName.(string)
+			if !ok {
+				httpx.Error(w, http.StatusBadRequest, "serverName must be a string")
+				return
+			}
+			if auth.ContainsControlChar(nameStr) {
+				httpx.Error(w, http.StatusBadRequest, "serverName contains invalid control characters")
+				return
+			}
+			nameStr = strings.TrimSpace(nameStr)
+			if nameStr == "" {
+				httpx.Error(w, http.StatusBadRequest, "serverName cannot be empty")
+				return
+			}
+			if len([]rune(nameStr)) > 128 {
+				httpx.Error(w, http.StatusBadRequest, "serverName exceeds maximum length")
+				return
+			}
+
+			h.mu.Lock()
+			snapshot := cloneOpsState(h.state)
+			h.state.Startup.ServerName = nameStr
+			if err := h.saveStateLocked(r.Context()); err != nil {
+				h.state = snapshot
+				h.mu.Unlock()
+				httpx.Error(w, http.StatusInternalServerError, "failed to persist UI command changes")
+				return
+			}
+			h.mu.Unlock()
+
+			if h.cfg != nil {
+				h.cfg.Update(func(c *config.Config) {
+					c.ServerName = nameStr
+				})
+				_ = h.cfg.Save()
+			}
+			applied["serverName"] = nameStr
+		}
+	}
+
+	resp := map[string]any{
 		"Status":    "Ok",
 		"PageId":    cmd.PageId,
 		"CommandId": cmd.CommandId,
 		"ItemId":    cmd.ItemId,
-	})
+	}
+	if len(applied) > 0 {
+		resp["Applied"] = applied
+	}
+	httpx.JSON(w, http.StatusOK, resp)
 }
 
 // --- Connect ---
+
+const connectLinkKeyPrefix = "user_connect_link:"
+
+type persistedConnectLink struct {
+	UserId          string `json:"UserId"`
+	ConnectUsername string `json:"ConnectUsername"`
+	ConnectUserId   string `json:"ConnectUserId,omitempty"`
+	LinkedAt        string `json:"LinkedAt,omitempty"`
+	IsPending       bool   `json:"IsPending,omitempty"`
+}
+
+func (l persistedConnectLink) effectiveConnectID() string {
+	if s := strings.TrimSpace(l.ConnectUsername); s != "" {
+		return s
+	}
+	return strings.TrimSpace(l.ConnectUserId)
+}
+
+func (h *Handler) loadConnectLink(ctx context.Context, localUserID string) (persistedConnectLink, bool) {
+	var link persistedConnectLink
+	if localUserID == "" {
+		return link, false
+	}
+	key := connectLinkKeyPrefix + localUserID
+	var raw string
+	var err error
+	if h.userRepo != nil {
+		raw, err = h.userRepo.GetServerConfig(ctx, key)
+	} else if h.store != nil && h.store.Reader != nil {
+		err = h.store.Reader.QueryRowContext(ctx,
+			`SELECT value_json FROM server_config WHERE key = ?`, key,
+		).Scan(&raw)
+	} else {
+		return link, false
+	}
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return link, false
+	}
+	if uErr := json.Unmarshal([]byte(raw), &link); uErr != nil {
+		return link, false
+	}
+	return link, true
+}
 
 func (h *Handler) handleConnectPending(w http.ResponseWriter, r *http.Request) {
 	h.mu.RLock()
 	links := append([]ConnectPending(nil), h.state.ConnectLinks...)
 	h.mu.RUnlock()
+
+	seen := make(map[string]struct{}, len(links))
+	for _, l := range links {
+		seen[strings.ToLower(strings.TrimSpace(l.Id))+"|"+strings.ToLower(strings.TrimSpace(l.ConnectUserId))] = struct{}{}
+	}
+
+	if h.store != nil && h.store.Reader != nil {
+		rows, err := h.store.Reader.QueryContext(r.Context(),
+			`SELECT key, value_json FROM server_config WHERE key LIKE ? ORDER BY key ASC`,
+			connectLinkKeyPrefix+"%",
+		)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var k, raw string
+				if scanErr := rows.Scan(&k, &raw); scanErr != nil {
+					continue
+				}
+				var rec persistedConnectLink
+				if uErr := json.Unmarshal([]byte(raw), &rec); uErr != nil {
+					continue
+				}
+				connID := rec.effectiveConnectID()
+				if connID == "" {
+					continue
+				}
+				uid := guid.Normalize(strings.TrimSpace(rec.UserId))
+				if uid == "" {
+					uid = guid.Normalize(strings.TrimPrefix(k, connectLinkKeyPrefix))
+				}
+				dedupKey := strings.ToLower(uid) + "|" + strings.ToLower(connID)
+				if _, exists := seen[dedupKey]; exists {
+					continue
+				}
+				seen[dedupKey] = struct{}{}
+
+				userName := connID
+				if h.userRepo != nil && uid != "" {
+					if u, uErr := h.userRepo.GetUserByID(r.Context(), uid); uErr == nil && u != nil && strings.TrimSpace(u.Name) != "" {
+						userName = u.Name
+					}
+				}
+				status := "Linked"
+				if rec.IsPending {
+					status = "Pending"
+				}
+				var createdAt time.Time
+				if rec.LinkedAt != "" {
+					if parsed, pErr := time.Parse(time.RFC3339, rec.LinkedAt); pErr == nil {
+						createdAt = parsed
+					}
+				}
+				links = append(links, ConnectPending{
+					Id:            uid,
+					ConnectUserId: connID,
+					UserName:      userName,
+					Status:        status,
+					DateCreated:   createdAt,
+				})
+			}
+		}
+	}
+
 	if links == nil {
 		links = []ConnectPending{}
 	}
@@ -520,6 +691,7 @@ func (h *Handler) handleConnectPending(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleConnectExchange(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	q := httpx.ParseQuery(r)
 	connectUserID := strings.TrimSpace(q.Get("ConnectUserId"))
 	if connectUserID == "" && r.Body != nil {
@@ -534,8 +706,32 @@ func (h *Handler) handleConnectExchange(w http.ResponseWriter, r *http.Request) 
 		httpx.Error(w, http.StatusBadRequest, "ConnectUserId is required")
 		return
 	}
-	// Ambra does not fabricate unpersisted Connect access tokens; require a valid linked Connect credential.
-	httpx.Error(w, http.StatusUnauthorized, "Emby Connect is not linked or credentials are invalid")
+
+	ac, ok := middleware.AuthFromContext(r.Context())
+	localUserID := ""
+	if ok && ac != nil {
+		localUserID = guid.Normalize(ac.UserID())
+	}
+	if localUserID == "" {
+		localUserID = h.resolveUserID(r, "")
+	}
+	if localUserID == "" || !ok || ac == nil || strings.TrimSpace(ac.Token) == "" {
+		httpx.Error(w, http.StatusUnauthorized, "Emby Connect is not linked or credentials are invalid")
+		return
+	}
+
+	link, found := h.loadConnectLink(r.Context(), localUserID)
+	linkedConnectID := link.effectiveConnectID()
+	if !found || link.IsPending || linkedConnectID == "" || !strings.EqualFold(linkedConnectID, connectUserID) {
+		httpx.Error(w, http.StatusUnauthorized, "Emby Connect is not linked or credentials are invalid")
+		return
+	}
+
+	httpx.JSON(w, http.StatusOK, map[string]any{
+		"LocalUserId":   localUserID,
+		"AccessToken":   ac.Token,
+		"ConnectUserId": connectUserID,
+	})
 }
 
 // --- Persistence ---

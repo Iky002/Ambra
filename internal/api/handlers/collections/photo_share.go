@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -590,6 +592,29 @@ func (h *Handler) computeShareAuthMAC(token, passwordHash string, expUnix int64)
 	return mac.Sum(nil)
 }
 
+func isShareRequestHTTPS(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	remoteHost := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(remoteHost); err == nil {
+		remoteHost = host
+	}
+	remoteHost = strings.Trim(remoteHost, "[]")
+	remoteIP, err := netip.ParseAddr(remoteHost)
+	if err != nil || !netutil.IsTrustedProxyIP(remoteIP.WithZone("").Unmap()) {
+		return false
+	}
+	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if idx := strings.IndexByte(proto, ','); idx >= 0 {
+		proto = strings.TrimSpace(proto[:idx])
+	}
+	return strings.EqualFold(proto, "https")
+}
+
 func (h *Handler) setShareAuthCookie(w http.ResponseWriter, r *http.Request, share *photoShareRecord, now int64) {
 	expUnix := now + int64(photoShareCookieTTL.Seconds())
 	sig := base64.RawURLEncoding.EncodeToString(h.computeShareAuthMAC(share.Token, share.PasswordHash, expUnix))
@@ -598,7 +623,7 @@ func (h *Handler) setShareAuthCookie(w http.ResponseWriter, r *http.Request, sha
 		Value:    fmt.Sprintf("%d.%s", expUnix, sig),
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+		Secure:   isShareRequestHTTPS(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(photoShareCookieTTL.Seconds()),
 		Expires:  time.Unix(expUnix, 0).UTC(),

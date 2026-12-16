@@ -120,13 +120,17 @@ func startExtractorInputProxy(mediaPath string, headers map[string]string) (stri
 }
 
 func startExtractorInputProxyWithClient(mediaPath string, headers map[string]string, client *http.Client) (string, func(), error) {
+	return startExtractorInputProxyWithOptions(mediaPath, headers, client, true)
+}
+
+func startExtractorInputProxyWithOptions(mediaPath string, headers map[string]string, client *http.Client, allowPrivateLAN bool) (string, func(), error) {
 	if !isHTTPInput(mediaPath) {
 		return mediaPath, func() {}, nil
 	}
 	proxy, err := StartLoopbackStreamProxy(LoopbackProxyOptions{
 		TargetURL:        mediaPath,
 		Headers:          headers,
-		AllowPrivateLAN:  true,
+		AllowPrivateLAN:  allowPrivateLAN,
 		DisallowLoopback: client == nil,
 		Client:           client,
 	})

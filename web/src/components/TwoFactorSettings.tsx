@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertCircle,
@@ -25,6 +25,16 @@ export function TwoFactorSettings({ userId }: { userId: string }) {
   const [disablePw, setDisablePw] = useState('')
   const [showDisableConfirm, setShowDisableConfirm] = useState(false)
   const [copiedKey, setCopiedKey] = useState<'secret' | 'uri' | 'recovery' | null>(null)
+  const copiedTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current)
+        copiedTimerRef.current = null
+      }
+    }
+  }, [])
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
     null,
   )
@@ -99,7 +109,13 @@ export function TwoFactorSettings({ userId }: { userId: string }) {
     try {
       await navigator.clipboard.writeText(text)
       setCopiedKey(key)
-      window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 2000)
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current)
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null
+        setCopiedKey((prev) => (prev === key ? null : prev))
+      }, 2000)
     } catch {
       // ignore clipboard errors
     }

@@ -249,13 +249,19 @@ func (p *OpenSubtitlesProvider) SearchSubtitles(ctx context.Context, q plugins.S
 	}
 
 	isEpisode := strings.EqualFold(q.ItemType, "Episode") || q.SeasonNumber > 0 || q.EpisodeNumber > 0
-	if imdbRaw := lookupProviderID(q.ProviderIDs, "imdb", "imdb_id"); imdbRaw != "" {
-		if num := parseIMDbNumeric(imdbRaw); num > 0 {
-			if isEpisode {
-				params.Set("imdb_id", strconv.Itoa(num))
-			} else {
-				params.Set("imdb_id", strconv.Itoa(num))
+	if isEpisode {
+		if parentIMDbRaw := lookupProviderID(q.ProviderIDs, "parent_imdb", "series_imdb", "parent_imdb_id"); parentIMDbRaw != "" {
+			if num := parseIMDbNumeric(parentIMDbRaw); num > 0 {
+				params.Set("parent_imdb_id", strconv.Itoa(num))
 			}
+		} else if imdbRaw := lookupProviderID(q.ProviderIDs, "imdb", "imdb_id"); imdbRaw != "" {
+			if num := parseIMDbNumeric(imdbRaw); num > 0 {
+				params.Set("parent_imdb_id", strconv.Itoa(num))
+			}
+		}
+	} else if imdbRaw := lookupProviderID(q.ProviderIDs, "imdb", "imdb_id"); imdbRaw != "" {
+		if num := parseIMDbNumeric(imdbRaw); num > 0 {
+			params.Set("imdb_id", strconv.Itoa(num))
 		}
 	}
 
@@ -285,7 +291,7 @@ func (p *OpenSubtitlesProvider) SearchSubtitles(ctx context.Context, q plugins.S
 		params.Set("moviehash", hash)
 	}
 
-	if len(params) == 0 || (params.Get("query") == "" && params.Get("imdb_id") == "" && params.Get("tmdb_id") == "" && params.Get("parent_tmdb_id") == "" && params.Get("moviehash") == "") {
+	if len(params) == 0 || (params.Get("query") == "" && params.Get("imdb_id") == "" && params.Get("parent_imdb_id") == "" && params.Get("tmdb_id") == "" && params.Get("parent_tmdb_id") == "" && params.Get("moviehash") == "") {
 		return nil, nil
 	}
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Check, Copy, Link2, Loader2, Lock, Trash2 } from 'lucide-react'
 import { api } from '../api/client'
@@ -39,9 +39,19 @@ export function PhotoShareModal({
   const [password, setPassword] = useState('')
   const [createdShare, setCreatedShare] = useState<PhotoShare | null>(null)
   const [copiedToken, setCopiedToken] = useState<string | null>(null)
+  const copiedTimerRef = useRef<number | null>(null)
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
     null,
   )
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current)
+        copiedTimerRef.current = null
+      }
+    }
+  }, [])
 
   useEffect(() => {
     if (open) {
@@ -109,7 +119,11 @@ export function PhotoShareModal({
       // ignore clipboard errors in restricted environments
     }
     setCopiedToken(token)
-    window.setTimeout(() => {
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current)
+    }
+    copiedTimerRef.current = window.setTimeout(() => {
+      copiedTimerRef.current = null
       setCopiedToken((prev) => (prev === token ? null : prev))
     }, 2000)
   }

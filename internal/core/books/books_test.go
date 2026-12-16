@@ -769,3 +769,90 @@ func TestMaxZipEntriesCap(t *testing.T) {
 		t.Fatalf("expected ErrInvalidBook for CBZ ReadPage with >MaxZipEntries, got %v", err)
 	}
 }
+
+func TestInspectPDF_MetadataExtractionAndFallbacks(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Info dictionary literal strings with escaped parens and /Info object reference
+	//    (also includes an outline /Title that must not override the Info dict /Title).
+	pdfInfo := filepath.Join(dir, "ignored_filename.pdf")
+	infoContent := "%PDF-1.5\n" +
+		"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n" +
+		"2 0 obj << /Type /Pages /Count 12 >> endobj\n" +
+		"3 0 obj << /Title (Chapter 1 Outline) >> endobj\n" +
+		"4 0 obj << /Title (The Art of \\(Go\\) Programming) /Author (Alan Donovan & Brian Kernighan) /Subject (Idiomatic Go systems programming) >> endobj\n" +
+		"trailer << /Root 1 0 R /Info 4 0 R >>\n%%EOF\n"
+	if err := os.WriteFile(pdfInfo, []byte(infoContent), 0o644); err != nil {
+		t.Fatalf("write pdfInfo: %v", err)
+	}
+	m1, err := Inspect(pdfInfo)
+	if err != nil {
+		t.Fatalf("Inspect pdfInfo: %v", err)
+	}
+	if m1.Title != "The Art of (Go) Programming" {
+		t.Fatalf("title = %q, want %q", m1.Title, "The Art of (Go) Programming")
+	}
+	if m1.Author != "Alan Donovan & Brian Kernighan" {
+		t.Fatalf("author = %q, want %q", m1.Author, "Alan Donovan & Brian Kernighan")
+	}
+	if m1.Overview != "Idiomatic Go systems programming" {
+		t.Fatalf("overview = %q, want %q", m1.Overview, "Idiomatic Go systems programming")
+	}
+	if m1.PageCount != 12 {
+		t.Fatalf("pageCount = %d, want 12", m1.PageCount)
+	}
+
+	// 2. Info dictionary UTF-16BE hex string (/Title <FEFF...>)
+	pdfHex := filepath.Join(dir, "hex_fallback.pdf")
+	hexContent := "%PDF-1.6\n" +
+		"1 0 obj << /Type /Pages /Count 3 >> endobj\n" +
+		"2 0 obj << /Title <FEFF00440075006E0065> /Author <FEFF004600720061006E006B> /Subject (Sci-Fi Classic) >> endobj\n" +
+		"trailer << /Info 2 0 R >>\n%%EOF\n"
+	if err := os.WriteFile(pdfHex, []byte(hexContent), 0o644); err != nil {
+		t.Fatalf("write pdfHex: %v", err)
+	}
+	m2, err := Inspect(pdfHex)
+	if err != nil {
+		t.Fatalf("Inspect pdfHex: %v", err)
+	}
+	if m2.Title != "Dune" || m2.Author != "Frank" || m2.Overview != "Sci-Fi Classic" {
+		t.Fatalf("unexpected UTF-16BE hex metadata: %+v", m2)
+	}
+
+	// 3. XMP <dc:title> and <dc:creator> fallback when Info dict is absent
+	pdfXMP := filepath.Join(dir, "xmp_filename.pdf")
+	xmpContent := "%PDF-1.7\n" +
+		"1 0 obj << /Type /Pages /Count 7 >> endobj\n" +
+		"2 0 obj << /Type /Metadata /Subtype /XML >> stream\n" +
+		"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">" +
+		"<rdf:Description>" +
+		"<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">Neuromancer &amp; Sprawl</rdf:li></rdf:Alt></dc:title>" +
+		"<dc:creator><rdf:Seq><rdf:li>William Gibson</rdf:li></rdf:Seq></dc:creator>" +
+		"<dc:description><rdf:Alt><rdf:li>Cyberpunk novel</rdf:li></rdf:Alt></dc:description>" +
+		"</rdf:Description></rdf:RDF></x:xmpmeta>\n" +
+		"endstream endobj\n%%EOF\n"
+	if err := os.WriteFile(pdfXMP, []byte(xmpContent), 0o644); err != nil {
+		t.Fatalf("write pdfXMP: %v", err)
+	}
+	m3, err := Inspect(pdfXMP)
+	if err != nil {
+		t.Fatalf("Inspect pdfXMP: %v", err)
+	}
+	if m3.Title != "Neuromancer & Sprawl" || m3.Author != "William Gibson" || m3.Overview != "Cyberpunk novel" {
+		t.Fatalf("unexpected XMP fallback metadata: %+v", m3)
+	}
+
+	// 4. Filename fallback when neither Info dict nor XMP metadata is present
+	pdfPlain := filepath.Join(dir, "Clean_Fallback_Title.pdf")
+	plainContent := "%PDF-1.4\n1 0 obj << /Type /Pages /Count 2 >> endobj\n%%EOF\n"
+	if err := os.WriteFile(pdfPlain, []byte(plainContent), 0o644); err != nil {
+		t.Fatalf("write pdfPlain: %v", err)
+	}
+	m4, err := Inspect(pdfPlain)
+	if err != nil {
+		t.Fatalf("Inspect pdfPlain: %v", err)
+	}
+	if m4.Title != "Clean Fallback Title" || m4.Author != "" || m4.Overview != "" {
+		t.Fatalf("unexpected filename fallback metadata: %+v", m4)
+	}
+}

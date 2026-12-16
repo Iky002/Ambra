@@ -4611,6 +4611,7 @@ export function PlayerPage() {
         activeParty={activeParty}
         onPartyChange={setActiveParty}
         autoCreate={partyParam === 'create'}
+        initialPartyId={partyParam && partyParam !== 'create' ? partyParam : undefined}
       />
 
       {isAdmin && (

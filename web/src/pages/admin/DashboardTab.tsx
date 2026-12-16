@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
@@ -91,6 +91,16 @@ export function DashboardTab() {
   const [ignoringUpdate, setIgnoringUpdate] = useState(false)
   const [releaseNotesOpen, setReleaseNotesOpen] = useState(false)
   const [copiedUpgradeCmd, setCopiedUpgradeCmd] = useState(false)
+  const copiedUpgradeTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (copiedUpgradeTimerRef.current !== null) {
+        window.clearTimeout(copiedUpgradeTimerRef.current)
+        copiedUpgradeTimerRef.current = null
+      }
+    }
+  }, [])
 
   // 系统活动日志服务端过滤与分页
   const [logPage, setLogPage] = useState(0)
@@ -143,7 +153,7 @@ export function DashboardTab() {
         setFeedback({
           type: 'success',
           message: t('admin.dashboard.upToDateFeedback', {
-            version: info?.CurrentVersion || sysInfo?.AmbraVersion || 'v0.19.5',
+            version: info?.CurrentVersion || sysInfo?.AmbraVersion || 'v0.19.6',
           }),
         })
       }
@@ -204,7 +214,13 @@ export function DashboardTab() {
     try {
       await navigator.clipboard.writeText(cmd)
       setCopiedUpgradeCmd(true)
-      window.setTimeout(() => setCopiedUpgradeCmd(false), 2000)
+      if (copiedUpgradeTimerRef.current !== null) {
+        window.clearTimeout(copiedUpgradeTimerRef.current)
+      }
+      copiedUpgradeTimerRef.current = window.setTimeout(() => {
+        copiedUpgradeTimerRef.current = null
+        setCopiedUpgradeCmd(false)
+      }, 2000)
     } catch {
       // ignore clipboard errors in restricted contexts
     }
@@ -593,7 +609,7 @@ export function DashboardTab() {
               <StatusTile
                 label={t('admin.dashboard.tileVersion')}
                 value={
-                  sysInfo?.AmbraVersion || (sysInfo?.Version ? `v${sysInfo.Version}` : 'v0.19.5')
+                  sysInfo?.AmbraVersion || (sysInfo?.Version ? `v${sysInfo.Version}` : 'v0.19.6')
                 }
                 sub={
                   updateInfo?.CheckedAt || updateInfo?.LastCheckedAt

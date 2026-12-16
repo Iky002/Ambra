@@ -198,6 +198,16 @@ func (h *Handler) resolveUserID(r *http.Request, explicit string) string {
 	return ""
 }
 
+func cloneParty(p Party) Party {
+	if p.Members != nil {
+		p.Members = append([]string(nil), p.Members...)
+	}
+	if p.Messages != nil {
+		p.Messages = append([]PartyMessage(nil), p.Messages...)
+	}
+	return p
+}
+
 func sanitizePartyForCaller(p Party, callerID string, isAdmin, hasAuth bool) Party {
 	if len(p.Members) > 0 {
 		p.Members = append([]string(nil), p.Members...)
@@ -440,7 +450,9 @@ func (h *Handler) handleListParties(w http.ResponseWriter, r *http.Request) {
 	callerID, isAdmin, hasAuth := callerAuth(r)
 	h.mu.RLock()
 	snapshot := make([]Party, len(h.state.Parties))
-	copy(snapshot, h.state.Parties)
+	for i, p := range h.state.Parties {
+		snapshot[i] = cloneParty(p)
+	}
 	h.mu.RUnlock()
 
 	items := make([]Party, 0, len(snapshot))
@@ -892,13 +904,14 @@ func (h *Handler) handleCreateParty(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.state = snapshot
 	}
+	respParty := cloneParty(party)
 	h.mu.Unlock()
 	if err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "failed to persist party")
 		return
 	}
 
-	httpx.JSON(w, http.StatusOK, party)
+	httpx.JSON(w, http.StatusOK, respParty)
 }
 
 func (h *Handler) handleGetParty(w http.ResponseWriter, r *http.Request) {
@@ -909,7 +922,7 @@ func (h *Handler) handleGetParty(w http.ResponseWriter, r *http.Request) {
 	var found *Party
 	for _, p := range h.state.Parties {
 		if p.Id == id {
-			cp := p
+			cp := cloneParty(p)
 			found = &cp
 			break
 		}

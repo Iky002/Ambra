@@ -193,6 +193,7 @@ func (s *Service) loadState(ctx context.Context) UpdateInfo {
 	s.mu.RUnlock()
 
 	info := s.defaultInfo()
+	shouldCache := true
 	if s.store != nil && s.store.Reader != nil {
 		var raw string
 		err := s.store.Reader.QueryRowContext(ctx,
@@ -206,14 +207,19 @@ func (s *Service) loadState(ctx context.Context) UpdateInfo {
 			}
 		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			info.LastError = err.Error()
+			shouldCache = false
 		}
 	}
 	info = s.normalizeInfo(info)
 
-	s.mu.Lock()
-	cp := info
-	s.cached = &cp
-	s.mu.Unlock()
+	if shouldCache {
+		s.mu.Lock()
+		if s.cached == nil {
+			cp := info
+			s.cached = &cp
+		}
+		s.mu.Unlock()
+	}
 	return info
 }
 

@@ -5,7 +5,9 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -66,6 +68,15 @@ func isHTTPSRequest(r *http.Request) bool {
 	}
 	if r.TLS != nil {
 		return true
+	}
+	remoteHost := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(remoteHost); err == nil {
+		remoteHost = host
+	}
+	remoteHost = strings.Trim(remoteHost, "[]")
+	remoteIP, err := netip.ParseAddr(remoteHost)
+	if err != nil || !netutil.IsTrustedProxyIP(remoteIP.WithZone("").Unmap()) {
+		return false
 	}
 	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
 	if idx := strings.IndexByte(proto, ','); idx >= 0 {

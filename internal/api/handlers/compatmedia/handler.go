@@ -249,6 +249,8 @@ func (h *Handler) BuildRouter(auth AuthFuncs) http.Handler {
 	r.Head("/Artists/{Name}/Images/{Type}/{Index}", h.handleEntityImage("artist"))
 
 	// --- /Audio (4 routes) ---
+	// Intentionally shadowed by audio.Handler on mediaMux in full server wiring; retained on the
+	// standalone compatmedia router for Emby route-table parity and standalone unit tests.
 	r.Get("/Audio/{Id}/hls1/{PlaylistId}/{Segment}", authFn(h.handleAudioHlsSegment))
 	r.Head("/Audio/{Id}/hls1/{PlaylistId}/{Segment}", authFn(h.handleAudioHlsSegment))
 	r.Get("/Audio/{Id}/hls/{PlaylistId}/{Segment}", authFn(h.handleAudioHlsSegment))
@@ -443,6 +445,8 @@ func (h *Handler) BuildRouter(auth AuthFuncs) http.Handler {
 	r.Get("/Videos/{Id}/{MediaSourceId}/Attachments/{Index}/Stream", authFn(h.handleVideoAttachmentStream))
 	r.Head("/Videos/{Id}/{MediaSourceId}/Attachments/{Index}/Stream", authFn(h.handleVideoAttachmentStream))
 	r.Post("/Videos/ActiveEncodings/Delete", authFn(h.handleDeleteActiveEncodings))
+	// Intentionally shadowed by hls.Handler on mediaMux in full server wiring; retained on the
+	// standalone compatmedia router for Emby route-table parity and standalone unit tests.
 	r.Get("/Videos/{Id}/hls/{PlaylistId}/{Segment}", authFn(h.handleVideoHlsSegment))
 	r.Head("/Videos/{Id}/hls/{PlaylistId}/{Segment}", authFn(h.handleVideoHlsSegment))
 

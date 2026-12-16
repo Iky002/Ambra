@@ -1494,3 +1494,52 @@ func TestTruncateErrorBodiesAndPerMountSyncLock(t *testing.T) {
 
 
 
+
+func TestValidateAndNormalizeMount_StreamURLPrefixPrivateLANPolicy(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	syncer := NewService(st)
+	strmDir := filepath.Join(t.TempDir(), "strm")
+
+	for _, privatePrefix := range []string{"http://10.0.0.10:5244/d", "http://192.168.1.50:5244/d"} {
+		t.Run("reject_private_lan_when_disallowed_"+privatePrefix, func(t *testing.T) {
+			cfg := MountConfig{
+				Name:            "PrivatePrefixDenied",
+				Provider:        ProviderWebDAV,
+				BaseURL:         "https://example.com/dav",
+				RemotePath:      "/Movies",
+				LocalStrmDir:    strmDir,
+				StreamURLPrefix: privatePrefix,
+				AllowPrivateLAN: false,
+			}
+			if _, err := syncer.UpsertMount(ctx, cfg); !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("expected ErrInvalidConfig for private StreamURLPrefix %q with AllowPrivateLAN=false, got %v", privatePrefix, err)
+			}
+		})
+
+		t.Run("accept_private_lan_when_allowed_"+privatePrefix, func(t *testing.T) {
+			cfg := MountConfig{
+				Name:            "PrivatePrefixAllowed-" + privatePrefix,
+				Provider:        ProviderWebDAV,
+				BaseURL:         "https://example.com/dav",
+				RemotePath:      "/Movies",
+				LocalStrmDir:    strmDir,
+				StreamURLPrefix: privatePrefix,
+				AllowPrivateLAN: true,
+			}
+			created, err := syncer.UpsertMount(ctx, cfg)
+			if err != nil {
+				t.Fatalf("expected UpsertMount (create) to accept private StreamURLPrefix %q with AllowPrivateLAN=true, got %v", privatePrefix, err)
+			}
+			if created.StreamURLPrefix != privatePrefix {
+				t.Fatalf("StreamURLPrefix = %q, want %q", created.StreamURLPrefix, privatePrefix)
+			}
+
+			// Updating AllowPrivateLAN back to false with the private prefix must also be rejected.
+			created.AllowPrivateLAN = false
+			if _, err := syncer.UpsertMount(ctx, created); !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("expected UpsertMount (update) to reject private StreamURLPrefix %q when AllowPrivateLAN=false, got %v", privatePrefix, err)
+			}
+		})
+	}
+}

@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Download, HardDriveDownload, Loader2, RefreshCw, Trash2, X } from 'lucide-react'
-import { api } from '../../api/client'
+import { api, triggerNativeDownload } from '../../api/client'
 import type { BaseItemDto, SyncJob, SyncJobItem } from '../../api/types'
 import { useI18n } from '../../i18n/I18nContext'
 
@@ -29,31 +29,57 @@ export function OfflineTranscodeModal({
   const [creating, setCreating] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const fetchJobs = async () => {
-    setLoading(true)
-    try {
-      const [jobsRes, itemsRes] = await Promise.all([
-        api.getSyncJobs(),
-        api.getSyncJobItems(),
-      ])
-      setJobs(jobsRes.Items ?? [])
-      setJobItems(itemsRes.Items ?? [])
-      setError(null)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : t('offlineSync.loadFailed'))
-    } finally {
-      setLoading(false)
-    }
-  }
+  const mountedRef = useRef(true)
+  const requestSeqRef = useRef(0)
 
   useEffect(() => {
-    if (!open) return
-    void fetchJobs()
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const fetchJobs = useCallback(
+    async (isCancelled?: () => boolean) => {
+      const seq = ++requestSeqRef.current
+      const shouldIgnore = () =>
+        !mountedRef.current || seq !== requestSeqRef.current || Boolean(isCancelled?.())
+      setLoading(true)
+      try {
+        const [jobsRes, itemsRes] = await Promise.all([
+          api.getSyncJobs(),
+          api.getSyncJobItems(),
+        ])
+        if (shouldIgnore()) return
+        setJobs(jobsRes.Items ?? [])
+        setJobItems(itemsRes.Items ?? [])
+        setError(null)
+      } catch (err) {
+        if (shouldIgnore()) return
+        setError(err instanceof Error ? err.message : t('offlineSync.loadFailed'))
+      } finally {
+        if (!shouldIgnore()) {
+          setLoading(false)
+        }
+      }
+    },
+    [t],
+  )
+
+  useEffect(() => {
+    if (!open || !item?.Id) return
+    let cancelled = false
+    const isCancelled = () => cancelled
+    void fetchJobs(isCancelled)
     const timer = window.setInterval(() => {
-      void fetchJobs()
+      void fetchJobs(isCancelled)
     }, 5000)
-    return () => window.clearInterval(timer)
-  }, [open])
+    return () => {
+      cancelled = true
+      requestSeqRef.current += 1
+      window.clearInterval(timer)
+    }
+  }, [open, item?.Id, fetchJobs])
 
   if (!open || !item) return null
 
@@ -202,17 +228,24 @@ export function OfflineTranscodeModal({
                           </p>
                         </div>
                         <div className="flex items-center gap-1.5">
-                          {readyItems.map((ji) => (
-                            <a
-                              key={ji.Id}
-                              href={api.getSyncJobItemFileUrl(ji.Id)}
-                              download
-                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/30"
-                            >
-                              <Download className="h-3.5 w-3.5" />
-                              {t('offlineSync.downloadReady')}
-                            </a>
-                          ))}
+                          {readyItems.map((ji) => {
+                            const filePath = `/emby/Sync/JobItems/${encodeURIComponent(ji.Id)}/File`
+                            return (
+                              <a
+                                key={ji.Id}
+                                href={filePath}
+                                download
+                                onClick={(e) => {
+                                  e.preventDefault()
+                                  triggerNativeDownload(filePath, job.Name || ji.Id)
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/30"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                                {t('offlineSync.downloadReady')}
+                              </a>
+                            )
+                          })}
                           <button
                             type="button"
                             onClick={() => void handleDeleteJob(job.Id)}

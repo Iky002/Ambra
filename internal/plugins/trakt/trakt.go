@@ -295,6 +295,16 @@ type itemWithSeries struct {
 }
 
 func (p *Plugin) throttleWrite(ctx context.Context, stopCh <-chan struct{}) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if stopCh != nil {
+		select {
+		case <-stopCh:
+			return context.Canceled
+		default:
+		}
+	}
 	p.writeRateMu.Lock()
 	interval := p.minWriteInterval
 	if interval <= 0 {
@@ -302,9 +312,10 @@ func (p *Plugin) throttleWrite(ctx context.Context, stopCh <-chan struct{}) erro
 		return nil
 	}
 	now := time.Now()
+	prev := p.lastWriteAt
 	target := now
-	if !p.lastWriteAt.IsZero() {
-		nextAllowed := p.lastWriteAt.Add(interval)
+	if !prev.IsZero() {
+		nextAllowed := prev.Add(interval)
 		if nextAllowed.After(now) {
 			target = nextAllowed
 		}
@@ -316,6 +327,13 @@ func (p *Plugin) throttleWrite(ctx context.Context, stopCh <-chan struct{}) erro
 	if wait <= 0 {
 		return nil
 	}
+	revertSlot := func() {
+		p.writeRateMu.Lock()
+		if p.lastWriteAt.Equal(target) {
+			p.lastWriteAt = prev
+		}
+		p.writeRateMu.Unlock()
+	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	if stopCh != nil {
@@ -323,8 +341,10 @@ func (p *Plugin) throttleWrite(ctx context.Context, stopCh <-chan struct{}) erro
 		case <-timer.C:
 			return nil
 		case <-stopCh:
+			revertSlot()
 			return context.Canceled
 		case <-ctx.Done():
+			revertSlot()
 			return ctx.Err()
 		}
 	}
@@ -332,6 +352,7 @@ func (p *Plugin) throttleWrite(ctx context.Context, stopCh <-chan struct{}) erro
 	case <-timer.C:
 		return nil
 	case <-ctx.Done():
+		revertSlot()
 		return ctx.Err()
 	}
 }
@@ -490,6 +511,9 @@ func buildBatchSyncHistoryPayload(batch []itemWithSeries) *syncHistoryPayload {
 		case "movie":
 			movies = append(movies, buildTraktMovie(item))
 		case "episode":
+			if item.ParentIndexNumber == nil || item.IndexNumber == nil {
+				continue
+			}
 			show := buildTraktShow(item, pair.series)
 			key := showGroupingKey(item, pair.series, show)
 			sIdx, exists := showIdxByKey[key]
@@ -502,14 +526,8 @@ func buildBatchSyncHistoryPayload(batch []itemWithSeries) *syncHistoryPayload {
 				})
 			}
 			sb := showList[sIdx]
-			seasonNum := 0
-			if item.ParentIndexNumber != nil {
-				seasonNum = *item.ParentIndexNumber
-			}
-			epNum := 0
-			if item.IndexNumber != nil {
-				epNum = *item.IndexNumber
-			}
+			seasonNum := *item.ParentIndexNumber
+			epNum := *item.IndexNumber
 			seaIdx, sExists := sb.seasonIndex[seasonNum]
 			if !sExists {
 				seaIdx = len(sb.seasons)
@@ -950,7 +968,7 @@ func (p *Plugin) SubscribeEvents(bus *eventbus.Bus, repo *sqlite.LibraryRepo) fu
 					pct = computeProgress(ev.positionTicks, ev.runtimeTicks, item.RuntimeTicks)
 				}
 				if err := p.scrobbleWithSnapshot(ctx, stopCh, snap, "/scrobble/stop", item, series, pct); err == nil {
-					if ev.played || pct >= scrobbleCompletionPct {
+					if pct >= scrobbleCompletionPct {
 						p.markScrobbleCompleted(ev.userID, ev.itemID)
 					}
 				}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/netip"
@@ -56,8 +57,20 @@ const (
 	maxHLSAudioChannels   = 8
 	minHLSSegmentLength   = 2
 	maxHLSSegmentLength   = 15
-	lazyStrmProbeTimeout  = 8 * time.Second
+	lazyStrmProbeTimeout            = 8 * time.Second
+	subtitleDeliveryEncodeConfigKey = "encoding:full_subtitle_delivery_encode"
 )
+
+// SubtitleDeliveryEncodePreference holds the persisted preference for /Encoding/FullSubtitleDeliveryEncode.
+type SubtitleDeliveryEncodePreference struct {
+	Enabled        bool      `json:"Enabled"`
+	SubtitleMethod string    `json:"SubtitleMethod,omitempty"`
+	SubtitleCodec  string    `json:"SubtitleCodec,omitempty"`
+	AllowBurnIn    *bool     `json:"AllowBurnIn,omitempty"`
+	DeviceId       string    `json:"DeviceId,omitempty"`
+	UpdatedBy      string    `json:"UpdatedBy,omitempty"`
+	UpdatedAt      time.Time `json:"UpdatedAt"`
+}
 
 type strmLoopbackAllowlister interface {
 	IsAllowedLoopbackHost(rawURL string) bool
@@ -92,6 +105,10 @@ type Handler struct {
 
 	liveMu      sync.RWMutex
 	liveStreams map[string]*liveStreamEntry
+
+	subPrefMu           sync.RWMutex
+	subtitleDeliverySet bool
+	subtitleDelivery    SubtitleDeliveryEncodePreference
 }
 
 // New constructs an HLS & Encoding API handler.
@@ -485,7 +502,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, auth AuthFuncs) {
 	// Encoding Configuration & Hardware Codec Info
 	mux.Handle("GET /Encoding/CodecInformation/Video", wrapAdmin(http.HandlerFunc(h.handleCodecInfoVideo)))
 	mux.Handle("GET /Encoding/CodecConfiguration/Defaults", wrapAdmin(http.HandlerFunc(h.handleCodecConfigDefaults)))
-	mux.Handle("POST /Encoding/FullSubtitleDeliveryEncode", wrapAuth(http.HandlerFunc(h.handleFullSubtitleDeliveryEncode)))
+	mux.Handle("POST /Encoding/FullSubtitleDeliveryEncode", wrapAdmin(http.HandlerFunc(h.handleFullSubtitleDeliveryEncode)))
 
 	// LiveStreams
 	mux.Handle("POST /LiveStreams/Open", wrapAuth(http.HandlerFunc(h.handleLiveStreamOpen)))
@@ -1022,10 +1039,119 @@ func (h *Handler) handleCodecConfigDefaults(w http.ResponseWriter, r *http.Reque
 	httpx.JSON(w, http.StatusOK, defaults)
 }
 
+// GetSubtitleDeliveryEncodePreference returns the persisted subtitle delivery encoding preference.
+func (h *Handler) GetSubtitleDeliveryEncodePreference(ctx context.Context) (SubtitleDeliveryEncodePreference, bool) {
+	if h == nil {
+		return SubtitleDeliveryEncodePreference{}, false
+	}
+	if h.userRepo != nil {
+		if raw, err := h.userRepo.GetServerConfig(ctx, subtitleDeliveryEncodeConfigKey); err == nil && strings.TrimSpace(raw) != "" {
+			var pref SubtitleDeliveryEncodePreference
+			if json.Unmarshal([]byte(raw), &pref) == nil {
+				return pref, true
+			}
+		}
+	}
+	h.subPrefMu.RLock()
+	defer h.subPrefMu.RUnlock()
+	if !h.subtitleDeliverySet {
+		return SubtitleDeliveryEncodePreference{}, false
+	}
+	return h.subtitleDelivery, true
+}
+
 func (h *Handler) handleFullSubtitleDeliveryEncode(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enabled                          *bool  `json:"Enabled"`
+		EnableFullSubtitleDeliveryEncode *bool  `json:"EnableFullSubtitleDeliveryEncode"`
+		SubtitleMethod                   string `json:"SubtitleMethod"`
+		SubtitleCodec                    string `json:"SubtitleCodec"`
+		AllowBurnIn                      *bool  `json:"AllowBurnIn"`
+		DeviceId                         string `json:"DeviceId"`
+	}
+	if r.Body != nil {
+		if err := httpx.DecodeJSONLimit(r, &body, 64<<10); err != nil && !errors.Is(err, io.EOF) {
+			httpx.Error(w, http.StatusBadRequest, "invalid subtitle delivery encode payload")
+			return
+		}
+	}
+
+	q := httpx.ParseQuery(r)
+	enabled := true
+	if body.Enabled != nil {
+		enabled = *body.Enabled
+	} else if body.EnableFullSubtitleDeliveryEncode != nil {
+		enabled = *body.EnableFullSubtitleDeliveryEncode
+	} else if qv := strings.TrimSpace(q.Get("Enabled")); qv != "" {
+		if parsed, err := strconv.ParseBool(qv); err == nil {
+			enabled = parsed
+		}
+	}
+
+	method := strings.TrimSpace(body.SubtitleMethod)
+	if method == "" {
+		method = strings.TrimSpace(q.Get("SubtitleMethod"))
+	}
+	codec := strings.TrimSpace(body.SubtitleCodec)
+	if codec == "" {
+		codec = strings.TrimSpace(q.Get("SubtitleCodec"))
+	}
+	deviceID := strings.TrimSpace(body.DeviceId)
+	if deviceID == "" {
+		deviceID = strings.TrimSpace(q.Get("DeviceId"))
+	}
+	if len([]rune(method)) > 64 || len([]rune(codec)) > 64 || len([]rune(deviceID)) > 128 {
+		httpx.Error(w, http.StatusBadRequest, "subtitle delivery encode field exceeds maximum length")
+		return
+	}
+
+	allowBurnIn := body.AllowBurnIn
+	if allowBurnIn == nil {
+		if qv := strings.TrimSpace(q.Get("AllowBurnIn")); qv != "" {
+			if parsed, err := strconv.ParseBool(qv); err == nil {
+				allowBurnIn = &parsed
+			}
+		}
+	}
+
+	updatedBy := ""
+	if ac, ok := middleware.AuthFromContext(r.Context()); ok && ac != nil {
+		updatedBy = guid.Normalize(ac.UserID())
+	} else if h.auth.UserIDFromCtx != nil {
+		updatedBy = guid.Normalize(h.auth.UserIDFromCtx(r.Context()))
+	}
+
+	pref := SubtitleDeliveryEncodePreference{
+		Enabled:        enabled,
+		SubtitleMethod: method,
+		SubtitleCodec:  codec,
+		AllowBurnIn:    allowBurnIn,
+		DeviceId:       deviceID,
+		UpdatedBy:      updatedBy,
+		UpdatedAt:      time.Now().UTC(),
+	}
+
+	if h.userRepo != nil {
+		raw, err := json.Marshal(pref)
+		if err != nil {
+			httpx.Error(w, http.StatusInternalServerError, "failed to encode subtitle delivery preference")
+			return
+		}
+		if err := h.userRepo.SetServerConfig(r.Context(), subtitleDeliveryEncodeConfigKey, string(raw)); err != nil {
+			httpx.Error(w, http.StatusInternalServerError, "failed to persist subtitle delivery preference")
+			return
+		}
+	}
+
+	h.subPrefMu.Lock()
+	h.subtitleDelivery = pref
+	h.subtitleDeliverySet = true
+	h.subPrefMu.Unlock()
+
 	httpx.JSON(w, http.StatusOK, map[string]any{
-		"Status":  "Accepted",
-		"Message": "Subtitle delivery encoding preference acknowledged",
+		"Status":     "Accepted",
+		"Message":    "Subtitle delivery encoding preference saved",
+		"Preference": pref,
 	})
 }
 

@@ -89,8 +89,9 @@ type liveTVTunerHost struct {
 	AllowPrivateNetwork  bool   `json:"AllowPrivateNetwork,omitempty"`
 	TunerCount           int    `json:"TunerCount,omitempty"`
 	UserAgent            string `json:"UserAgent,omitempty"`
-	M3UContent           string `json:"M3UContent,omitempty"`
-	ImportedChannelCount int    `json:"ImportedChannelCount,omitempty"`
+	M3UContent           string     `json:"M3UContent,omitempty"`
+	ImportedChannelCount int        `json:"ImportedChannelCount,omitempty"`
+	LastResetAt          *time.Time `json:"LastResetAt,omitempty"`
 }
 
 type liveTVListingProvider struct {
@@ -321,7 +322,23 @@ func (h *Handler) snapshotLiveTVPrograms(ctx context.Context) []liveTVProgram {
 func (h *Handler) snapshotLiveTVTunerHosts(ctx context.Context) []liveTVTunerHost {
 	h.mu.RLock()
 	lt := h.liveTV
+	resets := make(map[string]int64, len(h.state.TunerResetAt))
+	for k, v := range h.state.TunerResetAt {
+		resets[k] = v
+	}
 	h.mu.RUnlock()
+
+	attachReset := func(t *liveTVTunerHost) {
+		ts := resets[t.Id]
+		if ts == 0 && t.DeviceId != "" {
+			ts = resets[t.DeviceId]
+		}
+		if ts > 0 {
+			tm := time.Unix(ts, 0).UTC()
+			t.LastResetAt = &tm
+		}
+	}
+
 	if lt != nil {
 		src := lt.SnapshotTunerHosts()
 		out := make([]liveTVTunerHost, len(src))
@@ -340,6 +357,7 @@ func (h *Handler) snapshotLiveTVTunerHosts(ctx context.Context) []liveTVTunerHos
 				M3UContent:           t.M3UContent,
 				ImportedChannelCount: t.ImportedChannelCount,
 			}
+			attachReset(&out[i])
 		}
 		return out
 	}
@@ -347,6 +365,9 @@ func (h *Handler) snapshotLiveTVTunerHosts(ctx context.Context) []liveTVTunerHos
 	_ = h.readConfigJSON(ctx, liveTVConfigKey, &st)
 	if st.TunerHosts == nil {
 		return []liveTVTunerHost{}
+	}
+	for i := range st.TunerHosts {
+		attachReset(&st.TunerHosts[i])
 	}
 	return st.TunerHosts
 }
@@ -1054,20 +1075,81 @@ func (h *Handler) serveLiveRecordingDynamicHLS(
 }
 
 func (h *Handler) handleAvailableRecordingOptions(w http.ResponseWriter, r *http.Request) {
+	isNonAdmin := h.isNonAdminCaller(r)
 	baseDir := ""
-	if !h.isNonAdminCaller(r) && h.cfg != nil {
+	if h.cfg != nil {
 		if dataDir := h.cfg.Snapshot().DataDir; dataDir != "" {
 			baseDir = filepath.Join(dataDir, "recordings")
 		}
 	}
+
+	defaultPath := baseDir
+	moviePath := baseDir
+	seriesPath := baseDir
+	prePadding := 60
+	postPadding := 120
+	enableSubfolders := true
+	postProcessor := ""
+
+	var liveTVCfg struct {
+		RecordingPath             string `json:"RecordingPath"`
+		DefaultRecordingPath      string `json:"DefaultRecordingPath"`
+		MovieRecordingPath        string `json:"MovieRecordingPath"`
+		SeriesRecordingPath       string `json:"SeriesRecordingPath"`
+		PrePaddingSeconds         *int   `json:"PrePaddingSeconds"`
+		PostPaddingSeconds        *int   `json:"PostPaddingSeconds"`
+		EnableRecordingSubfolders *bool  `json:"EnableRecordingSubfolders"`
+		RecordingPostProcessor    string `json:"RecordingPostProcessor"`
+	}
+	loaded := h.readConfigJSON(r.Context(), "named:livetv", &liveTVCfg)
+	if !loaded {
+		loaded = h.readConfigJSON(r.Context(), "livetv:recording_options", &liveTVCfg)
+	}
+	if loaded {
+		if p := strings.TrimSpace(liveTVCfg.DefaultRecordingPath); p != "" {
+			defaultPath = p
+		} else if p := strings.TrimSpace(liveTVCfg.RecordingPath); p != "" {
+			defaultPath = p
+		}
+		if p := strings.TrimSpace(liveTVCfg.MovieRecordingPath); p != "" {
+			moviePath = p
+		} else if defaultPath != "" {
+			moviePath = defaultPath
+		}
+		if p := strings.TrimSpace(liveTVCfg.SeriesRecordingPath); p != "" {
+			seriesPath = p
+		} else if defaultPath != "" {
+			seriesPath = defaultPath
+		}
+		if liveTVCfg.PrePaddingSeconds != nil && *liveTVCfg.PrePaddingSeconds >= 0 {
+			prePadding = *liveTVCfg.PrePaddingSeconds
+		}
+		if liveTVCfg.PostPaddingSeconds != nil && *liveTVCfg.PostPaddingSeconds >= 0 {
+			postPadding = *liveTVCfg.PostPaddingSeconds
+		}
+		if liveTVCfg.EnableRecordingSubfolders != nil {
+			enableSubfolders = *liveTVCfg.EnableRecordingSubfolders
+		}
+		if pp := strings.TrimSpace(liveTVCfg.RecordingPostProcessor); pp != "" {
+			postProcessor = pp
+		}
+	}
+
+	if isNonAdmin {
+		defaultPath = ""
+		moviePath = ""
+		seriesPath = ""
+		postProcessor = ""
+	}
+
 	httpx.JSON(w, http.StatusOK, map[string]any{
-		"DefaultRecordingPath":      baseDir,
-		"MovieRecordingPath":        baseDir,
-		"SeriesRecordingPath":       baseDir,
-		"PrePaddingSeconds":         60,
-		"PostPaddingSeconds":        120,
-		"EnableRecordingSubfolders": true,
-		"RecordingPostProcessor":    "",
+		"DefaultRecordingPath":      defaultPath,
+		"MovieRecordingPath":        moviePath,
+		"SeriesRecordingPath":       seriesPath,
+		"PrePaddingSeconds":         prePadding,
+		"PostPaddingSeconds":        postPadding,
+		"EnableRecordingSubfolders": enableSubfolders,
+		"RecordingPostProcessor":    postProcessor,
 	})
 }
 
@@ -1268,11 +1350,16 @@ func (h *Handler) handleLiveTVFolder(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleResetTuner(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "Id")
+	id := strings.TrimSpace(chi.URLParam(r, "Id"))
+	if id == "" {
+		httpx.Error(w, http.StatusBadRequest, "tuner id is required")
+		return
+	}
 	h.mu.Lock()
 	h.ensureMapsLocked()
 	snapshot := cloneCompatExtState(h.state)
 	h.state.TunerResetAt[id] = time.Now().UTC().Unix()
+	lt := h.liveTV
 	err := h.saveStateLocked(r.Context())
 	if err != nil {
 		h.state = snapshot
@@ -1281,6 +1368,16 @@ func (h *Handler) handleResetTuner(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "failed to persist tuner reset")
 		return
+	}
+	if lt != nil && id != "" {
+		for _, t := range lt.SnapshotTunerHosts() {
+			if t.Id == id || (t.DeviceId != "" && t.DeviceId == id) {
+				if strings.TrimSpace(t.Url) != "" || strings.TrimSpace(t.M3UContent) != "" {
+					_, _ = lt.RefreshTunerHost(r.Context(), t.Id)
+				}
+				break
+			}
+		}
 	}
 	httpx.NoContent(w)
 }

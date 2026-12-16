@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Ban,
@@ -79,6 +79,16 @@ export function UsersTab() {
   const [creatingInvite, setCreatingInvite] = useState(false)
   const [revokingCode, setRevokingCode] = useState<string | null>(null)
   const [copiedInviteCode, setCopiedInviteCode] = useState<string | null>(null)
+  const copiedInviteTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (copiedInviteTimerRef.current !== null) {
+        window.clearTimeout(copiedInviteTimerRef.current)
+        copiedInviteTimerRef.current = null
+      }
+    }
+  }, [])
 
   const {
     data: users = [],
@@ -154,7 +164,11 @@ export function UsersTab() {
     try {
       await navigator.clipboard.writeText(url)
       setCopiedInviteCode(code)
-      window.setTimeout(() => {
+      if (copiedInviteTimerRef.current !== null) {
+        window.clearTimeout(copiedInviteTimerRef.current)
+      }
+      copiedInviteTimerRef.current = window.setTimeout(() => {
+        copiedInviteTimerRef.current = null
         setCopiedInviteCode((prev) => (prev === code ? null : prev))
       }, 2000)
     } catch {
