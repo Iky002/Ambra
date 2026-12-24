@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,19 +30,20 @@ import (
 var ErrSessionClosed = errors.New("transcode session closed")
 
 const (
-	defaultIdleTimeout            = 60 * time.Second
-	defaultCleanupTick            = 15 * time.Second
-	defaultSeekThreshold          = 3
-	defaultPollInterval           = 50 * time.Millisecond
-	defaultSegmentWaitTimeout     = 90 * time.Second
-	defaultMaxSessions            = 16
-	defaultMaxSessionsPerUser     = 4
-	maxStderrBytes                = 64 * 1024
-	maxRemoteSubtitleBytes        = int64(16 << 20) // 16 MiB
-	remoteSubtitleDownloadTimeout = 15 * time.Second
-	defaultHTTPUserAgent          = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	softwareTonemapFilter         = "zscale=t=linear:npl=100,tonemap=hable,zscale=p=bt709:t=bt709:m=bt709,format=yuv420p"
-	qsvSoftwareTonemapFilter      = "zscale=t=linear:npl=100,tonemap=hable,zscale=p=bt709:t=bt709:m=bt709,format=nv12"
+	defaultIdleTimeout             = 60 * time.Second
+	defaultCleanupTick             = 15 * time.Second
+	defaultSeekThreshold           = 3
+	defaultPollInterval            = 50 * time.Millisecond
+	defaultSegmentWaitTimeout      = 90 * time.Second
+	defaultLivePlaylistWaitTimeout = 2 * time.Second
+	defaultMaxSessions             = 16
+	defaultMaxSessionsPerUser      = 4
+	maxStderrBytes                 = 64 * 1024
+	maxRemoteSubtitleBytes         = int64(16 << 20) // 16 MiB
+	remoteSubtitleDownloadTimeout  = 15 * time.Second
+	defaultHTTPUserAgent           = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	softwareTonemapFilter          = "zscale=t=linear:npl=100,tonemap=hable,zscale=p=bt709:t=bt709:m=bt709,format=yuv420p"
+	qsvSoftwareTonemapFilter       = "zscale=t=linear:npl=100,tonemap=hable,zscale=p=bt709:t=bt709:m=bt709,format=nv12"
 )
 
 type safeRingBuffer struct {
@@ -169,6 +171,7 @@ type SessionParams struct {
 	AudioOnly             bool              // true for audio-only HLS (-vn)
 	DisallowPrivateLAN    bool              // when true, remote HTTP(S) inputs/subtitles disallow private/LAN IPs
 	AllowLoopback         bool              // when true, allowlisted loopback remote HTTP(S) inputs are permitted
+	SubtitleAllowLoopback bool              // when true, allowlisted loopback remote HTTP(S) subtitles are permitted
 	DisableHWAccel        bool              // when true, force software encoding even if HW accel is available
 	IsLive                bool              // true for unbounded live streams (e.g. Live TV)
 }
@@ -348,7 +351,11 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 	if params.StartTimeTicks > 0 {
 		startOffsetSec += float64(params.StartTimeTicks) / float64(TicksPerSecond)
 	}
-	hasStartSeek := startOffsetSec > 0
+	if params.IsLive {
+		startSeg = 0
+		startOffsetSec = 0
+	}
+	hasStartSeek := !params.IsLive && startOffsetSec > 0
 	startSeekArg := formatFFmpegSeekSeconds(startOffsetSec)
 	ext := params.SegmentContainer
 
@@ -733,13 +740,18 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 	segPattern := filepath.Join(outDir, fmt.Sprintf("seg_%%d.%s", ext))
 	playlistPath := filepath.Join(outDir, "live.m3u8")
 
+	hlsFlags := "temp_file"
+	if params.IsLive {
+		hlsFlags = "temp_file+independent_segments"
+	}
+
 	args = append(args,
 		"-f", "hls",
 		"-hls_time", strconv.Itoa(segDur),
 		"-hls_list_size", "0",
 		"-hls_playlist_type", "event",
 		"-start_number", strconv.Itoa(startSeg),
-		"-hls_flags", "temp_file",
+		"-hls_flags", hlsFlags,
 	)
 	if ext == "mp4" || ext == "m4s" {
 		initName := filepath.Base(strings.TrimSpace(params.FMP4InitFilename))
@@ -836,14 +848,20 @@ func WithHTTPClient(client *http.Client) ManagerOption {
 	}
 }
 
+type reservedSlotEntry struct {
+	refs   int
+	userID string
+}
+
 // Manager orchestrates active FFmpeg dynamic HLS transcoding sessions.
 type Manager struct {
-	cfg                *config.Config
-	detector           *HardwareDetector
-	httpClient         *http.Client
-	idleTimeout        time.Duration
-	cleanupInterval    time.Duration
-	maxSessions        int
+	cfg                     *config.Config
+	detector                *HardwareDetector
+	httpClient              *http.Client
+	idleTimeout             time.Duration
+	cleanupInterval         time.Duration
+	livePlaylistWaitTimeout time.Duration
+	maxSessions             int
 	maxSessionsPerUser      int
 	maxCacheBytes           int64
 	allowTestLocalSubtitles bool
@@ -854,11 +872,12 @@ type Manager struct {
 	encLoadedFromStore bool
 	throttleOverridden bool
 
-	mu              sync.Mutex
-	sessions        map[string]*transcodeSession
-	reservedSlots   map[string]int
-	externalStreams atomic.Int64
-	closed          bool
+	mu                    sync.Mutex
+	sessions              map[string]*transcodeSession
+	reservedSlots         map[string]*reservedSlotEntry
+	externalStreams       int
+	externalStreamsByUser map[string]int
+	closed                bool
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
@@ -874,17 +893,19 @@ func NewManager(cfg *config.Config, opts ...ManagerOption) *Manager {
 		}
 	}
 	m := &Manager{
-		cfg:                cfg,
-		detector:           NewHardwareDetector(ffmpegPath),
-		idleTimeout:        defaultIdleTimeout,
-		cleanupInterval:    defaultCleanupTick,
-		maxSessions:        defaultMaxSessions,
-		maxSessionsPerUser: defaultMaxSessionsPerUser,
-		maxCacheBytes:      defaultMaxTranscodeCacheSize,
-		encOpts:            DefaultEncodingOptions(),
-		sessions:           make(map[string]*transcodeSession),
-		reservedSlots:      make(map[string]int),
-		stopCh:             make(chan struct{}),
+		cfg:                     cfg,
+		detector:                NewHardwareDetector(ffmpegPath),
+		idleTimeout:             defaultIdleTimeout,
+		cleanupInterval:         defaultCleanupTick,
+		livePlaylistWaitTimeout: defaultLivePlaylistWaitTimeout,
+		maxSessions:             defaultMaxSessions,
+		maxSessionsPerUser:      defaultMaxSessionsPerUser,
+		maxCacheBytes:           defaultMaxTranscodeCacheSize,
+		encOpts:                 DefaultEncodingOptions(),
+		sessions:                make(map[string]*transcodeSession),
+		reservedSlots:           make(map[string]*reservedSlotEntry),
+		externalStreamsByUser:   make(map[string]int),
+		stopCh:                  make(chan struct{}),
 	}
 	for _, opt := range opts {
 		opt(m)
@@ -926,21 +947,38 @@ func (m *Manager) ActiveSessionCount() int {
 	return len(m.sessions)
 }
 
-func (m *Manager) pendingReservedCountLocked() int {
-	if len(m.reservedSlots) == 0 {
-		return 0
+func (m *Manager) activeCountsLocked(userID string) (totalCount, userCount int) {
+	uid := strings.TrimSpace(userID)
+	for _, s := range m.sessions {
+		if s == nil || s.isDestroyed() {
+			continue
+		}
+		totalCount++
+		if uid != "" && strings.TrimSpace(s.params.UserID) == uid {
+			userCount++
+		}
 	}
-	pending := 0
-	for k, refs := range m.reservedSlots {
-		if refs <= 0 {
+	for k, entry := range m.reservedSlots {
+		if entry == nil || entry.refs <= 0 {
 			continue
 		}
 		if sess, ok := m.sessions[k]; ok && sess != nil && !sess.isDestroyed() {
 			continue
 		}
-		pending++
+		totalCount++
+		if uid != "" && entry.userID == uid {
+			userCount++
+		}
 	}
-	return pending
+	if m.externalStreams > 0 {
+		totalCount += m.externalStreams
+	}
+	if uid != "" && m.externalStreamsByUser != nil {
+		if uc := m.externalStreamsByUser[uid]; uc > 0 {
+			userCount += uc
+		}
+	}
+	return totalCount, userCount
 }
 
 // TotalActiveTranscodes returns the combined count of active HLS sessions, pending reserved session slots,
@@ -950,13 +988,173 @@ func (m *Manager) TotalActiveTranscodes() int {
 		return 0
 	}
 	m.mu.Lock()
-	hlsCount := len(m.sessions) + m.pendingReservedCountLocked()
-	m.mu.Unlock()
-	ext := int(m.externalStreams.Load())
-	if ext < 0 {
-		ext = 0
+	defer m.mu.Unlock()
+	total, _ := m.activeCountsLocked("")
+	return total
+}
+
+// ActiveTranscodesForUser returns the combined count of active HLS sessions, pending reserved session slots,
+// and external stream deliveries attributed to userID.
+func (m *Manager) ActiveTranscodesForUser(userID string) int {
+	if m == nil {
+		return 0
 	}
-	return hlsCount + ext
+	uid := strings.TrimSpace(userID)
+	if uid == "" {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, userCount := m.activeCountsLocked(uid)
+	return userCount
+}
+
+// RegisterExternalStreamForUser registers an external active stream (e.g. direct stream or pipe transcode)
+// attributed to userID and returns a release function that decrements the counters once.
+func (m *Manager) RegisterExternalStreamForUser(userID string) (release func()) {
+	noop := func() {}
+	if m == nil {
+		return noop
+	}
+	uid := strings.TrimSpace(userID)
+	m.mu.Lock()
+	m.externalStreams++
+	if uid != "" {
+		if m.externalStreamsByUser == nil {
+			m.externalStreamsByUser = make(map[string]int)
+		}
+		m.externalStreamsByUser[uid]++
+	}
+	m.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			if m.externalStreams > 0 {
+				m.externalStreams--
+			}
+			if uid != "" && m.externalStreamsByUser != nil {
+				if m.externalStreamsByUser[uid] <= 1 {
+					delete(m.externalStreamsByUser, uid)
+				} else {
+					m.externalStreamsByUser[uid]--
+				}
+			}
+			m.mu.Unlock()
+		})
+	}
+}
+
+// TryAcquireStreamSlotForUser checks both global and per-user SimultaneousStreamLimit atomically
+// across HLS sessions, in-flight session reservations, and external stream deliveries.
+// globalLimit is enforced against TOTAL cross-user active streams, while userLimit is enforced
+// ONLY against userID's own active streams (when userID is non-empty).
+// When sessionKey is non-empty, existing or already-reserved sessions pass without consuming an extra slot.
+// When sessionKey is empty, an external slot attributed to userID is reserved until release() is called.
+func (m *Manager) TryAcquireStreamSlotForUser(sessionKey, userID string, globalLimit, userLimit int) (release func(), ok bool) {
+	noop := func() {}
+	if m == nil || (globalLimit <= 0 && userLimit <= 0) {
+		return noop, true
+	}
+	uid := strings.TrimSpace(userID)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if sessionKey != "" {
+		if sess, exists := m.sessions[sessionKey]; exists && sess != nil && !sess.isDestroyed() {
+			return noop, true
+		}
+		if m.reservedSlots == nil {
+			m.reservedSlots = make(map[string]*reservedSlotEntry)
+		}
+		if entry := m.reservedSlots[sessionKey]; entry != nil && entry.refs > 0 {
+			entry.refs++
+			if entry.userID == "" && uid != "" {
+				entry.userID = uid
+			}
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					m.mu.Lock()
+					if e := m.reservedSlots[sessionKey]; e != nil {
+						if e.refs <= 1 {
+							delete(m.reservedSlots, sessionKey)
+						} else {
+							e.refs--
+						}
+					}
+					m.mu.Unlock()
+				})
+			}, true
+		}
+		totalCount, userCount := m.activeCountsLocked(uid)
+		if globalLimit > 0 && totalCount >= globalLimit {
+			return nil, false
+		}
+		if userLimit > 0 {
+			if uid != "" {
+				if userCount >= userLimit {
+					return nil, false
+				}
+			} else if totalCount >= userLimit {
+				return nil, false
+			}
+		}
+		m.reservedSlots[sessionKey] = &reservedSlotEntry{refs: 1, userID: uid}
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				m.mu.Lock()
+				if e := m.reservedSlots[sessionKey]; e != nil {
+					if e.refs <= 1 {
+						delete(m.reservedSlots, sessionKey)
+					} else {
+						e.refs--
+					}
+				}
+				m.mu.Unlock()
+			})
+		}, true
+	}
+
+	totalCount, userCount := m.activeCountsLocked(uid)
+	if globalLimit > 0 && totalCount >= globalLimit {
+		return nil, false
+	}
+	if userLimit > 0 {
+		if uid != "" {
+			if userCount >= userLimit {
+				return nil, false
+			}
+		} else if totalCount >= userLimit {
+			return nil, false
+		}
+	}
+	m.externalStreams++
+	if uid != "" {
+		if m.externalStreamsByUser == nil {
+			m.externalStreamsByUser = make(map[string]int)
+		}
+		m.externalStreamsByUser[uid]++
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			if m.externalStreams > 0 {
+				m.externalStreams--
+			}
+			if uid != "" && m.externalStreamsByUser != nil {
+				if m.externalStreamsByUser[uid] <= 1 {
+					delete(m.externalStreamsByUser, uid)
+				} else {
+					m.externalStreamsByUser[uid]--
+				}
+			}
+			m.mu.Unlock()
+		})
+	}, true
 }
 
 // TryAcquireStreamSlot checks SimultaneousStreamLimit atomically across HLS sessions, in-flight session
@@ -966,68 +1164,7 @@ func (m *Manager) TotalActiveTranscodes() int {
 // becomes active in m.sessions, where it is counted once).
 // When existingSessionKey is empty (pipe transcodes / direct streams), an external slot is reserved until release() is called.
 func (m *Manager) TryAcquireStreamSlot(limit int, existingSessionKey string) (release func(), allowed bool) {
-	noop := func() {}
-	if m == nil || limit <= 0 {
-		return noop, true
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	ext := int(m.externalStreams.Load())
-	if ext < 0 {
-		ext = 0
-	}
-
-	if existingSessionKey != "" {
-		if sess, ok := m.sessions[existingSessionKey]; ok && sess != nil && !sess.isDestroyed() {
-			return noop, true
-		}
-		if m.reservedSlots == nil {
-			m.reservedSlots = make(map[string]int)
-		}
-		if m.reservedSlots[existingSessionKey] > 0 {
-			m.reservedSlots[existingSessionKey]++
-			var once sync.Once
-			return func() {
-				once.Do(func() {
-					m.mu.Lock()
-					if m.reservedSlots[existingSessionKey] <= 1 {
-						delete(m.reservedSlots, existingSessionKey)
-					} else {
-						m.reservedSlots[existingSessionKey]--
-					}
-					m.mu.Unlock()
-				})
-			}, true
-		}
-		if len(m.sessions)+ext+m.pendingReservedCountLocked() >= limit {
-			return nil, false
-		}
-		m.reservedSlots[existingSessionKey] = 1
-		var once sync.Once
-		return func() {
-			once.Do(func() {
-				m.mu.Lock()
-				if m.reservedSlots[existingSessionKey] <= 1 {
-					delete(m.reservedSlots, existingSessionKey)
-				} else {
-					m.reservedSlots[existingSessionKey]--
-				}
-				m.mu.Unlock()
-			})
-		}, true
-	}
-
-	if len(m.sessions)+ext+m.pendingReservedCountLocked() >= limit {
-		return nil, false
-	}
-	m.externalStreams.Add(1)
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			m.externalStreams.Add(-1)
-		})
-	}, true
+	return m.TryAcquireStreamSlotForUser(existingSessionKey, "", limit, 0)
 }
 
 // SessionKey derives a stable, user- and media-scoped session map key so that
@@ -1059,13 +1196,17 @@ func validateSessionPathsWithClient(params SessionParams, requireInput bool, cli
 	if hasControlChars(params.InputPath) || hasControlChars(params.SubtitlePath) {
 		return errors.New("invalid control character in media or subtitle path")
 	}
-	validateURL := netutil.ValidateRemoteURLNoLoopback
+	validateInputURL := netutil.ValidateRemoteURLNoLoopback
 	if client != nil || params.AllowLoopback {
-		validateURL = netutil.ValidateRemoteURL
+		validateInputURL = netutil.ValidateRemoteURL
+	}
+	validateSubURL := netutil.ValidateRemoteURLNoLoopback
+	if client != nil || params.SubtitleAllowLoopback {
+		validateSubURL = netutil.ValidateRemoteURL
 	}
 	allowPrivateLAN := !params.DisallowPrivateLAN
 	if isHTTPInput(inputPath) {
-		if err := validateURL(inputPath, allowPrivateLAN); err != nil {
+		if err := validateInputURL(inputPath, allowPrivateLAN); err != nil {
 			return fmt.Errorf("invalid remote input url: %w", err)
 		}
 	} else if inputPath != "" {
@@ -1089,7 +1230,7 @@ func validateSessionPathsWithClient(params SessionParams, requireInput bool, cli
 	subPath := strings.TrimSpace(params.SubtitlePath)
 	if subPath != "" {
 		if isHTTPInput(subPath) {
-			if err := validateURL(subPath, allowPrivateLAN); err != nil {
+			if err := validateSubURL(subPath, allowPrivateLAN); err != nil {
 				return fmt.Errorf("invalid remote subtitle url: %w", err)
 			}
 		} else if strings.EqualFold(filepath.Ext(subPath), ".strm") {
@@ -1097,6 +1238,40 @@ func validateSessionPathsWithClient(params SessionParams, requireInput bool, cli
 		}
 	}
 	return nil
+}
+
+// GetLiveMediaPlaylist starts or reuses the live HLS transcode session at segment 0, waits briefly
+// for FFmpeg's live media playlist to contain at least one segment, rewrites segment filenames
+// with segmentBaseURL, and strips #EXT-X-ENDLIST. If FFmpeg cannot produce the playlist within the
+// brief startup window (e.g. cold startup or missing ffmpeg in unit tests), it returns a minimal
+// 1-segment live fallback playlist rather than pre-declaring hundreds of fake future segments.
+func (m *Manager) GetLiveMediaPlaylist(ctx context.Context, params SessionParams, segmentBaseURL string) (string, error) {
+	return m.GetLiveMediaPlaylistWithQuery(ctx, params, segmentBaseURL, nil)
+}
+
+// GetLiveMediaPlaylistWithQuery behaves like GetLiveMediaPlaylist and appends query parameters
+// to each rewritten segment and init URI.
+func (m *Manager) GetLiveMediaPlaylistWithQuery(ctx context.Context, params SessionParams, segmentBaseURL string, query url.Values) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	params.IsLive = true
+	params = m.applyEncodingOptionsToParams(params)
+	params.normalize()
+	if err := validateSessionPathsWithClient(params, true, m.httpClient); err != nil {
+		return "", err
+	}
+
+	sess, err := m.getOrCreateSession(params)
+	if err != nil {
+		return "", err
+	}
+	return sess.getLiveMediaPlaylist(ctx, segmentBaseURL, query, func() *HWCapabilities {
+		if params.DisableHWAccel {
+			return SoftwareOnlyCapabilities()
+		}
+		return m.Capabilities(ctx)
+	})
 }
 
 // GetSegment returns the on-disk path of the requested HLS segment, starting or seeking
@@ -1195,6 +1370,7 @@ func sessionParamsDiffer(a, b SessionParams) bool {
 		a.AudioOnly != b.AudioOnly ||
 		a.DisallowPrivateLAN != b.DisallowPrivateLAN ||
 		a.AllowLoopback != b.AllowLoopback ||
+		a.SubtitleAllowLoopback != b.SubtitleAllowLoopback ||
 		a.DisableHWAccel != b.DisableHWAccel ||
 		a.IsLive != b.IsLive ||
 		headersDiffer(a.InputHeaders, b.InputHeaders) ||
@@ -1981,6 +2157,199 @@ func (s *transcodeSession) throttleMonitorLoop(doneCh <-chan struct{}) {
 	}
 }
 
+func (s *transcodeSession) readLivePlaylistFile() (string, bool) {
+	if s == nil || s.workDir == "" {
+		return "", false
+	}
+	for _, name := range []string{"live.m3u8", "index.m3u8"} {
+		p := filepath.Join(s.workDir, name)
+		data, err := os.ReadFile(p)
+		if err != nil || len(data) == 0 {
+			continue
+		}
+		text := string(data)
+		if strings.Contains(text, "#EXTINF:") {
+			return text, true
+		}
+	}
+	return "", false
+}
+
+func buildMinimalLiveFallbackPlaylist(params SessionParams, segmentBaseURL string, query url.Values) string {
+	segDur := params.SegmentDuration
+	if segDur <= 0 {
+		segDur = DefaultSegmentDuration
+	}
+	ext := normalizeSegmentExt(params.SegmentContainer)
+	isFMP4 := ext == "mp4" || ext == "m4s"
+	queryStr := encodeQuery(query)
+
+	var b strings.Builder
+	b.WriteString("#EXTM3U\n")
+	if isFMP4 {
+		b.WriteString("#EXT-X-VERSION:7\n")
+	} else {
+		b.WriteString("#EXT-X-VERSION:3\n")
+	}
+	b.WriteString(fmt.Sprintf("#EXT-X-TARGETDURATION:%d\n", segDur))
+	b.WriteString("#EXT-X-MEDIA-SEQUENCE:0\n")
+	b.WriteString("#EXT-X-PLAYLIST-TYPE:EVENT\n")
+	if isFMP4 {
+		initURL := segmentBaseURL + "init.mp4"
+		if queryStr != "" {
+			initURL += "?" + queryStr
+		}
+		b.WriteString(fmt.Sprintf("#EXT-X-MAP:URI=\"%s\"\n", initURL))
+	}
+	b.WriteString(fmt.Sprintf("#EXTINF:%.6f,\n", float64(segDur)))
+	segURL := segmentBaseURL + fmt.Sprintf("0.%s", ext)
+	if queryStr != "" {
+		segURL += "?" + queryStr
+	}
+	b.WriteString(segURL)
+	b.WriteByte('\n')
+	return b.String()
+}
+
+func (s *transcodeSession) getLiveMediaPlaylist(ctx context.Context, segmentBaseURL string, query url.Values, getCaps func() *HWCapabilities) (string, error) {
+	if s.isDestroyed() {
+		return "", ErrSessionClosed
+	}
+	s.touch()
+
+	var (
+		caps       *HWCapabilities
+		capsLoaded bool
+	)
+	s.mu.Lock()
+	for {
+		if s.destroyed {
+			s.mu.Unlock()
+			return "", ErrSessionClosed
+		}
+		if s.running {
+			if raw, ok := s.readLivePlaylistFile(); ok {
+				s.mu.Unlock()
+				return RewriteLiveMediaPlaylist(raw, segmentBaseURL, query), nil
+			}
+		}
+		if !s.running {
+			if s.cmd != nil || s.doneCh != nil {
+				s.stopProcessLocked()
+				continue
+			}
+			if !capsLoaded {
+				s.mu.Unlock()
+				if getCaps != nil {
+					caps = getCaps()
+				}
+				capsLoaded = true
+				s.mu.Lock()
+				continue
+			}
+			if err := s.startProcessUnlockRelock(ctx, 0, caps); err != nil {
+				if errors.Is(err, errStartSuperseded) {
+					continue
+				}
+				if errors.Is(err, ErrSessionClosed) || ctx.Err() != nil {
+					s.mu.Unlock()
+					return "", err
+				}
+				fallback := buildMinimalLiveFallbackPlaylist(s.params, segmentBaseURL, query)
+				s.mu.Unlock()
+				return fallback, nil
+			}
+		}
+		break
+	}
+	if s.destroyed {
+		s.mu.Unlock()
+		return "", ErrSessionClosed
+	}
+	doneCh := s.doneCh
+	paramsSnap := s.params
+	s.mu.Unlock()
+
+	if doneCh == nil {
+		return buildMinimalLiveFallbackPlaylist(paramsSnap, segmentBaseURL, query), nil
+	}
+
+	waitTimeout := defaultLivePlaylistWaitTimeout
+	if s.mgr != nil && s.mgr.livePlaylistWaitTimeout > 0 {
+		waitTimeout = s.mgr.livePlaylistWaitTimeout
+	}
+	ticker := time.NewTicker(defaultPollInterval)
+	defer ticker.Stop()
+	waitTimer := time.NewTimer(waitTimeout)
+	defer waitTimer.Stop()
+
+	retriedSoftware := false
+	for {
+		if raw, ok := s.readLivePlaylistFile(); ok {
+			s.touch()
+			return RewriteLiveMediaPlaylist(raw, segmentBaseURL, query), nil
+		}
+		if s.isDestroyed() {
+			return "", ErrSessionClosed
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-waitTimer.C:
+			if raw, ok := s.readLivePlaylistFile(); ok {
+				s.touch()
+				return RewriteLiveMediaPlaylist(raw, segmentBaseURL, query), nil
+			}
+			return buildMinimalLiveFallbackPlaylist(paramsSnap, segmentBaseURL, query), nil
+		case <-doneCh:
+			if raw, ok := s.readLivePlaylistFile(); ok {
+				s.touch()
+				return RewriteLiveMediaPlaylist(raw, segmentBaseURL, query), nil
+			}
+			s.mu.Lock()
+			if s.destroyed {
+				s.mu.Unlock()
+				return "", ErrSessionClosed
+			}
+			if s.doneCh != doneCh && s.doneCh != nil {
+				doneCh = s.doneCh
+				s.mu.Unlock()
+				continue
+			}
+			if s.lastErr != nil && s.usingHW && !retriedSoftware {
+				retriedSoftware = true
+				s.forceSoftware = true
+				s.stopProcessLocked()
+				if s.destroyed {
+					s.mu.Unlock()
+					return "", ErrSessionClosed
+				}
+				if s.running && s.doneCh != nil && s.doneCh != doneCh {
+					doneCh = s.doneCh
+					s.mu.Unlock()
+					continue
+				}
+				if err := s.startProcessUnlockRelock(ctx, 0, SoftwareOnlyCapabilities()); err == nil && s.doneCh != nil {
+					doneCh = s.doneCh
+					s.mu.Unlock()
+					continue
+				} else if errors.Is(err, errStartSuperseded) && !s.destroyed && s.doneCh != nil {
+					doneCh = s.doneCh
+					s.mu.Unlock()
+					continue
+				}
+			}
+			s.mu.Unlock()
+			return buildMinimalLiveFallbackPlaylist(paramsSnap, segmentBaseURL, query), nil
+		case <-ticker.C:
+			if s.isDestroyed() {
+				return "", ErrSessionClosed
+			}
+			s.touch()
+		}
+	}
+}
+
 func (s *transcodeSession) getSegment(ctx context.Context, segIndex int, getCaps func() *HWCapabilities) (string, error) {
 	if s.isDestroyed() {
 		return "", ErrSessionClosed
@@ -2010,7 +2379,7 @@ func (s *transcodeSession) getSegment(ctx context.Context, segIndex int, getCaps
 		}
 
 		needRestart := !s.running
-		if !needRestart {
+		if !needRestart && !s.params.IsLive {
 			head := s.highestReadySegmentLocked()
 			if head < s.startSeg {
 				head = s.startSeg
@@ -2039,7 +2408,11 @@ func (s *transcodeSession) getSegment(ctx context.Context, segIndex int, getCaps
 			s.mu.Lock()
 			continue
 		}
-		if err := s.startProcessUnlockRelock(ctx, segIndex, caps); err != nil {
+		startAt := segIndex
+		if s.params.IsLive {
+			startAt = 0
+		}
+		if err := s.startProcessUnlockRelock(ctx, startAt, caps); err != nil {
 			if errors.Is(err, errStartSuperseded) {
 				continue
 			}
@@ -2199,7 +2572,11 @@ func (s *transcodeSession) waitForFile(ctx context.Context, targetPath string, r
 					s.mu.Unlock()
 					continue
 				}
-				if err := s.startProcessUnlockRelock(ctx, restartSeg, SoftwareOnlyCapabilities()); err != nil {
+				fallbackStart := restartSeg
+				if s.params.IsLive {
+					fallbackStart = 0
+				}
+				if err := s.startProcessUnlockRelock(ctx, fallbackStart, SoftwareOnlyCapabilities()); err != nil {
 					if errors.Is(err, errStartSuperseded) {
 						if s.destroyed || s.doneCh == nil {
 							s.mu.Unlock()
@@ -2600,7 +2977,7 @@ func stageBurnInFilesForManager(ctx context.Context, mgr *Manager, params Sessio
 				params.SubtitlePath = dst
 				return params
 			}
-			if err := downloadRemoteSubtitleAtomicWithOpts(ctx, subPath, dst, httpClient, allowPrivateLAN, params.AllowLoopback); err == nil {
+			if err := downloadRemoteSubtitleAtomicWithOpts(ctx, subPath, dst, httpClient, allowPrivateLAN, params.SubtitleAllowLoopback); err == nil {
 				params.SubtitlePath = dst
 				return params
 			}
@@ -2826,11 +3203,16 @@ func (s *transcodeSession) startProcessWithStagedLocked(startSeg int, caps *HWCa
 	ext := s.params.SegmentContainer
 	suffix := "." + ext
 
-	// Clean any stale .tmp files, old staged init_gen_*.mp4 files, and stale residual segments idx >= startSeg (H-10).
+	// Clean any stale .tmp files, old staged init_gen_*.mp4 files, stale playlists on live/segment-0 restarts,
+	// and stale residual segments idx >= startSeg (H-10).
 	if entries, err := os.ReadDir(s.workDir); err == nil {
 		for _, e := range entries {
 			name := e.Name()
 			if strings.HasSuffix(name, ".tmp") || strings.HasPrefix(name, "init_gen_") {
+				_ = os.Remove(filepath.Join(s.workDir, name))
+				continue
+			}
+			if (startSeg == 0 || s.params.IsLive) && (name == "live.m3u8" || name == "index.m3u8") {
 				_ = os.Remove(filepath.Join(s.workDir, name))
 				continue
 			}

@@ -182,18 +182,33 @@ func TestCompatDynamicHLSPerUserAudioTranscodeAndStreamLimits(t *testing.T) {
 		t.Fatalf("expected 403 for AudioCodec=aac when EnableAudioPlaybackTranscoding=false, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 2. Per-user SimultaneousStreamLimit=1 returns 429 when 1 slot is already occupied (even though global limit is 0).
-	release, ok := tcMgr.TryAcquireStreamSlot(1, "other-session-key")
+	// 2. Another user occupying a slot must NOT block viewer when global limit is 0 and viewer limit is 1.
+	releaseOther, ok := tcMgr.TryAcquireStreamSlotForUser("other-user-session", "another-user-id", 0, 1)
 	if !ok {
-		t.Fatal("failed to occupy stream slot")
+		t.Fatal("failed to occupy other user stream slot")
 	}
-	defer release()
+	defer releaseOther()
+
+	reqOther := withViewer(httptest.NewRequest(http.MethodGet, "/Videos/"+movID+"/hls/main/0.ts?VideoCodec=copy&AudioCodec=copy&PlaySessionId=ps-isolated&DeviceId=dev-isolated", nil))
+	recOther := httptest.NewRecorder()
+	router.ServeHTTP(recOther, reqOther)
+	if recOther.Code == http.StatusTooManyRequests {
+		t.Fatalf("expected another user's slot not to 429 viewer, got 429 body=%s", recOther.Body.String())
+	}
+	tcMgr.StopSessionsScoped(viewer.ID, "", "dev-isolated", false)
+
+	// 3. Viewer's own occupied slot enforces viewer's SimultaneousStreamLimit=1 (returns 429).
+	releaseViewer, ok := tcMgr.TryAcquireStreamSlotForUser("viewer-session-1", viewer.ID, 0, 1)
+	if !ok {
+		t.Fatal("failed to occupy viewer stream slot")
+	}
+	defer releaseViewer()
 
 	req2 := withViewer(httptest.NewRequest(http.MethodGet, "/Videos/"+movID+"/hls/main/0.ts?VideoCodec=copy&AudioCodec=copy&PlaySessionId=ps2", nil))
 	rec2 := httptest.NewRecorder()
 	router.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 when per-user SimultaneousStreamLimit=1 is occupied, got %d body=%s", rec2.Code, rec2.Body.String())
+		t.Fatalf("expected 429 when viewer's own SimultaneousStreamLimit=1 is occupied, got %d body=%s", rec2.Code, rec2.Body.String())
 	}
 }
 
@@ -258,3 +273,119 @@ func TestCollectionProviderItemsBlocksLibraryRestrictedUser(t *testing.T) {
 		t.Fatalf("expected 403 for library-restricted user on inaccessible BoxSet, got %d body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestCompatDynamicHLSVideoCodecNonePolicy(t *testing.T) {
+	if got := sanitizeCompatVideoCodec("none"); got != "none" {
+		t.Fatalf("sanitizeCompatVideoCodec(\"none\") = %q, want \"none\"", got)
+	}
+	if got := sanitizeCompatVideoCodec(" NONE "); got != "none" {
+		t.Fatalf("sanitizeCompatVideoCodec(\" NONE \") = %q, want \"none\"", got)
+	}
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := sqlite.Open(filepath.Join(tmp, "hls_vcodec_none.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	repo := sqlite.NewLibraryRepo(st)
+	userRepo := sqlite.NewUserRepo(st)
+	cfg := config.Default(filepath.Join(tmp, "data"))
+
+	libDir := filepath.Join(tmp, "movies")
+	if err := os.MkdirAll(libDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mediaFile := filepath.Join(libDir, "Concert.mkv")
+	if err := os.WriteFile(mediaFile, []byte("dummy-video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lib, err := repo.CreateLibrary(ctx, "Movies", "movies", []string{libDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	movID := guid.New()
+	if err := repo.UpsertItem(ctx, &sqlite.ItemRecord{
+		ID: movID, LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video", Name: "Concert", Path: mediaFile,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.UpsertMediaSourceAndStreams(ctx, movID, sqlite.MediaSourceRecord{
+		ID: movID, ItemID: movID, Name: "Concert", Path: mediaFile, Protocol: "File", Container: "mkv",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	audioOnlyPol := sqlite.DefaultUserPolicy(false)
+	audioOnlyPol.EnableMediaPlayback = true
+	audioOnlyPol.EnablePlaybackRemuxing = false
+	audioOnlyPol.EnableVideoPlaybackTranscoding = false
+	audioOnlyPol.EnableAudioPlaybackTranscoding = true
+	audioUser := &sqlite.UserRecord{
+		ID:     guid.New(),
+		Name:   "audio-transcode-only",
+		Policy: audioOnlyPol,
+		Config: sqlite.DefaultUserConfig(),
+	}
+	if err := userRepo.CreateUser(ctx, audioUser); err != nil {
+		t.Fatal(err)
+	}
+
+	videoOnlyPol := sqlite.DefaultUserPolicy(false)
+	videoOnlyPol.EnableMediaPlayback = true
+	videoOnlyPol.EnablePlaybackRemuxing = true
+	videoOnlyPol.EnableVideoPlaybackTranscoding = true
+	videoOnlyPol.EnableAudioPlaybackTranscoding = false
+	videoUser := &sqlite.UserRecord{
+		ID:     guid.New(),
+		Name:   "video-transcode-only",
+		Policy: videoOnlyPol,
+		Config: sqlite.DefaultUserConfig(),
+	}
+	if err := userRepo.CreateUser(ctx, videoUser); err != nil {
+		t.Fatal(err)
+	}
+
+	h := New(repo, nil, nil, nil, st, cfg)
+	h.SetUserRepo(userRepo)
+	defer h.Close()
+	tcMgr := transcode.NewManager(cfg)
+	defer tcMgr.Close()
+	h.SetTranscodeManager(tcMgr)
+	router := h.BuildRouter(AuthFuncs{})
+
+	withUser := func(u *sqlite.UserRecord, req *http.Request) *http.Request {
+		return req.WithContext(middleware.WithAuthContext(req.Context(), &middleware.AuthContext{User: u}))
+	}
+
+	// 1. User with audio transcoding enabled & video transcoding disabled succeeds with VideoCodec=none.
+	req := withUser(audioUser, httptest.NewRequest(http.MethodHead, "/Videos/"+movID+"/hls/main/0.ts?VideoCodec=none&AudioCodec=aac", nil))
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for VideoCodec=none when EnableAudioPlaybackTranscoding=true, EnableVideoPlaybackTranscoding=false, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "audio/mp2t" {
+		t.Fatalf("expected audio/mp2t Content-Type for VideoCodec=none, got %q", ct)
+	}
+
+	// 2. Same user requesting VideoCodec=h264 is still denied (403 video transcoding disabled).
+	reqV := withUser(audioUser, httptest.NewRequest(http.MethodHead, "/Videos/"+movID+"/hls/main/0.ts?VideoCodec=h264&AudioCodec=aac", nil))
+	recV := httptest.NewRecorder()
+	router.ServeHTTP(recV, reqV)
+	if recV.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for VideoCodec=h264 when EnableVideoPlaybackTranscoding=false, got %d body=%s", recV.Code, recV.Body.String())
+	}
+
+	// 3. User with audio transcoding disabled & video transcoding enabled is denied with VideoCodec=none.
+	reqDeny := withUser(videoUser, httptest.NewRequest(http.MethodHead, "/Videos/"+movID+"/hls/main/0.ts?VideoCodec=none&AudioCodec=aac", nil))
+	recDeny := httptest.NewRecorder()
+	router.ServeHTTP(recDeny, reqDeny)
+	if recDeny.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for VideoCodec=none when EnableAudioPlaybackTranscoding=false, got %d body=%s", recDeny.Code, recDeny.Body.String())
+	}
+}
+

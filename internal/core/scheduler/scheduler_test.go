@@ -318,3 +318,31 @@ func TestSchedulerPanicRecoveryAndStopAll(t *testing.T) {
 		t.Fatalf("expected Cancelled status after Start(ctx) shutdown, got %+v", lInfo.LastExecutionResult)
 	}
 }
+
+func TestSchedulerShutdownBlocksSubsequentTriggersAndRuns(t *testing.T) {
+	mgr := New(nil)
+	var runs atomic.Int32
+	mgr.Register(TaskDefinition{
+		ID:       "ev-task",
+		Name:     "Event Task",
+		Category: "Test",
+		Triggers: []TaskTriggerInfo{{Type: "SystemEventTrigger", SystemEvent: "LibraryChanged"}},
+		Run: func(ctx context.Context, _ func(float64)) error {
+			runs.Add(1)
+			return nil
+		},
+	})
+
+	if err := mgr.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if err := mgr.Run("ev-task"); err != context.Canceled {
+		t.Fatalf("expected context.Canceled from Run after Shutdown, got %v", err)
+	}
+	if triggered := mgr.TriggerBySystemEvent("LibraryChanged"); triggered != 0 {
+		t.Fatalf("expected 0 triggered tasks after Shutdown, got %d", triggered)
+	}
+	if runs.Load() != 0 {
+		t.Fatalf("expected task not to run after Shutdown, ran %d times", runs.Load())
+	}
+}

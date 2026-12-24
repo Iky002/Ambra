@@ -341,6 +341,7 @@ export function PluginsTab() {
 
   const [repoName, setRepoName] = useState('')
   const [repoUrl, setRepoUrl] = useState('')
+  const [repoPublicKeys, setRepoPublicKeys] = useState('')
   const [addingRepo, setAddingRepo] = useState(false)
   const [deletingRepoId, setDeletingRepoId] = useState<string | null>(null)
   const [catalogSearch, setCatalogSearch] = useState('')
@@ -413,12 +414,21 @@ export function PluginsTab() {
     e.preventDefault()
     const trimmedUrl = repoUrl.trim()
     if (!trimmedUrl) return
+    const parsedPublicKeys = repoPublicKeys
+      .split(/[\n,]+/)
+      .map((k) => k.trim())
+      .filter(Boolean)
     setAddingRepo(true)
     setFeedback(null)
     try {
-      await api.addMarketplaceRepository(repoName.trim() || trimmedUrl, trimmedUrl)
+      if (parsedPublicKeys.length > 0) {
+        await api.addMarketplaceRepository(repoName.trim() || trimmedUrl, trimmedUrl, parsedPublicKeys)
+      } else {
+        await api.addMarketplaceRepository(repoName.trim() || trimmedUrl, trimmedUrl)
+      }
       setRepoName('')
       setRepoUrl('')
+      setRepoPublicKeys('')
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['admin', 'marketplaceRepositories'] }),
         queryClient.invalidateQueries({ queryKey: ['admin', 'marketplaceCatalog'] }),
@@ -1212,7 +1222,10 @@ export function PluginsTab() {
       await embyFetch<void>(`/emby/Plugins/${encodeURIComponent(uninstallTarget.Id)}`, {
         method: 'DELETE',
       })
-      await queryClient.invalidateQueries({ queryKey: ['admin', 'plugins'] })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['admin', 'plugins'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin', 'marketplaceCatalog'] }),
+      ])
       setFeedback({
         type: 'success',
         message: t('admin.plugins.uninstalledSuccess', { name: uninstallTarget.Name }),
@@ -1307,38 +1320,65 @@ export function PluginsTab() {
               </h3>
             </div>
 
-            <form onSubmit={handleAddRepository} className="grid gap-2.5 sm:grid-cols-[1fr_2fr_auto]">
-              <input
-                type="text"
-                value={repoName}
-                onChange={(e) => setRepoName(e.target.value)}
-                placeholder={L('admin.plugins.marketplace.repoNamePlaceholder', '仓库名称', 'Repository name')}
-                className="rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
-              />
-              <input
-                type="url"
-                required
-                value={repoUrl}
-                onChange={(e) => setRepoUrl(e.target.value)}
-                placeholder={L(
-                  'admin.plugins.marketplace.repoUrlPlaceholder',
-                  'https://example.com/catalog.json',
-                  'https://example.com/catalog.json',
-                )}
-                className="rounded-xl border border-white/10 bg-black/40 px-3 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
-              />
-              <button
-                type="submit"
-                disabled={addingRepo || !repoUrl.trim()}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-400 disabled:opacity-60"
-              >
-                {addingRepo ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Plus className="h-3.5 w-3.5" />
-                )}
-                <span>{L('admin.plugins.marketplace.addRepoBtn', '添加仓库', 'Add Repository')}</span>
-              </button>
+            <form onSubmit={handleAddRepository} className="space-y-2.5">
+              <div className="grid gap-2.5 sm:grid-cols-[1fr_2fr_auto]">
+                <input
+                  type="text"
+                  value={repoName}
+                  onChange={(e) => setRepoName(e.target.value)}
+                  placeholder={L('admin.plugins.marketplace.repoNamePlaceholder', '仓库名称', 'Repository name')}
+                  className="rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                />
+                <input
+                  type="url"
+                  required
+                  value={repoUrl}
+                  onChange={(e) => setRepoUrl(e.target.value)}
+                  placeholder={L(
+                    'admin.plugins.marketplace.repoUrlPlaceholder',
+                    'https://example.com/catalog.json',
+                    'https://example.com/catalog.json',
+                  )}
+                  className="rounded-xl border border-white/10 bg-black/40 px-3 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                />
+                <button
+                  type="submit"
+                  disabled={addingRepo || !repoUrl.trim()}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-400 disabled:opacity-60"
+                >
+                  {addingRepo ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Plus className="h-3.5 w-3.5" />
+                  )}
+                  <span>{L('admin.plugins.marketplace.addRepoBtn', '添加仓库', 'Add Repository')}</span>
+                </button>
+              </div>
+              <div>
+                <label
+                  htmlFor="marketplace-repo-public-keys"
+                  className="mb-1 block text-[11px] font-medium text-zinc-400"
+                >
+                  {L(
+                    'admin.plugins.marketplace.publicKeysLabel',
+                    'Ed25519 签名公钥（可选，逗号或换行分隔）',
+                    'Ed25519 Public Keys (optional, comma or newline separated)',
+                  )}
+                </label>
+                <textarea
+                  id="marketplace-repo-public-keys"
+                  data-testid="marketplace-repo-public-keys"
+                  rows={2}
+                  value={repoPublicKeys}
+                  onChange={(e) => setRepoPublicKeys(e.target.value)}
+                  placeholder={L(
+                    'admin.plugins.marketplace.publicKeysPlaceholder',
+                    '粘贴 Base64 编码的 Ed25519 公钥，每行或用逗号分隔',
+                    'Paste base64 Ed25519 public keys, separated by newlines or commas',
+                  )}
+                  className="w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                />
+              </div>
             </form>
 
             {repositoriesQuery.isLoading ? (
@@ -1357,7 +1397,19 @@ export function PluginsTab() {
                     className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/8 bg-black/25 px-3 py-2"
                   >
                     <div className="min-w-0">
-                      <p className="truncate text-xs font-semibold text-zinc-200">{repo.name}</p>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <p className="truncate text-xs font-semibold text-zinc-200">{repo.name}</p>
+                        {(repo.public_keys?.length ?? 0) > 0 && (
+                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300 ring-1 ring-emerald-500/30">
+                            {L(
+                              'admin.plugins.marketplace.publicKeysCount',
+                              '{{count}} 个公钥',
+                              '{{count}} key(s)',
+                              { count: repo.public_keys!.length },
+                            )}
+                          </span>
+                        )}
+                      </div>
                       <p className="truncate font-mono text-[11px] text-zinc-500">{repo.url}</p>
                     </div>
                     <button
@@ -1396,6 +1448,30 @@ export function PluginsTab() {
                 />
               </div>
             </div>
+
+            {(catalogQuery.data?.errors?.length ?? 0) > 0 && (
+              <div
+                role="alert"
+                data-testid="marketplace-catalog-errors"
+                className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200"
+              >
+                <div className="flex items-center gap-2 font-semibold text-amber-300">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <span>
+                    {L(
+                      'admin.plugins.marketplace.repoErrorsTitle',
+                      '部分插件仓库拉取失败',
+                      'Some plugin repositories failed to load',
+                    )}
+                  </span>
+                </div>
+                <ul className="mt-1.5 list-disc space-y-1 pl-5 text-[11px] text-amber-100/90">
+                  {catalogQuery.data!.errors!.map((errMsg, idx) => (
+                    <li key={`${idx}-${errMsg}`}>{errMsg}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
             {catalogQuery.isLoading ? (
               <div className="flex h-40 items-center justify-center rounded-2xl border border-white/8 bg-white/[0.02]">

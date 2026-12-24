@@ -300,3 +300,132 @@ func TestAutoDownloadSubtitlesEpisodeSeriesHydrationAndSkipFlags(t *testing.T) {
 		t.Fatalf("expected S1E1, got S%dE%d", q.SeasonNumber, q.EpisodeNumber)
 	}
 }
+
+func TestPersistAutoDownloadedSubtitle_PopulatesRealMediaSourceAndSkipsEmptyPath(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	store, err := sqlite.Open(filepath.Join(tmp, "autosub_ms.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	cfg := config.Default(filepath.Join(tmp, "data"))
+	libRepo := sqlite.NewLibraryRepo(store)
+	userRepo := sqlite.NewUserRepo(store)
+
+	lib, err := libRepo.CreateLibrary(ctx, "Movies", "movies", []string{tmp})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Movie with real path & container, but NO pre-existing item_media_sources row.
+	movieID := guid.New()
+	moviePath := filepath.Join(tmp, "NoSourceMovie.mkv")
+	movieRec := &sqlite.ItemRecord{
+		ID:        movieID,
+		LibraryID: lib.ID,
+		ParentID:  lib.ID,
+		Type:      "Movie",
+		MediaType: "Video",
+		Name:      "NoSourceMovie",
+		SortName:  "nosourcemovie",
+		Path:      moviePath,
+		Container: "mkv",
+	}
+	if err := libRepo.UpsertItem(ctx, movieRec); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Movie with EMPTY path and NO pre-existing item_media_sources row -> must be skipped!
+	emptyPathID := guid.New()
+	emptyPathRec := &sqlite.ItemRecord{
+		ID:        emptyPathID,
+		LibraryID: lib.ID,
+		ParentID:  lib.ID,
+		Type:      "Movie",
+		MediaType: "Video",
+		Name:      "PhantomMovie",
+		SortName:  "phantommovie",
+		Path:      "",
+		Container: "",
+	}
+	if err := libRepo.UpsertItem(ctx, emptyPathRec); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := userRepo.SetServerConfig(ctx, "encoding_subtitle_options", `{"DownloadMovieSubtitles":true,"DownloadEpisodeSubtitles":false,"DownloadLanguages":["zh-CN"]}`); err != nil {
+		t.Fatal(err)
+	}
+	prov := &captureSubProvider{}
+	reg := plugins.NewRegistry()
+	reg.Register(prov)
+
+	if err := runAutoDownloadSubtitles(ctx, store, libRepo, userRepo, reg, cfg, nil); err != nil {
+		t.Fatalf("runAutoDownloadSubtitles: %v", err)
+	}
+
+	// Verify real-path movie created a valid item_media_sources row with rec.Path and rec.Container
+	sources, err := libRepo.GetMediaSourcesByItemID(ctx, movieID)
+	if err != nil {
+		t.Fatalf("GetMediaSourcesByItemID(movie): %v", err)
+	}
+	if len(sources) != 1 {
+		t.Fatalf("expected 1 media source for movie with real path, got %d", len(sources))
+	}
+	if sources[0].Path != moviePath || sources[0].Container != "mkv" {
+		t.Fatalf("expected populated path=%q container=%q, got path=%q container=%q", moviePath, "mkv", sources[0].Path, sources[0].Container)
+	}
+	if len(sources[0].Streams) != 1 || sources[0].Streams[0].StreamType != "Subtitle" {
+		t.Fatalf("expected 1 subtitle stream attached to media source, got %+v", sources[0].Streams)
+	}
+
+	// Verify empty-path movie was skipped (neither searched nor inserted phantom media source)
+	gotQueries := prov.snapshot()
+	if len(gotQueries) != 1 || gotQueries[0].ItemID != movieID {
+		t.Fatalf("expected only real-path movie searched, got %+v", gotQueries)
+	}
+
+	// Direct call to persistAutoDownloadedSubtitle with empty rec.Path must also skip without inserting phantom rows
+	if resolvedID, err := persistAutoDownloadedSubtitle(ctx, store, cfg, emptyPathRec, "", "zh-CN", "srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nHi\n")); err != nil || resolvedID != "" {
+		t.Fatalf("direct persistAutoDownloadedSubtitle on empty path returned id=%q err=%v", resolvedID, err)
+	}
+	var msCount, streamCount int
+	if err := store.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM item_media_sources WHERE item_id = ?`, emptyPathID).Scan(&msCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM item_media_streams WHERE item_id = ?`, emptyPathID).Scan(&streamCount); err != nil {
+		t.Fatal(err)
+	}
+	if msCount != 0 || streamCount != 0 {
+		t.Fatalf("expected 0 phantom media sources/streams for empty-path item, got ms=%d streams=%d", msCount, streamCount)
+	}
+
+	// Verify persistAutoDownloadedSubtitle returns an existing non-itemID media source ID so subsequent languages reuse it without FK errors
+	altMovieID := guid.New()
+	altMSID := "ms-external-" + guid.New()
+	altRec := &sqlite.ItemRecord{
+		ID: altMovieID, LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video",
+		Name: "Alt MS Movie", Path: moviePath, Container: "mkv",
+	}
+	if err := libRepo.UpsertItem(ctx, altRec); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Writer.ExecContext(ctx,
+		`INSERT INTO item_media_sources (id, item_id, name, path, protocol, container) VALUES (?, ?, 'Alt', ?, 'File', 'mkv')`,
+		altMSID, altMovieID, moviePath,
+	); err != nil {
+		t.Fatal(err)
+	}
+	resolvedID, err := persistAutoDownloadedSubtitle(ctx, store, cfg, altRec, "", "en", "srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nHello\n"))
+	if err != nil {
+		t.Fatalf("persistAutoDownloadedSubtitle(existing alt ms): %v", err)
+	}
+	if resolvedID != altMSID {
+		t.Fatalf("expected resolvedMSID=%q, got %q", altMSID, resolvedID)
+	}
+	if resolvedID2, err := persistAutoDownloadedSubtitle(ctx, store, cfg, altRec, resolvedID, "zh-CN", "srt", []byte("1\n00:00:01,000 --> 00:00:02,000\n你好\n")); err != nil || resolvedID2 != altMSID {
+		t.Fatalf("second language persist failed: id=%q err=%v", resolvedID2, err)
+	}
+}
+

@@ -21,11 +21,17 @@ func TestEffectiveHLSQuotaHelpers(t *testing.T) {
 	if got := effectiveStreamLimit(4, 1); got != 1 {
 		t.Fatalf("effectiveStreamLimit(4, 1) = %d, want 1", got)
 	}
+	if got := effectiveStreamLimit(1, 4); got != 1 {
+		t.Fatalf("effectiveStreamLimit(1, 4) = %d, want 1", got)
+	}
 	if got := effectiveStreamLimit(4, 0); got != 4 {
 		t.Fatalf("effectiveStreamLimit(4, 0) = %d, want 4", got)
 	}
 	if got := effectiveRemoteBitrateLimit(5_000_000, 1_200_000); got != 1_200_000 {
 		t.Fatalf("effectiveRemoteBitrateLimit(5M, 1.2M) = %d, want 1.2M", got)
+	}
+	if got := effectiveRemoteBitrateLimit(1_200_000, 5_000_000); got != 1_200_000 {
+		t.Fatalf("effectiveRemoteBitrateLimit(1.2M, 5M) = %d, want 1.2M", got)
 	}
 	if got := effectiveRemoteBitrateLimit(5_000_000, 0); got != 5_000_000 {
 		t.Fatalf("effectiveRemoteBitrateLimit(5M, 0) = %d, want 5M", got)
@@ -108,23 +114,65 @@ func TestPerUserHLSRateAndStreamLimits(t *testing.T) {
 		t.Fatalf("expected BANDWIDTH clamped to per-user 1200000, got:\n%s", body)
 	}
 
-	// 2. Per-user SimultaneousStreamLimit=1 returns 429 when 1 slot is occupied
-	release, ok := mgr.TryAcquireStreamSlot(1, "occupied-hls-session")
+	// 2. Per-user SimultaneousStreamLimit=1 isolation: User B holding 1 slot does NOT block u
+	relOther, okOther := mgr.TryAcquireStreamSlotForUser("occupied-other-user", "user-b", 0, 1)
+	if !okOther {
+		t.Fatal("failed to hold user-b slot")
+	}
+	reqIso := httptest.NewRequest(http.MethodGet, "/Videos/"+item.ID+"/master.m3u8?PlaySessionId=ps-iso", nil)
+	reqIso.RemoteAddr = "127.0.0.1:55502"
+	reqIso = withUser(reqIso)
+	recIso := httptest.NewRecorder()
+	mux.ServeHTTP(recIso, reqIso)
+	if recIso.Code != http.StatusOK {
+		relOther()
+		t.Fatalf("expected 200 when only another user holds a slot, got %d body=%s", recIso.Code, recIso.Body.String())
+	}
+	relOther()
+
+	// 3. Per-user SimultaneousStreamLimit=1 returns 429 when u's own slot is occupied
+	release, ok := mgr.TryAcquireStreamSlotForUser("occupied-hls-session", u.ID, 0, 1)
 	if !ok {
 		t.Fatal("failed to hold slot")
 	}
-	defer release()
-
 	req2 := httptest.NewRequest(http.MethodGet, "/Videos/"+item.ID+"/main.m3u8?PlaySessionId=ps-user-2", nil)
 	req2.RemoteAddr = "127.0.0.1:55502"
 	req2 = withUser(req2)
 	rec2 := httptest.NewRecorder()
 	mux.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusTooManyRequests {
+		release()
 		t.Fatalf("expected 429 when per-user SimultaneousStreamLimit=1 is occupied, got %d body=%s", rec2.Code, rec2.Body.String())
 	}
+	release()
 
-	// 3. Default regular user (EnableVideoPlaybackTranscoding=false) gets 403 on HLS transcode
+	// 4. Stricter globalLimit=1 cannot be bypassed even when userLimit=5 > globalLimit
+	cfg.Update(func(c *config.Config) {
+		c.SimultaneousStreamLimit = 1
+	})
+	pol.SimultaneousStreamLimit = 5
+	if err := userRepo.UpdateUserPolicy(ctx, u.ID, pol); err != nil {
+		t.Fatal(err)
+	}
+	u.Policy = pol
+	relGlobal, okGlobal := mgr.TryAcquireStreamSlotForUser("user-b-global", "user-b", 1, 0)
+	if !okGlobal {
+		t.Fatal("failed to hold global slot")
+	}
+	reqGlob := httptest.NewRequest(http.MethodGet, "/Videos/"+item.ID+"/main.m3u8?PlaySessionId=ps-glob", nil)
+	reqGlob.RemoteAddr = "127.0.0.1:55503"
+	reqGlob = withUser(reqGlob)
+	recGlob := httptest.NewRecorder()
+	mux.ServeHTTP(recGlob, reqGlob)
+	relGlobal()
+	if recGlob.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 when global SimultaneousStreamLimit=1 is full despite userLimit=5, got %d body=%s", recGlob.Code, recGlob.Body.String())
+	}
+	cfg.Update(func(c *config.Config) {
+		c.SimultaneousStreamLimit = 0
+	})
+
+	// 5. Default regular user (EnableVideoPlaybackTranscoding=false) gets 403 on HLS transcode
 	reqDefault := httptest.NewRequest(http.MethodGet, "/Videos/"+item.ID+"/master.m3u8?VideoCodec=h264", nil)
 	reqDefault = reqDefault.WithContext(middleware.WithAuthContext(reqDefault.Context(), &middleware.AuthContext{User: defaultUser}))
 	recDefault := httptest.NewRecorder()

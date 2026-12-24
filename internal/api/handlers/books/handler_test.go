@@ -840,3 +840,57 @@ func TestBooksFailClosedAndResourceExtPrecheck(t *testing.T) {
 	}
 }
 
+func TestBooksEmptyLibraryIDPathContainment(t *testing.T) {
+	env := setupBookTestEnv(t)
+	ctx := context.Background()
+
+	// 1. Book with LibraryID == "" pointing OUTSIDE all registered libraries must be rejected with 403 (even for admin).
+	outsideDir := t.TempDir()
+	outsidePath := filepath.Join(outsideDir, "secret.pdf")
+	if err := os.WriteFile(outsidePath, []byte("%PDF-1.4\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outsideBook := &sqlite.ItemRecord{
+		ID:        guid.New(),
+		LibraryID: "",
+		ParentID:  "",
+		Type:      "Book",
+		MediaType: "Book",
+		Name:      "Outside Book",
+		Path:      outsidePath,
+		Container: "pdf",
+	}
+	if err := env.repo.UpsertItem(ctx, outsideBook); err != nil {
+		t.Fatal(err)
+	}
+	if rr := env.doReq(http.MethodGet, "/Books/"+outsideBook.ID+"/File", env.adminUser.ID, ""); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for book with empty LibraryID outside all libraries, got %d (%s)", rr.Code, rr.Body.String())
+	}
+
+	// 2. Book with LibraryID == "" pointing INSIDE a registered library is allowed.
+	insidePath := filepath.Join(env.lib.Paths[0], "unlinked-inside.pdf")
+	if err := os.WriteFile(insidePath, []byte("%PDF-1.4\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	insideBook := &sqlite.ItemRecord{
+		ID:        guid.New(),
+		LibraryID: "",
+		ParentID:  "",
+		Type:      "Book",
+		MediaType: "Book",
+		Name:      "Inside Book",
+		Path:      insidePath,
+		Container: "pdf",
+	}
+	if err := env.repo.UpsertItem(ctx, insideBook); err != nil {
+		t.Fatal(err)
+	}
+	if rr := env.doReq(http.MethodGet, "/Books/"+insideBook.ID+"/File", env.adminUser.ID, ""); rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 for admin on empty-LibraryID book inside registered library, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	// 3. Non-admin without access to that library must still be denied (403).
+	if rr := env.doReq(http.MethodGet, "/Books/"+insideBook.ID+"/File", env.blockedUser.ID, ""); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for library-restricted user on empty-LibraryID book inside forbidden library, got %d (%s)", rr.Code, rr.Body.String())
+	}
+}
+

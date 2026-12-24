@@ -426,8 +426,9 @@ func buildMediaPlaylist(p PlaylistParams, isLive bool) string {
 	if durSec <= 0 && p.DurationTicks > 0 {
 		durSec = float64(p.DurationTicks) / float64(TicksPerSecond)
 	}
-	// Fallback for unknown duration (e.g., live stream or unprobed media): 1 segment
-	if durSec <= 0 {
+	// Live streams must never pre-declare fake future segments from a placeholder duration.
+	// Fallback for live or unknown duration (e.g., unprobed media): 1 initial segment.
+	if isLive || durSec <= 0 {
 		durSec = float64(segDur)
 	}
 
@@ -472,6 +473,83 @@ func buildMediaPlaylist(p PlaylistParams, isLive bool) string {
 		b.WriteString("#EXT-X-ENDLIST\n")
 	}
 	return b.String()
+}
+
+// RewriteLiveMediaPlaylist rewrites an FFmpeg-generated live HLS media playlist so that
+// segment filenames and fMP4 init URIs are prefixed with segmentBaseURL (plus optional query),
+// #EXT-X-ENDLIST is stripped, and VOD playlist types are normalized to EVENT.
+func RewriteLiveMediaPlaylist(rawPlaylist, segmentBaseURL string, query url.Values) string {
+	queryStr := encodeQuery(query)
+	lines := strings.Split(strings.ReplaceAll(rawPlaylist, "\r\n", "\n"), "\n")
+	var b strings.Builder
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if strings.EqualFold(line, "#EXT-X-ENDLIST") {
+			continue
+		}
+		if strings.EqualFold(line, "#EXT-X-PLAYLIST-TYPE:VOD") {
+			b.WriteString("#EXT-X-PLAYLIST-TYPE:EVENT\n")
+			continue
+		}
+		if strings.HasPrefix(line, "#EXT-X-MAP:") {
+			b.WriteString(rewriteEXTXMapURI(line, segmentBaseURL, queryStr))
+			b.WriteByte('\n')
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			b.WriteString(line)
+			b.WriteByte('\n')
+			continue
+		}
+		segFile := line
+		if qIdx := strings.IndexByte(segFile, '?'); qIdx >= 0 {
+			segFile = segFile[:qIdx]
+		}
+		if slashIdx := strings.LastIndexAny(segFile, `/\`); slashIdx >= 0 {
+			segFile = segFile[slashIdx+1:]
+		}
+		if segFile == "" || segFile == "." || segFile == ".." {
+			continue
+		}
+		target := segmentBaseURL + segFile
+		if queryStr != "" {
+			target += "?" + queryStr
+		}
+		b.WriteString(target)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func rewriteEXTXMapURI(line, segmentBaseURL, queryStr string) string {
+	const prefix = `URI="`
+	idx := strings.Index(line, prefix)
+	if idx < 0 {
+		return line
+	}
+	rest := line[idx+len(prefix):]
+	endIdx := strings.IndexByte(rest, '"')
+	if endIdx < 0 {
+		return line
+	}
+	uri := rest[:endIdx]
+	if qIdx := strings.IndexByte(uri, '?'); qIdx >= 0 {
+		uri = uri[:qIdx]
+	}
+	if slashIdx := strings.LastIndexAny(uri, `/\`); slashIdx >= 0 {
+		uri = uri[slashIdx+1:]
+	}
+	if strings.HasPrefix(uri, "init_gen_") && strings.HasSuffix(uri, ".mp4") {
+		uri = "init.mp4"
+	}
+	target := segmentBaseURL + uri
+	if queryStr != "" {
+		target += "?" + queryStr
+	}
+	return line[:idx+len(prefix)] + sanitizeHLSAttr(target) + rest[endIdx:]
 }
 
 func hlsCodecsAttr(videoCodec, audioCodec string) string {

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ambra-media/ambra/internal/api/dto"
 	"github.com/ambra-media/ambra/internal/api/middleware"
@@ -250,3 +251,130 @@ func TestSmartPlaylistPopulatesItemCountAndWatchlistPagination(t *testing.T) {
 		t.Fatalf("unexpected paginated watchlist: total=%d items=%+v", wlResp.TotalRecordCount, wlResp.Items)
 	}
 }
+
+func TestSmartPlaylistSQLPushdownPast2000Rows(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := sqlite.Open(filepath.Join(tmp, "smart_2000.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	repo := sqlite.NewLibraryRepo(st)
+	userRepo := sqlite.NewUserRepo(st)
+	cfg := config.Default(tmp)
+
+	lib, err := repo.CreateLibrary(ctx, "Huge", "mixed", []string{tmp})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Bulk-insert 2,050 noise movies from year 1990 added 60 days ago with sort_name "aaa_..."
+	// so they would completely fill the old 2,000-row Go post-fetch cap when sorted ascending!
+	now := time.Now().UTC().Unix()
+	oldTS := now - 60*86400
+	tx, err := st.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO items (
+			id, internal_id, library_id, parent_id, type, media_type, is_folder, is_strm,
+			name, sort_name, sort_key, production_year, etag, extra_type, extra_json, date_created, date_modified
+		) VALUES (?, ?, ?, ?, 'Movie', 'Video', 0, 0, ?, ?, ?, 1990, 'e', '', '{}', ?, ?)
+	`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	for i := 0; i < 2050; i++ {
+		id := guid.New()
+		name := "AAA Noise"
+		sortName := "aaa_noise"
+		if _, err := stmt.ExecContext(ctx, id, i+1, lib.ID, lib.ID, name, sortName, sortName, oldTS, oldTS); err != nil {
+			_ = stmt.Close()
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Insert 5 recent target items with sort_name "zzz_..." (after all 2,050 noise rows!)
+	// mixing Book + Movie + Episode to exercise multi-MediaTypes ("Movie", "Book") + YearFrom + YearTo + AddedWithinDays.
+	y2023, y2024, y2026 := 2023, 2024, 2026
+	targets := []*sqlite.ItemRecord{
+		{ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video", Name: "ZZZ Movie 2023", SortName: "zzz_1", ProductionYear: &y2023},
+		{ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video", Name: "ZZZ Movie 2024", SortName: "zzz_2", ProductionYear: &y2024},
+		{ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID, Type: "Book", MediaType: "Book", Name: "ZZZ Book 2024", SortName: "zzz_3", ProductionYear: &y2024},
+		// Excluded by YearTo=2024:
+		{ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video", Name: "ZZZ Future 2026", SortName: "zzz_4", ProductionYear: &y2026},
+		// Excluded by MediaTypes=["Movie","Book"]:
+		{ID: guid.New(), LibraryID: lib.ID, ParentID: lib.ID, Type: "Episode", MediaType: "Video", Name: "ZZZ Ep 2024", SortName: "zzz_5", ProductionYear: &y2024},
+	}
+	for _, rec := range targets {
+		if err := repo.UpsertItem(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	user := &sqlite.UserRecord{
+		ID: guid.New(), Name: "admin", IsAdmin: true,
+		Policy: sqlite.DefaultUserPolicy(true), Config: sqlite.DefaultUserConfig(),
+	}
+	if err := userRepo.CreateUser(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+
+	h := New(repo, cfg)
+	h.SetStore(st)
+	h.SetUserRepo(userRepo)
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, AuthFuncs{})
+
+	withUser := func(req *http.Request) *http.Request {
+		return req.WithContext(middleware.WithAuthContext(req.Context(), &middleware.AuthContext{User: user}))
+	}
+
+	createBody := `{
+		"Name": "Recent Movies & Books",
+		"Rule": {
+			"MediaTypes": ["Movie", "Book"],
+			"YearFrom": 2023,
+			"YearTo": 2024,
+			"AddedWithinDays": 7,
+			"SortBy": "SortName",
+			"SortOrder": "Ascending",
+			"Limit": 50
+		}
+	}`
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, withUser(httptest.NewRequest(http.MethodPost, "/api/smart-playlists", strings.NewReader(createBody))))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/smart-playlists status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var created SmartPlaylist
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.ItemCount != 3 {
+		t.Fatalf("expected ItemCount=3 past 2050 noise rows, got %d", created.ItemCount)
+	}
+
+	itemsRec := httptest.NewRecorder()
+	mux.ServeHTTP(itemsRec, withUser(httptest.NewRequest(http.MethodGet, "/api/smart-playlists/"+created.ID+"/items", nil)))
+	if itemsRec.Code != http.StatusOK {
+		t.Fatalf("GET smart playlist items status=%d body=%s", itemsRec.Code, itemsRec.Body.String())
+	}
+	var itemsResp dto.QueryResult[dto.BaseItemDto]
+	if err := json.Unmarshal(itemsRec.Body.Bytes(), &itemsResp); err != nil {
+		t.Fatal(err)
+	}
+	if itemsResp.TotalRecordCount != 3 || len(itemsResp.Items) != 3 {
+		t.Fatalf("expected 3 matching items past 2050 noise rows, got total=%d len=%d", itemsResp.TotalRecordCount, len(itemsResp.Items))
+	}
+}
+

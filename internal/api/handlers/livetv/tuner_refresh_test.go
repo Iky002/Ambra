@@ -819,3 +819,57 @@ func TestLiveTVHLSCaseInsensitiveAndUnquotedURIAndStreamSlots(t *testing.T) {
 	relOccupied()
 }
 
+func TestInlineM3UTunerHostMetadataUpdatePreservesImportedChannelCount(t *testing.T) {
+	h, mux, _, _ := setupLiveTVTest(t)
+	defer h.Close()
+
+	inlineM3U := strings.Join([]string{
+		"#EXTM3U",
+		`#EXTINF:-1 tvg-id="news1" tvg-chno="1",News One`,
+		"https://93.184.216.34/live/news1.ts",
+		`#EXTINF:-1 tvg-id="sports2" tvg-chno="2",Sports Two`,
+		"https://93.184.216.34/live/sports2.ts",
+	}, "\n")
+
+	// 1. Create inline M3U TunerHost with 2 channels.
+	recCreate := doJSON(t, mux, http.MethodPost, "/LiveTv/TunerHosts", map[string]any{
+		"Type":         "m3u",
+		"FriendlyName": "Inline IPTV",
+		"M3UContent":   inlineM3U,
+		"TunerCount":   2,
+	})
+	if recCreate.Code != http.StatusOK {
+		t.Fatalf("create inline tuner host status=%d body=%s", recCreate.Code, recCreate.Body.String())
+	}
+	var created TunerHostInfo
+	if err := json.Unmarshal(recCreate.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.ImportedChannelCount != 2 {
+		t.Fatalf("expected initial ImportedChannelCount=2, got %d", created.ImportedChannelCount)
+	}
+
+	// 2. Update metadata (FriendlyName, TunerCount) with Url="" and M3UContent="" -> must preserve ImportedChannelCount=2!
+	recUpdate := doJSON(t, mux, http.MethodPost, "/LiveTv/TunerHosts", map[string]any{
+		"Id":           created.Id,
+		"Type":         "m3u",
+		"FriendlyName": "Inline IPTV Renamed",
+		"Url":          "",
+		"M3UContent":   "",
+		"TunerCount":   4,
+	})
+	if recUpdate.Code != http.StatusOK {
+		t.Fatalf("update inline tuner host status=%d body=%s", recUpdate.Code, recUpdate.Body.String())
+	}
+	var updated TunerHostInfo
+	if err := json.Unmarshal(recUpdate.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.ImportedChannelCount != 2 {
+		t.Fatalf("expected ImportedChannelCount=2 preserved on metadata update, got %d", updated.ImportedChannelCount)
+	}
+	if updated.FriendlyName != "Inline IPTV Renamed" || updated.TunerCount != 4 {
+		t.Fatalf("expected updated metadata persisted, got %+v", updated)
+	}
+}
+

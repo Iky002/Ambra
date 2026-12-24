@@ -152,4 +152,44 @@ describe('WatchTogetherDrawer', () => {
       expect(onPartyChange).toHaveBeenCalledWith(joinedParty)
     })
   })
+
+  it('displays MemberNames for other party members and falls back to uid when absent', async () => {
+    const partyWithNames: Party = {
+      Id: 'party-303',
+      Name: 'Weekend Watch',
+      HostUserId: 'uid-alice',
+      Members: ['uid-alice', 'uid-bob', 'uid-me'],
+      MemberNames: {
+        'uid-alice': 'Alice',
+      },
+      IsPublic: true,
+      State: {
+        ItemId: 'movie-1',
+        PositionTicks: 0,
+        IsPaused: false,
+        PlaybackRate: 1,
+        UpdatedAt: new Date().toISOString(),
+      },
+      DateCreated: new Date().toISOString(),
+    }
+    vi.spyOn(api, 'getParty').mockResolvedValue(partyWithNames)
+
+    render(
+      <I18nProvider initialLocale="en-US">
+        <WatchTogetherDrawer
+          open
+          onClose={vi.fn()}
+          itemId="movie-1"
+          itemName="Movie"
+          currentUserId="uid-me"
+          activeParty={partyWithNames}
+          onPartyChange={vi.fn()}
+        />
+      </I18nProvider>,
+    )
+
+    expect(await screen.findByText(/★ Alice/)).toBeInTheDocument()
+    expect(screen.getByText('uid-bob')).toBeInTheDocument()
+    expect(screen.getByText('You')).toBeInTheDocument()
+  })
 })

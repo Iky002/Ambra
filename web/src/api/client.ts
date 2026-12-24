@@ -161,7 +161,7 @@ export function buildEmbyAuthHeader(token?: string): string {
     'Client="Ambra Web"',
     'Device="Web Browser"',
     `DeviceId="${deviceId}"`,
-    'Version="0.19.8"',
+    'Version="0.19.9"',
   ]
   if (token) {
     parts.push(`Token="${token}"`)
@@ -2370,10 +2370,12 @@ export const api = {
     return res?.repositories ?? []
   },
 
-  addMarketplaceRepository: (name: string, url: string) =>
+  addMarketplaceRepository: (name: string, url: string, publicKeys?: string[]) =>
     embyFetch<{ repository: MarketplaceRepository }>('/emby/Plugins/Marketplace/Repositories', {
       method: 'POST',
-      body: JSON.stringify({ name, url }),
+      body: JSON.stringify(
+        publicKeys && publicKeys.length > 0 ? { name, url, public_keys: publicKeys } : { name, url },
+      ),
     }),
 
   deleteMarketplaceRepository: (id: string) =>

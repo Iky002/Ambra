@@ -493,7 +493,7 @@ export function UsersTab() {
             const isSelf = u.Id === auth?.userId
             const isAdminUser = Boolean(u.Policy?.IsAdministrator)
             const isDisabled = Boolean(u.Policy?.IsDisabled)
-            const allFolders = u.Policy?.EnableAllFolders ?? true
+            const allFolders = isAdminUser || (u.Policy?.EnableAllFolders ?? true)
             const folderCount = u.Policy?.EnabledFolders?.length ?? 0
 
             return (
@@ -570,7 +570,7 @@ export function UsersTab() {
                       : t('admin.users.downloadDeny')}
                   </span>
                   <span className="rounded-md bg-white/[0.04] px-2 py-0.5">
-                    {u.Policy?.EnableContentDeletion
+                    {isAdminUser || Boolean(u.Policy?.EnableContentDeletion)
                       ? t('admin.users.deleteAllow')
                       : t('admin.users.deleteDeny')}
                   </span>

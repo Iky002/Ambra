@@ -227,6 +227,12 @@ func (h *Handler) callerPolicy(r *http.Request) (*dto.UserPolicy, string, bool) 
 }
 
 func effectiveStreamLimit(globalLimit, userLimit int) int {
+	if globalLimit > 0 && userLimit > 0 {
+		if userLimit < globalLimit {
+			return userLimit
+		}
+		return globalLimit
+	}
 	if userLimit > 0 {
 		return userLimit
 	}
@@ -234,10 +240,38 @@ func effectiveStreamLimit(globalLimit, userLimit int) int {
 }
 
 func effectiveRemoteBitrateLimit(globalLimit, userLimit int) int {
+	if globalLimit > 0 && userLimit > 0 {
+		if userLimit < globalLimit {
+			return userLimit
+		}
+		return globalLimit
+	}
 	if userLimit > 0 {
 		return userLimit
 	}
 	return globalLimit
+}
+
+func (h *Handler) checkAudioItemTypeAllowed(w http.ResponseWriter, r *http.Request, itemID string) bool {
+	if h.repo == nil {
+		return true
+	}
+	rec, recErr := h.repo.GetItemRecordByID(r.Context(), itemID)
+	if errors.Is(recErr, sqlite.ErrNotFound) {
+		httpx.Error(w, http.StatusNotFound, "audio item not found")
+		return false
+	}
+	if recErr != nil {
+		slog.Error("failed to load audio item", "item_id", itemID, "error", recErr)
+		httpx.Error(w, http.StatusInternalServerError, "failed to resolve audio path")
+		return false
+	}
+	if rec != nil && (strings.EqualFold(rec.Type, "Book") || strings.EqualFold(rec.MediaType, "Book") ||
+		strings.EqualFold(rec.Type, "Photo") || strings.EqualFold(rec.MediaType, "Photo")) {
+		httpx.Error(w, http.StatusForbidden, "book and photo items cannot be streamed via audio endpoint")
+		return false
+	}
+	return true
 }
 
 func (h *Handler) canPlayMedia(r *http.Request) bool {
@@ -443,11 +477,12 @@ func (h *Handler) handleDirectStream(w http.ResponseWriter, r *http.Request) {
 			globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
 		}
 		userLimit := 0
-		if pol, _, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
+		pol, callerID, isAdmin := h.callerPolicy(r)
+		if !isAdmin && pol != nil {
 			userLimit = pol.SimultaneousStreamLimit
 		}
-		if limit := effectiveStreamLimit(globalLimit, userLimit); limit > 0 {
-			releaseSlot, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, h.audioDirectStreamSlotKey(r, q, itemID))
+		if globalLimit > 0 || userLimit > 0 {
+			releaseSlot, allowed := h.transcodeMgr.TryAcquireStreamSlotForUser(h.audioDirectStreamSlotKey(r, q, itemID), callerID, globalLimit, userLimit)
 			if !allowed {
 				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
 				return
@@ -481,22 +516,8 @@ func (h *Handler) handleUniversal(w http.ResponseWriter, r *http.Request, urlExt
 		httpx.Error(w, http.StatusForbidden, "access denied")
 		return
 	}
-	if h.repo != nil {
-		rec, recErr := h.repo.GetItemRecordByID(r.Context(), itemID)
-		if errors.Is(recErr, sqlite.ErrNotFound) {
-			httpx.Error(w, http.StatusNotFound, "audio item not found")
-			return
-		}
-		if recErr != nil {
-			slog.Error("failed to load audio item", "item_id", itemID, "error", recErr)
-			httpx.Error(w, http.StatusInternalServerError, "failed to resolve audio path")
-			return
-		}
-		if rec != nil && (strings.EqualFold(rec.Type, "Book") || strings.EqualFold(rec.MediaType, "Book") ||
-			strings.EqualFold(rec.Type, "Photo") || strings.EqualFold(rec.MediaType, "Photo")) {
-			httpx.Error(w, http.StatusForbidden, "book and photo items cannot be streamed via audio endpoint")
-			return
-		}
+	if !h.checkAudioItemTypeAllowed(w, r, itemID) {
+		return
 	}
 	q := httpx.ParseQuery(r)
 	mediaPath, srcBitrate, srcContainer, err := h.resolveAudioPath(r.Context(), itemID, q.Get("MediaSourceId"))
@@ -580,11 +601,12 @@ func (h *Handler) handleUniversal(w http.ResponseWriter, r *http.Request, urlExt
 				globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
 			}
 			userLimit := 0
-			if pol, _, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
+			pol, callerID, isAdmin := h.callerPolicy(r)
+			if !isAdmin && pol != nil {
 				userLimit = pol.SimultaneousStreamLimit
 			}
-			if limit := effectiveStreamLimit(globalLimit, userLimit); limit > 0 {
-				releaseSlot, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, h.audioDirectStreamSlotKey(r, q, itemID))
+			if globalLimit > 0 || userLimit > 0 {
+				releaseSlot, allowed := h.transcodeMgr.TryAcquireStreamSlotForUser(h.audioDirectStreamSlotKey(r, q, itemID), callerID, globalLimit, userLimit)
 				if !allowed {
 					httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
 					return
@@ -709,18 +731,19 @@ func (h *Handler) streamTranscodeAudioWithHeaders(w http.ResponseWriter, r *http
 			globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
 		}
 		userLimit := 0
-		if pol, _, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
+		pol, callerID, isAdmin := h.callerPolicy(r)
+		if !isAdmin && pol != nil {
 			userLimit = pol.SimultaneousStreamLimit
 		}
-		if limit := effectiveStreamLimit(globalLimit, userLimit); limit > 0 {
+		if globalLimit > 0 || userLimit > 0 {
 			if h.transcodeMgr != nil {
-				releaseSlot, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, "")
+				releaseSlot, allowed := h.transcodeMgr.TryAcquireStreamSlotForUser("", callerID, globalLimit, userLimit)
 				if !allowed {
 					httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
 					return
 				}
 				defer releaseSlot()
-			} else {
+			} else if limit := effectiveStreamLimit(globalLimit, userLimit); limit > 0 {
 				cur := h.activePipeStreams.Add(1)
 				defer h.activePipeStreams.Add(-1)
 				if int(cur) > limit {
@@ -1179,6 +1202,9 @@ func (h *Handler) handleAudioHLSPlaylist(w http.ResponseWriter, r *http.Request,
 			return
 		}
 	}
+	if !h.checkAudioItemTypeAllowed(w, r, itemID) {
+		return
+	}
 	params, _, err := h.buildAudioHLSSessionParams(r, itemID)
 	if errors.Is(err, errAudioPathForbidden) {
 		httpx.Error(w, http.StatusForbidden, "audio file path outside configured libraries")
@@ -1199,11 +1225,12 @@ func (h *Handler) handleAudioHLSPlaylist(w http.ResponseWriter, r *http.Request,
 				globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
 			}
 			userLimit := 0
-			if pol, _, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
+			pol, callerID, isAdmin := h.callerPolicy(r)
+			if !isAdmin && pol != nil {
 				userLimit = pol.SimultaneousStreamLimit
 			}
-			if limit := effectiveStreamLimit(globalLimit, userLimit); limit > 0 {
-				releaseSlot, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, transcode.SessionKey(params))
+			if globalLimit > 0 || userLimit > 0 {
+				releaseSlot, allowed := h.transcodeMgr.TryAcquireStreamSlotForUser(transcode.SessionKey(params), callerID, globalLimit, userLimit)
 				if !allowed {
 					httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
 					return
@@ -1281,6 +1308,9 @@ func (h *Handler) handleAudioHLSSegment(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	if !h.checkAudioItemTypeAllowed(w, r, itemID) {
+		return
+	}
 	if h.transcodeMgr == nil {
 		httpx.Error(w, http.StatusNotFound, "audio hls segment not available")
 		return
@@ -1349,11 +1379,12 @@ func (h *Handler) handleAudioHLSSegment(w http.ResponseWriter, r *http.Request) 
 			globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
 		}
 		userLimit := 0
-		if pol, _, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
+		pol, callerID, isAdmin := h.callerPolicy(r)
+		if !isAdmin && pol != nil {
 			userLimit = pol.SimultaneousStreamLimit
 		}
-		if limit := effectiveStreamLimit(globalLimit, userLimit); limit > 0 {
-			releaseSlot, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, transcode.SessionKey(params))
+		if globalLimit > 0 || userLimit > 0 {
+			releaseSlot, allowed := h.transcodeMgr.TryAcquireStreamSlotForUser(transcode.SessionKey(params), callerID, globalLimit, userLimit)
 			if !allowed {
 				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
 				return

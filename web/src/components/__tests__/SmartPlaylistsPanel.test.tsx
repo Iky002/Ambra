@@ -141,7 +141,79 @@ describe('SmartPlaylistsPanel & HLS ABR URL builder', () => {
             MediaTypes: ['Audio'],
             Genres: ['Ambient'],
             MinRating: 7.5,
+            SortOrder: 'Descending',
             Limit: 50,
+          }),
+        }),
+      )
+    })
+  })
+
+  it('edits an existing smart playlist with pre-populated fields and SortOrder selector', async () => {
+    const editable: SmartPlaylist = {
+      ...sampleSmart,
+      Rule: {
+        ...sampleSmart.Rule,
+        SortBy: 'CommunityRating',
+        SortOrder: 'Descending',
+        Limit: 25,
+      },
+    }
+    vi.spyOn(api, 'getSmartPlaylists').mockResolvedValue([editable])
+    const saveSpy = vi.spyOn(api, 'saveSmartPlaylist').mockResolvedValue({
+      ...editable,
+      Name: 'Sci-Fi Classics Updated',
+      Rule: { ...editable.Rule, SortOrder: 'Ascending', Limit: 40 },
+    })
+
+    renderSmartPlaylists()
+
+    await waitFor(() => {
+      expect(screen.getByTestId('smart-playlist-edit-sp-1')).toBeTruthy()
+    })
+
+    fireEvent.click(screen.getByTestId('smart-playlist-edit-sp-1'))
+
+    expect((document.getElementById('smart-pl-name') as HTMLInputElement).value).toBe(
+      'Sci-Fi Classics',
+    )
+    expect((document.getElementById('smart-pl-description') as HTMLInputElement).value).toBe(
+      'Top rated sci-fi',
+    )
+    expect((document.getElementById('smart-pl-genres') as HTMLInputElement).value).toBe('Sci-Fi')
+    expect((document.getElementById('smart-pl-sort') as HTMLSelectElement).value).toBe(
+      'CommunityRating',
+    )
+    expect((document.getElementById('smart-pl-sort-order') as HTMLSelectElement).value).toBe(
+      'Descending',
+    )
+    expect((document.getElementById('smart-pl-limit') as HTMLInputElement).value).toBe('25')
+
+    fireEvent.change(document.getElementById('smart-pl-name') as HTMLInputElement, {
+      target: { value: 'Sci-Fi Classics Updated' },
+    })
+    fireEvent.change(document.getElementById('smart-pl-sort-order') as HTMLSelectElement, {
+      target: { value: 'Ascending' },
+    })
+    fireEvent.change(document.getElementById('smart-pl-limit') as HTMLInputElement, {
+      target: { value: '40' },
+    })
+
+    fireEvent.click(screen.getByTestId('smart-playlist-save-btn'))
+
+    await waitFor(() => {
+      expect(saveSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          Id: 'sp-1',
+          Name: 'Sci-Fi Classics Updated',
+          Description: 'Top rated sci-fi',
+          Rule: expect.objectContaining({
+            MediaTypes: ['Movie'],
+            Genres: ['Sci-Fi'],
+            MinRating: 8,
+            SortBy: 'CommunityRating',
+            SortOrder: 'Ascending',
+            Limit: 40,
           }),
         }),
       )

@@ -140,3 +140,66 @@ func TestLateTaskTriggersPersistAcrossRestartAndActivityEventsPublish(t *testing
 		t.Fatalf("expected OIDC binding for other user to remain intact, got %+v", afterBindings)
 	}
 }
+
+func TestSystemEventTriggerWiredToEventBus(t *testing.T) {
+	t.Setenv("AMBRA_ADMIN_PASS", "admin12345")
+	tmp := t.TempDir()
+
+	srv, err := New(context.Background(), config.Default(tmp))
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	events := []eventbus.EventType{
+		eventbus.EventLibraryChanged,
+		eventbus.EventPlaybackStart,
+		eventbus.EventPlaybackStop,
+		eventbus.EventUserDataChanged,
+	}
+	counters := make(map[eventbus.EventType]*atomic.Int32, len(events))
+	for _, ev := range events {
+		c := &atomic.Int32{}
+		counters[ev] = c
+		evName := string(ev)
+		srv.Scheduler.Register(scheduler.TaskDefinition{
+			ID:       "test-sysevent-" + evName,
+			Key:      "TestSysEvent" + evName,
+			Name:     "Test System Event " + evName,
+			Category: "Maintenance",
+			Triggers: []scheduler.TaskTriggerInfo{
+				{Type: "SystemEventTrigger", SystemEvent: evName},
+			},
+			Run: func(_ context.Context, reportProgress func(float64)) error {
+				c.Add(1)
+				reportProgress(100)
+				return nil
+			},
+		})
+	}
+
+	for _, ev := range events {
+		srv.Bus.Publish(context.Background(), eventbus.Event{Type: ev, Payload: map[string]any{"test": true}})
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		allFired := true
+		for _, ev := range events {
+			if counters[ev].Load() == 0 {
+				allFired = false
+				break
+			}
+		}
+		if allFired {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, ev := range events {
+		if got := counters[ev].Load(); got != 1 {
+			t.Fatalf("expected SystemEventTrigger task for %s to run once, got %d", ev, got)
+		}
+	}
+}
+

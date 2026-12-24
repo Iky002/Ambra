@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ambra-media/ambra/internal/api/dto"
 	"github.com/ambra-media/ambra/internal/core/session"
 	"github.com/ambra-media/ambra/internal/pkg/eventbus"
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
@@ -1129,16 +1130,30 @@ func (p *Plugin) SubscribeEvents(bus *eventbus.Bus, repo *sqlite.LibraryRepo) fu
 						if err != nil || item == nil {
 							continue
 						}
-						var series *sqlite.ItemRecord
-						if strings.EqualFold(item.Type, "Episode") && item.SeriesID != "" {
-							if cached, ok := seriesCache[item.SeriesID]; ok {
-								series = cached
-							} else if s, sErr := repo.GetItemRecordByID(ctx, item.SeriesID); sErr == nil && s != nil {
-								series = s
-								seriesCache[item.SeriesID] = s
+						switch strings.ToLower(strings.TrimSpace(item.Type)) {
+						case "series", "season":
+							for _, epPair := range expandContainerEpisodes(ctx, repo, item, seriesCache) {
+								if epPair.item == nil {
+									continue
+								}
+								if action == "sync_watched" {
+									if p.wasRecentlyScrobbleCompleted(userID, epPair.item.ID) {
+										continue
+									}
+								} else {
+									p.clearScrobbleCompleted(userID, epPair.item.ID)
+								}
+								pairs = append(pairs, epPair)
 							}
+						case "episode":
+							var series *sqlite.ItemRecord
+							if item.SeriesID != "" {
+								series = lookupSeriesCached(ctx, repo, item.SeriesID, seriesCache)
+							}
+							pairs = append(pairs, itemWithSeries{item: item, series: series})
+						default:
+							pairs = append(pairs, itemWithSeries{item: item})
 						}
-						pairs = append(pairs, itemWithSeries{item: item, series: series})
 					}
 					if len(pairs) == 0 {
 						return
@@ -1160,6 +1175,124 @@ func (p *Plugin) SubscribeEvents(bus *eventbus.Bus, repo *sqlite.LibraryRepo) fu
 		})
 		p.closeAllInFlightStops()
 	}
+}
+
+func lookupSeriesCached(ctx context.Context, repo *sqlite.LibraryRepo, seriesID string, cache map[string]*sqlite.ItemRecord) *sqlite.ItemRecord {
+	seriesID = strings.TrimSpace(seriesID)
+	if seriesID == "" {
+		return nil
+	}
+	if cached, ok := cache[seriesID]; ok {
+		return cached
+	}
+	s, err := repo.GetItemRecordByID(ctx, seriesID)
+	if err != nil || s == nil {
+		return nil
+	}
+	cache[seriesID] = s
+	return s
+}
+
+func expandContainerEpisodes(ctx context.Context, repo *sqlite.LibraryRepo, container *sqlite.ItemRecord, seriesCache map[string]*sqlite.ItemRecord) []itemWithSeries {
+	if repo == nil || container == nil {
+		return nil
+	}
+	disableCount := false
+	baseFilter := sqlite.ItemFilter{
+		PlaylistViewerIsAdmin:  true,
+		IncludeItemTypes:       []string{"Episode"},
+		SortBy:                 []string{"ParentIndexNumber", "IndexNumber"},
+		SortOrder:              "Ascending",
+		EnableTotalRecordCount: &disableCount,
+	}
+
+	var (
+		epDTOs         []dto.BaseItemDto
+		parentSeries   *sqlite.ItemRecord
+		fallbackSeason *int
+	)
+
+	switch strings.ToLower(strings.TrimSpace(container.Type)) {
+	case "series":
+		parentSeries = container
+		seriesCache[container.ID] = container
+		f := baseFilter
+		f.SeriesID = container.ID
+		epDTOs, _, _ = repo.QueryItems(ctx, f)
+		if len(epDTOs) == 0 {
+			f = baseFilter
+			f.ParentID = container.ID
+			f.Recursive = true
+			epDTOs, _, _ = repo.QueryItems(ctx, f)
+		}
+		if len(epDTOs) == 0 {
+			f = baseFilter
+			f.ParentID = container.ID
+			f.Recursive = false
+			epDTOs, _, _ = repo.QueryItems(ctx, f)
+		}
+	case "season":
+		fallbackSeason = container.IndexNumber
+		if container.SeriesID != "" {
+			parentSeries = lookupSeriesCached(ctx, repo, container.SeriesID, seriesCache)
+		}
+		if parentSeries == nil && container.ParentID != "" {
+			if cand := lookupSeriesCached(ctx, repo, container.ParentID, seriesCache); cand != nil && strings.EqualFold(cand.Type, "Series") {
+				parentSeries = cand
+			}
+		}
+		f := baseFilter
+		f.SeasonID = container.ID
+		epDTOs, _, _ = repo.QueryItems(ctx, f)
+		if len(epDTOs) == 0 {
+			f = baseFilter
+			f.ParentID = container.ID
+			f.Recursive = false
+			epDTOs, _, _ = repo.QueryItems(ctx, f)
+		}
+		if len(epDTOs) == 0 {
+			f = baseFilter
+			f.ParentID = container.ID
+			f.Recursive = true
+			epDTOs, _, _ = repo.QueryItems(ctx, f)
+		}
+	default:
+		return nil
+	}
+
+	if len(epDTOs) == 0 {
+		return nil
+	}
+
+	out := make([]itemWithSeries, 0, len(epDTOs))
+	for _, d := range epDTOs {
+		seasonNum := d.ParentIndexNumber
+		if seasonNum == nil {
+			seasonNum = fallbackSeason
+		}
+		epSeriesID := strings.TrimSpace(d.SeriesId)
+		series := parentSeries
+		if series == nil && epSeriesID != "" {
+			series = lookupSeriesCached(ctx, repo, epSeriesID, seriesCache)
+		}
+		if epSeriesID == "" && series != nil {
+			epSeriesID = series.ID
+		}
+		epRec := &sqlite.ItemRecord{
+			ID:                d.Id,
+			Type:              "Episode",
+			SeriesID:          epSeriesID,
+			SeasonID:          d.SeasonId,
+			Name:              d.Name,
+			ParentIndexNumber: seasonNum,
+			IndexNumber:       d.IndexNumber,
+			Extra: sqlite.ItemExtra{
+				SeriesName: d.SeriesName,
+			},
+		}
+		out = append(out, itemWithSeries{item: epRec, series: series})
+	}
+	return out
 }
 
 func lookupItemAndSeries(ctx context.Context, repo *sqlite.LibraryRepo, itemID string) (*sqlite.ItemRecord, *sqlite.ItemRecord) {

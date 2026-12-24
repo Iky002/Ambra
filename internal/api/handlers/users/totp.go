@@ -371,7 +371,9 @@ func (h *Handler) Disable2FA(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.twoFAMu.Lock()
-	if requireCurrentPw && !verifyUserPassword(u, req.CurrentPw, "") {
+	hasPassword := strings.TrimSpace(u.PasswordHash) != ""
+	pwOK := hasPassword && verifyUserPassword(u, req.CurrentPw, "")
+	if requireCurrentPw && !pwOK {
 		code := strings.TrimSpace(req.Code)
 		if code == "" {
 			code = strings.TrimSpace(req.TotpCode)

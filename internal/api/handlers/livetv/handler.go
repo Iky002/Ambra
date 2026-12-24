@@ -420,30 +420,41 @@ func effectiveLiveTVStreamLimit(globalLimit, userLimit int) int {
 	return globalLimit
 }
 
-func (h *Handler) effectiveStreamLimitForRequest(r *http.Request, fallbackUID string) int {
-	globalLimit := 0
+func (h *Handler) streamLimitsForRequest(r *http.Request, fallbackUID string) (userID string, globalLimit, userLimit int) {
 	if h != nil && h.cfg != nil {
 		globalLimit = h.cfg.Snapshot().SimultaneousStreamLimit
 	}
-	userLimit := 0
 	if h != nil {
+		if callerID, _, hasAuth := h.callerAuthInfo(r); hasAuth && strings.TrimSpace(callerID) != "" {
+			userID = guid.Normalize(callerID)
+		} else if strings.TrimSpace(fallbackUID) != "" {
+			userID = guid.Normalize(fallbackUID)
+		}
 		pol, isAdmin, hasAuth := h.callerUserPolicy(r)
 		if hasAuth {
 			if !isAdmin {
 				userLimit = pol.SimultaneousStreamLimit
 			}
-		} else if strings.TrimSpace(fallbackUID) != "" {
+		} else if userID != "" {
 			if ur := h.getUserRepo(); ur != nil {
 				ctx := context.Background()
 				if r != nil {
 					ctx = r.Context()
 				}
-				if u, err := ur.GetUserByID(ctx, guid.Normalize(fallbackUID)); err == nil && u != nil && !u.IsAdmin && !u.Policy.IsAdministrator {
+				if u, err := ur.GetUserByID(ctx, userID); err == nil && u != nil && !u.IsAdmin && !u.Policy.IsAdministrator {
 					userLimit = u.Policy.SimultaneousStreamLimit
 				}
 			}
 		}
 	}
+	if globalLimit > 0 && userLimit > globalLimit {
+		userLimit = globalLimit
+	}
+	return userID, globalLimit, userLimit
+}
+
+func (h *Handler) effectiveStreamLimitForRequest(r *http.Request, fallbackUID string) int {
+	_, globalLimit, userLimit := h.streamLimitsForRequest(r, fallbackUID)
 	return effectiveLiveTVStreamLimit(globalLimit, userLimit)
 }
 
@@ -455,14 +466,16 @@ func (h *Handler) touchOrAcquireLiveStreamLease(r *http.Request, channelID strin
 	if mgr == nil {
 		return true
 	}
-	limit := h.effectiveStreamLimitForRequest(r, uid)
-	if limit <= 0 {
+	slotUID, globalLimit, userLimit := h.streamLimitsForRequest(r, uid)
+	if globalLimit <= 0 && userLimit <= 0 {
 		return true
 	}
 
 	var leaseKey string
 	if normUID := guid.Normalize(uid); normUID != "" {
 		leaseKey = "livetv-lease:u:" + normUID + ":" + strings.TrimSpace(channelID)
+	} else if slotUID != "" {
+		leaseKey = "livetv-lease:u:" + slotUID + ":" + strings.TrimSpace(channelID)
 	} else if r != nil {
 		leaseKey = "livetv-lease:ip:" + netutil.ClientIP(r) + ":" + strings.TrimSpace(channelID)
 	} else if sessionIAT > 0 {
@@ -489,7 +502,7 @@ func (h *Handler) touchOrAcquireLiveStreamLease(r *http.Request, channelID strin
 	}
 	h.leaseMu.Unlock()
 
-	release, allowed := mgr.TryAcquireStreamSlot(limit, leaseKey)
+	release, allowed := mgr.TryAcquireStreamSlotForUser(leaseKey, slotUID, globalLimit, userLimit)
 	if !allowed {
 		return false
 	}
@@ -564,18 +577,17 @@ func (h *Handler) tryAcquireLiveStreamSlot(r *http.Request, channelID string) (f
 	if mgr == nil {
 		return noop, true
 	}
-	limit := h.effectiveStreamLimitForRequest(r, "")
-	if limit <= 0 {
+	slotUID, globalLimit, userLimit := h.streamLimitsForRequest(r, "")
+	if globalLimit <= 0 && userLimit <= 0 {
 		return noop, true
 	}
 	slotKey := ""
 	if r != nil && r.URL != nil {
 		if ps := strings.TrimSpace(r.URL.Query().Get("PlaySessionId")); ps != "" {
-			callerID, _, _ := h.callerAuthInfo(r)
-			slotKey = "livetv:" + callerID + ":" + strings.TrimSpace(channelID) + ":" + ps
+			slotKey = "livetv:" + slotUID + ":" + strings.TrimSpace(channelID) + ":" + ps
 		}
 	}
-	return mgr.TryAcquireStreamSlot(limit, slotKey)
+	return mgr.TryAcquireStreamSlotForUser(slotKey, slotUID, globalLimit, userLimit)
 }
 
 // GetChannelByID returns a copy of the channel with the given ID if it exists.
@@ -2357,8 +2369,8 @@ func (h *Handler) prepareChannelTranscodeRequest(w http.ResponseWriter, r *http.
 		params, childQ := h.buildChannelTranscodeParams(r, cand)
 		sessKey := transcode.SessionKey(params)
 		releaseSlot := func() {}
-		if limit := h.effectiveStreamLimitForRequest(r, ""); limit > 0 {
-			rel, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, sessKey)
+		if slotUID, globalLimit, userLimit := h.streamLimitsForRequest(r, params.UserID); globalLimit > 0 || userLimit > 0 {
+			rel, allowed := h.transcodeMgr.TryAcquireStreamSlotForUser(sessKey, slotUID, globalLimit, userLimit)
 			if !allowed {
 				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
 				return nil, transcode.SessionParams{}, nil, nil, false
@@ -2561,6 +2573,15 @@ func (h *Handler) handleChannelHLSMedia(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	defer releaseSlot()
+	if params.IsLive && r.Method != http.MethodHead {
+		media, err := h.transcodeMgr.GetLiveMediaPlaylistWithQuery(r.Context(), params, "hls1/main/", childQ)
+		if err != nil {
+			httpx.Error(w, http.StatusBadGateway, fmt.Sprintf("failed to build live media playlist: %v", err))
+			return
+		}
+		writeLiveTVHLSResponse(w, media)
+		return
+	}
 	media := transcode.BuildMediaPlaylist(transcode.PlaylistParams{
 		ItemID:           params.ItemID,
 		PlaylistID:       "main",
@@ -2581,7 +2602,7 @@ func (h *Handler) handleChannelHLSSegment(w http.ResponseWriter, r *http.Request
 		httpx.Error(w, http.StatusBadRequest, "invalid segment name")
 		return
 	}
-	idxStr := strings.TrimPrefix(strings.TrimSuffix(segName, ".ts"), "seg")
+	idxStr := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSuffix(segName, ".ts"), "seg_"), "seg")
 	segIdx, err := strconv.Atoi(idxStr)
 	if err != nil || segIdx < 0 {
 		httpx.Error(w, http.StatusBadRequest, "invalid segment index")
@@ -4606,11 +4627,22 @@ func (h *Handler) handleSaveTunerHost(w http.ResponseWriter, r *http.Request) {
 
 	h.mu.Lock()
 	snapshot := cloneLiveTVState(h.state)
+	shouldMergeChannels := len(parsed) > 0 || ((strings.EqualFold(host.Type, "m3u") || strings.EqualFold(host.Type, "hdhomerun")) && (rawURL != "" || rawM3U != ""))
 	// Upsert tuner host.
 	replaced := false
 	for i, existing := range h.state.TunerHosts {
 		if existing.Id == host.Id {
-			host.ImportedChannelCount = len(parsed)
+			if shouldMergeChannels {
+				host.ImportedChannelCount = len(parsed)
+			} else {
+				existingCount := 0
+				for _, ch := range h.state.Channels {
+					if ch.TunerHostId == host.Id {
+						existingCount++
+					}
+				}
+				host.ImportedChannelCount = existingCount
+			}
 			h.state.TunerHosts[i] = host
 			replaced = true
 			break
@@ -4623,7 +4655,7 @@ func (h *Handler) handleSaveTunerHost(w http.ResponseWriter, r *http.Request) {
 
 	// Replace channels for this tuner host using deterministic channel IDs to preserve Timer/EPG/mapping links.
 	// For M3U and HDHomeRun hosts with an explicit Url or M3UContent, also clear stale channels/programs when parsed is empty.
-	if len(parsed) > 0 || ((strings.EqualFold(host.Type, "m3u") || strings.EqualFold(host.Type, "hdhomerun")) && (rawURL != "" || rawM3U != "")) {
+	if shouldMergeChannels {
 		h.mergeTunerHostChannelsLocked(host.Id, parsed)
 	}
 	err := h.saveStateLocked(r.Context())

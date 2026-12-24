@@ -585,7 +585,7 @@ func (s *Scanner) indexMovie(ctx context.Context, lib *sqlite.LibraryRecord, med
 	var task *enrichTask
 	if needProbe || (needOnline && !rec.Extra.LockData) {
 		if len(rec.Extra.ProviderIDs) > 0 {
-			query.ProviderIDs = rec.Extra.ProviderIDs
+			query.ProviderIDs = cloneStringMap(rec.Extra.ProviderIDs)
 		}
 		task = &enrichTask{
 			ItemID:         rec.ID,
@@ -1205,7 +1205,7 @@ func (s *Scanner) ensureSeries(
 		if _, dup := seenEnrich[rec.ID]; !dup {
 			seenEnrich[rec.ID] = struct{}{}
 			if len(rec.Extra.ProviderIDs) > 0 {
-				query.ProviderIDs = rec.Extra.ProviderIDs
+				query.ProviderIDs = cloneStringMap(rec.Extra.ProviderIDs)
 			}
 			task = &enrichTask{
 				ItemID:         rec.ID,
@@ -1935,6 +1935,7 @@ func (s *Scanner) fetchMergedMetadata(ctx context.Context, q plugins.MediaQuery)
 	if len(providers) == 0 {
 		return nil
 	}
+	q.ProviderIDs = cloneStringMap(q.ProviderIDs)
 	var merged *plugins.MetadataResult
 	for _, p := range providers {
 		res, err := p.FetchMetadata(ctx, q)
@@ -1943,6 +1944,7 @@ func (s *Scanner) fetchMergedMetadata(ctx context.Context, q plugins.MediaQuery)
 		}
 		if merged == nil {
 			cp := *res
+			cp.ProviderIDs = cloneStringMap(res.ProviderIDs)
 			if cp.ProviderIDs == nil {
 				cp.ProviderIDs = make(map[string]string)
 			}
@@ -1950,7 +1952,7 @@ func (s *Scanner) fetchMergedMetadata(ctx context.Context, q plugins.MediaQuery)
 			// Propagate discovered ProviderIDs to lower-priority providers (e.g. NFO tmdbid -> TMDB)
 			if len(merged.ProviderIDs) > 0 {
 				if q.ProviderIDs == nil {
-					q.ProviderIDs = make(map[string]string)
+					q.ProviderIDs = make(map[string]string, len(merged.ProviderIDs))
 				}
 				for k, v := range merged.ProviderIDs {
 					q.ProviderIDs[k] = v
@@ -2103,7 +2105,7 @@ func applyMetadataToItem(rec *sqlite.ItemRecord, meta *plugins.MetadataResult) {
 		rec.OfficialRating = meta.OfficialRating
 	}
 	if len(meta.ProviderIDs) > 0 && !isFieldLocked(rec, "ProviderIds") {
-		rec.Extra.ProviderIDs = meta.ProviderIDs
+		rec.Extra.ProviderIDs = cloneStringMap(meta.ProviderIDs)
 	}
 	if meta.LockData {
 		rec.Extra.LockData = true

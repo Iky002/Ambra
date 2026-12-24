@@ -203,6 +203,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 
 	authSvc := auth.NewService(userRepo, cfg)
 	if err := authSvc.EnsureDefaultAdmin(ctx); err != nil {
+		authSvc.Close()
 		if stopTrakt != nil {
 			stopTrakt()
 		}
@@ -914,6 +915,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		if wHost != nil {
 			_ = wHost.Close(context.Background())
 		}
+		authSvc.Close()
 		_ = store.Close()
 		return nil, fmt.Errorf("init governance service: %w", err)
 	}
@@ -1076,6 +1078,19 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	dvrCtx, dvrCancel := context.WithCancel(ctx)
 	dvrDone := make(chan struct{})
 	taskMgr.Start(dvrCtx)
+	for _, evType := range []eventbus.EventType{
+		eventbus.EventLibraryChanged,
+		eventbus.EventPlaybackStart,
+		eventbus.EventPlaybackStop,
+		eventbus.EventUserDataChanged,
+	} {
+		bus.Subscribe(evType, func(_ context.Context, e eventbus.Event) {
+			if dvrCtx.Err() != nil {
+				return
+			}
+			taskMgr.TriggerBySystemEvent(string(e.Type))
+		})
+	}
 	syncH.StartWorker(dvrCtx)
 	go func() {
 		defer close(dvrDone)
@@ -1355,6 +1370,9 @@ func (s *Server) Close() error {
 		waitCtx, waitCancel := context.WithTimeout(context.Background(), 8*time.Second)
 		s.Scanner.WaitIdle(waitCtx)
 		waitCancel()
+	}
+	if s.Rankings != nil {
+		s.Rankings.Close()
 	}
 	if s.WasmHost != nil {
 		_ = s.WasmHost.Close(context.Background())

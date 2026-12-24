@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowLeft,
   Loader2,
+  Pencil,
   Play,
   Plus,
   Sparkles,
@@ -25,7 +26,13 @@ const SORT_BY_OPTIONS = [
   { value: 'Random', labelKey: 'smartPlaylists.sortRandom' },
 ] as const
 
+const SORT_ORDER_OPTIONS = [
+  { value: 'Descending', labelKey: 'smartPlaylists.sortDesc' },
+  { value: 'Ascending', labelKey: 'smartPlaylists.sortAsc' },
+] as const
+
 interface SmartPlaylistFormState {
+  Id?: string
   Name: string
   Description: string
   MediaTypes: string[]
@@ -37,10 +44,12 @@ interface SmartPlaylistFormState {
   FavoritesOnly: boolean
   AddedWithinDays: string
   SortBy: string
+  SortOrder: 'Descending' | 'Ascending'
   Limit: string
 }
 
 const INITIAL_FORM: SmartPlaylistFormState = {
+  Id: undefined,
   Name: '',
   Description: '',
   MediaTypes: ['Audio'],
@@ -52,6 +61,7 @@ const INITIAL_FORM: SmartPlaylistFormState = {
   FavoritesOnly: false,
   AddedWithinDays: '',
   SortBy: 'DateCreated',
+  SortOrder: 'Descending',
   Limit: '50',
 }
 
@@ -71,10 +81,6 @@ export function SmartPlaylistsPanel({
 
   const [internalCreateOpen, setInternalCreateOpen] = useState(false)
   const createOpen = externalCreateOpen || internalCreateOpen
-  const closeCreate = () => {
-    setInternalCreateOpen(false)
-    onExternalCreateClose?.()
-  }
 
   const [form, setForm] = useState<SmartPlaylistFormState>(INITIAL_FORM)
   const [selectedPlaylist, setSelectedPlaylist] = useState<SmartPlaylist | null>(null)
@@ -82,6 +88,43 @@ export function SmartPlaylistsPanel({
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
     null,
   )
+
+  const closeCreate = () => {
+    setInternalCreateOpen(false)
+    setForm(INITIAL_FORM)
+    onExternalCreateClose?.()
+  }
+
+  const openCreateModal = () => {
+    setForm(INITIAL_FORM)
+    setInternalCreateOpen(true)
+  }
+
+  const openEditModal = (sp: SmartPlaylist) => {
+    const rule = sp.Rule || {}
+    setForm({
+      Id: sp.Id,
+      Name: sp.Name || '',
+      Description: sp.Description || '',
+      MediaTypes: Array.isArray(rule.MediaTypes) ? [...rule.MediaTypes] : [],
+      GenresText: Array.isArray(rule.Genres) ? rule.Genres.join(', ') : '',
+      MinRating:
+        rule.MinRating !== undefined && rule.MinRating !== null ? String(rule.MinRating) : '',
+      YearFrom:
+        rule.YearFrom !== undefined && rule.YearFrom !== null ? String(rule.YearFrom) : '',
+      YearTo: rule.YearTo !== undefined && rule.YearTo !== null ? String(rule.YearTo) : '',
+      UnplayedOnly: Boolean(rule.UnplayedOnly),
+      FavoritesOnly: Boolean(rule.FavoritesOnly),
+      AddedWithinDays:
+        rule.AddedWithinDays !== undefined && rule.AddedWithinDays !== null
+          ? String(rule.AddedWithinDays)
+          : '',
+      SortBy: rule.SortBy || 'DateCreated',
+      SortOrder: rule.SortOrder === 'Ascending' ? 'Ascending' : 'Descending',
+      Limit: rule.Limit !== undefined && rule.Limit !== null ? String(rule.Limit) : '50',
+    })
+    setInternalCreateOpen(true)
+  }
 
   const { data: rawPlaylists, isLoading } = useQuery({
     queryKey: ['smartPlaylists'],
@@ -117,21 +160,33 @@ export function SmartPlaylistsPanel({
         FavoritesOnly: state.FavoritesOnly || undefined,
         AddedWithinDays: state.AddedWithinDays ? Number(state.AddedWithinDays) : undefined,
         SortBy: state.SortBy || 'DateCreated',
+        SortOrder: state.SortOrder || 'Descending',
         Limit: state.Limit ? Math.max(1, Number(state.Limit)) : 50,
       }
       return api.saveSmartPlaylist({
+        ...(state.Id ? { Id: state.Id } : {}),
         Name: trimmed,
         Description: state.Description.trim() || undefined,
         Rule: rule,
       })
     },
-    onSuccess: async (created) => {
-      setForm(INITIAL_FORM)
+    onSuccess: async (saved, state) => {
+      const isEdit = Boolean(state.Id)
       closeCreate()
-      await queryClient.invalidateQueries({ queryKey: ['smartPlaylists'] })
+      if (isEdit && selectedPlaylist?.Id === (saved?.Id || state.Id)) {
+        setSelectedPlaylist(saved || selectedPlaylist)
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['smartPlaylists'] }),
+        ...(isEdit
+          ? [queryClient.invalidateQueries({ queryKey: ['smartPlaylistItems', saved?.Id || state.Id] })]
+          : []),
+      ])
       setFeedback({
         type: 'success',
-        message: t('smartPlaylists.createdSuccess', { name: created?.Name || '' }),
+        message: t(isEdit ? 'smartPlaylists.updatedSuccess' : 'smartPlaylists.createdSuccess', {
+          name: saved?.Name || state.Name,
+        }),
       })
     },
     onError: (err) => {
@@ -277,7 +332,7 @@ export function SmartPlaylistsPanel({
           </p>
           <button
             type="button"
-            onClick={() => setInternalCreateOpen(true)}
+            onClick={openCreateModal}
             className="mt-5 inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400"
           >
             <Plus className="h-4 w-4" />
@@ -371,25 +426,36 @@ export function SmartPlaylistsPanel({
                   </button>
                 </div>
 
-                <button
-                  type="button"
-                  data-testid={`smart-playlist-delete-${sp.Id}`}
-                  onClick={() => setDeleteTarget(sp)}
-                  aria-label={t('common.delete')}
-                  className="rounded-lg p-1.5 text-zinc-400 hover:bg-red-500/15 hover:text-red-400"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    data-testid={`smart-playlist-edit-${sp.Id}`}
+                    onClick={() => openEditModal(sp)}
+                    aria-label={t('common.edit')}
+                    className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/10 hover:text-amber-300"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`smart-playlist-delete-${sp.Id}`}
+                    onClick={() => setDeleteTarget(sp)}
+                    aria-label={t('common.delete')}
+                    className="rounded-lg p-1.5 text-zinc-400 hover:bg-red-500/15 hover:text-red-400"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
             </div>
           ))}
         </div>
       )}
 
-      {/* Create Smart Playlist Modal */}
+      {/* Create / Edit Smart Playlist Modal */}
       <AdminModal
         open={createOpen}
-        title={t('smartPlaylists.createModalTitle')}
+        title={form.Id ? t('smartPlaylists.editModalTitle') : t('smartPlaylists.createModalTitle')}
         subtitle={t('smartPlaylists.createModalSubtitle')}
         maxWidthClass="max-w-xl"
         onClose={closeCreate}
@@ -557,7 +623,7 @@ export function SmartPlaylistsPanel({
             </div>
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid gap-3 sm:grid-cols-3">
             <div>
               <label
                 htmlFor="smart-pl-sort"
@@ -572,6 +638,32 @@ export function SmartPlaylistsPanel({
                 className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
               >
                 {SORT_BY_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {t(opt.labelKey)}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label
+                htmlFor="smart-pl-sort-order"
+                className="mb-1 block text-xs font-medium text-zinc-300"
+              >
+                {t('smartPlaylists.sortOrderLabel')}
+              </label>
+              <select
+                id="smart-pl-sort-order"
+                value={form.SortOrder}
+                onChange={(e) =>
+                  setForm((f) => ({
+                    ...f,
+                    SortOrder: e.target.value === 'Ascending' ? 'Ascending' : 'Descending',
+                  }))
+                }
+                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+              >
+                {SORT_ORDER_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
                     {t(opt.labelKey)}
                   </option>

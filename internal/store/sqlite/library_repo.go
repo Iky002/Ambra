@@ -239,6 +239,7 @@ type ItemFilter struct {
 	IncludeItemTypes          []string
 	ExcludeItemTypes          []string
 	MediaTypes                []string
+	MediaOrItemTypes          []string
 	Containers                []string
 	IDs                       []string
 	ExcludeItemIDs            []string
@@ -256,9 +257,12 @@ type ItemFilter struct {
 	MinCommunityRating        *float64
 	MinPremiereDate           *int64
 	MinDateLastSaved          *int64
+	MinDateCreated            *int64
 	PersonIDs                 []string
 	Persons                   []string
 	Years                     []int
+	MinYear                   int
+	MaxYear                   int
 	IsFolder                  *bool
 	IsHD                      *bool
 	Is4K                      *bool
@@ -2788,6 +2792,7 @@ func queryItemsCountCacheKey(f ItemFilter) (string, bool) {
 		f.SeriesID != "" ||
 		f.SeasonID != "" ||
 		len(f.MediaTypes) > 0 ||
+		len(f.MediaOrItemTypes) > 0 ||
 		len(f.Containers) > 0 ||
 		len(f.IDs) > 0 ||
 		len(f.ExcludeItemIDs) > 0 ||
@@ -2805,9 +2810,12 @@ func queryItemsCountCacheKey(f ItemFilter) (string, bool) {
 		f.MinCommunityRating != nil ||
 		f.MinPremiereDate != nil ||
 		f.MinDateLastSaved != nil ||
+		f.MinDateCreated != nil ||
 		len(f.PersonIDs) > 0 ||
 		len(f.Persons) > 0 ||
 		len(f.Years) > 0 ||
+		f.MinYear > 0 ||
+		f.MaxYear > 0 ||
 		f.IsFolder != nil ||
 		f.IsHD != nil ||
 		f.Is4K != nil ||
@@ -2872,10 +2880,14 @@ func hasCollectionGroupingNarrowingFilter(f ItemFilter) bool {
 		f.MinCommunityRating != nil ||
 		f.MinPremiereDate != nil ||
 		f.MinDateLastSaved != nil ||
+		f.MinDateCreated != nil ||
+		len(f.MediaOrItemTypes) > 0 ||
 		len(f.Containers) > 0 ||
 		len(f.PersonIDs) > 0 ||
 		len(f.Persons) > 0 ||
 		len(f.Years) > 0 ||
+		f.MinYear > 0 ||
+		f.MaxYear > 0 ||
 		len(f.VideoCodecs) > 0 ||
 		len(f.AudioCodecs) > 0 ||
 		len(f.SubtitleCodecs) > 0 ||
@@ -2889,11 +2901,10 @@ func hasCollectionGroupingNarrowingFilter(f ItemFilter) bool {
 		len(f.IDs) > 0
 }
 
-func (r *LibraryRepo) QueryItems(ctx context.Context, f ItemFilter) ([]dto.BaseItemDto, int, error) {
+func (r *LibraryRepo) buildItemQuerySQL(ctx context.Context, f ItemFilter) (fromClause, whereClause string, args []any, ftsActive bool, userID string, pFilter parentalPolicy) {
 	var (
 		joins []string
 		where []string
-		args  []any
 	)
 
 	groupIntoCollections := f.GroupItemsIntoCollections && !hasCollectionGroupingNarrowingFilter(f)
@@ -2901,7 +2912,7 @@ func (r *LibraryRepo) QueryItems(ctx context.Context, f ItemFilter) ([]dto.BaseI
 	// Exclude local extras (trailers, special features, theme songs/videos) from normal library/poster-wall queries.
 	where = append(where, `i.extra_type = ''`)
 
-	userID := guid.Normalize(f.UserID)
+	userID = guid.Normalize(f.UserID)
 	if userID != "" {
 		joins = append(joins, `LEFT JOIN user_item_data u ON u.item_id = i.id AND u.user_id = ?`)
 		args = append(args, userID)
@@ -2933,7 +2944,7 @@ func (r *LibraryRepo) QueryItems(ctx context.Context, f ItemFilter) ([]dto.BaseI
 		args = append(args, plArgs...)
 	}
 
-	ftsActive := false
+	ftsActive = false
 	if ftsExpr := BuildFTSQuery(f.SearchTerm); ftsExpr != "" {
 		ftsActive = true
 		joins = append(joins, `INNER JOIN item_search_fts fts ON fts.item_id = i.id`)
@@ -2970,7 +2981,7 @@ func (r *LibraryRepo) QueryItems(ctx context.Context, f ItemFilter) ([]dto.BaseI
 		args = append(args, key)
 	}
 
-	pFilter := policyFromFilter(f)
+	pFilter = policyFromFilter(f)
 	if f.LibraryID != "" {
 		lid := guid.Normalize(f.LibraryID)
 		if groupIntoCollections {
@@ -3172,6 +3183,15 @@ func (r *LibraryRepo) QueryItems(ctx context.Context, f ItemFilter) ([]dto.BaseI
 			args = append(args, mtArgs...)
 		}
 	}
+	if normMixed := normalizeBlockedTags(f.MediaOrItemTypes); len(normMixed) > 0 {
+		mtClause, mtArgs := appendSafeStringSetSQL(`lower(trim(COALESCE(i.media_type, '')))`, normMixed, false, false)
+		tpClause, tpArgs := appendSafeStringSetSQL(`lower(trim(COALESCE(i.type, '')))`, normMixed, false, false)
+		if mtClause != "" && tpClause != "" {
+			where = append(where, fmt.Sprintf(`(%s OR %s)`, mtClause, tpClause))
+			args = append(args, mtArgs...)
+			args = append(args, tpArgs...)
+		}
+	}
 	if len(f.Containers) > 0 {
 		var normContainers []string
 		seenC := make(map[string]struct{}, len(f.Containers))
@@ -3211,6 +3231,14 @@ func (r *LibraryRepo) QueryItems(ctx context.Context, f ItemFilter) ([]dto.BaseI
 		where = append(where, yrClause)
 		args = append(args, yrArgs...)
 	}
+	if f.MinYear > 0 {
+		where = append(where, `i.production_year IS NOT NULL AND i.production_year >= ?`)
+		args = append(args, f.MinYear)
+	}
+	if f.MaxYear > 0 {
+		where = append(where, `i.production_year IS NOT NULL AND i.production_year <= ?`)
+		args = append(args, f.MaxYear)
+	}
 	if len(f.OfficialRatings) > 0 {
 		normRatings := make([]string, 0, len(f.OfficialRatings))
 		for _, or := range f.OfficialRatings {
@@ -3234,6 +3262,10 @@ func (r *LibraryRepo) QueryItems(ctx context.Context, f ItemFilter) ([]dto.BaseI
 	if f.MinDateLastSaved != nil {
 		where = append(where, `i.date_modified >= ?`)
 		args = append(args, *f.MinDateLastSaved)
+	}
+	if f.MinDateCreated != nil {
+		where = append(where, `i.date_created >= ?`)
+		args = append(args, *f.MinDateCreated)
 	}
 
 	if gClause, gArgs := appendSafeStringSetSQL("tx.name", f.Genres, false, false); gClause != "" {
@@ -3446,48 +3478,65 @@ func (r *LibraryRepo) QueryItems(ctx context.Context, f ItemFilter) ([]dto.BaseI
 		where = append(where, `1 = 0`)
 	}
 
-	fromClause := `FROM items i`
+	fromClause = `FROM items i`
 	if len(joins) > 0 {
 		fromClause += " " + strings.Join(joins, " ")
 	}
-	whereClause := ""
 	if len(where) > 0 {
 		whereClause = " WHERE " + strings.Join(where, " AND ")
 	}
+	return fromClause, whereClause, args, ftsActive, userID, pFilter
+}
+
+func (r *LibraryRepo) countItemsFromBuiltQuery(ctx context.Context, f ItemFilter, fromClause, whereClause string, args []any) (int, error) {
+	cacheKey, cacheable := queryItemsCountCacheKey(f)
+	var epoch uint64
+	if cacheable {
+		r.countMu.RLock()
+		epoch = r.countEpoch
+		if v, ok := r.countCache[cacheKey]; ok {
+			r.countMu.RUnlock()
+			return v, nil
+		}
+		r.countMu.RUnlock()
+	}
+	var total int
+	countSQL := `SELECT COUNT(*) ` + fromClause + whereClause
+	if err := r.store.Reader.QueryRowContext(ctx, countSQL, args...).Scan(&total); err != nil {
+		return 0, fmt.Errorf("count items: %w", err)
+	}
+	if cacheable {
+		r.countMu.Lock()
+		if r.countEpoch == epoch {
+			if r.countCache == nil {
+				r.countCache = make(map[string]int)
+			}
+			if _, exists := r.countCache[cacheKey]; !exists && len(r.countCache) >= maxCountCacheEntries {
+				r.countCache = make(map[string]int)
+			}
+			r.countCache[cacheKey] = total
+		}
+		r.countMu.Unlock()
+	}
+	return total, nil
+}
+
+// CountItems returns the exact number of items matching f using a lightweight SQL COUNT(*) query without hydrating rows.
+func (r *LibraryRepo) CountItems(ctx context.Context, f ItemFilter) (int, error) {
+	fromClause, whereClause, args, _, _, _ := r.buildItemQuerySQL(ctx, f)
+	return r.countItemsFromBuiltQuery(ctx, f, fromClause, whereClause, args)
+}
+
+func (r *LibraryRepo) QueryItems(ctx context.Context, f ItemFilter) ([]dto.BaseItemDto, int, error) {
+	fromClause, whereClause, args, ftsActive, userID, pFilter := r.buildItemQuerySQL(ctx, f)
 
 	total := 0
 	countEnabled := f.EnableTotalRecordCount == nil || *f.EnableTotalRecordCount
 	if countEnabled {
-		cacheKey, cacheable := queryItemsCountCacheKey(f)
-		cacheHit := false
-		var epoch uint64
-		if cacheable {
-			r.countMu.RLock()
-			epoch = r.countEpoch
-			if v, ok := r.countCache[cacheKey]; ok {
-				total = v
-				cacheHit = true
-			}
-			r.countMu.RUnlock()
-		}
-		if !cacheHit {
-			countSQL := `SELECT COUNT(*) ` + fromClause + whereClause
-			if err := r.store.Reader.QueryRowContext(ctx, countSQL, args...).Scan(&total); err != nil {
-				return nil, 0, fmt.Errorf("count items: %w", err)
-			}
-			if cacheable {
-				r.countMu.Lock()
-				if r.countEpoch == epoch {
-					if r.countCache == nil {
-						r.countCache = make(map[string]int)
-					}
-					if _, exists := r.countCache[cacheKey]; !exists && len(r.countCache) >= maxCountCacheEntries {
-						r.countCache = make(map[string]int)
-					}
-					r.countCache[cacheKey] = total
-				}
-				r.countMu.Unlock()
-			}
+		var err error
+		total, err = r.countItemsFromBuiltQuery(ctx, f, fromClause, whereClause, args)
+		if err != nil {
+			return nil, 0, err
 		}
 	}
 

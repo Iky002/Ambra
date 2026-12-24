@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -520,6 +523,106 @@ func TestChannelTranscode_SlotDeduplicationAndPrivateLANPolicy(t *testing.T) {
 	mux.ServeHTTP(rec3, withUser(httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/ch-pub/hls/master.m3u8?transcode=true&PlaySessionId=ps-slot-3", nil), "u3"))
 	if rec3.Code != http.StatusTooManyRequests {
 		t.Fatalf("session 3 master = %d, want 429", rec3.Code)
+	}
+}
+
+func TestChannelHLSMediaRealLivePlaylistAndSegmentServing(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stub requires POSIX")
+	}
+	h, mux, _, cfg := setupLiveTVTest(t)
+	defer h.Close()
+
+	tmp := t.TempDir()
+	argsLog := filepath.Join(tmp, "live_ffmpeg_args.log")
+	fakeFFmpeg := filepath.Join(tmp, "fake-live-ffmpeg.sh")
+	script := `#!/bin/sh
+echo "$@" >> ` + argsLog + `
+for last; do :; done
+dir=$(dirname "$last")
+printf 'LIVE_TS_SEG_0' > "$dir/seg_0.ts"
+printf 'LIVE_TS_SEG_1' > "$dir/seg_1.ts"
+cat > "$last" <<'EOF'
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:4
+#EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-PLAYLIST-TYPE:EVENT
+#EXTINF:4.000000,
+seg_0.ts
+#EXTINF:4.000000,
+seg_1.ts
+EOF
+sleep 5
+`
+	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Update(func(c *config.Config) {
+		c.FFmpegPath = fakeFFmpeg
+	})
+	mgr := transcode.NewManager(cfg, transcode.WithCapabilities(transcode.SoftwareOnlyCapabilities()))
+	defer mgr.Close()
+	h.SetTranscodeManager(mgr)
+
+	h.mu.Lock()
+	h.state.TunerHosts = []TunerHostInfo{{Id: "th-live", Type: "m3u", AllowPrivateNetwork: true}}
+	h.state.Channels = []ChannelInfo{{
+		Id:          "ch-live-real",
+		Name:        "Live Real",
+		Type:        "TvChannel",
+		ChannelType: "TV",
+		TunerHostId: "th-live",
+		StreamUrl:   "https://93.184.216.34/live/real.ts",
+	}}
+	h.mu.Unlock()
+
+	withUser := func(req *http.Request) *http.Request {
+		ac := &middleware.AuthContext{
+			User: &sqlite.UserRecord{
+				ID: "u-live",
+				Policy: dto.UserPolicy{
+					EnableLiveTvAccess:             true,
+					EnableMediaPlayback:            true,
+					EnableRemoteAccess:             true,
+					EnableVideoPlaybackTranscoding: true,
+					EnableAudioPlaybackTranscoding: true,
+				},
+			},
+		}
+		return req.WithContext(middleware.WithAuthContext(context.Background(), ac))
+	}
+
+	recMedia := httptest.NewRecorder()
+	mux.ServeHTTP(recMedia, withUser(httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/ch-live-real/hls/main.m3u8?transcode=true&PlaySessionId=ps-live-real", nil)))
+	if recMedia.Code != http.StatusOK {
+		t.Fatalf("expected 200 on live main.m3u8, got %d: %s", recMedia.Code, recMedia.Body.String())
+	}
+	body := recMedia.Body.String()
+	if strings.Contains(body, "#EXT-X-ENDLIST") || strings.Contains(body, "#EXT-X-PLAYLIST-TYPE:VOD") {
+		t.Fatalf("live main.m3u8 must not contain VOD or ENDLIST:\n%s", body)
+	}
+	if strings.Contains(body, "899.ts") || strings.Count(body, "#EXTINF:") != 2 {
+		t.Fatalf("expected exactly 2 real segments instead of 900 fake future segments:\n%s", body)
+	}
+	if !strings.Contains(body, "hls1/main/seg_0.ts?") || !strings.Contains(body, "hls1/main/seg_1.ts?") {
+		t.Fatalf("expected rewritten seg_0.ts and seg_1.ts entries:\n%s", body)
+	}
+
+	// Verify FFmpeg was launched without -ss
+	argsRaw, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("failed reading ffmpeg args log: %v", err)
+	}
+	if strings.Contains(" "+string(argsRaw)+" ", " -ss ") {
+		t.Fatalf("live FFmpeg invocation must omit -ss, got: %s", string(argsRaw))
+	}
+
+	// Verify seg_0.ts URL from the rewritten playlist is served cleanly by handleChannelHLSSegment.
+	recSeg := httptest.NewRecorder()
+	mux.ServeHTTP(recSeg, withUser(httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/ch-live-real/hls/hls1/main/seg_0.ts?transcode=true&PlaySessionId=ps-live-real", nil)))
+	if recSeg.Code != http.StatusOK || recSeg.Body.String() != "LIVE_TS_SEG_0" {
+		t.Fatalf("expected 200 LIVE_TS_SEG_0 for seg_0.ts, got %d %q", recSeg.Code, recSeg.Body.String())
 	}
 }
 

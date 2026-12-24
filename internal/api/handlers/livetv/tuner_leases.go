@@ -159,6 +159,45 @@ func (h *Handler) releaseTunerLease(tunerHostID, leaseKey string) {
 	}
 }
 
+// promoteTunerLeaseToTTL atomically converts a synchronous tuner lease (oldKey) into a sliding
+// TTL lease (newKey) under tunerLeaseMu so no slot gap occurs during HLS sniff promotion.
+func (h *Handler) promoteTunerLeaseToTTL(tunerHostID, oldKey, newKey string, ttl time.Duration) bool {
+	hostID := strings.TrimSpace(tunerHostID)
+	if hostID == "" {
+		return true
+	}
+	limit := h.tunerCountForHost(hostID)
+	if limit <= 0 {
+		return true
+	}
+	now := h.nowUTC()
+	h.tunerLeaseMu.Lock()
+	defer h.tunerLeaseMu.Unlock()
+	h.ensureTunerLeaseMapsLocked()
+	h.pruneExpiredTunerLeasesLocked(hostID, now)
+
+	leases := h.tunerLeases[hostID]
+	if leases == nil {
+		leases = make(map[string]*tunerLeaseEntry)
+		h.tunerLeases[hostID] = leases
+	}
+	if oldKey != "" && oldKey != newKey {
+		delete(leases, oldKey)
+	}
+	if existing, exists := leases[newKey]; exists {
+		existing.expiresAt = now.Add(ttl)
+		return true
+	}
+	if len(leases) >= limit {
+		return false
+	}
+	leases[newKey] = &tunerLeaseEntry{
+		refCount:  1,
+		expiresAt: now.Add(ttl),
+	}
+	return true
+}
+
 // ActiveTunerLeaseCount returns the number of currently active tuner leases for tunerHostID.
 func (h *Handler) ActiveTunerLeaseCount(tunerHostID string) int {
 	hostID := strings.TrimSpace(tunerHostID)

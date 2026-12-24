@@ -268,6 +268,12 @@ func (h *Handler) callerPolicy(r *http.Request) (*dto.UserPolicy, bool) {
 }
 
 func effectiveStreamLimit(globalLimit, userLimit int) int {
+	if globalLimit > 0 && userLimit > 0 {
+		if userLimit < globalLimit {
+			return userLimit
+		}
+		return globalLimit
+	}
 	if userLimit > 0 {
 		return userLimit
 	}
@@ -275,6 +281,12 @@ func effectiveStreamLimit(globalLimit, userLimit int) int {
 }
 
 func effectiveRemoteBitrateLimit(globalLimit, userLimit int) int {
+	if globalLimit > 0 && userLimit > 0 {
+		if userLimit < globalLimit {
+			return userLimit
+		}
+		return globalLimit
+	}
 	if userLimit > 0 {
 		return userLimit
 	}
@@ -868,13 +880,13 @@ func (h *Handler) serveMediaFile(w http.ResponseWriter, r *http.Request, asAttac
 		if pol, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
 			userLimit = pol.SimultaneousStreamLimit
 		}
-		if limit := effectiveStreamLimit(globalLimit, userLimit); limit > 0 {
+		if globalLimit > 0 || userLimit > 0 {
+			callerID, _ := h.callerIdentity(r)
 			slotKey := ""
 			if ps := strings.TrimSpace(q.Get("PlaySessionId")); ps != "" {
-				callerID, _ := h.callerIdentity(r)
 				slotKey = "direct:" + callerID + ":" + itemID + ":" + ps
 			}
-			release, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, slotKey)
+			release, allowed := h.transcodeMgr.TryAcquireStreamSlotForUser(slotKey, callerID, globalLimit, userLimit)
 			if !allowed {
 				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
 				return

@@ -233,6 +233,12 @@ type Service struct {
 	syncMu             sync.Mutex
 	started            atomic.Bool
 	initialSyncRunning atomic.Bool
+
+	bgMu     sync.Mutex
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgClosed bool
+	bgWG     sync.WaitGroup
 }
 
 // New creates a new rankings Service.
@@ -243,11 +249,14 @@ func New(store *sqlite.Store, bus *eventbus.Bus, opts Options) *Service {
 	if opts.InitialDelay <= 0 {
 		opts.InitialDelay = DefaultInitialDelay
 	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &Service{
-		store:   store,
-		bus:     bus,
-		fetcher: NewFetcher(opts),
-		opts:    opts,
+		store:    store,
+		bus:      bus,
+		fetcher:  NewFetcher(opts),
+		opts:     opts,
+		bgCtx:    bgCtx,
+		bgCancel: bgCancel,
 	}
 }
 
@@ -856,6 +865,50 @@ func (s *Service) SyncAndApply(ctx context.Context) (SyncSummary, error) {
 	return summary, nil
 }
 
+func (s *Service) deriveBackgroundCtx(parent context.Context) (context.Context, context.CancelFunc, bool) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	s.bgMu.Lock()
+	defer s.bgMu.Unlock()
+	if s.bgClosed {
+		return nil, nil, false
+	}
+	if s.bgCtx == nil {
+		s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
+	}
+	runCtx, cancel := context.WithCancel(parent)
+	stopWatch := context.AfterFunc(s.bgCtx, cancel)
+	s.bgWG.Add(1)
+	return runCtx, func() {
+		stopWatch()
+		cancel()
+	}, true
+}
+
+// Wait blocks until all background ranking sync goroutines have exited.
+func (s *Service) Wait() {
+	if s == nil {
+		return
+	}
+	s.bgWG.Wait()
+}
+
+// Close cancels any active background ranking syncs and waits for them to exit.
+func (s *Service) Close() {
+	if s == nil {
+		return
+	}
+	s.bgMu.Lock()
+	s.bgClosed = true
+	cancel := s.bgCancel
+	s.bgMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.bgWG.Wait()
+}
+
 // SyncIfStaleAsync runs a single delayed startup sync in the background if any
 // cached ranking chart is missing or older than maxAge (defaulting to
 // SyncInterval / 24h). Unlike StartPeriodicSync, it does not start a recurring
@@ -867,6 +920,11 @@ func (s *Service) SyncIfStaleAsync(ctx context.Context, maxAge time.Duration) {
 	if !s.initialSyncRunning.CompareAndSwap(false, true) {
 		return
 	}
+	runCtx, releaseCtx, ok := s.deriveBackgroundCtx(ctx)
+	if !ok {
+		s.initialSyncRunning.Store(false)
+		return
+	}
 	if maxAge <= 0 {
 		maxAge = s.opts.SyncInterval
 	}
@@ -876,27 +934,37 @@ func (s *Service) SyncIfStaleAsync(ctx context.Context, maxAge time.Duration) {
 	initialDelay := s.opts.InitialDelay
 
 	go func() {
+		defer s.bgWG.Done()
+		defer releaseCtx()
 		defer s.initialSyncRunning.Store(false)
-		_ = s.LoadCache(ctx)
+		_ = s.LoadCache(runCtx)
 		if !s.needsInitialSync(maxAge) {
 			return
 		}
 		timer := time.NewTimer(initialDelay)
 		defer timer.Stop()
 		select {
-		case <-ctx.Done():
+		case <-runCtx.Done():
 			return
 		case <-timer.C:
-			_, _ = s.SyncAndApply(ctx)
+			_, _ = s.SyncAndApply(runCtx)
 		}
 	}()
 }
 
 // StartPeriodicSync starts a background goroutine that refreshes rankings on
 // the given interval (default 24h) and triggers an initial delayed sync when
-// either cache is missing or stale. It exits cleanly when ctx is canceled.
+// either cache is missing or stale. It exits cleanly when ctx is canceled or Close is called.
 func (s *Service) StartPeriodicSync(ctx context.Context, interval time.Duration) {
+	if s == nil {
+		return
+	}
 	if !s.started.CompareAndSwap(false, true) {
+		return
+	}
+	runCtx, releaseCtx, ok := s.deriveBackgroundCtx(ctx)
+	if !ok {
+		s.started.Store(false)
 		return
 	}
 	if interval <= 0 {
@@ -908,17 +976,19 @@ func (s *Service) StartPeriodicSync(ctx context.Context, interval time.Duration)
 	initialDelay := s.opts.InitialDelay
 
 	go func() {
+		defer s.bgWG.Done()
+		defer releaseCtx()
 		defer s.started.Store(false)
-		_ = s.LoadCache(ctx)
+		_ = s.LoadCache(runCtx)
 
 		if s.needsInitialSync(interval) {
 			timer := time.NewTimer(initialDelay)
 			select {
-			case <-ctx.Done():
+			case <-runCtx.Done():
 				timer.Stop()
 				return
 			case <-timer.C:
-				_, _ = s.SyncAndApply(ctx)
+				_, _ = s.SyncAndApply(runCtx)
 			}
 		}
 
@@ -926,10 +996,10 @@ func (s *Service) StartPeriodicSync(ctx context.Context, interval time.Duration)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-runCtx.Done():
 				return
 			case <-ticker.C:
-				_, _ = s.SyncAndApply(ctx)
+				_, _ = s.SyncAndApply(runCtx)
 			}
 		}
 	}()

@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  BookOpen,
   Check,
   CheckCircle2,
   ChevronRight,
@@ -24,6 +25,7 @@ import {
   Sparkles,
   Tv,
   User,
+  Video,
 } from 'lucide-react'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
 import { api } from '../api/client'
@@ -80,6 +82,8 @@ const COLLECTION_TYPES = [
   { value: 'movies', labelKey: 'setupUi.colTypeMovies', icon: Film },
   { value: 'tvshows', labelKey: 'setupUi.colTypeTvShows', icon: Tv },
   { value: 'music', labelKey: 'setupUi.colTypeMusic', icon: Music },
+  { value: 'books', labelKey: 'setupUi.colTypeBooks', icon: BookOpen },
+  { value: 'homevideos', labelKey: 'setupUi.colTypeHomeVideos', icon: Video },
   { value: 'mixed', labelKey: 'setupUi.colTypeMixed', icon: Folder },
 ]
 

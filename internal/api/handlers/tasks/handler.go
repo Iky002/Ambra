@@ -67,6 +67,66 @@ var extraTaskLocalizations = map[string]map[string][2]string{
 		"pt-BR": {"Atualizar sintonizadores", "Ressincroniza os canais dos sintonizadores M3U e HDHomeRun configurados."},
 		"th-TH": {"รีเฟรชโฮสต์จูนเนอร์", "ซิงโครไนซ์ช่องรายการจากโฮสต์จูนเนอร์ M3U และ HDHomeRun ที่ตั้งค่าไว้ใหม่"},
 	},
+	"AutoBackup": {
+		"zh-CN": {"定时自动备份", "定期创建配置与数据库压缩包备份，并自动轮转保留最近备份文件。"},
+		"zh-TW": {"定時自動備份", "定期建立設定與資料庫壓縮檔備份，並自動輪替保留最近備份檔案。"},
+		"en-US": {"Automatic Backup", "Periodically create configuration and database archive backups with automatic rotation."},
+		"ja-JP": {"自動バックアップ", "設定とデータベースのバックアップアーカイブを定期的に作成し、古いバックアップを自動的にローテーションします。"},
+		"ko-KR": {"자동 백업", "설정 및 데이터베이스 백업 아카이브를 정기적으로 생성하고 최근 백업을 자동으로 순환 보관합니다."},
+		"es-ES": {"Copia de seguridad automática", "Crea periódicamente copias de seguridad de la configuración y la base de datos con rotación automática."},
+		"de-DE": {"Automatische Sicherung", "Erstellt regelmäßig Sicherungsarchive von Konfiguration und Datenbank mit automatischer Rotation."},
+		"fr-FR": {"Sauvegarde automatique", "Crée périodiquement des sauvegardes de la configuration et de la base de données avec rotation automatique."},
+		"pt-BR": {"Backup automático", "Cria periodicamente backups da configuração e do banco de dados com rotação automática."},
+		"th-TH": {"สำรองข้อมูลอัตโนมัติ", "สร้างไฟล์สำรองการตั้งค่าและฐานข้อมูลเป็นระยะพร้อมการหมุนเวียนไฟล์สำรองอัตโนมัติ"},
+	},
+	"AutoDownloadSubtitles": {
+		"zh-CN": {"自动下载缺失字幕", "根据字幕下载选项与已启用的在线字幕源，为缺失目标语言字幕的电影与剧集自动下载字幕。"},
+		"zh-TW": {"自動下載缺失字幕", "根據字幕下載選項與已啟用的線上字幕來源，為缺少目標語言字幕的電影與劇集自動下載字幕。"},
+		"en-US": {"Auto Download Missing Subtitles", "Automatically search and download missing subtitles for movies and episodes from enabled subtitle providers."},
+		"ja-JP": {"不足している字幕を自動ダウンロード", "有効な字幕プロバイダーから、映画やエピソードの不足している字幕を自動的に検索してダウンロードします。"},
+		"ko-KR": {"누락된 자막 자동 다운로드", "활성화된 자막 공급자에서 영화 및 에피소드의 누락된 자막을 자동으로 검색하여 다운로드합니다."},
+		"es-ES": {"Descargar subtítulos faltantes automáticamente", "Busca y descarga automáticamente subtítulos faltantes para películas y episodios desde los proveedores habilitados."},
+		"de-DE": {"Fehlende Untertitel automatisch herunterladen", "Sucht und lädt fehlende Untertitel für Filme und Episoden automatisch über aktivierte Anbieter herunter."},
+		"fr-FR": {"Télécharger automatiquement les sous-titres manquants", "Recherche et télécharge automatiquement les sous-titres manquants pour les films et épisodes via les fournisseurs activés."},
+		"pt-BR": {"Baixar legendas ausentes automaticamente", "Busca e baixa automaticamente legendas ausentes para filmes e episódios nos provedores habilitados."},
+		"th-TH": {"ดาวน์โหลดคำบรรยายที่ขาดหายอัตโนมัติ", "ค้นหาและดาวน์โหลดคำบรรยายที่ขาดหายสำหรับภาพยนตร์และตอนต่าง ๆ จากผู้ให้บริการที่เปิดใช้งานโดยอัตโนมัติ"},
+	},
+	"CheckApplicationUpdate": {
+		"zh-CN": {"检查版本更新", "定期向发布源检查 Ambra 是否有新版本，并在发现更新时发送管理员通知。"},
+		"zh-TW": {"檢查版本更新", "定期向發佈來源檢查 Ambra 是否有新版本，並在發現更新時傳送管理員通知。"},
+		"en-US": {"Check for Application Updates", "Periodically check release channels for newer versions of Ambra and notify administrators when available."},
+		"ja-JP": {"アプリケーション更新を確認", "リリースチャネルで Ambra の新しいバージョンを定期的に確認し、利用可能な場合は管理者に通知します。"},
+		"ko-KR": {"애플리케이션 업데이트 확인", "릴리스 채널에서 Ambra의 새 버전을 정기적으로 확인하고 사용 가능한 경우 관리자에게 알립니다."},
+		"es-ES": {"Buscar actualizaciones de la aplicación", "Comprueba periódicamente si hay nuevas versiones de Ambra disponibles y notifica a los administradores."},
+		"de-DE": {"Nach Anwendungsupdates suchen", "Prüft regelmäßig auf neue Versionen von Ambra und benachrichtigt Administratoren bei Verfügbarkeit."},
+		"fr-FR": {"Vérifier les mises à jour de l'application", "Vérifie périodiquement la disponibilité de nouvelles versions d'Ambra et notifie les administrateurs."},
+		"pt-BR": {"Verificar atualizações do aplicativo", "Verifica periodicamente se há novas versões do Ambra disponíveis e notifica os administradores."},
+		"th-TH": {"ตรวจสอบการอัปเดตแอปพลิเคชัน", "ตรวจสอบเวอร์ชันใหม่ของ Ambra เป็นระยะและแจ้งเตือนผู้ดูแลระบบเมื่อมีอัปเดต"},
+	},
+	"SyncCloudMounts": {
+		"zh-CN": {"同步云盘挂载 (STRM)", "增量同步已启用的 WebDAV / Alist / OpenList 云盘挂载源，并自动维护本地 .strm 文件。"},
+		"zh-TW": {"同步雲端掛載 (STRM)", "增量同步已啟用的 WebDAV / Alist / OpenList 雲端掛載來源，並自動維護本機 .strm 檔案。"},
+		"en-US": {"Sync Cloud Mounts (STRM)", "Incrementally synchronize enabled WebDAV, Alist, and OpenList cloud mounts and maintain local .strm files."},
+		"ja-JP": {"クラウドマウントを同期 (STRM)", "有効な WebDAV / Alist / OpenList マウントを増分同期し、ローカルの .strm ファイルを自動的に維持します。"},
+		"ko-KR": {"클라우드 마운트 동기화 (STRM)", "활성화된 WebDAV / Alist / OpenList 클라우드 마운트를 증분 동기화하고 로컬 .strm 파일을 자동으로 관리합니다."},
+		"es-ES": {"Sincronizar montajes en la nube (STRM)", "Sincroniza incrementalmente los montajes WebDAV, Alist y OpenList habilitados y mantiene los archivos .strm locales."},
+		"de-DE": {"Cloud-Mounts synchronisieren (STRM)", "Synchronisiert aktivierte WebDAV-, Alist- und OpenList-Mounts inkrementell und verwaltet lokale .strm-Dateien."},
+		"fr-FR": {"Synchroniser les montages cloud (STRM)", "Synchronise incrémentiellement les montages WebDAV, Alist et OpenList activés et gère les fichiers .strm locaux."},
+		"pt-BR": {"Sincronizar montagens na nuvem (STRM)", "Sincroniza incrementalmente montagens WebDAV, Alist e OpenList habilitadas e mantém os arquivos .strm locais."},
+		"th-TH": {"ซิงก์คลาวด์เมาต์ (STRM)", "ซิงโครไนซ์แหล่ง WebDAV / Alist / OpenList ที่เปิดใช้งานแบบเพิ่มทีละส่วนและดูแลไฟล์ .strm ในเครื่องโดยอัตโนมัติ"},
+	},
+	"DetectMediaMarkers": {
+		"zh-CN": {"检测剧集片头与片尾标记", "基于音频指纹比对与片尾静音/黑帧分析，为剧集自动生成片头/片尾跳过标记。"},
+		"zh-TW": {"偵測劇集片頭與片尾標記", "依據音訊指紋比對與片尾靜音／黑幀分析，為劇集自動產生片頭／片尾跳過標記。"},
+		"en-US": {"Detect Intro & Credits Markers", "Analyze episode audio fingerprints and silence/black frames to generate intro and credits skip markers."},
+		"ja-JP": {"イントロ・クレジットマーカーを検出", "エピソードの音声フィンガープリントと無音・黒フレーム分析により、スキップ用マーカーを自動生成します。"},
+		"ko-KR": {"오프닝 및 엔딩 마커 감지", "에피소드의 오디오 지문 비교와 무음/검은 화면 분석을 통해 오프닝 및 엔딩 건너뛰기 마커를 생성합니다."},
+		"es-ES": {"Detectar marcadores de intro y créditos", "Analiza huellas de audio y silencios/fotogramas negros para generar marcadores de salto de intro y créditos."},
+		"de-DE": {"Intro- und Abspann-Marker erkennen", "Analysiert Audio-Fingerabdrücke sowie Stille- und Schwarzbilder von Episoden zur Erstellung von Sprungmarkern."},
+		"fr-FR": {"Détecter les marqueurs d'intro et de générique", "Analyse les empreintes audio et les silences/images noires des épisodes pour générer des marqueurs de saut."},
+		"pt-BR": {"Detectar marcadores de abertura e créditos", "Analisa impressões digitais de áudio e silêncio/quadros pretos para gerar marcadores de salto em episódios."},
+		"th-TH": {"ตรวจจับช่วงอินโทรและเครดิตท้ายตอน", "วิเคราะห์ลายนิ้วมือเสียงและช่วงเงียบ/ภาพมืดของตอนเพื่อสร้างจุดข้ามอินโทรและเครดิตโดยอัตโนมัติ"},
+	},
 }
 
 var taskCategoryLocalizations = map[string]map[string]string{
@@ -106,6 +166,18 @@ var taskCategoryLocalizations = map[string]map[string]string{
 		"pt-BR": "TV ao vivo",
 		"th-TH": "ทีวีสด",
 	},
+	"application": {
+		"zh-CN": "应用程序",
+		"zh-TW": "應用程式",
+		"en-US": "Application",
+		"ja-JP": "アプリケーション",
+		"ko-KR": "애플리케이션",
+		"es-ES": "Aplicación",
+		"de-DE": "Anwendung",
+		"fr-FR": "Application",
+		"pt-BR": "Aplicativo",
+		"th-TH": "แอปพลิเคชัน",
+	},
 }
 
 func localizeTaskCategory(category, locale string) string {
@@ -118,6 +190,8 @@ func localizeTaskCategory(category, locale string) string {
 		canonical = "maintenance"
 	case "livetv", "live tv", "直播电视", "直播電視", "电视直播":
 		canonical = "livetv"
+	case "application", "应用", "应用程序", "應用", "應用程式":
+		canonical = "application"
 	default:
 		return category
 	}
@@ -232,7 +306,7 @@ func localizeTaskInfo(info scheduler.TaskInfo, locale string) scheduler.TaskInfo
 		nameKey, descKey = "task.vacuum_db.name", "task.vacuum_db.desc"
 	case "SyncRankings":
 		nameKey, descKey = "task.sync_rankings.name", "task.sync_rankings.desc"
-	case "ExtractChapterImages", "GenerateBifThumbnails", "RefreshGuide", "RefreshTunerHosts":
+	default:
 		if byLocale, ok := extraTaskLocalizations[key]; ok {
 			pair, okLoc := byLocale[locale]
 			if !okLoc {
@@ -241,8 +315,6 @@ func localizeTaskInfo(info scheduler.TaskInfo, locale string) scheduler.TaskInfo
 			info.Name = pair[0]
 			info.Description = pair[1]
 		}
-		return info
-	default:
 		return info
 	}
 	info.Name = i18n.T(locale, nameKey)

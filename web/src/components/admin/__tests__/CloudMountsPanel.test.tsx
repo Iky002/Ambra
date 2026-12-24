@@ -157,4 +157,119 @@ describe('CloudMountsPanel', () => {
       expect(deleteSpy).toHaveBeenCalledWith('mount-1')
     })
   })
+
+  it('preserves advanced sync options on edit and sends clear_password / clear_token when checked', async () => {
+    const advancedMount: CloudMountConfig = {
+      ...initialMount,
+      stream_url_prefix: 'https://cdn.example.com/strm',
+      allow_private_lan: false,
+      delete_orphans: false,
+      extensions: ['.mkv', '.mp4'],
+    }
+    vi.spyOn(api, 'getCloudMounts').mockResolvedValue([advancedMount])
+    const saveSpy = vi.spyOn(api, 'saveCloudMount').mockResolvedValue(advancedMount)
+
+    renderPanel()
+
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-mount-edit-mount-1')).toBeTruthy()
+    })
+    fireEvent.click(screen.getByTestId('cloud-mount-edit-mount-1'))
+
+    const prefixInput = document.getElementById('cloud-mount-stream-url-prefix') as HTMLInputElement
+    const extInput = document.getElementById('cloud-mount-extensions') as HTMLInputElement
+    expect(prefixInput.value).toBe('https://cdn.example.com/strm')
+    expect(extInput.value).toBe('.mkv, .mp4')
+
+    fireEvent.click(screen.getByTestId('cloud-mount-clear-password'))
+    fireEvent.click(screen.getByTestId('cloud-mount-clear-token'))
+    fireEvent.click(screen.getByTestId('cloud-mount-save-btn'))
+
+    await waitFor(() => {
+      expect(saveSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: 'mount-1',
+          stream_url_prefix: 'https://cdn.example.com/strm',
+          allow_private_lan: false,
+          delete_orphans: false,
+          extensions: ['.mkv', '.mp4'],
+          clear_password: true,
+          clear_token: true,
+        }),
+      )
+    })
+  })
+
+  it('demo mockServer honors clear_password/clear_token and preserves omitted sync options', async () => {
+    const { setDemoModeOverride } = await import('../../../demo/demoMode')
+    const { resetDemoStore } = await import('../../../demo/mockServer')
+    const { saveAuth, clearAuth } = await import('../../../api/client')
+    setDemoModeOverride(true)
+    resetDemoStore()
+    try {
+      const auth = await api.authenticateByName('admin', '')
+      saveAuth({
+        accessToken: auth.AccessToken,
+        userId: auth.User.Id,
+        serverId: auth.ServerId,
+        userName: auth.User.Name,
+        isAdmin: true,
+        deviceId: 'dev-cloud-mount-test',
+      })
+
+      const created = await api.saveCloudMount({
+        name: 'Demo Mount',
+        provider: 'alist',
+        enabled: true,
+        base_url: 'https://alist.demo.local',
+        remote_path: '/Movies',
+        local_strm_dir: '/strm/demo',
+        password: 'secret-pw',
+        token: 'secret-tok',
+        stream_url_prefix: 'https://cdn.demo.local',
+        allow_private_lan: false,
+        delete_orphans: false,
+        extensions: ['.mkv', '.mp4'],
+      })
+      expect(created.password).toBe('********')
+      expect(created.token).toBe('********')
+
+      // Partial update omitting sync options preserves them, while clear_password & clear_token clear secrets
+      const updated = await api.saveCloudMount({
+        id: created.id,
+        name: 'Demo Mount Updated',
+        provider: 'alist',
+        enabled: true,
+        base_url: 'https://alist.demo.local',
+        remote_path: '/Movies',
+        local_strm_dir: '/strm/demo',
+        clear_password: true,
+        clear_token: true,
+      })
+      expect(updated.password).toBeUndefined()
+      expect(updated.token).toBeUndefined()
+      expect(updated.stream_url_prefix).toBe('https://cdn.demo.local')
+      expect(updated.allow_private_lan).toBe(false)
+      expect(updated.delete_orphans).toBe(false)
+      expect(updated.extensions).toEqual(['.mkv', '.mp4'])
+
+      // Explicit empty extensions array resets custom extensions back to defaults
+      const resetExt = await api.saveCloudMount({
+        id: created.id,
+        name: 'Demo Mount Reset',
+        provider: 'alist',
+        enabled: true,
+        base_url: 'https://alist.demo.local',
+        remote_path: '/Movies',
+        local_strm_dir: '/strm/demo',
+        username: '',
+        extensions: [],
+      })
+      expect(resetExt.extensions).toBeUndefined()
+      expect(resetExt.username).toBe('')
+    } finally {
+      clearAuth()
+      setDemoModeOverride(null)
+    }
+  })
 })

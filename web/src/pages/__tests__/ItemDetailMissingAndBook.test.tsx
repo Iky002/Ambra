@@ -249,4 +249,41 @@ describe('ItemDetailPage v0.19.0 features (Book Read Now, Missing Episodes, Miss
       expect(screen.getByRole('button', { name: /Offline Transcode/i })).toBeTruthy()
     })
   })
+
+  it('passes active MediaSourceId when downloading a selected version of a multi-version item', async () => {
+    const multiVersionMovie: BaseItemDto = {
+      Id: 'movie-mv-1',
+      Name: 'Blade Runner',
+      Type: 'Movie',
+      MediaType: 'Video',
+      MediaSources: [
+        { Id: 'ms-1080p', Name: '1080p Bluray', Container: 'mkv' },
+        { Id: 'ms-4k-hdr', Name: '4K HDR Remux', Container: 'mkv' },
+      ],
+    }
+    vi.spyOn(api, 'getItem').mockResolvedValue(multiVersionMovie)
+    const clickedAnchors: Array<{ href: string; download: string }> = []
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      clickedAnchors.push({ href: this.getAttribute('href') || '', download: this.download })
+    })
+
+    renderItemDetail('movie-mv-1')
+
+    await screen.findByText('Blade Runner')
+    const versionSelect = (await screen.findByDisplayValue('1080p Bluray')) as HTMLSelectElement
+    fireEvent.change(versionSelect, { target: { value: 'ms-4k-hdr' } })
+
+    const downloadLink = await screen.findByRole('link', { name: /Download Original/i })
+    expect(downloadLink.getAttribute('href')).toBe(
+      '/emby/Items/movie-mv-1/Download?MediaSourceId=ms-4k-hdr',
+    )
+
+    fireEvent.click(downloadLink)
+    expect(clickedAnchors).toContainEqual({
+      href: '/emby/Items/movie-mv-1/Download?MediaSourceId=ms-4k-hdr&api_key=test-token',
+      download: 'Blade Runner',
+    })
+  })
 })

@@ -188,7 +188,7 @@ func normalizeHWModeBackend(rawMode string) (accel, suffix string, explicit bool
 // If mode is empty/auto or the requested backend is unavailable, it returns c unchanged.
 func (c *HWCapabilities) WithPreferredMode(mode string) *HWCapabilities {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "none", "off", "disabled":
+	case "none", "off", "disabled", "0", "false", "software":
 		return SoftwareOnlyCapabilities()
 	}
 	if c == nil {

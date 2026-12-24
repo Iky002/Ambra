@@ -367,6 +367,29 @@ var canonicalSegments = map[string]string{
 	"wakeonlaninfo":                "WakeOnLanInfo",
 	"webhooks":                     "Webhooks",
 	"years":                        "Years",
+	"approve":                      "Approve",
+	"arr":                          "Arr",
+	"books":                        "Books",
+	"cast":                         "Cast",
+	"catalog":                      "Catalog",
+	"decline":                      "Decline",
+	"fallback":                     "Fallback",
+	"fonts":                        "Fonts",
+	"fullsubtitledeliveryencode":   "FullSubtitleDeliveryEncode",
+	"init.mp4":                     "init.mp4",
+	"install":                      "Install",
+	"manifest":                     "Manifest",
+	"manual":                       "Manual",
+	"marketplace":                  "Marketplace",
+	"page":                         "Page",
+	"play":                         "Play",
+	"prefix":                       "Prefix",
+	"repositories":                 "Repositories",
+	"requests":                     "Requests",
+	"resource":                     "Resource",
+	"storage":                      "Storage",
+	"syncavailable":                "SyncAvailable",
+	"uninstall":                    "Uninstall",
 }
 
 // EmbyPrefixAndCase transparently strips the optional /emby prefix (preserving /web and /embywebsocket)
@@ -496,7 +519,7 @@ func isDynamicSegment(parts []string, idx int) bool {
 			return seg != "updates" && seg != "installed" && seg != "installing"
 		case "plugins":
 			seg := strings.ToLower(parts[2])
-			return seg != "securityinfo" && seg != "registrationrecords"
+			return seg != "securityinfo" && seg != "registrationrecords" && seg != "marketplace"
 		case "webhooks":
 			seg := strings.ToLower(parts[2])
 			return len(parts) > 3 || (seg != "test" && seg != "sample")
@@ -542,6 +565,9 @@ func isDynamicSegment(parts []string, idx int) bool {
 		if p1 == "items" && strings.EqualFold(parts[2], "remotesearch") && strings.EqualFold(parts[3], "apply") {
 			return true
 		}
+		if p1 == "plugins" && strings.EqualFold(parts[2], "marketplace") && strings.EqualFold(parts[3], "repositories") {
+			return true
+		}
 	case 5, 6:
 		if p1 == "items" && strings.EqualFold(parts[3], "remotesearch") && strings.EqualFold(parts[4], "subtitles") {
 			return true
@@ -564,6 +590,41 @@ func canonicalizePathSegments(p string) string {
 		if p1 == "cast" && i == 2 && strings.EqualFold(parts[i], "control") {
 			if parts[i] != "Control" {
 				parts[i] = "Control"
+				changed = true
+			}
+			continue
+		}
+		if strings.EqualFold(parts[i], "stream") {
+			target := ""
+			switch {
+			case p1 == "cast" && i == 2:
+				target = "Stream"
+			case p1 == "livetv" && i == 4 && len(parts) > 2 && strings.EqualFold(parts[2], "channels"):
+				target = "Stream"
+			case p1 == "videos" && i == 6 && len(parts) > 4 && strings.EqualFold(parts[4], "attachments"):
+				target = "Stream"
+			case p1 == "dlna" && i == 3:
+				target = "stream"
+			case (p1 == "videos" || p1 == "audio") && i == 3:
+				target = "stream"
+			case p1 == "livetv" && i == 4 && len(parts) > 2 && strings.EqualFold(parts[2], "liverecordings"):
+				target = "stream"
+			}
+			if target != "" {
+				if parts[i] != target {
+					parts[i] = target
+					changed = true
+				}
+				continue
+			}
+		}
+		if p1 == "livetv" && i == 6 && len(parts) > 6 &&
+			strings.EqualFold(parts[2], "channels") &&
+			strings.EqualFold(parts[4], "hls") &&
+			strings.EqualFold(parts[5], "hls1") &&
+			strings.EqualFold(parts[i], "main") {
+			if parts[i] != "main" {
+				parts[i] = "main"
 				changed = true
 			}
 			continue

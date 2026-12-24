@@ -117,6 +117,7 @@ type Manager struct {
 	tickInterval          time.Duration
 	nowFn                 func() time.Time
 	started               atomic.Bool
+	closed                bool
 	taskWG                sync.WaitGroup
 }
 
@@ -214,11 +215,19 @@ func (m *Manager) Start(ctx context.Context) {
 func (m *Manager) runStartupTasks() {
 	m.mu.RLock()
 	nowFn := m.nowFn
+	closed := m.closed
 	m.mu.RUnlock()
+	if closed {
+		return
+	}
 	now := nowFn()
 
 	var startupIDs []string
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
 	for _, mt := range m.tasks {
 		if mt.state != StateIdle {
 			continue
@@ -248,11 +257,19 @@ func (m *Manager) TriggerBySystemEvent(eventName string) int {
 	}
 	m.mu.RLock()
 	nowFn := m.nowFn
+	closed := m.closed
 	m.mu.RUnlock()
+	if closed {
+		return 0
+	}
 	now := nowFn()
 
 	var matchedIDs []string
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return 0
+	}
 	for _, mt := range m.tasks {
 		if mt.state != StateIdle || len(mt.def.Triggers) == 0 {
 			continue
@@ -305,8 +322,12 @@ func (m *Manager) StopAll() int {
 	return len(cancels)
 }
 
-// Shutdown cancels all running scheduled tasks and waits for them to finish or ctx to expire.
+// Shutdown marks the manager closed, cancels all running scheduled tasks, and waits for them to finish or ctx to expire.
 func (m *Manager) Shutdown(ctx context.Context) error {
+	m.mu.Lock()
+	m.closed = true
+	m.mu.Unlock()
+
 	m.StopAll()
 	done := make(chan struct{})
 	go func() {
@@ -328,11 +349,19 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 func (m *Manager) evaluateAndRunDue() {
 	m.mu.RLock()
 	nowFn := m.nowFn
+	closed := m.closed
 	m.mu.RUnlock()
+	if closed {
+		return
+	}
 	now := nowFn()
 
 	var dueIDs []string
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
 	for _, mt := range m.tasks {
 		if mt.state != StateIdle {
 			continue
@@ -672,6 +701,10 @@ func (m *Manager) Get(id string) (TaskInfo, bool) {
 // Run starts a task asynchronously.
 func (m *Manager) Run(id string) error {
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return context.Canceled
+	}
 	mt := m.findLocked(id)
 	if mt == nil {
 		m.mu.Unlock()

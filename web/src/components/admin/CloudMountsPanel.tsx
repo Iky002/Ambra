@@ -40,8 +40,14 @@ interface MountFormState {
   Token: string
   HasPassword: boolean
   HasToken: boolean
+  ClearPassword: boolean
+  ClearToken: boolean
   RemotePath: string
   LocalStrmDir: string
+  StreamURLPrefix: string
+  AllowPrivateLAN: boolean
+  DeleteOrphans: boolean
+  ExtensionsText: string
   Enabled: boolean
 }
 
@@ -54,8 +60,14 @@ const EMPTY_FORM: MountFormState = {
   Token: '',
   HasPassword: false,
   HasToken: false,
+  ClearPassword: false,
+  ClearToken: false,
   RemotePath: '/',
   LocalStrmDir: '',
+  StreamURLPrefix: '',
+  AllowPrivateLAN: true,
+  DeleteOrphans: true,
+  ExtensionsText: '',
   Enabled: false,
 }
 
@@ -104,21 +116,32 @@ export function CloudMountsPanel() {
 
   const saveMutation = useMutation({
     mutationFn: async (state: MountFormState) => {
+      const parsedExtensions = state.ExtensionsText.split(/[,\n\s]+/)
+        .map((ext) => ext.trim())
+        .filter(Boolean)
       const payload: CloudMountUpsertPayload = {
         id: state.Id,
         name: state.Name.trim(),
         provider: state.Provider,
         base_url: state.BaseURL.trim(),
-        username: state.Username.trim() || undefined,
+        username: state.Username.trim(),
         remote_path: state.RemotePath.trim() || '/',
         local_strm_dir: state.LocalStrmDir.trim(),
+        stream_url_prefix: state.StreamURLPrefix.trim(),
+        allow_private_lan: state.AllowPrivateLAN,
+        delete_orphans: state.DeleteOrphans,
+        extensions: parsedExtensions,
         enabled: state.Enabled,
       }
       if (state.Password.trim()) {
         payload.password = state.Password.trim()
+      } else if (state.ClearPassword) {
+        payload.clear_password = true
       }
       if (state.Token.trim()) {
         payload.token = state.Token.trim()
+      } else if (state.ClearToken) {
+        payload.clear_token = true
       }
       return api.saveCloudMount(payload)
     },
@@ -202,8 +225,14 @@ export function CloudMountsPanel() {
       Token: '',
       HasPassword: mount.password === '********' || Boolean(mount.password),
       HasToken: mount.token === '********' || Boolean(mount.token),
+      ClearPassword: false,
+      ClearToken: false,
       RemotePath: mount.remote_path || '/',
       LocalStrmDir: mount.local_strm_dir || '',
+      StreamURLPrefix: mount.stream_url_prefix || '',
+      AllowPrivateLAN: mount.allow_private_lan ?? true,
+      DeleteOrphans: mount.delete_orphans ?? true,
+      ExtensionsText: Array.isArray(mount.extensions) ? mount.extensions.join(', ') : '',
       Enabled: Boolean(mount.enabled),
     })
     setModalError(null)
@@ -232,6 +261,7 @@ export function CloudMountsPanel() {
         username: form.Username.trim() || undefined,
         password: form.Password.trim() || undefined,
         token: form.Token.trim() || undefined,
+        allow_private_lan: form.AllowPrivateLAN,
         path: nextPath,
       })
       setBrowseEntries(Array.isArray(entries) ? entries : [])
@@ -523,13 +553,39 @@ export function CloudMountsPanel() {
                 id="cloud-mount-pass"
                 type="password"
                 value={form.Password}
-                onChange={(e) => setForm((f) => ({ ...f, Password: e.target.value }))}
+                disabled={form.ClearPassword}
+                onChange={(e) =>
+                  setForm((f) => ({
+                    ...f,
+                    Password: e.target.value,
+                    ClearPassword: e.target.value ? false : f.ClearPassword,
+                  }))
+                }
                 placeholder={
                   form.HasPassword ? t('cloudMounts.secretConfiguredPlaceholder') : '••••••••'
                 }
                 autoComplete="new-password"
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60 disabled:opacity-50"
               />
+              {form.Id && form.HasPassword && (
+                <label className="mt-1.5 inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-400">
+                  <input
+                    id="cloud-mount-clear-password"
+                    data-testid="cloud-mount-clear-password"
+                    type="checkbox"
+                    checked={form.ClearPassword}
+                    onChange={(e) =>
+                      setForm((f) => ({
+                        ...f,
+                        ClearPassword: e.target.checked,
+                        Password: e.target.checked ? '' : f.Password,
+                      }))
+                    }
+                    className="h-3.5 w-3.5 accent-amber-500"
+                  />
+                  <span>{t('cloudMounts.clearPasswordLabel')}</span>
+                </label>
+              )}
             </div>
           </div>
 
@@ -545,13 +601,39 @@ export function CloudMountsPanel() {
                 id="cloud-mount-token"
                 type="password"
                 value={form.Token}
-                onChange={(e) => setForm((f) => ({ ...f, Token: e.target.value }))}
+                disabled={form.ClearToken}
+                onChange={(e) =>
+                  setForm((f) => ({
+                    ...f,
+                    Token: e.target.value,
+                    ClearToken: e.target.value ? false : f.ClearToken,
+                  }))
+                }
                 placeholder={
                   form.HasToken ? t('cloudMounts.secretConfiguredPlaceholder') : '••••••••'
                 }
                 autoComplete="new-password"
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60 disabled:opacity-50"
               />
+              {form.Id && form.HasToken && (
+                <label className="mt-1.5 inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-400">
+                  <input
+                    id="cloud-mount-clear-token"
+                    data-testid="cloud-mount-clear-token"
+                    type="checkbox"
+                    checked={form.ClearToken}
+                    onChange={(e) =>
+                      setForm((f) => ({
+                        ...f,
+                        ClearToken: e.target.checked,
+                        Token: e.target.checked ? '' : f.Token,
+                      }))
+                    }
+                    className="h-3.5 w-3.5 accent-amber-500"
+                  />
+                  <span>{t('cloudMounts.clearTokenLabel')}</span>
+                </label>
+              )}
             </div>
           )}
 
@@ -597,6 +679,42 @@ export function CloudMountsPanel() {
                 value={form.LocalStrmDir}
                 onChange={(e) => setForm((f) => ({ ...f, LocalStrmDir: e.target.value }))}
                 placeholder="/media/strm/movies"
+                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+              />
+            </div>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor="cloud-mount-stream-url-prefix"
+                className="mb-1 block text-xs font-medium text-zinc-300"
+              >
+                {t('cloudMounts.streamUrlPrefixLabel')}
+              </label>
+              <input
+                id="cloud-mount-stream-url-prefix"
+                type="url"
+                value={form.StreamURLPrefix}
+                onChange={(e) => setForm((f) => ({ ...f, StreamURLPrefix: e.target.value }))}
+                placeholder={t('cloudMounts.streamUrlPrefixPlaceholder')}
+                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="cloud-mount-extensions"
+                className="mb-1 block text-xs font-medium text-zinc-300"
+              >
+                {t('cloudMounts.extensionsLabel')}
+              </label>
+              <input
+                id="cloud-mount-extensions"
+                type="text"
+                value={form.ExtensionsText}
+                onChange={(e) => setForm((f) => ({ ...f, ExtensionsText: e.target.value }))}
+                placeholder=".mkv, .mp4, .ts"
                 className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
               />
             </div>
@@ -672,12 +790,24 @@ export function CloudMountsPanel() {
             </div>
           )}
 
-          <div>
+          <div className="space-y-3">
             <ToggleSwitch
               checked={form.Enabled}
               onChange={(v) => setForm((f) => ({ ...f, Enabled: v }))}
               label={t('cloudMounts.enableMountLabel')}
               description={t('cloudMounts.enableMountDesc')}
+            />
+            <ToggleSwitch
+              checked={form.AllowPrivateLAN}
+              onChange={(v) => setForm((f) => ({ ...f, AllowPrivateLAN: v }))}
+              label={t('cloudMounts.allowPrivateLanLabel')}
+              description={t('cloudMounts.allowPrivateLanDesc')}
+            />
+            <ToggleSwitch
+              checked={form.DeleteOrphans}
+              onChange={(v) => setForm((f) => ({ ...f, DeleteOrphans: v }))}
+              label={t('cloudMounts.deleteOrphansLabel')}
+              description={t('cloudMounts.deleteOrphansDesc')}
             />
           </div>
 

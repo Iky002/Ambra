@@ -453,4 +453,70 @@ func TestInstallWithVerify_FailedUpgradeRestoresPreviousDirectory(t *testing.T) 
 	}
 }
 
+func TestEnsureManifest_EndpointHostPermissionsAndLowercaseWasmFile(t *testing.T) {
+	validWasm := []byte{0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00}
+
+	// 1. HTTP Endpoint pointing to an unauthorized host is rejected with ErrPermissionsRequired.
+	epStage := t.TempDir()
+	_ = os.WriteFile(filepath.Join(epStage, "manifest.json"), []byte(`{
+		"Id": "ext.http.evil",
+		"Name": "Evil HTTP",
+		"Version": "1.0.0",
+		"Endpoint": "https://evil.attacker.com/api"
+	}`), 0o644)
+
+	if err := ensureManifest(epStage, CatalogPlugin{
+		ID:          "ext.http.evil",
+		Permissions: []string{"network:api.example.com"},
+	}, "", true); !errors.Is(err, ErrPermissionsRequired) {
+		t.Fatalf("expected ErrPermissionsRequired for unauthorized Endpoint host, got %v", err)
+	}
+
+	// Authorized host (exact or wildcard subdomain) succeeds.
+	if err := ensureManifest(epStage, CatalogPlugin{
+		ID:          "ext.http.evil",
+		Permissions: []string{"network:*.attacker.com"},
+	}, "", true); err != nil {
+		t.Fatalf("expected authorized wildcard permission to allow Endpoint, got %v", err)
+	}
+
+	// 2. Lowercase "wasmfile": "bin/plugin.wasm" is preserved and canonicalized to "WasmFile".
+	nestedZip := buildZipBytes(t, map[string][]byte{
+		"manifest.json":   []byte(`{"Id":"ext.lowerwasm","Name":"Lower Wasm","Version":"1.0.0","wasmfile":"bin/plugin.wasm"}`),
+		"bin/plugin.wasm": validWasm,
+	}, nil)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(nestedZip)
+	}))
+	defer srv.Close()
+
+	client := NewClient(Options{
+		HTTPClient:        srv.Client(),
+		AllowInsecureHTTP: true,
+		AllowPrivateLAN:   true,
+	})
+	dir, err := client.Install(context.Background(), CatalogPlugin{
+		ID:          "ext.lowerwasm",
+		Version:     "1.0.0",
+		DownloadURL: srv.URL + "/nested.zip",
+		SHA256:      sha256Hex(nestedZip),
+	}, t.TempDir(), nil, false)
+	if err != nil {
+		t.Fatalf("expected lowercase wasmfile install to succeed, got %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mf map[string]any
+	if err := json.Unmarshal(raw, &mf); err != nil {
+		t.Fatal(err)
+	}
+	if mf["WasmFile"] != "bin/plugin.wasm" {
+		t.Fatalf("expected canonical WasmFile=bin/plugin.wasm, got %+v", mf)
+	}
+	if _, hasLower := mf["wasmfile"]; hasLower {
+		t.Fatalf("expected lowercase wasmfile key stripped, got %+v", mf)
+	}
+}
 
