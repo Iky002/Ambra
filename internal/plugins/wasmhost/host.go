@@ -117,6 +117,7 @@ type Request struct {
 	Config        map[string]any               `json:"config,omitempty"`
 	Query         *plugins.MediaQuery          `json:"query,omitempty"`
 	RawPath       string                       `json:"raw_path,omitempty"`
+	UserID        string                       `json:"user_id,omitempty"`
 	SubtitleQuery *plugins.SubtitleSearchQuery `json:"subtitle_query,omitempty"`
 	SubtitleID    string                       `json:"subtitle_id,omitempty"`
 	Notification  *plugins.NotificationPayload `json:"notification,omitempty"`
@@ -838,6 +839,7 @@ func (p *WasmPlugin) ResolveStream(ctx context.Context, rawPath string) (*plugin
 		Action:  "resolve_stream",
 		Config:  p.snapshotConfig(),
 		RawPath: rawPath,
+		UserID:  plugins.StreamUserIDFromContext(ctx),
 	}
 	out, err := p.invoke(ctx, req)
 	if err != nil {

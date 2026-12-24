@@ -11,6 +11,7 @@ import (
 
 	"github.com/ambra-media/ambra/internal/config"
 	"github.com/ambra-media/ambra/internal/core/auth"
+	"github.com/ambra-media/ambra/internal/plugins"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
 
@@ -230,5 +231,65 @@ func TestAuthMiddlewareRBAC(t *testing.T) {
 	r.ServeHTTP(rec, reqLAN)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 for loopback request when global remote access disabled, got %d", rec.Code)
+	}
+}
+
+func TestAuthMiddlewareStreamUserIDPropagation(t *testing.T) {
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "mw_stream_uid.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	cfg := config.Default(t.TempDir())
+	authSvc := auth.NewService(sqlite.NewUserRepo(store), cfg)
+	if _, err := authSvc.CreateUser(ctx, "admin", "secret123", true); err != nil {
+		t.Fatal(err)
+	}
+	adminRes, err := authSvc.AuthenticateByName(ctx, "admin", "secret123", "", auth.ClientInfo{Client: "Web", DeviceID: "dev-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiKey, err := authSvc.CreateAPIKey(ctx, "Automation")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mw := NewAuth(authSvc, nil)
+	r := chi.NewRouter()
+	r.Use(mw.ParseAuth)
+	r.Get("/public", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(plugins.StreamUserIDFromContext(r.Context())))
+	})
+	r.With(mw.RequireAuth).Get("/protected", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(plugins.StreamUserIDFromContext(r.Context())))
+	})
+
+	// 1. Authenticated user -> receives verified user ID, ignoring any client-spoofed query/header.
+	req := httptest.NewRequest(http.MethodGet, "/protected?userId=spoofed&UserId=evil", nil)
+	req.Header.Set("X-Emby-Token", adminRes.AccessToken)
+	req.Header.Set("X-User-Id", "spoofed")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != adminRes.User.Id {
+		t.Fatalf("expected verified user ID %q, got status=%d body=%q", adminRes.User.Id, rec.Code, rec.Body.String())
+	}
+
+	// 2. API key -> stream user ID is empty/omitted.
+	reqKey := httptest.NewRequest(http.MethodGet, "/protected?api_key="+apiKey.Token+"&userId=spoofed", nil)
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, reqKey)
+	if rec.Code != http.StatusOK || rec.Body.String() != "" {
+		t.Fatalf("expected empty stream user ID for API key, got status=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// 3. Anonymous request -> stream user ID is empty/omitted (even if parent ctx had a stale value).
+	reqAnon := httptest.NewRequest(http.MethodGet, "/public?userId=spoofed", nil).
+		WithContext(plugins.WithStreamUserID(context.Background(), "stale-uid"))
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, reqAnon)
+	if rec.Code != http.StatusOK || rec.Body.String() != "" {
+		t.Fatalf("expected empty stream user ID for anonymous request, got status=%d body=%q", rec.Code, rec.Body.String())
 	}
 }

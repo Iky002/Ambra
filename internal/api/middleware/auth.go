@@ -10,6 +10,7 @@ import (
 	"github.com/ambra-media/ambra/internal/core/auth"
 	"github.com/ambra-media/ambra/internal/core/session"
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
+	"github.com/ambra-media/ambra/internal/plugins"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
 
@@ -51,9 +52,16 @@ func AuthFromContext(ctx context.Context) (*AuthContext, bool) {
 	return ac, true
 }
 
-// WithAuthContext injects an AuthContext into ctx (useful for middleware and unit tests).
+// WithAuthContext injects an AuthContext into ctx (useful for middleware and unit tests)
+// and propagates the verified user ID to StreamResolver plugins when authenticated as a user.
 func WithAuthContext(ctx context.Context, ac *AuthContext) context.Context {
-	return context.WithValue(ctx, authContextKey{}, ac)
+	ctx = context.WithValue(ctx, authContextKey{}, ac)
+	if ac != nil && !ac.IsAPIKey {
+		if uid := strings.TrimSpace(ac.UserID()); uid != "" {
+			return plugins.WithStreamUserID(ctx, uid)
+		}
+	}
+	return plugins.WithStreamUserID(ctx, "")
 }
 
 // Auth provides Emby-compatible token extraction, validation, and RBAC middleware.

@@ -316,6 +316,9 @@ func (p *HTTPPlugin) ResolveStream(ctx context.Context, rawPath string) (*plugin
 		return nil, nil
 	}
 	reqBody := map[string]string{"path": rawPath}
+	if uid := plugins.StreamUserIDFromContext(ctx); uid != "" {
+		reqBody["user_id"] = uid
+	}
 	var out plugins.StreamResolveResult
 	ok, err := p.postJSON(ctx, "/resolve", reqBody, &out)
 	if err != nil || !ok {
