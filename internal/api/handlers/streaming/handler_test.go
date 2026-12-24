@@ -39,6 +39,7 @@ func TestStreamingHandlerRange302AndSubtitle(t *testing.T) {
 
 	mux := http.NewServeMux()
 	h := New(repo, engine, imgSvc)
+	h.allowTestLocalPaths = true
 	h.RegisterRoutes(mux, AuthFuncs{})
 
 	ctx := context.Background()

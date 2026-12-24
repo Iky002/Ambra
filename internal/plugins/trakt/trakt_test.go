@@ -586,13 +586,14 @@ func TestSubscribeEventsIntegration(t *testing.T) {
 	}
 
 	// 4. EventUserDataChanged with Played=true (session.UserDataChangedPayload) for Episode
+	//    and in-progress playback position update (Played=false, PlaybackPositionTicks>0) ignored.
 	bus.Publish(ctx, eventbus.Event{
 		Type: eventbus.EventUserDataChanged,
 		Payload: session.UserDataChangedPayload{
 			UserId: "u1",
 			UserDataList: []session.UserDataChangedEntry{
-				{ItemId: movie.ID, Played: false}, // ignored
-				{ItemId: ep.ID, Played: true},     // synced
+				{ItemId: movie.ID, Played: false, PlaybackPositionTicks: 100_000_000}, // in-progress, ignored
+				{ItemId: ep.ID, Played: true},                                        // synced
 			},
 		},
 	})
@@ -641,6 +642,25 @@ func TestSubscribeEventsIntegration(t *testing.T) {
 	req = waitReq(t, ch)
 	if req.Path != "/sync/history" || len(req.Body["movies"].([]any)) != 1 {
 		t.Fatalf("map user data changed: path=%s body=%v", req.Path, req.Body)
+	}
+
+	// 5b. Unmarking played (Played=false, PlaybackPositionTicks=0) syncs to /sync/history/remove.
+	bus.Publish(ctx, eventbus.Event{
+		Type: eventbus.EventUserDataChanged,
+		Payload: session.UserDataChangedPayload{
+			UserId: "u1",
+			UserDataList: []session.UserDataChangedEntry{
+				{ItemId: movie2.ID, Played: false},
+				{ItemId: ep.ID, Played: false},
+			},
+		},
+	})
+	req = waitReq(t, ch)
+	if req.Path != "/sync/history/remove" {
+		t.Fatalf("unmark played path = %q, want /sync/history/remove", req.Path)
+	}
+	if len(req.Body["movies"].([]any)) != 1 || len(req.Body["shows"].([]any)) != 1 {
+		t.Fatalf("expected batched movie + episode in /sync/history/remove, got %+v", req.Body)
 	}
 
 	// 6. Unsubscribe stops further processing
@@ -836,3 +856,120 @@ func TestTraktMultiUserIsolationPauseThrottleAndDedup(t *testing.T) {
 	})
 	assertNoReq(t, ch, 120*time.Millisecond)
 }
+
+func TestTraktUserDataChangeReasonPreventsFalseSync(t *testing.T) {
+	srv, ch := newMockTraktServer(t, http.StatusCreated, `{}`)
+	repo := openTestLibraryRepo(t)
+	ctx := context.Background()
+
+	lib, _ := repo.CreateLibrary(ctx, "Movies", "movies", []string{"/media"})
+	movie := &sqlite.ItemRecord{
+		ID:             "mov-fav-guard",
+		LibraryID:      lib.ID,
+		Type:           "Movie",
+		Name:           "Interstellar",
+		ProductionYear: intPtr(2014),
+		RuntimeTicks:   int64Ptr(10_000_000_000),
+	}
+	if err := repo.UpsertItem(ctx, movie); err != nil {
+		t.Fatal(err)
+	}
+
+	bus := eventbus.New()
+	p := New()
+	p.SetHTTPClient(srv.Client())
+	_ = configureTestPlugin(t, p, map[string]any{
+		"enabled":      true,
+		"client_id":    "cid",
+		"access_token": "tok",
+		"base_url":     srv.URL,
+		"user_id":      "u1",
+	})
+	unsub := p.SubscribeEvents(bus, repo)
+	defer unsub()
+
+	// 1. ToggleFavorite on both unplayed and played items must NEVER call /sync/history or /sync/history/remove.
+	for _, played := range []bool{false, true} {
+		for _, fav := range []bool{true, false} {
+			bus.Publish(ctx, eventbus.Event{
+				Type: eventbus.EventUserDataChanged,
+				Payload: session.UserDataChangedPayload{
+					UserId:       "u1",
+					ChangeReason: "ToggleFavorite",
+					UserDataList: []session.UserDataChangedEntry{
+						{ItemId: movie.ID, Played: played, IsFavorite: fav},
+					},
+				},
+			})
+		}
+	}
+
+	// 2. PlaybackStopped at position 0 (Played=false) must NEVER remove Trakt history.
+	bus.Publish(ctx, eventbus.Event{
+		Type: eventbus.EventUserDataChanged,
+		Payload: session.UserDataChangedPayload{
+			UserId:       "u1",
+			ChangeReason: "PlaybackStopped",
+			UserDataList: []session.UserDataChangedEntry{
+				{ItemId: movie.ID, Played: false, PlaybackPositionTicks: 0},
+			},
+		},
+	})
+
+	// 3. PlaybackProgress & non-played UpdateUserData must NEVER call Trakt sync endpoints.
+	bus.Publish(ctx, eventbus.Event{
+		Type: eventbus.EventUserDataChanged,
+		Payload: session.UserDataChangedPayload{
+			UserId:       "u1",
+			ChangeReason: "PlaybackProgress",
+			UserDataList: []session.UserDataChangedEntry{
+				{ItemId: movie.ID, Played: false, PlaybackPositionTicks: 0},
+				{ItemId: movie.ID, Played: true, PlaybackPositionTicks: 1000},
+			},
+		},
+	})
+	bus.Publish(ctx, eventbus.Event{
+		Type: eventbus.EventUserDataChanged,
+		Payload: session.UserDataChangedPayload{
+			UserId:       "u1",
+			ChangeReason: "UpdateUserData",
+			UserDataList: []session.UserDataChangedEntry{
+				{ItemId: movie.ID, Played: false, PlaybackPositionTicks: 0},
+				{ItemId: movie.ID, Played: true, PlaybackPositionTicks: 0},
+			},
+		},
+	})
+	assertNoReq(t, ch, 150*time.Millisecond)
+
+	// 4. Explicit TogglePlayed still syncs /sync/history (Played=true) and /sync/history/remove (Played=false).
+	bus.Publish(ctx, eventbus.Event{
+		Type: eventbus.EventUserDataChanged,
+		Payload: session.UserDataChangedPayload{
+			UserId:       "u1",
+			ChangeReason: "TogglePlayed",
+			UserDataList: []session.UserDataChangedEntry{
+				{ItemId: movie.ID, Played: true},
+			},
+		},
+	})
+	req := waitReq(t, ch)
+	if req.Path != "/sync/history" {
+		t.Fatalf("TogglePlayed(true) path = %q, want /sync/history", req.Path)
+	}
+
+	bus.Publish(ctx, eventbus.Event{
+		Type: eventbus.EventUserDataChanged,
+		Payload: session.UserDataChangedPayload{
+			UserId:       "u1",
+			ChangeReason: "TogglePlayed",
+			UserDataList: []session.UserDataChangedEntry{
+				{ItemId: movie.ID, Played: false},
+			},
+		},
+	})
+	req = waitReq(t, ch)
+	if req.Path != "/sync/history/remove" {
+		t.Fatalf("TogglePlayed(false) path = %q, want /sync/history/remove", req.Path)
+	}
+}
+

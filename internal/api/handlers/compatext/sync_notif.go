@@ -1177,18 +1177,27 @@ func (h *Handler) handleSyncOfflineActions(w http.ResponseWriter, r *http.Reques
 						targetPol := policyForTarget(uid)
 
 						markedPlayed := false
+						var latestUD *dto.UserItemDataDto
 						if act.Played != nil {
 							if *act.Played {
-								_, _ = libRepo.MarkPlayedWithPolicy(r.Context(), uid, itemID, targetPol)
+								if ud, err := libRepo.MarkPlayedWithPolicy(r.Context(), uid, itemID, targetPol); err == nil && ud != nil {
+									latestUD = ud
+								}
 								markedPlayed = true
 							} else {
-								_, _ = libRepo.MarkUnplayedWithPolicy(r.Context(), uid, itemID, targetPol)
+								if ud, err := libRepo.MarkUnplayedWithPolicy(r.Context(), uid, itemID, targetPol); err == nil && ud != nil {
+									latestUD = ud
+								}
 							}
 						} else if strings.EqualFold(act.Type, "Played") {
-							_, _ = libRepo.MarkPlayedWithPolicy(r.Context(), uid, itemID, targetPol)
+							if ud, err := libRepo.MarkPlayedWithPolicy(r.Context(), uid, itemID, targetPol); err == nil && ud != nil {
+								latestUD = ud
+							}
 							markedPlayed = true
 						} else if strings.EqualFold(act.Type, "Unplayed") {
-							_, _ = libRepo.MarkUnplayedWithPolicy(r.Context(), uid, itemID, targetPol)
+							if ud, err := libRepo.MarkUnplayedWithPolicy(r.Context(), uid, itemID, targetPol); err == nil && ud != nil {
+								latestUD = ud
+							}
 						}
 
 						pos := act.PlaybackPositionTicks
@@ -1201,14 +1210,31 @@ func (h *Handler) handleSyncOfflineActions(w http.ResponseWriter, r *http.Reques
 
 						if act.IsFavorite != nil {
 							if *act.IsFavorite {
-								_, _ = libRepo.MarkFavorite(r.Context(), uid, itemID)
+								if ud, err := libRepo.MarkFavorite(r.Context(), uid, itemID); err == nil && ud != nil {
+									latestUD = ud
+								}
 							} else {
-								_, _ = libRepo.UnmarkFavorite(r.Context(), uid, itemID)
+								if ud, err := libRepo.UnmarkFavorite(r.Context(), uid, itemID); err == nil && ud != nil {
+									latestUD = ud
+								}
 							}
 						} else if strings.EqualFold(act.Type, "Favorite") {
-							_, _ = libRepo.MarkFavorite(r.Context(), uid, itemID)
+							if ud, err := libRepo.MarkFavorite(r.Context(), uid, itemID); err == nil && ud != nil {
+								latestUD = ud
+							}
 						} else if strings.EqualFold(act.Type, "Unfavorite") {
-							_, _ = libRepo.UnmarkFavorite(r.Context(), uid, itemID)
+							if ud, err := libRepo.UnmarkFavorite(r.Context(), uid, itemID); err == nil && ud != nil {
+								latestUD = ud
+							}
+						}
+						if latestUD != nil {
+							reason := "UpdateUserData"
+							if act.Played != nil || strings.EqualFold(act.Type, "Played") || strings.EqualFold(act.Type, "Unplayed") {
+								reason = "TogglePlayed"
+							} else if act.IsFavorite != nil || strings.EqualFold(act.Type, "Favorite") || strings.EqualFold(act.Type, "Unfavorite") {
+								reason = "ToggleFavorite"
+							}
+							h.publishUserDataChanged(r.Context(), uid, itemID, latestUD, reason)
 						}
 					}
 				}

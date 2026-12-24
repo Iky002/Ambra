@@ -869,14 +869,15 @@ func TestPhotoShares_RateLimitQuotaItemCapCookieAndStreaming(t *testing.T) {
 		t.Fatalf("expected 200 with X-Share-Password, got %d", authRec.Code)
 	}
 	var shareCookie *http.Cookie
+	wantCookieName := shareAuthCookieName(sh.Token)
 	for _, c := range authRec.Result().Cookies() {
-		if c.Name == photoShareCookieName {
+		if c.Name == wantCookieName {
 			shareCookie = c
 			break
 		}
 	}
 	if shareCookie == nil || !shareCookie.HttpOnly || shareCookie.SameSite != http.SameSiteLaxMode || shareCookie.Path != "/" {
-		t.Fatalf("expected signed HttpOnly SameSite=Lax Path=/ %s cookie, got %+v", photoShareCookieName, shareCookie)
+		t.Fatalf("expected signed HttpOnly SameSite=Lax Path=/ %s cookie, got %+v", wantCookieName, shareCookie)
 	}
 
 	// 4. Image request using ONLY the signed cookie (no password header/query) works + supports Range via http.ServeContent

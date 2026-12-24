@@ -631,9 +631,17 @@ func (h *Handler) applyConfigurationUpdate(w http.ResponseWriter, r *http.Reques
 				tmdbChanged = true
 			}
 		}
-		if v, ok := body["TMDBLanguage"].(string); ok && strings.TrimSpace(v) != "" {
+		explicitTMDBLang := false
+		if v, ok := body["TMDBLanguage"].(string); ok && strings.TrimSpace(v) != "" && !containsControl(v) {
 			c.TMDBLanguage = strings.TrimSpace(v)
 			tmdbChanged = true
+			explicitTMDBLang = true
+		}
+		if !explicitTMDBLang {
+			if v, ok := body["PreferredMetadataLanguage"].(string); ok && strings.TrimSpace(v) != "" && !containsControl(v) {
+				c.TMDBLanguage = strings.TrimSpace(v)
+				tmdbChanged = true
+			}
 		}
 		if v, ok := body["EnableSTRM302"].(bool); ok {
 			c.EnableSTRM302 = v

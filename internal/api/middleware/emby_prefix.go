@@ -9,6 +9,7 @@ import (
 // canonicalSegments maps lowercase Emby static route segments (generated from all 582 Emby 4.10.2.0 routes)
 // to their canonical casing so static paths match case-insensitively across chi and ServeMux.
 var canonicalSegments = map[string]string{
+	"2fa":                          "2FA",
 	"me":                           "Me",
 	"trakt":                        "Trakt",
 	"access":                       "Access",
@@ -43,6 +44,7 @@ var canonicalSegments = map[string]string{
 	"backup":                       "Backup",
 	"backupinfo":                   "BackupInfo",
 	"backuprestore":                "BackupRestore",
+	"backups":                      "Backups",
 	"bitratetest":                  "BitrateTest",
 	"book":                         "Book",
 	"boxset":                       "BoxSet",
@@ -54,6 +56,7 @@ var canonicalSegments = map[string]string{
 	"channelmappings":              "ChannelMappings",
 	"channels":                     "Channels",
 	"channeltags":                  "ChannelTags",
+	"checkupdate":                  "CheckUpdate",
 	"close":                        "Close",
 	"codecconfiguration":           "CodecConfiguration",
 	"codecinformation":             "CodecInformation",
@@ -92,6 +95,7 @@ var canonicalSegments = map[string]string{
 	"description.xml":              "description.xml",
 	"devices":                      "Devices",
 	"directorycontents":            "DirectoryContents",
+	"disable":                      "Disable",
 	"disabled":                     "Disabled",
 	"discover":                     "Discover",
 	"discvover":                    "Discvover",
@@ -286,6 +290,7 @@ var canonicalSegments = map[string]string{
 	"seriestimers":                 "SeriesTimers",
 	"services":                     "Services",
 	"sessions":                     "Sessions",
+	"setup":                        "Setup",
 	"shared":                       "Shared",
 	"shows":                        "Shows",
 	"shutdown":                     "Shutdown",
@@ -328,6 +333,7 @@ var canonicalSegments = map[string]string{
 	"trailer":                      "Trailer",
 	"trailers":                     "Trailers",
 	"transferred":                  "Transferred",
+	"trending":                     "Trending",
 	"triggers":                     "Triggers",
 	"tunerhosts":                   "TunerHosts",
 	"tuners":                       "Tuners",
@@ -340,6 +346,8 @@ var canonicalSegments = map[string]string{
 	"upcoming":                     "Upcoming",
 	"update":                       "Update",
 	"updated":                      "Updated",
+	"updateinfo":                   "UpdateInfo",
+	"updatepreferences":            "UpdatePreferences",
 	"updates":                      "Updates",
 	"url":                          "Url",
 	"user":                         "User",
@@ -347,6 +355,7 @@ var canonicalSegments = map[string]string{
 	"users":                        "Users",
 	"usersettings":                 "UserSettings",
 	"validatepath":                 "ValidatePath",
+	"verify":                       "Verify",
 	"versions":                     "Versions",
 	"video":                        "Video",
 	"videocodecs":                  "VideoCodecs",
@@ -501,6 +510,9 @@ func isDynamicSegment(parts []string, idx int) bool {
 		}
 	case 3:
 		p2 := strings.ToLower(parts[2])
+		if p1 == "backuprestore" && p2 == "backups" {
+			return true
+		}
 		if p1 == "auth" && p2 == "keys" {
 			return true
 		}

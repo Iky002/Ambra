@@ -264,8 +264,8 @@ func matchesBlockUnratedAudio(itemType, mediaType string, blockUnrated []string)
 	return false
 }
 
-func isLocalOrSubnetAudioRequest(r *http.Request, _ []string) bool {
-	return netutil.IsLocalOrLANRequest(r)
+func isLocalOrSubnetAudioRequest(r *http.Request, subnets []string) bool {
+	return netutil.IsLocalOrSubnetRequest(r, subnets)
 }
 
 func (h *Handler) canAccessItem(r *http.Request, itemID string) bool {
@@ -402,17 +402,17 @@ func (h *Handler) handleDirectStream(w http.ResponseWriter, r *http.Request) {
 	}
 	{
 		globalRemote := 0
+		var localSubnets []string
 		if h.cfg != nil {
-			globalRemote = h.cfg.Snapshot().RemoteClientBitrateLimit
-			if globalRemote <= 0 {
-				globalRemote = h.cfg.RemoteClientBitrateLimit
-			}
+			snap := h.cfg.Snapshot()
+			globalRemote = snap.RemoteClientBitrateLimit
+			localSubnets = snap.LocalNetworkSubnets
 		}
 		userRemote := 0
 		if pol, _, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
 			userRemote = pol.RemoteClientBitrateLimit
 		}
-		if limit := effectiveRemoteBitrateLimit(globalRemote, userRemote); limit > 0 && srcBitrate > limit && !netutil.IsLocalOrLANRequest(r) {
+		if limit := effectiveRemoteBitrateLimit(globalRemote, userRemote); limit > 0 && srcBitrate > limit && !isLocalOrSubnetAudioRequest(r, localSubnets) {
 			httpx.Error(w, http.StatusForbidden, "direct stream exceeds remote bitrate limit; use universal audio endpoint")
 			return
 		}
@@ -425,7 +425,7 @@ func (h *Handler) handleDirectStream(w http.ResponseWriter, r *http.Request) {
 	if strings.EqualFold(filepath.Ext(mediaPath), ".strm") {
 		resolved, headers, is302, err := h.resolveStrmAudioWithHeaders(r.Context(), mediaPath)
 		if err != nil {
-			slog.Error("failed to resolve strm audio", "path", mediaPath, "error", err)
+			slog.Error("failed to resolve strm audio", "path", mediaPath, "error", redactAudioLogErr(err))
 			httpx.Error(w, http.StatusBadGateway, "failed to resolve strm stream")
 			return
 		}
@@ -480,6 +480,23 @@ func (h *Handler) handleUniversal(w http.ResponseWriter, r *http.Request, urlExt
 	if !h.canAccessItem(r, itemID) {
 		httpx.Error(w, http.StatusForbidden, "access denied")
 		return
+	}
+	if h.repo != nil {
+		rec, recErr := h.repo.GetItemRecordByID(r.Context(), itemID)
+		if errors.Is(recErr, sqlite.ErrNotFound) {
+			httpx.Error(w, http.StatusNotFound, "audio item not found")
+			return
+		}
+		if recErr != nil {
+			slog.Error("failed to load audio item", "item_id", itemID, "error", recErr)
+			httpx.Error(w, http.StatusInternalServerError, "failed to resolve audio path")
+			return
+		}
+		if rec != nil && (strings.EqualFold(rec.Type, "Book") || strings.EqualFold(rec.MediaType, "Book") ||
+			strings.EqualFold(rec.Type, "Photo") || strings.EqualFold(rec.MediaType, "Photo")) {
+			httpx.Error(w, http.StatusForbidden, "book and photo items cannot be streamed via audio endpoint")
+			return
+		}
 	}
 	q := httpx.ParseQuery(r)
 	mediaPath, srcBitrate, srcContainer, err := h.resolveAudioPath(r.Context(), itemID, q.Get("MediaSourceId"))
@@ -651,7 +668,7 @@ func (h *Handler) streamTranscodeAudioWithHeaders(w http.ResponseWriter, r *http
 
 	if isHTTPURL(mediaPath) {
 		if err := h.validateRemoteAudioURL(mediaPath); err != nil {
-			slog.Error("blocked upstream audio url", "url", mediaPath, "error", err)
+			slog.Error("blocked upstream audio url", "url", redactAudioLogURL(mediaPath), "error", redactAudioLogErr(err))
 			httpx.Error(w, http.StatusBadGateway, "blocked upstream audio url")
 			return
 		}
@@ -678,9 +695,9 @@ func (h *Handler) streamTranscodeAudioWithHeaders(w http.ResponseWriter, r *http
 	}
 
 	ct, muxFmt, encoder := resolveAudioTranscodeTarget(targetContainer, targetCodec)
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", "no-store")
 	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -733,7 +750,7 @@ func (h *Handler) streamTranscodeAudioWithHeaders(w http.ResponseWriter, r *http
 			DisallowLoopback: !(h.customProxyClient || h.isAllowedStrmLoopback(mediaPath)),
 		})
 		if proxyErr != nil {
-			slog.Error("failed to start loopback proxy for audio transcoding", "url", mediaPath, "error", proxyErr)
+			slog.Error("failed to start loopback proxy for audio transcoding", "url", redactAudioLogURL(mediaPath), "error", redactAudioLogErr(proxyErr))
 			httpx.Error(w, http.StatusBadGateway, "blocked upstream audio url")
 			return
 		}
@@ -766,8 +783,32 @@ func (h *Handler) streamTranscodeAudioWithHeaders(w http.ResponseWriter, r *http
 		return
 	}
 
+	// Buffer initial output bytes before committing HTTP 200 OK so immediate FFmpeg failures return 502.
+	var initial [4096]byte
+	var n int
+	var readErr error
+	for n == 0 && readErr == nil {
+		n, readErr = stdout.Read(initial[:])
+	}
+	if n == 0 {
+		cancel()
+		_ = stdout.Close()
+		waitErr := cmd.Wait()
+		if r.Context().Err() != nil {
+			return
+		}
+		slog.Error("ffmpeg audio transcoding produced no output", "ffmpeg", ffmpegPath, "read_err", readErr, "wait_err", waitErr)
+		httpx.Error(w, http.StatusBadGateway, "audio transcoding failed")
+		return
+	}
+
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, stdout)
+	_, _ = w.Write(initial[:n])
+	if readErr == nil {
+		_, _ = io.Copy(w, stdout)
+	}
 	cancel()
 	_ = stdout.Close()
 	_ = cmd.Wait()
@@ -1088,6 +1129,10 @@ func (h *Handler) buildAudioHLSSessionParams(r *http.Request, itemID string) (tr
 	if durSec <= 0 {
 		durSec = 240
 	}
+	allowLoopback := false
+	if isHTTPURL(mediaPath) {
+		allowLoopback = h.customProxyClient || h.isAllowedStrmLoopback(mediaPath)
+	}
 	return transcode.SessionParams{
 		PlaySessionID:    rawPS,
 		DeviceID:         strings.TrimSpace(q.Get("DeviceId")),
@@ -1105,6 +1150,7 @@ func (h *Handler) buildAudioHLSSessionParams(r *http.Request, itemID string) (tr
 		SegmentContainer: segExt,
 		DurationSec:      durSec,
 		AudioOnly:        true,
+		AllowLoopback:    allowLoopback,
 	}, rec, nil
 }
 
@@ -1187,12 +1233,25 @@ func (h *Handler) handleAudioHLSPlaylist(w http.ResponseWriter, r *http.Request,
 			bw = 192_000
 		}
 		codecAttr := audioHLSCodecAttr(params.AudioCodec)
-		body = fmt.Sprintf("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=%d,CODECS=\"%s\"\n%s\n", bw, codecAttr, target)
+		hlsVer := 3
+		if params.SegmentContainer == "mp4" || params.SegmentContainer == "m4s" {
+			hlsVer = 7
+		}
+		body = fmt.Sprintf("#EXTM3U\n#EXT-X-VERSION:%d\n#EXT-X-STREAM-INF:BANDWIDTH=%d,CODECS=\"%s\"\n%s\n", hlsVer, bw, codecAttr, target)
 	} else {
+		durSec := params.DurationSec
+		if params.StartTimeTicks > 0 && durSec > 0 {
+			startSec := float64(params.StartTimeTicks) / float64(ticksPerSecond)
+			if startSec < durSec {
+				durSec -= startSec
+			} else {
+				durSec = float64(params.SegmentDuration)
+			}
+		}
 		body = transcode.BuildMediaPlaylist(transcode.PlaylistParams{
 			ItemID:           itemID,
 			PlaylistID:       "main",
-			DurationSec:      params.DurationSec,
+			DurationSec:      durSec,
 			SegmentDuration:  params.SegmentDuration,
 			SegmentContainer: params.SegmentContainer,
 			Query:            qVals,
@@ -1940,19 +1999,59 @@ func readFirstLineAudioURL(strmPath string) string {
 	return ""
 }
 
+func redactAudioLogURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		if idx := strings.IndexAny(trimmed, "?#"); idx >= 0 {
+			trimmed = trimmed[:idx]
+		}
+		if schemeIdx := strings.Index(trimmed, "://"); schemeIdx >= 0 {
+			rest := trimmed[schemeIdx+3:]
+			if slashIdx := strings.IndexByte(rest, '/'); slashIdx >= 0 {
+				rest = rest[:slashIdx]
+			}
+			if atIdx := strings.LastIndexByte(rest, '@'); atIdx >= 0 {
+				rest = rest[atIdx+1:]
+			}
+			return strings.ToLower(trimmed[:schemeIdx]) + "://" + rest + "/redacted"
+		}
+		return "http://redacted/redacted"
+	}
+	return strings.ToLower(u.Scheme) + "://" + u.Host + "/redacted"
+}
+
+func redactAudioLogErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue != nil {
+		return &url.Error{
+			Op:  ue.Op,
+			URL: redactAudioLogURL(ue.URL),
+			Err: ue.Err,
+		}
+	}
+	return err
+}
+
 func (h *Handler) proxyRemoteAudio(w http.ResponseWriter, r *http.Request, targetURL string) {
 	h.proxyRemoteAudioWithHeaders(w, r, targetURL, nil)
 }
 
 func (h *Handler) proxyRemoteAudioWithHeaders(w http.ResponseWriter, r *http.Request, targetURL string, customHeaders map[string]string) {
 	if err := h.validateRemoteAudioURL(targetURL); err != nil {
-		slog.Error("blocked upstream audio url", "url", targetURL, "error", err)
+		slog.Error("blocked upstream audio url", "url", redactAudioLogURL(targetURL), "error", redactAudioLogErr(err))
 		httpx.Error(w, http.StatusBadGateway, "blocked upstream audio url")
 		return
 	}
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, nil)
 	if err != nil {
-		slog.Error("invalid upstream audio url", "url", targetURL, "error", err)
+		slog.Error("invalid upstream audio url", "url", redactAudioLogURL(targetURL), "error", redactAudioLogErr(err))
 		httpx.Error(w, http.StatusBadGateway, "invalid upstream audio url")
 		return
 	}
@@ -2006,7 +2105,7 @@ func (h *Handler) proxyRemoteAudioWithHeaders(w http.ResponseWriter, r *http.Req
 	}
 	resp, err := client.Do(upReq)
 	if err != nil {
-		slog.Error("upstream audio request failed", "url", targetURL, "error", err)
+		slog.Error("upstream audio request failed", "url", redactAudioLogURL(targetURL), "error", redactAudioLogErr(err))
 		httpx.Error(w, http.StatusBadGateway, "upstream audio error")
 		return
 	}

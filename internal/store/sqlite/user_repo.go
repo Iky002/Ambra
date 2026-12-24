@@ -408,6 +408,7 @@ func purgeUserScopedStateTx(ctx context.Context, tx *sql.Tx, norm, rawID string)
 			"user_home_sections:" + uid,
 			"user_searched_items:" + uid,
 			"user_connect_link:" + uid,
+			"user_2fa:" + uid,
 			"party:last_leave:" + uid,
 			"watchlist:" + uid,
 			"smart_playlists:" + uid,
@@ -903,6 +904,15 @@ func (r *UserRepo) UpsertDisplayPreferences(ctx context.Context, rec *DisplayPre
 
 // --- Activity Logs ---
 
+// SetOnActivityLogCreated registers an optional callback invoked after a new ActivityLogRecord
+// is inserted, delegating to the underlying Store so all UserRepo instances share the hook.
+func (r *UserRepo) SetOnActivityLogCreated(fn func(ActivityLogRecord)) {
+	if r == nil || r.store == nil {
+		return
+	}
+	r.store.SetOnActivityLogCreated(fn)
+}
+
 func (r *UserRepo) CreateActivityLog(ctx context.Context, entry *ActivityLogRecord) error {
 	if entry.CreatedAt.IsZero() {
 		entry.CreatedAt = time.Now().UTC()
@@ -923,6 +933,7 @@ func (r *UserRepo) CreateActivityLog(ctx context.Context, entry *ActivityLogReco
 	if id, err := res.LastInsertId(); err == nil {
 		entry.ID = id
 	}
+	r.store.notifyActivityLogCreated(*entry)
 	return nil
 }
 

@@ -615,11 +615,19 @@ func isShareRequestHTTPS(r *http.Request) bool {
 	return strings.EqualFold(proto, "https")
 }
 
+func shareAuthCookieName(token string) string {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return photoShareCookieName
+	}
+	return photoShareCookieName + "_" + trimmed
+}
+
 func (h *Handler) setShareAuthCookie(w http.ResponseWriter, r *http.Request, share *photoShareRecord, now int64) {
 	expUnix := now + int64(photoShareCookieTTL.Seconds())
 	sig := base64.RawURLEncoding.EncodeToString(h.computeShareAuthMAC(share.Token, share.PasswordHash, expUnix))
 	http.SetCookie(w, &http.Cookie{
-		Name:     photoShareCookieName,
+		Name:     shareAuthCookieName(share.Token),
 		Value:    fmt.Sprintf("%d.%s", expUnix, sig),
 		Path:     "/",
 		HttpOnly: true,
@@ -630,12 +638,11 @@ func (h *Handler) setShareAuthCookie(w http.ResponseWriter, r *http.Request, sha
 	})
 }
 
-func (h *Handler) verifyShareAuthCookie(r *http.Request, share *photoShareRecord, now int64) bool {
-	c, err := r.Cookie(photoShareCookieName)
-	if err != nil || c == nil || c.Value == "" {
+func (h *Handler) verifyShareAuthCookieValue(val string, share *photoShareRecord, now int64) bool {
+	if val == "" {
 		return false
 	}
-	parts := strings.SplitN(c.Value, ".", 2)
+	parts := strings.SplitN(val, ".", 2)
 	if len(parts) != 2 {
 		return false
 	}
@@ -649,6 +656,19 @@ func (h *Handler) verifyShareAuthCookie(r *http.Request, share *photoShareRecord
 	}
 	expectedMAC := h.computeShareAuthMAC(share.Token, share.PasswordHash, expUnix)
 	return hmac.Equal(gotMAC, expectedMAC)
+}
+
+func (h *Handler) verifyShareAuthCookie(r *http.Request, share *photoShareRecord, now int64) bool {
+	if c, err := r.Cookie(shareAuthCookieName(share.Token)); err == nil && c != nil {
+		if h.verifyShareAuthCookieValue(c.Value, share, now) {
+			return true
+		}
+	}
+	// Backward-compatible read fallback to legacy unscoped cookie name.
+	if c, err := r.Cookie(photoShareCookieName); err == nil && c != nil {
+		return h.verifyShareAuthCookieValue(c.Value, share, now)
+	}
+	return false
 }
 
 func (h *Handler) validatePublicShareAccess(w http.ResponseWriter, r *http.Request, setCookie bool) (*photoShareRecord, bool) {

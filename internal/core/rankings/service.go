@@ -230,8 +230,9 @@ type Service struct {
 	doubanTrendingTV       *ChartSnapshot
 	doubanTrendingTVIdx    *chartIndex
 
-	syncMu  sync.Mutex
-	started atomic.Bool
+	syncMu             sync.Mutex
+	started            atomic.Bool
+	initialSyncRunning atomic.Bool
 }
 
 // New creates a new rankings Service.
@@ -853,6 +854,42 @@ func (s *Service) SyncAndApply(ctx context.Context) (SyncSummary, error) {
 		return summary, fmt.Errorf("all chart fetches failed: %s", strings.Join(parts, "; "))
 	}
 	return summary, nil
+}
+
+// SyncIfStaleAsync runs a single delayed startup sync in the background if any
+// cached ranking chart is missing or older than maxAge (defaulting to
+// SyncInterval / 24h). Unlike StartPeriodicSync, it does not start a recurring
+// ticker so the central scheduler remains the sole owner of periodic refreshes.
+func (s *Service) SyncIfStaleAsync(ctx context.Context, maxAge time.Duration) {
+	if s == nil {
+		return
+	}
+	if !s.initialSyncRunning.CompareAndSwap(false, true) {
+		return
+	}
+	if maxAge <= 0 {
+		maxAge = s.opts.SyncInterval
+	}
+	if maxAge <= 0 {
+		maxAge = DefaultSyncInterval
+	}
+	initialDelay := s.opts.InitialDelay
+
+	go func() {
+		defer s.initialSyncRunning.Store(false)
+		_ = s.LoadCache(ctx)
+		if !s.needsInitialSync(maxAge) {
+			return
+		}
+		timer := time.NewTimer(initialDelay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			_, _ = s.SyncAndApply(ctx)
+		}
+	}()
 }
 
 // StartPeriodicSync starts a background goroutine that refreshes rankings on

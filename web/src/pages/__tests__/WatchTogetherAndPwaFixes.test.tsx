@@ -479,7 +479,7 @@ describe('v0.17.0 Web UI & PWA Review Fixes', () => {
       Id: 'u-1',
       Name: 'Tester',
       ServerId: 'srv-1',
-      Policy: { IsAdministrator: false },
+      Policy: { IsAdministrator: false, EnableLiveTvAccess: true },
     })
     vi.spyOn(api, 'getItems').mockResolvedValue({ Items: [], TotalRecordCount: 0 })
     const liveTvSpy = vi.spyOn(api, 'getLiveTvChannels').mockResolvedValue({

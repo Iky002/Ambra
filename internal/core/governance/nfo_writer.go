@@ -6,17 +6,19 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-	"testing"
 	"time"
 
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 )
 
-var isTestingProcess = testing.Testing
+var isTestingProcess = func() bool {
+	return flag.Lookup("test.v") != nil
+}
 
 type nfoActor struct {
 	Name  string `xml:"name"`

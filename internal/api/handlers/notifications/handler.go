@@ -25,6 +25,7 @@ import (
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/pkg/i18n"
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
+	"github.com/ambra-media/ambra/internal/plugins"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
 
@@ -39,11 +40,14 @@ const (
 )
 
 type notifDispatchJob struct {
-	svc          configuredNotifService
-	evType       string
-	payloadBytes []byte
-	client       *http.Client
-	closeClient  bool
+	svc           configuredNotifService
+	evType        string
+	payloadBytes  []byte
+	client        *http.Client
+	closeClient   bool
+	notifier      plugins.Notifier
+	pluginID      string
+	pluginPayload plugins.NotificationPayload
 }
 
 // AuthFuncs decouples route registration from the concrete middleware package.
@@ -100,6 +104,7 @@ type Handler struct {
 	httpClient       *http.Client
 	publicHTTPClient *http.Client
 	customHTTPClient bool
+	pluginReg        *plugins.Registry
 
 	dispatchMu     sync.Mutex
 	dispatchClosed bool
@@ -153,6 +158,10 @@ func (h *Handler) startDispatchWorkersLocked() {
 }
 
 func (h *Handler) deliverNotificationJob(baseCtx context.Context, job notifDispatchJob) {
+	if job.notifier != nil {
+		h.deliverPluginNotifierJob(baseCtx, job.pluginID, job.notifier, job.pluginPayload)
+		return
+	}
 	if job.closeClient && job.client != nil {
 		defer job.client.CloseIdleConnections()
 	}
@@ -182,6 +191,27 @@ func (h *Handler) deliverNotificationJob(baseCtx context.Context, job notifDispa
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+}
+
+func (h *Handler) deliverPluginNotifierJob(baseCtx context.Context, pluginID string, notifier plugins.Notifier, payload plugins.NotificationPayload) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("notifications: notifier plugin panicked", "plugin_id", pluginID, "event", payload.Event, "panic", r)
+		}
+	}()
+	reqCtx, cancel := context.WithTimeout(baseCtx, notifHTTPDeliveryTimeout)
+	defer cancel()
+	if err := notifier.Notify(reqCtx, payload); err != nil {
+		slog.Warn("notifications: notifier plugin delivery failed", "plugin_id", pluginID, "event", payload.Event, "err", err)
+	}
+}
+
+// SetPluginRegistry attaches the plugin registry so real notifications are dispatched
+// asynchronously to enabled plugins.Notifier implementations.
+func (h *Handler) SetPluginRegistry(reg *plugins.Registry) {
+	h.mu.Lock()
+	h.pluginReg = reg
+	h.mu.Unlock()
 }
 
 // SetHTTPClient overrides the HTTP client used for outbound notification service delivery (primarily for testing).
@@ -710,6 +740,7 @@ func (h *Handler) appendNotificationWithScope(ctx context.Context, n Notificatio
 	h.mu.Unlock()
 	if err == nil {
 		h.dispatchConfiguredNotificationServices(ctx, n, scope)
+		h.dispatchPluginNotifiers(n, scope)
 	}
 	return err
 }
@@ -733,13 +764,24 @@ func configuredServiceURL(opts map[string]string) string {
 	return ""
 }
 
+func normalizeNotificationEventName(ev string) string {
+	trimmed := strings.TrimSpace(ev)
+	if strings.EqualFold(trimmed, "ApplicationUpdateAvailable") || strings.EqualFold(trimmed, "SystemUpdateAvailable") {
+		return "SystemUpdateAvailable"
+	}
+	return trimmed
+}
+
 func matchesConfiguredEvents(events []string, eventName, notifName string) bool {
 	if len(events) == 0 {
 		return true
 	}
+	normEvent := normalizeNotificationEventName(eventName)
 	for _, ev := range events {
 		ev = strings.TrimSpace(ev)
-		if ev == "*" || (eventName != "" && strings.EqualFold(ev, eventName)) || strings.EqualFold(ev, notifName) {
+		if ev == "*" ||
+			(eventName != "" && (strings.EqualFold(ev, eventName) || strings.EqualFold(normalizeNotificationEventName(ev), normEvent))) ||
+			strings.EqualFold(ev, notifName) {
 			return true
 		}
 	}
@@ -862,7 +904,7 @@ func (h *Handler) dispatchConfiguredNotificationServices(ctx context.Context, n 
 		return
 	}
 
-	evType := eventName
+	evType := normalizeNotificationEventName(eventName)
 	if evType == "" {
 		evType = "AdminNotification"
 	}
@@ -905,6 +947,69 @@ func (h *Handler) dispatchConfiguredNotificationServices(ctx context.Context, n 
 				t.client.CloseIdleConnections()
 			}
 			slog.Warn("notifications: dispatch queue full; dropping outbound notification", "service_id", t.svc.Id, "event", evType)
+		}
+	}
+	h.dispatchMu.Unlock()
+}
+
+func (h *Handler) dispatchPluginNotifiers(n Notification, scope notifDispatchScope) {
+	if scope.eventName == "NotificationTest" {
+		return
+	}
+	h.mu.RLock()
+	reg := h.pluginReg
+	h.mu.RUnlock()
+	if reg == nil {
+		return
+	}
+	notifiers := reg.Notifiers()
+	if len(notifiers) == 0 {
+		return
+	}
+	evType := normalizeNotificationEventName(scope.eventName)
+	if evType == "" {
+		evType = "AdminNotification"
+	}
+	dateStr := n.Date.Format(time.RFC3339)
+
+	h.dispatchMu.Lock()
+	if h.dispatchClosed {
+		h.dispatchMu.Unlock()
+		return
+	}
+	if h.dispatchCh == nil {
+		h.dispatchCh = make(chan notifDispatchJob, notifQueueSize)
+		h.startDispatchWorkersLocked()
+	}
+	ch := h.dispatchCh
+	for _, np := range notifiers {
+		if np == nil {
+			continue
+		}
+		pid := strings.TrimSpace(np.Manifest().ID)
+		job := notifDispatchJob{
+			evType:   evType,
+			notifier: np,
+			pluginID: pid,
+			pluginPayload: plugins.NotificationPayload{
+				Event:   evType,
+				Title:   n.Name,
+				Message: n.Description,
+				Level:   n.Level,
+				UserID:  n.UserId,
+				Data: map[string]any{
+					"id":         n.Id,
+					"url":        n.Url,
+					"image_url":  n.ImageUrl,
+					"admin_only": n.AdminOnly,
+					"date":       dateStr,
+				},
+			},
+		}
+		select {
+		case ch <- job:
+		default:
+			slog.Warn("notifications: dispatch queue full; dropping plugin notification", "plugin_id", pid, "event", evType)
 		}
 	}
 	h.dispatchMu.Unlock()
@@ -954,7 +1059,7 @@ func (h *Handler) trimNotificationsLocked() {
 }
 
 // SubscribeEvents subscribes the notifications handler to system eventbus events
-// (library changes, scheduled task failures, and user data events).
+// (library changes, scheduled task failures, playback lifecycle, and user data events).
 func (h *Handler) SubscribeEvents(bus *eventbus.Bus) {
 	if bus == nil {
 		return
@@ -1034,6 +1139,14 @@ func (h *Handler) SubscribeEvents(bus *eventbus.Bus) {
 		}
 	})
 
+	bus.Subscribe(eventbus.EventPlaybackStart, func(ctx context.Context, e eventbus.Event) {
+		h.recordPlaybackNotification(ctx, eventbus.EventPlaybackStart, e.Payload)
+	})
+
+	bus.Subscribe(eventbus.EventPlaybackStop, func(ctx context.Context, e eventbus.Event) {
+		h.recordPlaybackNotification(ctx, eventbus.EventPlaybackStop, e.Payload)
+	})
+
 	bus.Subscribe(eventbus.EventUserDataChanged, func(ctx context.Context, e eventbus.Event) {
 		switch p := e.Payload.(type) {
 		case session.UserDataChangedPayload:
@@ -1064,6 +1177,65 @@ func (h *Handler) SubscribeEvents(bus *eventbus.Bus) {
 	})
 }
 
+func (h *Handler) recordPlaybackNotification(ctx context.Context, evType eventbus.EventType, rawPayload any) {
+	var userID, userName, itemID string
+	var played bool
+	switch p := rawPayload.(type) {
+	case session.PlaybackEventPayload:
+		userID = p.UserId
+		userName = p.UserName
+		itemID = p.ItemId
+		played = p.Played
+	case *session.PlaybackEventPayload:
+		if p == nil {
+			return
+		}
+		userID = p.UserId
+		userName = p.UserName
+		itemID = p.ItemId
+		played = p.Played
+	case map[string]any:
+		userID, _ = p["UserId"].(string)
+		userName, _ = p["UserName"].(string)
+		itemID, _ = p["ItemId"].(string)
+		played, _ = p["Played"].(bool)
+	default:
+		return
+	}
+	normUID := guid.Normalize(userID)
+	if normUID == "" {
+		return
+	}
+	userName = strings.TrimSpace(userName)
+	itemID = strings.TrimSpace(itemID)
+	name := "Playback Started"
+	verb := "started playing"
+	if evType == eventbus.EventPlaybackStop {
+		name = "Playback Stopped"
+		verb = "stopped playing"
+	}
+	var desc string
+	switch {
+	case userName != "" && itemID != "":
+		desc = fmt.Sprintf("%s %s item %s", userName, verb, itemID)
+	case itemID != "":
+		desc = fmt.Sprintf("User %s item %s", verb, itemID)
+	case userName != "":
+		desc = fmt.Sprintf("%s %s", userName, verb)
+	default:
+		desc = name
+	}
+	if evType == eventbus.EventPlaybackStop && played {
+		desc += " (completed)"
+	}
+	_ = h.appendNotificationWithEvent(ctx, Notification{
+		UserId:      normUID,
+		Name:        name,
+		Description: desc,
+		Level:       "Normal",
+	}, string(evType))
+}
+
 func (h *Handler) recordUserDataChangedNotification(ctx context.Context, p session.UserDataChangedPayload) {
 	normUID := guid.Normalize(p.UserId)
 	if normUID == "" || len(p.UserDataList) == 0 {
@@ -1081,7 +1253,19 @@ func (h *Handler) recordUserDataChangedNotification(ctx context.Context, p sessi
 			name = "Item Added to Favorites"
 			desc = fmt.Sprintf("Item %s marked as favorite", entry.ItemId)
 		default:
-			desc = fmt.Sprintf("Updated user data for item %s", entry.ItemId)
+			// Suppress periodic playback position heartbeats where neither Played nor IsFavorite is set.
+			return
+		}
+	} else {
+		hasMeaningful := false
+		for _, entry := range p.UserDataList {
+			if entry.Played || entry.IsFavorite || entry.PlaybackPositionTicks == 0 {
+				hasMeaningful = true
+				break
+			}
+		}
+		if !hasMeaningful {
+			return
 		}
 	}
 	_ = h.appendNotificationWithEvent(ctx, Notification{

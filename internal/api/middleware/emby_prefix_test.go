@@ -303,3 +303,70 @@ func TestEmbyPrefixCastAndDLNAControlCanonicalization(t *testing.T) {
 	}
 }
 
+func TestEmbyPrefixBackupsUpdates2FAAndTrending(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("DELETE /BackupRestore/Backups/{Name}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("bakdel:" + r.PathValue("Name") + ":" + r.URL.Path))
+	})
+	mux.HandleFunc("GET /BackupRestore/Backups/{Name}/Download", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("bakdl:" + r.PathValue("Name") + ":" + r.URL.Path))
+	})
+	mux.HandleFunc("GET /System/UpdateInfo", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("updateinfo:" + r.URL.Path))
+	})
+	mux.HandleFunc("POST /System/CheckUpdate", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("checkupdate:" + r.URL.Path))
+	})
+	mux.HandleFunc("POST /System/UpdatePreferences", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("updateprefs:" + r.URL.Path))
+	})
+	mux.HandleFunc("GET /Users/{Id}/2FA/Status", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("2fa:status:" + r.PathValue("Id") + ":" + r.URL.Path))
+	})
+	mux.HandleFunc("POST /Users/{Id}/2FA/Setup", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("2fa:setup:" + r.PathValue("Id") + ":" + r.URL.Path))
+	})
+	mux.HandleFunc("POST /Users/{Id}/2FA/Verify", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("2fa:verify:" + r.PathValue("Id") + ":" + r.URL.Path))
+	})
+	mux.HandleFunc("POST /Users/{Id}/2FA/Disable", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("2fa:disable:" + r.PathValue("Id") + ":" + r.URL.Path))
+	})
+	mux.HandleFunc("GET /Rankings/Trending", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("trending:" + r.URL.Path))
+	})
+	handler := EmbyPrefixAndCase(mux)
+
+	cases := []struct {
+		method string
+		path   string
+		want   string
+	}{
+		// Dynamic backup names matching canonicalSegments ("default", "info", "download") preserve original casing
+		{http.MethodDelete, "/emby/backuprestore/backups/default", "bakdel:default:/BackupRestore/Backups/default"},
+		{http.MethodDelete, "/BACKUPRESTORE/BACKUPS/info", "bakdel:info:/BackupRestore/Backups/info"},
+		{http.MethodGet, "/emby/backuprestore/backups/default/download", "bakdl:default:/BackupRestore/Backups/default/Download"},
+		{http.MethodGet, "/backuprestore/backups/info/DOWNLOAD", "bakdl:info:/BackupRestore/Backups/info/Download"},
+		{http.MethodGet, "/emby/BackupRestore/Backups/ambra-2026-01.zip/download", "bakdl:ambra-2026-01.zip:/BackupRestore/Backups/ambra-2026-01.zip/Download"},
+		// System update endpoints (mixed case & /emby prefix)
+		{http.MethodGet, "/emby/system/updateinfo", "updateinfo:/System/UpdateInfo"},
+		{http.MethodPost, "/SYSTEM/CHECKUPDATE", "checkupdate:/System/CheckUpdate"},
+		{http.MethodPost, "/emby/system/updatePreferences", "updateprefs:/System/UpdatePreferences"},
+		// 2FA endpoints
+		{http.MethodGet, "/emby/users/u1/2fa/status", "2fa:status:u1:/Users/u1/2FA/Status"},
+		{http.MethodPost, "/users/u1/2fa/setup", "2fa:setup:u1:/Users/u1/2FA/Setup"},
+		{http.MethodPost, "/emby/USERS/u1/2FA/VERIFY", "2fa:verify:u1:/Users/u1/2FA/Verify"},
+		{http.MethodPost, "/emby/users/u1/2fa/disable", "2fa:disable:u1:/Users/u1/2FA/Disable"},
+		// Trending endpoint
+		{http.MethodGet, "/emby/rankings/trending", "trending:/Rankings/Trending"},
+	}
+
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != http.StatusOK || rec.Body.String() != tc.want {
+			t.Errorf("%s %s: got status=%d body=%q, want 200 %q", tc.method, tc.path, rec.Code, rec.Body.String(), tc.want)
+		}
+	}
+}
+

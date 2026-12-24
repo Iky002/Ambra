@@ -403,6 +403,15 @@ func (p *Plugin) SyncWatched(ctx context.Context, userID string, item *sqlite.It
 	return p.syncWatchedWithSnapshot(ctx, nil, snap, item, series)
 }
 
+// SyncUnwatched sends a POST /sync/history/remove request to Trakt.
+func (p *Plugin) SyncUnwatched(ctx context.Context, userID string, item *sqlite.ItemRecord, series *sqlite.ItemRecord) error {
+	snap, err := p.snapshotForUser(ctx, userID)
+	if err != nil {
+		return err
+	}
+	return p.syncUnwatchedBatchWithSnapshot(ctx, nil, snap, []itemWithSeries{{item: item, series: series}})
+}
+
 func (p *Plugin) syncWatchedWithSnapshot(ctx context.Context, stopCh <-chan struct{}, snap configSnapshot, item *sqlite.ItemRecord, series *sqlite.ItemRecord) error {
 	if !snap.enabled || !snap.syncWatched || snap.clientID == "" || snap.accessToken == "" {
 		return nil
@@ -418,6 +427,14 @@ func (p *Plugin) syncWatchedWithSnapshot(ctx context.Context, stopCh <-chan stru
 }
 
 func (p *Plugin) syncWatchedBatchWithSnapshot(ctx context.Context, stopCh <-chan struct{}, snap configSnapshot, batch []itemWithSeries) error {
+	return p.syncHistoryBatchWithSnapshot(ctx, stopCh, snap, "/sync/history", batch)
+}
+
+func (p *Plugin) syncUnwatchedBatchWithSnapshot(ctx context.Context, stopCh <-chan struct{}, snap configSnapshot, batch []itemWithSeries) error {
+	return p.syncHistoryBatchWithSnapshot(ctx, stopCh, snap, "/sync/history/remove", batch)
+}
+
+func (p *Plugin) syncHistoryBatchWithSnapshot(ctx context.Context, stopCh <-chan struct{}, snap configSnapshot, endpoint string, batch []itemWithSeries) error {
 	if !snap.enabled || !snap.syncWatched || snap.clientID == "" || snap.accessToken == "" {
 		return nil
 	}
@@ -428,7 +445,7 @@ func (p *Plugin) syncWatchedBatchWithSnapshot(ctx context.Context, stopCh <-chan
 	if err := p.throttleWrite(ctx, stopCh); err != nil {
 		return err
 	}
-	return postTrakt(ctx, snap, "/sync/history", payload)
+	return postTrakt(ctx, snap, endpoint, payload)
 }
 
 func buildScrobblePayload(item *sqlite.ItemRecord, series *sqlite.ItemRecord, progressPct float64) *scrobblePayload {
@@ -765,6 +782,13 @@ func (p *Plugin) wasRecentlyScrobbleCompleted(userID, itemID string) bool {
 	return false
 }
 
+func (p *Plugin) clearScrobbleCompleted(userID, itemID string) {
+	key := userItemKey(userID, itemID)
+	p.stateMu.Lock()
+	delete(p.completedAt, key)
+	p.stateMu.Unlock()
+}
+
 func (p *Plugin) beginInFlightStop(userID, itemID string) func() {
 	key := userItemKey(userID, itemID)
 	b := &stopBarrier{ch: make(chan struct{})}
@@ -987,9 +1011,9 @@ func (p *Plugin) SubscribeEvents(bus *eventbus.Bus, repo *sqlite.LibraryRepo) fu
 			return
 		}
 
-		// Aggregate bulk watched entries by (UserID, Action) into a single batch traktTask
-		// so marking an entire season/series (e.g. 200+ episodes) watched sends ONE batched
-		// /sync/history request rather than overflowing the worker queue or triggering 429s.
+		// Aggregate bulk watched/unwatched entries by (UserID, Action) into batched traktTasks
+		// so marking/unmarking an entire season/series sends ONE batched /sync/history or
+		// /sync/history/remove request rather than overflowing the worker queue or triggering 429s.
 		type batchKey struct {
 			userID string
 			action string
@@ -1004,20 +1028,40 @@ func (p *Plugin) SubscribeEvents(bus *eventbus.Bus, repo *sqlite.LibraryRepo) fu
 		groupIndex := make(map[batchKey]int)
 
 		for _, entry := range entries {
-			if !entry.played || entry.itemID == "" || entry.userID == "" {
+			if !entry.hasPlayed || entry.itemID == "" || entry.userID == "" {
 				continue
 			}
-			if p.wasRecentlyScrobbleCompleted(entry.userID, entry.itemID) {
+			reason := strings.ToLower(strings.TrimSpace(entry.changeReason))
+			// Never sync watched/unwatched history on favorite toggles, non-played user-data updates,
+			// or playback progress heartbeats.
+			if reason == "togglefavorite" || reason == "updateuserdata" || reason == "playbackprogress" {
 				continue
 			}
-			bk := batchKey{userID: entry.userID, action: "sync_watched"}
+			// Ignore in-progress playback position updates (played=false with non-zero position).
+			if !entry.played && entry.positionTicks > 0 {
+				continue
+			}
+			action := "sync_watched"
+			if entry.played {
+				if p.wasRecentlyScrobbleCompleted(entry.userID, entry.itemID) {
+					continue
+				}
+			} else {
+				// Only remove Trakt history on explicit mark-unplayed (never on PlaybackStopped at pos 0).
+				explicitUnplayed := reason == "toggleplayed" || reason == ""
+				if !explicitUnplayed {
+					continue
+				}
+				action = "sync_unwatched"
+			}
+			bk := batchKey{userID: entry.userID, action: action}
 			idx, exists := groupIndex[bk]
 			if !exists {
 				idx = len(groups)
 				groupIndex[bk] = idx
 				groups = append(groups, &batchGroup{
 					userID: entry.userID,
-					action: "sync_watched",
+					action: action,
 					seen:   make(map[string]struct{}),
 				})
 			}
@@ -1039,17 +1083,19 @@ func (p *Plugin) SubscribeEvents(bus *eventbus.Bus, repo *sqlite.LibraryRepo) fu
 				run: func() {
 					ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout+15*time.Second)
 					defer cancel()
-					// Briefly settle so a concurrent EventPlaybackStop handler can register its
-					// in-flight stop marker or completion timestamp before we check dedup.
-					timer := time.NewTimer(defaultUserDataSettleDelay)
-					select {
-					case <-timer.C:
-					case <-stopCh:
-						timer.Stop()
-						return
-					case <-ctx.Done():
-						timer.Stop()
-						return
+					if action == "sync_watched" {
+						// Briefly settle so a concurrent EventPlaybackStop handler can register its
+						// in-flight stop marker or completion timestamp before we check dedup.
+						timer := time.NewTimer(defaultUserDataSettleDelay)
+						select {
+						case <-timer.C:
+						case <-stopCh:
+							timer.Stop()
+							return
+						case <-ctx.Done():
+							timer.Stop()
+							return
+						}
 					}
 
 					var activeIDs []string
@@ -1058,7 +1104,12 @@ func (p *Plugin) SubscribeEvents(bus *eventbus.Bus, repo *sqlite.LibraryRepo) fu
 						if unsubscribed.Load() {
 							return
 						}
-						if !p.wasRecentlyScrobbleCompleted(userID, id) {
+						if action == "sync_watched" {
+							if !p.wasRecentlyScrobbleCompleted(userID, id) {
+								activeIDs = append(activeIDs, id)
+							}
+						} else {
+							p.clearScrobbleCompleted(userID, id)
 							activeIDs = append(activeIDs, id)
 						}
 					}
@@ -1092,7 +1143,11 @@ func (p *Plugin) SubscribeEvents(bus *eventbus.Bus, repo *sqlite.LibraryRepo) fu
 					if len(pairs) == 0 {
 						return
 					}
-					_ = p.syncWatchedBatchWithSnapshot(ctx, stopCh, snap, pairs)
+					if action == "sync_unwatched" {
+						_ = p.syncUnwatchedBatchWithSnapshot(ctx, stopCh, snap, pairs)
+					} else {
+						_ = p.syncWatchedBatchWithSnapshot(ctx, stopCh, snap, pairs)
+					}
 				},
 			})
 		}
@@ -1203,21 +1258,28 @@ func parsePlaybackMap(m map[string]any) playbackEventData {
 }
 
 type userDataEventEntry struct {
-	userID string
-	itemID string
-	played bool
+	userID        string
+	itemID        string
+	played        bool
+	hasPlayed     bool
+	positionTicks int64
+	changeReason  string
 }
 
 func parseUserDataChangedEvent(payload any) []userDataEventEntry {
 	switch v := payload.(type) {
 	case session.UserDataChangedPayload:
 		uid := strings.TrimSpace(v.UserId)
+		reason := strings.TrimSpace(v.ChangeReason)
 		out := make([]userDataEventEntry, 0, len(v.UserDataList))
 		for _, entry := range v.UserDataList {
 			out = append(out, userDataEventEntry{
-				userID: uid,
-				itemID: strings.TrimSpace(entry.ItemId),
-				played: entry.Played,
+				userID:        uid,
+				itemID:        strings.TrimSpace(entry.ItemId),
+				played:        entry.Played,
+				hasPlayed:     true,
+				positionTicks: entry.PlaybackPositionTicks,
+				changeReason:  reason,
 			})
 		}
 		return out
@@ -1226,12 +1288,16 @@ func parseUserDataChangedEvent(payload any) []userDataEventEntry {
 			return nil
 		}
 		uid := strings.TrimSpace(v.UserId)
+		reason := strings.TrimSpace(v.ChangeReason)
 		out := make([]userDataEventEntry, 0, len(v.UserDataList))
 		for _, entry := range v.UserDataList {
 			out = append(out, userDataEventEntry{
-				userID: uid,
-				itemID: strings.TrimSpace(entry.ItemId),
-				played: entry.Played,
+				userID:        uid,
+				itemID:        strings.TrimSpace(entry.ItemId),
+				played:        entry.Played,
+				hasPlayed:     true,
+				positionTicks: entry.PlaybackPositionTicks,
+				changeReason:  reason,
 			})
 		}
 		return out
@@ -1256,21 +1322,31 @@ func parseUserDataChangedEvent(payload any) []userDataEventEntry {
 func parseUserDataMap(m map[string]any) []userDataEventEntry {
 	uid, _ := firstString(m, "user_id", "UserId", "UserID")
 	uid = strings.TrimSpace(uid)
+	reason, _ := firstString(m, "change_reason", "ChangeReason")
+	reason = strings.TrimSpace(reason)
 	if listRaw, ok := m["UserDataList"]; ok {
-		return parseUserDataList(listRaw, uid)
+		return parseUserDataList(listRaw, uid, reason)
 	}
 	if listRaw, ok := m["user_data_list"]; ok {
-		return parseUserDataList(listRaw, uid)
+		return parseUserDataList(listRaw, uid, reason)
 	}
 	itemID, _ := firstString(m, "item_id", "ItemId", "ItemID")
-	played, _ := firstBool(m, "played", "Played")
+	played, hasPlayed := firstBool(m, "played", "Played")
+	posTicks, _ := firstInt64(m, "playback_position_ticks", "PlaybackPositionTicks")
 	if strings.TrimSpace(itemID) == "" {
 		return nil
 	}
-	return []userDataEventEntry{{userID: uid, itemID: strings.TrimSpace(itemID), played: played}}
+	return []userDataEventEntry{{
+		userID:        uid,
+		itemID:        strings.TrimSpace(itemID),
+		played:        played,
+		hasPlayed:     hasPlayed,
+		positionTicks: posTicks,
+		changeReason:  reason,
+	}}
 }
 
-func parseUserDataList(raw any, userID string) []userDataEventEntry {
+func parseUserDataList(raw any, userID, defaultReason string) []userDataEventEntry {
 	items, ok := raw.([]any)
 	if !ok {
 		return nil
@@ -1285,10 +1361,22 @@ func parseUserDataList(raw any, userID string) []userDataEventEntry {
 		if u, hasU := firstString(em, "user_id", "UserId", "UserID"); hasU && strings.TrimSpace(u) != "" {
 			euid = strings.TrimSpace(u)
 		}
+		ereason := defaultReason
+		if r, hasR := firstString(em, "change_reason", "ChangeReason"); hasR && strings.TrimSpace(r) != "" {
+			ereason = strings.TrimSpace(r)
+		}
 		itemID, _ := firstString(em, "item_id", "ItemId", "ItemID")
-		played, _ := firstBool(em, "played", "Played")
+		played, hasPlayed := firstBool(em, "played", "Played")
+		posTicks, _ := firstInt64(em, "playback_position_ticks", "PlaybackPositionTicks")
 		if strings.TrimSpace(itemID) != "" {
-			out = append(out, userDataEventEntry{userID: euid, itemID: strings.TrimSpace(itemID), played: played})
+			out = append(out, userDataEventEntry{
+				userID:        euid,
+				itemID:        strings.TrimSpace(itemID),
+				played:        played,
+				hasPlayed:     hasPlayed,
+				positionTicks: posTicks,
+				changeReason:  ereason,
+			})
 		}
 	}
 	return out

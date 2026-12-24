@@ -214,6 +214,12 @@ func TestAddManualDeviceAndSOAPActions(t *testing.T) {
 	if err := mgr.Pause(ctx, dev.ID); err != nil {
 		t.Fatalf("Pause failed: %v", err)
 	}
+	mu.Lock()
+	pauseBody := lastBodies[avTransportService+"#Pause"]
+	mu.Unlock()
+	if !strings.Contains(pauseBody, "<InstanceID>0</InstanceID>") || strings.Contains(pauseBody, "<Speed>") {
+		t.Fatalf("expected Pause SOAP body with InstanceID only (no Speed), got: %s", pauseBody)
+	}
 	if err := mgr.Stop(ctx, dev.ID); err != nil {
 		t.Fatalf("Stop failed: %v", err)
 	}

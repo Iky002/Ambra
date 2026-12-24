@@ -49,8 +49,9 @@ type Handler struct {
 	repo           *sqlite.LibraryRepo
 	users          *sqlite.UserRepo
 	auth           AuthFuncs
-	BuildStreamURL StreamURLBuilder
-	nowFn          func() time.Time
+	BuildStreamURL   StreamURLBuilder
+	nowFn            func() time.Time
+	resolveLANHostFn func(rendererHost string) string
 
 	secretMu     sync.Mutex
 	streamSecret []byte
@@ -344,7 +345,7 @@ func (h *Handler) handlePlay(w http.ResponseWriter, r *http.Request) {
 	}
 
 	token := h.extractToken(r)
-	streamURL := h.buildStreamURL(r, item, token)
+	streamURL := h.buildStreamURLForDevice(r, deviceID, item, token)
 	meta := corecast.MediaMetadata{
 		Title:       item.Name,
 		Artist:      strings.Join(item.Extra.Artists, ", "),
@@ -361,16 +362,15 @@ func (h *Handler) handlePlay(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	if uid, _ := h.callerIdentity(r); uid != "" {
+		h.setActiveOwner(deviceID, uid)
+	}
 	if body.StartPositionTicks > 0 {
 		posSec := float64(body.StartPositionTicks) / 1e7
 		if err := h.mgr.Seek(r.Context(), deviceID, posSec); err != nil {
 			httpx.Error(w, http.StatusBadGateway, err.Error())
 			return
 		}
-	}
-
-	if uid, _ := h.callerIdentity(r); uid != "" {
-		h.setActiveOwner(deviceID, uid)
 	}
 
 	httpx.JSON(w, http.StatusOK, map[string]any{
@@ -599,6 +599,10 @@ func parseRemoteAddr(raw string) (netip.Addr, bool) {
 }
 
 func (h *Handler) buildStreamURL(r *http.Request, item *sqlite.ItemRecord, token string) string {
+	return h.buildStreamURLForDevice(r, "", item, token)
+}
+
+func (h *Handler) buildStreamURLForDevice(r *http.Request, deviceID string, item *sqlite.ItemRecord, token string) string {
 	if h.BuildStreamURL != nil {
 		return h.BuildStreamURL(r, item, token)
 	}
@@ -631,8 +635,28 @@ func (h *Handler) buildStreamURL(r *http.Request, item *sqlite.ItemRecord, token
 			}
 		}
 	}
+
+	rendererHost := h.rendererHostForDevice(deviceID)
 	if host == "" {
-		host = "localhost:8096"
+		if rendererHost != "" && !isLoopbackHost(rendererHost) {
+			if lanIP := h.resolveLANIPv4(rendererHost); lanIP != "" {
+				host = net.JoinHostPort(lanIP, "8096")
+			}
+		}
+		if host == "" {
+			host = "localhost:8096"
+		}
+	} else {
+		hostname, port := splitHostOptionalPort(host)
+		if isLoopbackHost(hostname) {
+			if lanIP := h.resolveLANIPv4(rendererHost); lanIP != "" {
+				if port != "" {
+					host = net.JoinHostPort(lanIP, port)
+				} else {
+					host = lanIP
+				}
+			}
+		}
 	}
 
 	exp := h.nowUTC().Add(castStreamTokenTTL).Unix()
@@ -641,6 +665,103 @@ func (h *Handler) buildStreamURL(r *http.Request, item *sqlite.ItemRecord, token
 	q.Set("exp", strconv.FormatInt(exp, 10))
 	q.Set("sig", sig)
 	return fmt.Sprintf("%s://%s/Cast/Stream/%s?%s", scheme, host, url.PathEscape(item.ID), q.Encode())
+}
+
+func (h *Handler) rendererHostForDevice(deviceID string) string {
+	if h == nil || h.mgr == nil || strings.TrimSpace(deviceID) == "" {
+		return ""
+	}
+	dev, ok := h.mgr.GetDevice(deviceID)
+	if !ok {
+		return ""
+	}
+	if host, _ := splitHostOptionalPort(dev.Host); host != "" {
+		return host
+	}
+	for _, raw := range []string{dev.AVTransportURL, dev.DescriptionURL} {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
+			return u.Hostname()
+		}
+	}
+	return ""
+}
+
+func splitHostOptionalPort(raw string) (string, string) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", ""
+	}
+	if host, port, err := net.SplitHostPort(s); err == nil {
+		return host, port
+	}
+	return strings.Trim(s, "[]"), ""
+}
+
+func isLoopbackHost(hostname string) bool {
+	s := strings.ToLower(strings.TrimSpace(strings.Trim(hostname, "[]")))
+	if s == "" {
+		return false
+	}
+	if s == "localhost" || strings.HasSuffix(s, ".localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(s)
+	return err == nil && addr.WithZone("").Unmap().IsLoopback()
+}
+
+func (h *Handler) resolveLANIPv4(rendererHost string) string {
+	if h != nil && h.resolveLANHostFn != nil {
+		return strings.TrimSpace(h.resolveLANHostFn(rendererHost))
+	}
+	return resolveLANIPv4ForRenderer(rendererHost)
+}
+
+func resolveLANIPv4ForRenderer(rendererHost string) string {
+	host, _ := splitHostOptionalPort(rendererHost)
+	if host != "" && !isLoopbackHost(host) {
+		if conn, err := net.DialTimeout("udp", net.JoinHostPort(host, "80"), 500*time.Millisecond); err == nil {
+			defer conn.Close()
+			if udpAddr, ok := conn.LocalAddr().(*net.UDPAddr); ok && udpAddr.IP != nil {
+				if ip4 := udpAddr.IP.To4(); ip4 != nil && !ip4.IsLoopback() && !ip4.IsUnspecified() {
+					return ip4.String()
+				}
+			}
+		}
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return ""
+	}
+	rendererIP := net.ParseIP(host)
+	var privateFallback string
+	var anyFallback string
+	for _, addr := range addrs {
+		ipNet, ok := addr.(*net.IPNet)
+		if !ok || ipNet == nil || ipNet.IP == nil {
+			continue
+		}
+		ip4 := ipNet.IP.To4()
+		if ip4 == nil || ip4.IsLoopback() || ip4.IsUnspecified() || ip4.IsLinkLocalUnicast() {
+			continue
+		}
+		if rendererIP != nil && ipNet.Contains(rendererIP) {
+			return ip4.String()
+		}
+		if privateFallback == "" && ip4.IsPrivate() {
+			privateFallback = ip4.String()
+		}
+		if anyFallback == "" {
+			anyFallback = ip4.String()
+		}
+	}
+	if privateFallback != "" {
+		return privateFallback
+	}
+	return anyFallback
 }
 
 func isCastHTTPURL(raw string) bool {

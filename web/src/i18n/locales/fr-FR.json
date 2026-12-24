@@ -2480,6 +2480,8 @@
   "smartPlaylists.deleteFailed": "Échec de la suppression",
   "smartPlaylists.deleteModalTitle": "Supprimer la liste intelligente",
   "smartPlaylists.deletedSuccess": "Liste intelligente \"{{name}}\" supprimée",
+  "smartPlaylists.descriptionLabel": "Description (facultatif)",
+  "smartPlaylists.descriptionPlaceholder": "ex. Sélection des meilleurs titres de science-fiction",
   "smartPlaylists.emptyDesc": "Créez des listes dynamiques par genre, note, année ou favoris.",
   "smartPlaylists.emptyTitle": "Aucune liste intelligente",
   "smartPlaylists.errNameRequired": "Veuillez saisir un nom.",

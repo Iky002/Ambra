@@ -250,11 +250,10 @@ func (h *Handler) resolveBookItem(w http.ResponseWriter, r *http.Request) (*reso
 		return nil, false
 	}
 	if rec.LibraryID != "" {
-		if lib, libErr := h.repo.GetLibrary(r.Context(), rec.LibraryID); libErr == nil && lib != nil && len(lib.Paths) > 0 {
-			if !isWithinLibraryPaths(resolvedPath, lib.Paths) {
-				httpx.Error(w, http.StatusForbidden, "book path escapes library root")
-				return nil, false
-			}
+		lib, libErr := h.repo.GetLibrary(r.Context(), rec.LibraryID)
+		if libErr != nil || lib == nil || len(lib.Paths) == 0 || !isWithinLibraryPaths(resolvedPath, lib.Paths) {
+			httpx.Error(w, http.StatusForbidden, "book path escapes library root")
+			return nil, false
 		}
 	}
 
@@ -434,6 +433,10 @@ func (h *Handler) handleResource(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "invalid resource path")
 		return
 	}
+	if !corebooks.IsAllowedResourceExt(path.Ext(relPath)) {
+		httpx.Error(w, http.StatusForbidden, "resource media type is not allowed")
+		return
+	}
 
 	data, ct, err := corebooks.ReadResource(rb.bookPath, relPath)
 	if err != nil {
@@ -441,7 +444,7 @@ func (h *Handler) handleResource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !corebooks.IsAllowedResourceExt(path.Ext(relPath)) || !corebooks.IsAllowedResourceContentType(ct) {
+	if !corebooks.IsAllowedResourceContentType(ct) {
 		httpx.Error(w, http.StatusForbidden, "resource media type is not allowed")
 		return
 	}

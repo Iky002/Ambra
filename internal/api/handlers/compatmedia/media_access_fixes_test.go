@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -25,6 +26,7 @@ import (
 	"github.com/ambra-media/ambra/internal/core/transcode"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/plugins"
+	"github.com/ambra-media/ambra/internal/plugins/strm"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
 
@@ -384,3 +386,152 @@ func TestCompatMediaV0107AuditSecurityAndFixes(t *testing.T) {
 		t.Fatalf("L-15 handleMergeVersions on closed DB expected sanitized 500, got %d %q", rec.Code, rec.Body.String())
 	}
 }
+
+func TestCompatMediaExtractionHonorsStrmLoopbackAllowlist(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default(tmp)
+	st, err := sqlite.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	repo := sqlite.NewLibraryRepo(st)
+	userRepo := sqlite.NewUserRepo(st)
+	imgSvc := imaging.New(repo).WithCacheDir(cfg.ImageCacheDir())
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("FAKE-MKV-DATA"))
+	}))
+	defer upstream.Close()
+	parsedUp, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fakeFFprobe := filepath.Join(tmp, "fake_ffprobe.sh")
+	probeScript := `#!/bin/sh
+url=""
+for a in "$@"; do url="$a"; done
+curl -fsS "$url" >/dev/null || exit 1
+printf '{"streams":[{"index":3,"codec_type":"attachment","tags":{"filename":"LoopFont.ttf","mimetype":"font/ttf"}}]}'
+`
+	if err := os.WriteFile(fakeFFprobe, []byte(probeScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeFFmpeg := filepath.Join(tmp, "fake_ffmpeg.sh")
+	ffScript := `#!/bin/sh
+prev=""
+input=""
+dumpOut=""
+last=""
+for a in "$@"; do
+  if [ "$prev" = "-i" ]; then
+    input="$a"
+  fi
+  case "$prev" in
+    -dump_attachment:*) dumpOut="$a" ;;
+  esac
+  prev="$a"
+  last="$a"
+done
+curl -fsS "$input" >/dev/null || exit 1
+if [ -n "$dumpOut" ]; then
+  printf 'TTF-LOOPBACK-FONT' > "$dumpOut"
+else
+  printf 'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nCompat Loopback Sub\n' > "$last"
+fi
+`
+	if err := os.WriteFile(fakeFFmpeg, []byte(ffScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.FFmpegPath = fakeFFmpeg
+	cfg.FFprobePath = fakeFFprobe
+
+	reg := plugins.NewRegistry()
+	strmPlugin := strm.New(true)
+	if err := strmPlugin.Configure(map[string]any{
+		"enabled":                true,
+		"allowed_loopback_hosts": parsedUp.Host,
+	}); err != nil {
+		t.Fatalf("configure strm plugin: %v", err)
+	}
+	reg.Register(strmPlugin)
+
+	libDir := filepath.Join(tmp, "media")
+	_ = os.MkdirAll(libDir, 0o755)
+	lib, _ := repo.CreateLibrary(ctx, "Movies", "movies", []string{libDir})
+
+	admin := &sqlite.UserRecord{ID: guid.New(), Name: "admin", IsAdmin: true, Policy: sqlite.DefaultUserPolicy(true), Config: sqlite.DefaultUserConfig()}
+	_ = userRepo.CreateUser(ctx, admin)
+	adminAC := &middleware.AuthContext{User: admin, Client: auth.ClientInfo{DeviceID: "admin-dev"}}
+
+	strmPath := filepath.Join(libDir, "loop.strm")
+	_ = os.WriteFile(strmPath, []byte(upstream.URL+"/movie.mkv\n"), 0o644)
+	itemID := guid.New()
+	msID := guid.New()
+	_ = repo.UpsertItem(ctx, &sqlite.ItemRecord{
+		ID: itemID, LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video", Name: "CompatLoop", Path: strmPath, IsStrm: true,
+	})
+	_ = repo.ReplaceMediaSourcesAndStreams(ctx, itemID, []sqlite.MediaSourceRecord{{
+		ID: msID, ItemID: itemID, Name: "loop.strm", Path: strmPath, Container: "strm", IsRemote: true,
+		Streams: []sqlite.MediaStreamRecord{
+			{MediaSourceID: msID, ItemID: itemID, StreamIndex: 2, StreamType: "Subtitle", Codec: "srt", IsExternal: false},
+		},
+	}})
+
+	h := New(repo, nil, imgSvc, reg, st, cfg)
+	h.SetUserRepo(userRepo)
+	router := h.BuildRouter(AuthFuncs{})
+
+	doGet := func(target string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req = req.WithContext(middleware.WithAuthContext(req.Context(), adminAC))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Allowlisted loopback STRM host extracts embedded subtitle, lists font attachments, and streams font.
+	recSub := doGet("/Items/" + itemID + "/" + msID + "/Subtitles/2/Stream.vtt")
+	if recSub.Code != http.StatusOK || !strings.Contains(recSub.Body.String(), "Compat Loopback Sub") {
+		t.Fatalf("expected 200 for allowlisted loopback subtitle extraction, got %d body=%q", recSub.Code, recSub.Body.String())
+	}
+	recList := doGet("/Videos/" + itemID + "/" + msID + "/Attachments")
+	if recList.Code != http.StatusOK || !strings.Contains(recList.Body.String(), "LoopFont.ttf") {
+		t.Fatalf("expected 200 listing extracted LoopFont.ttf, got %d body=%q", recList.Code, recList.Body.String())
+	}
+	recFont := doGet("/Videos/" + itemID + "/" + msID + "/Attachments/0")
+	if recFont.Code != http.StatusOK || recFont.Body.String() != "TTF-LOOPBACK-FONT" {
+		t.Fatalf("expected 200 streaming extracted font, got %d body=%q", recFont.Code, recFont.Body.String())
+	}
+
+	// 2. When loopback host is NOT allowlisted, fresh item extraction fails closed (ExtractSubtitleWithOptions/ExtractFontsWithOptions pass allowLoopback=false).
+	if err := strmPlugin.Configure(map[string]any{
+		"enabled":                true,
+		"allowed_loopback_hosts": "",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	itemID2 := guid.New()
+	msID2 := guid.New()
+	_ = repo.UpsertItem(ctx, &sqlite.ItemRecord{
+		ID: itemID2, LibraryID: lib.ID, ParentID: lib.ID, Type: "Movie", MediaType: "Video", Name: "CompatLoopBlocked", Path: strmPath, IsStrm: true,
+	})
+	_ = repo.ReplaceMediaSourcesAndStreams(ctx, itemID2, []sqlite.MediaSourceRecord{{
+		ID: msID2, ItemID: itemID2, Name: "loop.strm", Path: strmPath, Container: "strm", IsRemote: true,
+		Streams: []sqlite.MediaStreamRecord{
+			{MediaSourceID: msID2, ItemID: itemID2, StreamIndex: 2, StreamType: "Subtitle", Codec: "srt", IsExternal: false},
+		},
+	}})
+	if recBlockedSub := doGet("/Items/" + itemID2 + "/" + msID2 + "/Subtitles/2/Stream.vtt"); recBlockedSub.Code == http.StatusOK {
+		t.Fatalf("expected non-200 when loopback host not allowlisted, got 200 body=%q", recBlockedSub.Body.String())
+	}
+	if recBlockedFont := doGet("/Videos/" + itemID2 + "/" + msID2 + "/Attachments/0"); recBlockedFont.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for font stream when loopback host not allowlisted, got %d body=%q", recBlockedFont.Code, recBlockedFont.Body.String())
+	}
+}
+

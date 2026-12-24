@@ -2480,6 +2480,8 @@
   "smartPlaylists.deleteFailed": "Falha ao excluir",
   "smartPlaylists.deleteModalTitle": "Excluir playlist inteligente",
   "smartPlaylists.deletedSuccess": "Playlist inteligente \"{{name}}\" excluída",
+  "smartPlaylists.descriptionLabel": "Descrição (opcional)",
+  "smartPlaylists.descriptionPlaceholder": "ex.: Favoritos de ficção científica mais bem avaliados",
   "smartPlaylists.emptyDesc": "Crie playlists dinâmicas por gênero, nota, ano ou favoritos.",
   "smartPlaylists.emptyTitle": "Nenhuma playlist inteligente",
   "smartPlaylists.errNameRequired": "Informe um nome para a playlist.",

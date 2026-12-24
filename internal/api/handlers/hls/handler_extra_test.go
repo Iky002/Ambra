@@ -34,6 +34,7 @@ func TestHLSHandlerExtraBranches(t *testing.T) {
 
 	mux := http.NewServeMux()
 	h := New(repo, mgr, cfg)
+	h.allowTestLocalPaths = true
 	h.RegisterRoutes(mux, AuthFuncs{})
 
 	// 1. Nil manager & nil repo edge cases

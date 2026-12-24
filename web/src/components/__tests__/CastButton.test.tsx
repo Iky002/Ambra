@@ -213,7 +213,7 @@ describe('CastButton', () => {
     expect(pickerSpy).toHaveBeenCalledTimes(1)
   })
 
-  it('shows Chromecast unavailable hint when Cast SDK is absent and invokes requestSession when available', async () => {
+  it('hides Chromecast section when Cast SDK is absent and renders/invokes requestSession when available', async () => {
     seedCastUser(false)
     vi.spyOn(api, 'getCastDevices').mockResolvedValue([])
 
@@ -227,11 +227,11 @@ describe('CastButton', () => {
 
     fireEvent.click(screen.getByTestId('cast-button'))
     await waitFor(() => {
-      expect(screen.getByTestId('cast-chromecast-btn')).toBeTruthy()
+      expect(screen.getByTestId('cast-popover')).toBeTruthy()
     })
 
-    fireEvent.click(screen.getByTestId('cast-chromecast-btn'))
-    expect(screen.getByTestId('cast-chromecast-hint')).toBeTruthy()
+    // Without Cast SDK loaded, Chromecast button should not be rendered
+    expect(screen.queryByTestId('cast-chromecast-btn')).toBeNull()
 
     const requestSession = vi.fn()
     ;(window as unknown as { chrome: { cast: { isAvailable: boolean; requestSession: typeof requestSession } } }).chrome = {
@@ -246,6 +246,7 @@ describe('CastButton', () => {
       </I18nProvider>,
     )
 
+    expect(screen.getByTestId('cast-chromecast-btn')).toBeTruthy()
     fireEvent.click(screen.getByTestId('cast-chromecast-btn'))
     expect(requestSession).toHaveBeenCalledTimes(1)
   })

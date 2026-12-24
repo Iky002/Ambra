@@ -46,6 +46,7 @@ func TestHLSV0107AuditStrmBadGatewayAndPermissionDenied(t *testing.T) {
 	_ = repo.UpsertItem(ctx, item)
 
 	h := New(repo, mgr, cfg)
+	h.allowTestLocalPaths = true
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux, AuthFuncs{})
 

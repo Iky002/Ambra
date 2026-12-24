@@ -55,6 +55,37 @@ func appendCappedUniqueID(dst []string, id string) []string {
 	return append(dst, id)
 }
 
+// CandidateSearcher is optionally implemented by online MetadataProviders to return
+// candidate search results for low-confidence / ambiguous match auditing.
+type CandidateSearcher interface {
+	SearchCandidates(ctx context.Context, itemType, query string, year int, lang string) ([]plugins.MetadataResult, error)
+}
+
+// LowConfidenceCandidate captures a candidate match for scrape audit review.
+type LowConfidenceCandidate struct {
+	ProviderID    string
+	ProviderName  string
+	Title         string
+	OriginalTitle string
+	Year          *int
+	Overview      string
+	Rating        *float64
+	PosterURL     string
+	Confidence    float64
+	Genres        []string
+	Tags          []string
+}
+
+// LowConfidenceMatch describes a low-confidence or ambiguous metadata scrape match.
+type LowConfidenceMatch struct {
+	ItemID     string
+	ItemName   string
+	ItemType   string
+	Path       string
+	Confidence float64
+	Candidates []LowConfidenceCandidate
+}
+
 // Scanner performs incremental media library scanning, metadata merging, and FTS5 indexing.
 type Scanner struct {
 	repo     *sqlite.LibraryRepo
@@ -63,19 +94,20 @@ type Scanner struct {
 	cfg      *config.Config
 	prober   *Prober
 
-	mu             sync.Mutex
-	budget         *budget.Pool
-	httpClient     *http.Client
-	symlinkPolicy  SymlinkPolicy
-	onScanComplete func(ctx context.Context, libraryID string, stats ScanStats)
-	scanning       map[string]bool
-	cancels        map[string]context.CancelFunc
-	progress       map[string]*LibraryScanProgress
-	libPathMu      map[string]*sync.Mutex
-	pathScanSem    chan struct{}
-	baseCtx        context.Context
-	baseCancel     context.CancelFunc
-	asyncInFlight  atomic.Int64
+	mu                   sync.Mutex
+	budget               *budget.Pool
+	httpClient           *http.Client
+	symlinkPolicy        SymlinkPolicy
+	onScanComplete       func(ctx context.Context, libraryID string, stats ScanStats)
+	onLowConfidenceMatch func(ctx context.Context, match LowConfidenceMatch)
+	scanning             map[string]bool
+	cancels              map[string]context.CancelFunc
+	progress             map[string]*LibraryScanProgress
+	libPathMu            map[string]*sync.Mutex
+	pathScanSem          chan struct{}
+	baseCtx              context.Context
+	baseCancel           context.CancelFunc
+	asyncInFlight        atomic.Int64
 
 	pauseMu  sync.Mutex
 	paused   bool
@@ -83,6 +115,14 @@ type Scanner struct {
 
 	mergeMu       sync.Mutex
 	picLockShards [64]sync.Mutex
+}
+
+// SetOnLowConfidenceMatch registers an optional callback invoked when online metadata matching
+// produces a low-confidence or ambiguous result (e.g. to enqueue items into scrape_audit_queue).
+func (s *Scanner) SetOnLowConfidenceMatch(fn func(ctx context.Context, match LowConfidenceMatch)) {
+	s.mu.Lock()
+	s.onLowConfidenceMatch = fn
+	s.mu.Unlock()
 }
 
 func (s *Scanner) lockLibraryPathOp(libraryID string) func() {
@@ -1408,6 +1448,9 @@ func (s *Scanner) buildMediaSourceInRoot(libRoot string, item *sqlite.ItemRecord
 				IsDefault:     true,
 			},
 		}
+	} else if strings.EqualFold(item.MediaType, "Book") || strings.EqualFold(item.Type, "Book") ||
+		strings.EqualFold(item.MediaType, "Photo") || strings.EqualFold(item.Type, "Photo") {
+		// Books and Photos have no synthetic video/audio streams.
 	} else {
 		// Default synthetic Video & Audio streams (when ffprobe is not executed or gracefully degraded)
 		videoCodec := "h264"
@@ -1447,8 +1490,11 @@ func (s *Scanner) buildMediaSourceInRoot(libRoot string, item *sqlite.ItemRecord
 		}
 	}
 
-	// Scan companion external subtitles in the same directory for video items; stream_index continues after max embedded stream index.
-	if !strings.EqualFold(item.MediaType, "Audio") && !strings.EqualFold(item.Type, "Audio") {
+	// Scan companion external subtitles in the same directory (and downloaded subtitle cache) for video items;
+	// stream_index continues after max embedded stream index.
+	if !strings.EqualFold(item.MediaType, "Audio") && !strings.EqualFold(item.Type, "Audio") &&
+		!strings.EqualFold(item.MediaType, "Book") && !strings.EqualFold(item.Type, "Book") &&
+		!strings.EqualFold(item.MediaType, "Photo") && !strings.EqualFold(item.Type, "Photo") {
 		nextIdx := 0
 		for _, st := range streams {
 			if st.StreamIndex >= nextIdx {
@@ -1456,6 +1502,18 @@ func (s *Scanner) buildMediaSourceInRoot(libRoot string, item *sqlite.ItemRecord
 			}
 		}
 		extSubs := discoverExternalSubtitlesWithPolicy(libRoot, mediaPath, msID, item.ID, nextIdx, s.currentSymlinkPolicy())
+		seen := make(map[string]struct{}, len(extSubs))
+		for _, st := range extSubs {
+			if st.Path != "" {
+				seen[filepath.Clean(st.Path)] = struct{}{}
+			}
+			if st.StreamIndex >= nextIdx {
+				nextIdx = st.StreamIndex + 1
+			}
+		}
+		if dlSubs := s.discoverDownloadedSubtitles(item.ID, msID, nextIdx, seen); len(dlSubs) > 0 {
+			extSubs = append(extSubs, dlSubs...)
+		}
 		streams = append(streams, extSubs...)
 	}
 

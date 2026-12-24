@@ -694,6 +694,7 @@ func RegisterRoutes(r chi.Router, authMW *middleware.Auth, h *Handler) {
 		pr.Post("/Sessions/Playing/Stopped", h.ReportPlaybackStopped)
 
 		pr.Get("/Devices", h.ListDevices)
+		pr.Delete("/Devices", h.DeleteDevice)
 
 		pr.Get("/DisplayPreferences/{Id}", h.GetDisplayPreferences)
 		pr.Post("/DisplayPreferences/{Id}", h.UpdateDisplayPreferences)
@@ -710,8 +711,6 @@ func RegisterRoutes(r chi.Router, authMW *middleware.Auth, h *Handler) {
 		ar.Get("/Auth/Keys", h.ListAPIKeys)
 		ar.Post("/Auth/Keys", h.CreateAPIKey)
 		ar.Delete("/Auth/Keys/{Key}", h.DeleteAPIKey)
-
-		ar.Delete("/Devices", h.DeleteDevice)
 
 		// Admin invite link & OIDC SSO configuration routes
 		ar.Get("/api/admin/invites", h.ListInvites)
@@ -1073,6 +1072,8 @@ func (h *Handler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 	h.disconnectUserSessions(r.Context(), targetID)
 	h.removeUserDiskArtifacts(targetID)
+	h.delete2FAState(r.Context(), targetID)
+	h.PruneOIDCBindingsForUser(r.Context(), targetID)
 	h.mu.Lock()
 	onDeleted := h.onUserDeleted
 	h.mu.Unlock()
@@ -1799,21 +1800,43 @@ func (h *Handler) ListDevices(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) DeleteDevice(w http.ResponseWriter, r *http.Request) {
-	q := httpx.ParseQuery(r)
-	deviceID := strings.TrimSpace(q.Get("Id"))
-	if deviceID == "" {
-		httpx.Error(w, http.StatusBadRequest, "missing Id query parameter")
+	ac, ok := middleware.AuthFromContext(r.Context())
+	if !ok || ac == nil || (!ac.IsAPIKey && ac.User == nil) {
+		httpx.Error(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
-	if ac, ok := middleware.AuthFromContext(r.Context()); ok && ac != nil && !ac.IsAdmin() {
+	q := httpx.ParseQuery(r)
+	deviceID := strings.TrimSpace(q.Get("Id"))
+	if !ac.IsAdmin() {
 		callerID := guid.Normalize(ac.UserID())
-		if callerID == "" {
+		if callerID == "" || deviceID == "" {
+			httpx.Error(w, http.StatusForbidden, "Forbidden")
+			return
+		}
+		ownsDevice := false
+		if h.userRepo != nil && h.userRepo.Store() != nil && h.userRepo.Store().Reader != nil {
+			var count int
+			if err := h.userRepo.Store().Reader.QueryRowContext(r.Context(),
+				`SELECT COUNT(*) FROM access_tokens WHERE user_id = ? AND device_id = ?`, callerID, deviceID,
+			).Scan(&count); err == nil && count > 0 {
+				ownsDevice = true
+			}
+		}
+		if !ownsDevice && h.sessionMgr != nil {
+			if _, ok := h.sessionMgr.GetSessionByUserDevice(callerID, deviceID); ok {
+				ownsDevice = true
+			}
+		}
+		if !ownsDevice {
 			httpx.Error(w, http.StatusForbidden, "Forbidden")
 			return
 		}
 		if h.userRepo != nil && h.userRepo.Store() != nil && h.userRepo.Store().Writer != nil {
-			_, _ = h.userRepo.Store().Writer.ExecContext(r.Context(),
-				`DELETE FROM access_tokens WHERE user_id = ? AND device_id = ?`, callerID, deviceID)
+			if _, err := h.userRepo.Store().Writer.ExecContext(r.Context(),
+				`DELETE FROM access_tokens WHERE user_id = ? AND device_id = ?`, callerID, deviceID); err != nil {
+				httpx.Error(w, http.StatusInternalServerError, "failed to revoke device")
+				return
+			}
 		}
 		if h.authSvc != nil {
 			h.authSvc.InvalidateUserCache(callerID)
@@ -1825,6 +1848,10 @@ func (h *Handler) DeleteDevice(w http.ResponseWriter, r *http.Request) {
 			h.wsHub.DisconnectUserDevice(callerID, deviceID)
 		}
 		httpx.NoContent(w)
+		return
+	}
+	if deviceID == "" {
+		httpx.Error(w, http.StatusBadRequest, "missing Id query parameter")
 		return
 	}
 	if err := h.authSvc.RevokeDevice(r.Context(), deviceID); err != nil {

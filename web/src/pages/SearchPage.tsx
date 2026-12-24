@@ -72,7 +72,7 @@ function resolveSearchItemLink(item: BaseItemDto): string | undefined {
 }
 
 export function SearchPage() {
-  const { auth } = useAuth()
+  const { auth, user } = useAuth()
   const { locale, t } = useI18n()
   const queryClient = useQueryClient()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -119,16 +119,32 @@ export function SearchPage() {
     return () => window.clearTimeout(timer)
   }, [input, urlQuery, setSearchParams])
 
-  const activePill = TYPE_PILLS.find((p) => p.id === typeFilter) || TYPE_PILLS[0]
-  const includeLiveTv = typeFilter === 'all' || typeFilter === 'LiveTvChannel'
-  const isLiveTvOnly = typeFilter === 'LiveTvChannel'
+  const canAccessLiveTv = Boolean(
+    user?.Policy?.IsAdministrator || user?.Policy?.EnableLiveTvAccess,
+  )
+  const visibleTypePills = canAccessLiveTv
+    ? TYPE_PILLS
+    : TYPE_PILLS.filter((p) => p.id !== 'LiveTvChannel')
+  const effectiveTypeFilter: SearchTypeFilter =
+    !canAccessLiveTv && typeFilter === 'LiveTvChannel' ? 'all' : typeFilter
+  const activePill =
+    visibleTypePills.find((p) => p.id === effectiveTypeFilter) || visibleTypePills[0]
+  const effectiveIncludeItemTypes = canAccessLiveTv
+    ? activePill.includeItemTypes
+    : activePill.includeItemTypes
+        .split(',')
+        .filter((tp) => tp !== 'LiveTvChannel')
+        .join(',')
+  const includeLiveTv =
+    canAccessLiveTv && (effectiveTypeFilter === 'all' || effectiveTypeFilter === 'LiveTvChannel')
+  const isLiveTvOnly = canAccessLiveTv && effectiveTypeFilter === 'LiveTvChannel'
 
   const { data, isLoading, isError, error, refetch } = useQuery({
-    queryKey: ['searchItems', auth?.userId, debounced, activePill.includeItemTypes],
+    queryKey: ['searchItems', auth?.userId, debounced, effectiveIncludeItemTypes],
     queryFn: () =>
       api.getItems(auth!.userId, {
         searchTerm: debounced,
-        includeItemTypes: activePill.includeItemTypes,
+        includeItemTypes: effectiveIncludeItemTypes,
         limit: 48,
       }),
     enabled: scope === 'library' && debounced.length > 0 && !isLiveTvOnly,
@@ -262,8 +278,8 @@ export function SearchPage() {
         {/* 类型 / 来源筛选胶囊 */}
         {scope === 'library' ? (
           <div className="flex flex-wrap items-center gap-2">
-            {TYPE_PILLS.map((pill) => {
-              const active = pill.id === typeFilter
+            {visibleTypePills.map((pill) => {
+              const active = pill.id === effectiveTypeFilter
               return (
                 <button
                   key={pill.id}

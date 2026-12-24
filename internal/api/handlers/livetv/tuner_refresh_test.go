@@ -34,7 +34,7 @@ http://192.168.10.2/live/cctv1-v1.m3u8
 http://192.168.10.2/live/unique-v1.ts
 #EXTINF:-1 group-title="Misc",Dup Name
 http://192.168.10.2/live/dup-a-v1.ts
-#EXTINF:-1 group-title="Misc",Dup Name
+#EXTINF:-1 group-title="Misc2",Dup Name
 http://192.168.10.2/live/dup-b-v1.ts
 `
 	)
@@ -147,7 +147,7 @@ http://192.168.10.2/live/cctv1-v2.m3u8
 http://192.168.10.2/live/unique-v2.ts
 #EXTINF:-1 group-title="Misc",Dup Name
 http://192.168.10.2/live/dup-a-v2.ts
-#EXTINF:-1 group-title="Misc",Dup Name
+#EXTINF:-1 group-title="Misc2",Dup Name
 http://192.168.10.2/live/dup-b-v2.ts
 `
 	mu.Unlock()

@@ -19,7 +19,9 @@ import (
 	"github.com/ambra-media/ambra/internal/api/middleware"
 	"github.com/ambra-media/ambra/internal/config"
 	"github.com/ambra-media/ambra/internal/core/dvr"
+	"github.com/ambra-media/ambra/internal/core/session"
 	"github.com/ambra-media/ambra/internal/core/transcode"
+	"github.com/ambra-media/ambra/internal/pkg/eventbus"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
@@ -91,10 +93,52 @@ type Handler struct {
 	transcodeMgr *transcode.Manager
 	libRepo      *sqlite.LibraryRepo
 	userRepo     *sqlite.UserRepo
+	bus          *eventbus.Bus
 	notifTester  func(ctx context.Context, title, description string) error
 
 	mu    sync.RWMutex
 	state compatExtState
+}
+
+// SetEventBus attaches an EventBus so offline sync user-data mutations publish EventUserDataChanged.
+func (h *Handler) SetEventBus(bus *eventbus.Bus) {
+	h.mu.Lock()
+	h.bus = bus
+	h.mu.Unlock()
+}
+
+func (h *Handler) publishUserDataChanged(ctx context.Context, userID, itemID string, ud *dto.UserItemDataDto, changeReason string) {
+	if ud == nil {
+		return
+	}
+	h.mu.RLock()
+	bus := h.bus
+	h.mu.RUnlock()
+	if bus == nil {
+		return
+	}
+	uid := guid.Normalize(userID)
+	iid := guid.Normalize(itemID)
+	if uid == "" || iid == "" {
+		return
+	}
+	bus.Publish(ctx, eventbus.Event{
+		Type: eventbus.EventUserDataChanged,
+		Payload: session.UserDataChangedPayload{
+			UserId:       uid,
+			ChangeReason: changeReason,
+			UserDataList: []session.UserDataChangedEntry{
+				{
+					ItemId:                iid,
+					PlaybackPositionTicks: ud.PlaybackPositionTicks,
+					PlayCount:             ud.PlayCount,
+					IsFavorite:            ud.IsFavorite,
+					Played:                ud.Played,
+					LastPlayedDate:        ud.LastPlayedDate,
+				},
+			},
+		},
+	})
 }
 
 // SetNotificationTester wires a notification dispatch callback invoked by POST /Notifications/Services/Test.

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ambra-media/ambra/internal/api/dto"
+	"github.com/ambra-media/ambra/internal/config"
 	"github.com/ambra-media/ambra/internal/core/budget"
 	"github.com/ambra-media/ambra/internal/core/transcode"
 	"github.com/ambra-media/ambra/internal/pkg/eventbus"
@@ -144,7 +145,14 @@ func (h *Handler) resolveFFmpegBinary() string {
 	override := h.ffmpegPath
 	cfg := h.cfg
 	h.mu.RUnlock()
+	return resolveFFmpegBinaryFrom(override, cfg)
+}
 
+func (h *Handler) resolveFFmpegBinaryLocked() string {
+	return resolveFFmpegBinaryFrom(h.ffmpegPath, h.cfg)
+}
+
+func resolveFFmpegBinaryFrom(override string, cfg *config.Config) string {
 	candidate := strings.TrimSpace(override)
 	if candidate == "" && cfg != nil {
 		candidate = strings.TrimSpace(cfg.Snapshot().FFmpegPath)
@@ -166,10 +174,7 @@ func (h *Handler) isWorkerRunning() bool {
 	return running
 }
 
-func (h *Handler) canQueueTranscode(srcPath string) bool {
-	if !h.isWorkerRunning() {
-		return false
-	}
+func canTranscodeSourceWithFFmpeg(srcPath, ffmpegBin string) bool {
 	srcPath = strings.TrimSpace(srcPath)
 	if srcPath == "" {
 		return false
@@ -180,7 +185,22 @@ func (h *Handler) canQueueTranscode(srcPath string) bool {
 			return false
 		}
 	}
-	return h.resolveFFmpegBinary() != ""
+	return ffmpegBin != ""
+}
+
+func (h *Handler) canTranscodeSource(srcPath string) bool {
+	return canTranscodeSourceWithFFmpeg(srcPath, h.resolveFFmpegBinary())
+}
+
+func (h *Handler) canTranscodeSourceLocked(srcPath string) bool {
+	return canTranscodeSourceWithFFmpeg(srcPath, h.resolveFFmpegBinaryLocked())
+}
+
+func (h *Handler) canQueueTranscode(srcPath string) bool {
+	if !h.isWorkerRunning() {
+		return false
+	}
+	return h.canTranscodeSource(srcPath)
 }
 
 func needsSyncTranscode(quality string, bitrate int) (bool, int) {
@@ -195,11 +215,11 @@ func needsSyncTranscode(quality string, bitrate int) (bool, int) {
 		return true, bitrate
 	}
 	switch q {
-	case "high":
+	case "high", "1080p":
 		return true, 8_000_000
-	case "medium":
+	case "medium", "720p":
 		return true, 4_000_000
-	case "low":
+	case "low", "480p":
 		return true, 1_500_000
 	default:
 		if n, err := strconv.Atoi(q); err == nil && n > 0 {
@@ -355,9 +375,6 @@ func (h *Handler) syncCacheDir() string {
 		return ""
 	}
 	dataDir := strings.TrimSpace(h.cfg.Snapshot().DataDir)
-	if dataDir == "" {
-		dataDir = strings.TrimSpace(h.cfg.DataDir)
-	}
 	if dataDir == "" {
 		return ""
 	}
@@ -660,7 +677,7 @@ func (h *Handler) processQueuedSyncItem(ctx context.Context, work *queuedSyncWor
 		isHDR = h.isSyncItemHDR(itemCtx, work.jobItem.ItemId)
 	}
 
-	args := netutil.FilterFFmpegArgs(ffmpegBin, buildSyncFFmpegArgsWithHW(ffInput, tmpOut, work.mediaType, work.bitrate, caps, isHDR))
+	args := netutil.FilterFFmpegArgs(ffmpegBin, buildSyncFFmpegArgsWithHWAndQuality(ffInput, tmpOut, work.mediaType, work.job.Quality, work.bitrate, caps, isHDR))
 	runFFmpeg := func(ffArgs []string) ([]byte, error) {
 		cmd := exec.CommandContext(itemCtx, ffmpegBin, ffArgs...)
 		cmd.WaitDelay = 500 * time.Millisecond
@@ -680,7 +697,7 @@ func (h *Handler) processQueuedSyncItem(ctx context.Context, work *queuedSyncWor
 			"err", runErr,
 		)
 		swHDR := isHDR && syncSupportsSoftwareTonemap(caps)
-		swArgs := netutil.FilterFFmpegArgs(ffmpegBin, buildSyncFFmpegArgsWithHW(ffInput, tmpOut, work.mediaType, work.bitrate, nil, swHDR))
+		swArgs := netutil.FilterFFmpegArgs(ffmpegBin, buildSyncFFmpegArgsWithHWAndQuality(ffInput, tmpOut, work.mediaType, work.job.Quality, work.bitrate, nil, swHDR))
 		outBytes, runErr = runFFmpeg(swArgs)
 	}
 	if itemCtx.Err() != nil {
@@ -729,6 +746,7 @@ func (h *Handler) processQueuedSyncItem(ctx context.Context, work *queuedSyncWor
 			h.state.JobItems[i].Transcoded = true
 			h.state.JobItems[i].Status = "ReadyToTransfer"
 			h.state.JobItems[i].Progress = 100
+			h.state.JobItems[i].ErrorMessage = ""
 			h.recomputeJobLocked(work.job.Id)
 			_ = h.saveStateLocked(ctx)
 			updated = true
@@ -743,13 +761,19 @@ func (h *Handler) processQueuedSyncItem(ctx context.Context, work *queuedSyncWor
 }
 
 func (h *Handler) markSyncItemFailed(ctx context.Context, jobID, jobItemID, reason string) {
-	_ = reason
+	reason = strings.TrimSpace(reason)
+	slog.Warn("sync: job item failed",
+		"job_id", jobID,
+		"job_item_id", jobItemID,
+		"reason", reason,
+	)
 	h.mu.Lock()
 	for i := range h.state.JobItems {
 		if h.state.JobItems[i].Id == jobItemID {
 			h.state.JobItems[i].Status = "Failed"
 			h.state.JobItems[i].OutputPath = ""
 			h.state.JobItems[i].Progress = 0
+			h.state.JobItems[i].ErrorMessage = reason
 			h.recomputeJobLocked(jobID)
 			_ = h.saveStateLocked(ctx)
 			break
@@ -852,11 +876,41 @@ func syncHWAccelForEncoder(encoder string) string {
 	}
 }
 
+func syncTargetResolution(quality string) (int, int) {
+	switch strings.ToLower(strings.TrimSpace(quality)) {
+	case "high", "1080p":
+		return 1920, 1080
+	case "medium", "720p":
+		return 1280, 720
+	case "low", "480p":
+		return 854, 480
+	default:
+		return 0, 0
+	}
+}
+
+func buildSyncScaleFilter(maxW, maxH int, hwScale string) string {
+	if maxW <= 0 || maxH <= 0 {
+		return ""
+	}
+	if hwScale != "" {
+		if hwScale == "scale_vaapi" {
+			return fmt.Sprintf("scale_vaapi=w='min(%d,iw)':h='min(%d,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2", maxW, maxH)
+		}
+		return fmt.Sprintf("%s=w='min(%d,iw)':h='min(%d,ih)':force_original_aspect_ratio=decrease", hwScale, maxW, maxH)
+	}
+	return fmt.Sprintf("scale='min(%d,iw)':'min(%d,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2", maxW, maxH)
+}
+
 func buildSyncFFmpegArgs(inputPath, outPath, mediaType string, targetBitrate int) []string {
 	return buildSyncFFmpegArgsWithHW(inputPath, outPath, mediaType, targetBitrate, nil, false)
 }
 
 func buildSyncFFmpegArgsWithHW(inputPath, outPath, mediaType string, targetBitrate int, caps *transcode.HWCapabilities, isHDR bool) []string {
+	return buildSyncFFmpegArgsWithHWAndQuality(inputPath, outPath, mediaType, "", targetBitrate, caps, isHDR)
+}
+
+func buildSyncFFmpegArgsWithHWAndQuality(inputPath, outPath, mediaType, quality string, targetBitrate int, caps *transcode.HWCapabilities, isHDR bool) []string {
 	args := []string{"-hide_banner", "-loglevel", "error", "-y"}
 
 	isAudio := strings.EqualFold(strings.TrimSpace(mediaType), "Audio")
@@ -865,6 +919,9 @@ func buildSyncFFmpegArgsWithHW(inputPath, outPath, mediaType string, targetBitra
 	tonemapFilter := ""
 	hwTonemap := false
 	hwSurfacePipeline := false
+	maxW, maxH := syncTargetResolution(quality)
+	needsScale := !isAudio && maxW > 0 && maxH > 0
+	hwScaleFilter := ""
 
 	if !isAudio {
 		if caps != nil {
@@ -873,6 +930,18 @@ func buildSyncFFmpegArgsWithHW(inputPath, outPath, mediaType string, targetBitra
 			}
 		}
 		hwAccel = syncHWAccelForEncoder(encoder)
+		if needsScale && caps != nil {
+			switch {
+			case hwAccel == "vaapi" && caps.HasFilter("scale_vaapi"):
+				hwScaleFilter = "scale_vaapi"
+			case hwAccel == "qsv" && caps.HasFilter("scale_qsv"):
+				hwScaleFilter = "scale_qsv"
+			case hwAccel == "cuda" && caps.HasFilter("scale_cuda"):
+				hwScaleFilter = "scale_cuda"
+			case hwAccel == "rkmpp" && caps.HasFilter("scale_rkrga"):
+				hwScaleFilter = "scale_rkrga"
+			}
+		}
 		if isHDR {
 			switch {
 			case hwAccel == "vaapi" && caps != nil && (len(caps.Filters) == 0 || caps.HasFilter("tonemap_vaapi")):
@@ -896,7 +965,7 @@ func buildSyncFFmpegArgsWithHW(inputPath, outPath, mediaType string, targetBitra
 			}
 		}
 
-		hwSurfacePipeline = hwAccel != "" && hwAccel != "videotoolbox" && hwAccel != "d3d11va" && (!isHDR || hwTonemap)
+		hwSurfacePipeline = hwAccel != "" && hwAccel != "videotoolbox" && hwAccel != "d3d11va" && (!isHDR || hwTonemap) && (!needsScale || hwScaleFilter != "" || hwTonemap)
 
 		switch hwAccel {
 		case "vaapi":
@@ -964,6 +1033,25 @@ func buildSyncFFmpegArgsWithHW(inputPath, outPath, mediaType string, targetBitra
 	var vfParts []string
 	if isHDR && tonemapFilter != "" {
 		vfParts = append(vfParts, tonemapFilter)
+	}
+	if needsScale {
+		if hwSurfacePipeline && hwScaleFilter != "" {
+			vfParts = append(vfParts, buildSyncScaleFilter(maxW, maxH, hwScaleFilter))
+		} else if hwSurfacePipeline {
+			swScale := buildSyncScaleFilter(maxW, maxH, "")
+			switch hwAccel {
+			case "cuda":
+				vfParts = append(vfParts, "hwdownload,format=nv12", swScale, "hwupload_cuda")
+			case "vaapi":
+				vfParts = append(vfParts, "hwdownload,format=nv12", swScale, "format=nv12,hwupload")
+			case "qsv":
+				vfParts = append(vfParts, "hwdownload,format=nv12", swScale, "hwupload=extra_hw_frames=64")
+			default:
+				vfParts = append(vfParts, swScale)
+			}
+		} else {
+			vfParts = append(vfParts, buildSyncScaleFilter(maxW, maxH, ""))
+		}
 	}
 	if hwAccel == "vaapi" && !hwSurfacePipeline {
 		vfParts = append(vfParts, "format=nv12,hwupload")

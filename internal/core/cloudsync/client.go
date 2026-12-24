@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
@@ -55,22 +56,47 @@ type Client struct {
 	httpClient      *http.Client
 	allowPrivateLAN bool
 	alistPerPage    int
+
+	mu            sync.Mutex
+	privateClient *http.Client
+	publicClient  *http.Client
 }
 
 // NewClient constructs a Client whose underlying HTTP transport enforces SSRF rules respecting allowPrivateLAN.
 func NewClient(allowPrivateLAN bool) *Client {
-	return &Client{
-		httpClient:      netutil.NewSafeHTTPClient(defaultHTTPTimeout, allowPrivateLAN),
+	primary := netutil.NewSafeHTTPClient(defaultHTTPTimeout, allowPrivateLAN)
+	c := &Client{
+		httpClient:      primary,
 		allowPrivateLAN: allowPrivateLAN,
 		alistPerPage:    defaultAlistPerPage,
 	}
+	if allowPrivateLAN {
+		c.privateClient = primary
+	} else {
+		c.publicClient = primary
+	}
+	return c
 }
 
 func (c *Client) httpClientFor(allowPrivateLAN bool) *http.Client {
-	if c != nil && c.httpClient != nil && c.allowPrivateLAN == allowPrivateLAN {
+	if c == nil {
+		return netutil.NewSafeHTTPClient(defaultHTTPTimeout, allowPrivateLAN)
+	}
+	if c.httpClient != nil && c.allowPrivateLAN == allowPrivateLAN {
 		return c.httpClient
 	}
-	return netutil.NewSafeHTTPClient(defaultHTTPTimeout, allowPrivateLAN)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if allowPrivateLAN {
+		if c.privateClient == nil {
+			c.privateClient = netutil.NewSafeHTTPClient(defaultHTTPTimeout, true)
+		}
+		return c.privateClient
+	}
+	if c.publicClient == nil {
+		c.publicClient = netutil.NewSafeHTTPClient(defaultHTTPTimeout, false)
+	}
+	return c.publicClient
 }
 
 func (c *Client) perPage() int {

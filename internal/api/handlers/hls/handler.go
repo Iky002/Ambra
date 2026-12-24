@@ -2,6 +2,7 @@ package hls
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,7 +18,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"testing"
 	"time"
 
 	"golang.org/x/sync/singleflight"
@@ -100,6 +100,7 @@ type Handler struct {
 	streamResolver            func(ctx context.Context, rawPath string) (string, error)
 	streamResolverWithHeaders func(ctx context.Context, rawPath string) (string, map[string]string, error)
 	allowLoopbackStrm         bool
+	allowTestLocalPaths       bool
 	probeGroup                singleflight.Group
 	probeFunc                 func(ctx context.Context, targetURL string) (*scanner.ProbeResult, error)
 
@@ -421,8 +422,12 @@ func effectiveRemoteBitrateLimit(globalLimit, userLimit int) int {
 	return globalLimit
 }
 
-func isRemoteClientRequest(r *http.Request, _ *config.Config) bool {
-	return !netutil.IsLocalOrLANRequest(r)
+func isRemoteClientRequest(r *http.Request, cfg *config.Config) bool {
+	var subnets []string
+	if cfg != nil {
+		subnets = cfg.Snapshot().LocalNetworkSubnets
+	}
+	return !netutil.IsLocalOrSubnetRequest(r, subnets)
 }
 
 func writeHLSSourceError(w http.ResponseWriter, item *sqlite.ItemRecord, err error) {
@@ -650,10 +655,18 @@ func (h *Handler) handleMediaPlaylist(w http.ResponseWriter, r *http.Request) {
 	}
 
 	token := resolveRequestToken(r, q)
+	effectiveTicks := resolveRuntimeTicks(item, src)
+	if params.StartTimeTicks > 0 && effectiveTicks > 0 {
+		if params.StartTimeTicks < effectiveTicks {
+			effectiveTicks -= params.StartTimeTicks
+		} else {
+			effectiveTicks = int64(params.SegmentDuration) * transcode.TicksPerSecond
+		}
+	}
 	m3u8 := transcode.BuildMediaPlaylist(transcode.PlaylistParams{
 		ItemID:           item.ID,
 		PlaylistID:       "main",
-		DurationTicks:    resolveRuntimeTicks(item, src),
+		DurationTicks:    effectiveTicks,
 		SegmentDuration:  params.SegmentDuration,
 		SegmentContainer: params.SegmentContainer,
 		Query:            preserveQueryWithToken(r.URL.Query(), token),
@@ -1197,6 +1210,7 @@ func (h *Handler) handleLiveStreamOpen(w http.ResponseWriter, r *http.Request) {
 
 	liveID := guid.New()
 	var msDTO dto.MediaSourceInfo
+	var resolvedItem *sqlite.ItemRecord
 	callerUserID, isAdmin := h.callerIdentity(r)
 	scopedPlaySessionID := scopePlaySessionID(req.PlaySessionId, callerUserID, isAdmin)
 
@@ -1215,6 +1229,7 @@ func (h *Handler) handleLiveStreamOpen(w http.ResponseWriter, r *http.Request) {
 			httpx.Error(w, http.StatusForbidden, "access denied")
 			return
 		}
+		resolvedItem = item
 		if src != nil {
 			msDTO = sqlite.MediaSourceRecordsToDTO([]sqlite.MediaSourceRecord{*src})[0]
 			msDTO.Type = "Default"
@@ -1250,6 +1265,28 @@ func (h *Handler) handleLiveStreamOpen(w http.ResponseWriter, r *http.Request) {
 			SupportsDirectStream: true,
 			SupportsTranscoding:  true,
 			MediaStreams:         []dto.MediaStream{},
+		}
+	}
+
+	if pol, polAdmin := h.callerPolicy(r); !polAdmin && pol != nil {
+		if !pol.EnableMediaPlayback {
+			httpx.Error(w, http.StatusForbidden, "media playback is disabled for this user")
+			return
+		}
+		if !pol.EnablePlaybackRemuxing {
+			msDTO.SupportsDirectStream = false
+		}
+		isAudioItem := resolvedItem != nil && (strings.EqualFold(resolvedItem.Type, "Audio") ||
+			strings.EqualFold(resolvedItem.Type, "AudioBook") ||
+			strings.EqualFold(resolvedItem.MediaType, "Audio"))
+		if isAudioItem {
+			if !pol.EnableAudioPlaybackTranscoding {
+				msDTO.SupportsTranscoding = false
+			}
+		} else {
+			if !pol.EnableVideoPlaybackTranscoding {
+				msDTO.SupportsTranscoding = false
+			}
 		}
 	}
 
@@ -1444,7 +1481,7 @@ func (h *Handler) isPathWithinRegisteredLibraries(ctx context.Context, realTarge
 		return false
 	}
 	if h == nil || h.repo == nil {
-		return testing.Testing()
+		return h != nil && h.allowTestLocalPaths
 	}
 	libs, err := h.repo.ListLibraries(ctx)
 	if err != nil {
@@ -1465,7 +1502,7 @@ func (h *Handler) isPathWithinRegisteredLibraries(ctx context.Context, realTarge
 		}
 	}
 	if !hasRoots {
-		return testing.Testing()
+		return h.allowTestLocalPaths
 	}
 	return false
 }
@@ -1505,7 +1542,7 @@ func (h *Handler) isAllowedSubtitlePath(ctx context.Context, realSub, itemMediaP
 		}
 	}
 
-	if !hasRegisteredLibs && testing.Testing() {
+	if !hasRegisteredLibs && h != nil && h.allowTestLocalPaths {
 		trimmedMedia := strings.TrimSpace(itemMediaPath)
 		if trimmedMedia != "" && !isHTTPURL(trimmedMedia) {
 			var mediaDir string
@@ -1543,6 +1580,7 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 	}
 	origMediaPath := inputPath
 	allowLoopback := h != nil && h.allowLoopbackStrm
+	sessionAllowLoopback := false
 	var strmErr error
 	var inputHeaders map[string]string
 	// Resolve .strm file to its target URL for FFmpeg input
@@ -1564,6 +1602,7 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 				strmErr = errHLSInputForbidden
 			}
 		}
+		urlAllowLoopback := false
 		if strmErr == nil {
 			if h.streamResolverWithHeaders != nil {
 				u, hdrs, err := h.streamResolverWithHeaders(r.Context(), inputPath)
@@ -1583,9 +1622,10 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 			} else {
 				resolved = readFirstLineURLWithOpts(inputPath, allowLoopback || h.hasStrmLoopbackAllowlist())
 			}
-			urlAllowLoopback := allowLoopback || h.isAllowedStrmLoopback(resolved)
+			urlAllowLoopback = allowLoopback || h.isAllowedStrmLoopback(resolved)
 			if strmErr == nil && resolved != "" && isSafeStrmURLWithOpts(resolved, urlAllowLoopback) {
 				inputPath = resolved
+				sessionAllowLoopback = urlAllowLoopback
 			} else {
 				inputPath = ""
 				if strmErr == nil {
@@ -1596,7 +1636,7 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 			inputPath = ""
 		}
 		if strmErr == nil && isHTTPURL(inputPath) && src != nil && resolveRuntimeTicks(item, src) <= 0 {
-			if probedSrc, _ := h.lazyProbeStrmSource(r.Context(), item, src, inputPath); probedSrc != nil {
+			if probedSrc, _ := h.lazyProbeStrmSourceWithOpts(r.Context(), item, src, inputPath, inputHeaders, urlAllowLoopback); probedSrc != nil {
 				src = probedSrc
 			}
 		}
@@ -1605,6 +1645,8 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 		if !isSafeStrmURLWithOpts(inputPath, urlAllowLoopback) {
 			inputPath = ""
 			strmErr = errors.New("blocked upstream stream url")
+		} else {
+			sessionAllowLoopback = urlAllowLoopback
 		}
 	} else if strings.TrimSpace(inputPath) != "" {
 		realIn, evalErr := filepath.EvalSymlinks(inputPath)
@@ -1724,6 +1766,9 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 		}
 	}
 
+	callerUserID, isAdmin := h.callerIdentity(r)
+	deviceID := h.resolveDeviceID(r, q)
+
 	var subIdx *int
 	if q.Has("SubtitleStreamIndex") {
 		v := q.Int("SubtitleStreamIndex", -1)
@@ -1757,11 +1802,29 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 		}
 	}
 
+	if pref, hasPref := h.GetSubtitleDeliveryEncodePreference(r.Context()); hasPref {
+		prefDevice := strings.TrimSpace(pref.DeviceId)
+		prefCodec := strings.TrimSpace(pref.SubtitleCodec)
+		deviceMatches := prefDevice == "" || strings.EqualFold(prefDevice, strings.TrimSpace(deviceID))
+		codecMatches := prefCodec == "" || subCodec == "" || strings.EqualFold(prefCodec, strings.TrimSpace(subCodec))
+		if deviceMatches && codecMatches {
+			burnInDisabled := (pref.AllowBurnIn != nil && !*pref.AllowBurnIn) ||
+				(!pref.Enabled && (pref.AllowBurnIn == nil || !*pref.AllowBurnIn))
+			if burnInDisabled && strings.EqualFold(subMethod, "Encode") {
+				subMethod = ""
+			} else if subMethod == "" && subIdx != nil && pref.Enabled && (pref.AllowBurnIn == nil || *pref.AllowBurnIn) && strings.TrimSpace(pref.SubtitleMethod) != "" {
+				subMethod = strings.TrimSpace(pref.SubtitleMethod)
+			}
+		}
+	}
+
 	if subPath != "" {
 		if isHTTPURL(subPath) {
 			subAllowLoopback := allowLoopback || h.isAllowedStrmLoopback(subPath)
 			if !isSafeStrmURLWithOpts(subPath, subAllowLoopback) {
 				subPath = ""
+			} else if subAllowLoopback {
+				sessionAllowLoopback = true
 			}
 		} else {
 			validLocalSub := false
@@ -1786,8 +1849,6 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 		}
 	}
 
-	callerUserID, isAdmin := h.callerIdentity(r)
-	deviceID := h.resolveDeviceID(r, q)
 	playSessionID := scopePlaySessionID(q.Get("PlaySessionId"), callerUserID, isAdmin)
 	if !isAdmin && callerUserID != "" && playSessionID == "" {
 		if deviceID != "" {
@@ -1830,6 +1891,7 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 		SegmentContainer:      q.Get("SegmentContainer"),
 		DurationSec:           float64(runtimeTicks) / float64(transcode.TicksPerSecond),
 		InputHeaders:          inputHeaders,
+		AllowLoopback:         sessionAllowLoopback,
 	}, strmErr
 }
 
@@ -1954,6 +2016,11 @@ func extractSourceAudioChannels(src *sqlite.MediaSourceRecord, audioIdx *int) in
 }
 
 func (h *Handler) lazyProbeStrmSource(ctx context.Context, item *sqlite.ItemRecord, src *sqlite.MediaSourceRecord, resolvedURL string) (*sqlite.MediaSourceRecord, error) {
+	allowLoopback := h != nil && (h.allowLoopbackStrm || h.isAllowedStrmLoopback(resolvedURL))
+	return h.lazyProbeStrmSourceWithOpts(ctx, item, src, resolvedURL, nil, allowLoopback)
+}
+
+func (h *Handler) lazyProbeStrmSourceWithOpts(ctx context.Context, item *sqlite.ItemRecord, src *sqlite.MediaSourceRecord, resolvedURL string, headers map[string]string, allowLoopback bool) (*sqlite.MediaSourceRecord, error) {
 	if h == nil || h.repo == nil || item == nil || src == nil || strings.TrimSpace(item.ID) == "" || strings.TrimSpace(resolvedURL) == "" {
 		return nil, nil
 	}
@@ -1978,9 +2045,7 @@ func (h *Handler) lazyProbeStrmSource(ctx context.Context, item *sqlite.ItemReco
 			if _, lpErr := exec.LookPath(ffprobePath); lpErr != nil {
 				return nil, nil
 			}
-			prober := scanner.NewProber(ffprobePath)
-			prober.SetTimeout(lazyStrmProbeTimeout)
-			res, err = prober.Probe(probeCtx, resolvedURL)
+			res, err = probeRemoteStrmWithFFprobe(probeCtx, ffprobePath, resolvedURL, headers, allowLoopback)
 		}
 		if err != nil || res == nil || res.RuntimeTicks <= 0 {
 			return nil, err
@@ -2022,6 +2087,69 @@ func (h *Handler) lazyProbeStrmSource(ctx context.Context, item *sqlite.ItemReco
 		return updated, nil
 	}
 	return nil, nil
+}
+
+const maxHLSLazyProbeOutputBytes = 4 << 20
+
+type limitedHLSLazyProbeBuf struct {
+	buf       bytes.Buffer
+	max       int
+	truncated bool
+}
+
+func (l *limitedHLSLazyProbeBuf) Write(p []byte) (int, error) {
+	if l.max <= 0 {
+		l.truncated = true
+		return len(p), nil
+	}
+	rem := l.max - l.buf.Len()
+	if rem <= 0 {
+		l.truncated = true
+		return len(p), nil
+	}
+	if len(p) > rem {
+		_, _ = l.buf.Write(p[:rem])
+		l.truncated = true
+		return len(p), nil
+	}
+	_, _ = l.buf.Write(p)
+	return len(p), nil
+}
+
+func probeRemoteStrmWithFFprobe(ctx context.Context, ffprobePath, resolvedURL string, headers map[string]string, allowLoopback bool) (*scanner.ProbeResult, error) {
+	proxy, err := transcode.StartLoopbackStreamProxy(transcode.LoopbackProxyOptions{
+		TargetURL:        resolvedURL,
+		Headers:          headers,
+		AllowPrivateLAN:  true,
+		DisallowLoopback: !allowLoopback,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer proxy.Close()
+
+	args := netutil.FilterFFmpegArgs(ffprobePath, []string{
+		"-v", "quiet",
+		"-protocol_whitelist", "http,https,tcp,tls,crypto",
+		"-follow_redirects", "0",
+		"-rw_timeout", "15000000",
+		"-print_format", "json",
+		"-show_format",
+		"-show_streams",
+		"-show_chapters",
+		"--",
+		proxy.URL(),
+	})
+	cmd := exec.CommandContext(ctx, ffprobePath, args...)
+	stdout := &limitedHLSLazyProbeBuf{max: maxHLSLazyProbeOutputBytes}
+	cmd.Stdout = stdout
+	if err := cmd.Run(); err != nil {
+		return nil, err
+	}
+	if stdout.truncated {
+		return nil, fmt.Errorf("ffprobe output exceeds maximum size of %d bytes", maxHLSLazyProbeOutputBytes)
+	}
+	return scanner.ParseFFprobeJSON(stdout.buf.Bytes())
 }
 
 func mergeProbedStreams(itemID, mediaSourceID string, existing []sqlite.MediaStreamRecord, probed []scanner.ProbedStream) []sqlite.MediaStreamRecord {

@@ -210,7 +210,7 @@ describe('Stream 4 (v0.9.0): Multi-Select Batch Actions, Backup & Restore UI, Re
     await screen.findByText(/已暂存恢复文件/)
   })
 
-  it('DashboardTab 发消息弹窗空内容展示内联校验错误且默认回退版本为 v0.19.7', async () => {
+  it('DashboardTab 发消息弹窗空内容展示内联校验错误且默认回退版本为 v0.19.8', async () => {
     vi.spyOn(api, 'getSystemInfo').mockResolvedValue({
       Id: 'srv-1',
       ServerName: 'Ambra Test',
@@ -219,7 +219,7 @@ describe('Stream 4 (v0.9.0): Multi-Select Batch Actions, Backup & Restore UI, Re
 
     renderWithProviders(<DashboardTab />, ['/admin/dashboard'])
 
-    await screen.findByText('v0.19.7')
+    await screen.findByText('v0.19.8')
 
     const msgBtns = await screen.findAllByRole('button', { name: '发消息' })
     fireEvent.click(msgBtns[0])
@@ -339,14 +339,22 @@ describe('Stream 4 (v0.9.0): Multi-Select Batch Actions, Backup & Restore UI, Re
     const downloadBtns = await within(backupCard).findAllByRole('button', { name: '下载' })
     expect(downloadBtns.length).toBeGreaterThanOrEqual(1)
 
-    // 1. 下载备份
+    // 1. 下载备份（URL 指向 /Download 且延迟释放 ObjectURL）
+    expect(api.getBackupDownloadUrl('ambra-backup-test.zip')).toBe(
+      '/emby/BackupRestore/Backups/ambra-backup-test.zip/Download',
+    )
     fireEvent.click(downloadBtns[0])
     await waitFor(() => {
       expect(downloadSpy).toHaveBeenCalledTimes(1)
       expect(createObjectURLSpy).toHaveBeenCalledTimes(1)
       expect(anchorClickSpy).toHaveBeenCalledTimes(1)
-      expect(revokeObjectURLSpy).toHaveBeenCalledWith('blob:ambra-demo-backup')
     })
+    await waitFor(
+      () => {
+        expect(revokeObjectURLSpy).toHaveBeenCalledWith('blob:ambra-demo-backup')
+      },
+      { timeout: 2500 },
+    )
 
     // 2. 删除备份（确认弹窗）
     const deleteBtns = within(backupCard).getAllByRole('button', { name: '删除' })

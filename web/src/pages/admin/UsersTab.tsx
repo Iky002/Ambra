@@ -565,7 +565,7 @@ export function UsersTab() {
                       : t('admin.users.transcodeDeny')}
                   </span>
                   <span className="rounded-md bg-white/[0.04] px-2 py-0.5">
-                    {u.Policy?.EnableContentDownloading
+                    {Boolean(u.Policy?.IsAdministrator || u.Policy?.EnableContentDownloading)
                       ? t('admin.users.downloadAllow')
                       : t('admin.users.downloadDeny')}
                   </span>

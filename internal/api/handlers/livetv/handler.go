@@ -149,18 +149,19 @@ type SeriesTimerInfo struct {
 	Id                    string   `json:"Id"`
 	ServerId              string   `json:"ServerId,omitempty"`
 	ChannelId             string   `json:"ChannelId,omitempty"`
-	ProgramId             string   `json:"ProgramId,omitempty"`
-	SeriesId              string   `json:"SeriesId,omitempty"`
-	Name                  string   `json:"Name"`
-	Overview              string   `json:"Overview,omitempty"`
-	RecordAnyTime         bool     `json:"RecordAnyTime"`
-	RecordAnyChannel      bool     `json:"RecordAnyChannel"`
-	RecordNewOnly         bool     `json:"RecordNewOnly"`
-	Days                  []string `json:"Days"`
-	PrePaddingSeconds     int      `json:"PrePaddingSeconds"`
-	PostPaddingSeconds    int      `json:"PostPaddingSeconds"`
-	IsPrePaddingRequired  bool     `json:"IsPrePaddingRequired"`
-	IsPostPaddingRequired bool     `json:"IsPostPaddingRequired"`
+	ProgramId             string    `json:"ProgramId,omitempty"`
+	SeriesId              string    `json:"SeriesId,omitempty"`
+	Name                  string    `json:"Name"`
+	Overview              string    `json:"Overview,omitempty"`
+	StartDate             time.Time `json:"StartDate,omitempty"`
+	RecordAnyTime         bool      `json:"RecordAnyTime"`
+	RecordAnyChannel      bool      `json:"RecordAnyChannel"`
+	RecordNewOnly         bool      `json:"RecordNewOnly"`
+	Days                  []string  `json:"Days"`
+	PrePaddingSeconds     int       `json:"PrePaddingSeconds"`
+	PostPaddingSeconds    int       `json:"PostPaddingSeconds"`
+	IsPrePaddingRequired  bool      `json:"IsPrePaddingRequired"`
+	IsPostPaddingRequired bool      `json:"IsPostPaddingRequired"`
 }
 
 type TunerHostInfo struct {
@@ -170,12 +171,18 @@ type TunerHostInfo struct {
 	DeviceId             string `json:"DeviceId,omitempty"`
 	FriendlyName         string `json:"FriendlyName,omitempty"`
 	ImportFavoritesOnly  bool   `json:"ImportFavoritesOnly,omitempty"`
-	AllowHWTranscoding   bool   `json:"AllowHWTranscoding,omitempty"`
+	AllowHWTranscoding   *bool  `json:"AllowHWTranscoding,omitempty"`
 	AllowPrivateNetwork  bool   `json:"AllowPrivateNetwork,omitempty"`
 	TunerCount           int    `json:"TunerCount,omitempty"`
 	UserAgent            string `json:"UserAgent,omitempty"`
 	M3UContent           string `json:"M3UContent,omitempty"`
 	ImportedChannelCount int    `json:"ImportedChannelCount,omitempty"`
+}
+
+// AllowHWTranscodingEnabled reports whether hardware transcoding is enabled for this tuner host.
+// It defaults to true when AllowHWTranscoding is nil (omitted by UI clients or legacy persisted state).
+func (t TunerHostInfo) AllowHWTranscodingEnabled() bool {
+	return t.AllowHWTranscoding == nil || *t.AllowHWTranscoding
 }
 
 type ListingProviderInfo struct {
@@ -630,6 +637,12 @@ func (h *Handler) SnapshotTunerHosts() []TunerHostInfo {
 	defer h.mu.RUnlock()
 	out := make([]TunerHostInfo, len(h.state.TunerHosts))
 	copy(out, h.state.TunerHosts)
+	for i := range out {
+		if out[i].AllowHWTranscoding != nil {
+			v := *out[i].AllowHWTranscoding
+			out[i].AllowHWTranscoding = &v
+		}
+	}
 	return out
 }
 
@@ -823,17 +836,60 @@ func (h *Handler) DueRecordingJobs(ctx context.Context) ([]dvr.RecordingJob, err
 		chByID[ch.Id] = ch
 	}
 	var candidates []candidate
-	for _, t := range h.state.Timers {
+	for idx, t := range h.state.Timers {
 		if t.Status != "New" {
-			continue
-		}
-		windowStart := t.StartDate.Add(-time.Duration(t.PrePaddingSeconds) * time.Second)
-		windowEnd := t.EndDate.Add(time.Duration(t.PostPaddingSeconds) * time.Second)
-		if now.Before(windowStart) || !now.Before(windowEnd) {
 			continue
 		}
 		ch, ok := chByID[t.ChannelId]
 		if !ok || ch.Disabled {
+			continue
+		}
+		windowStart := t.StartDate.Add(-time.Duration(t.PrePaddingSeconds) * time.Second)
+		windowEnd := t.EndDate.Add(time.Duration(t.PostPaddingSeconds) * time.Second)
+		// When pre/post padding is optional (!IsPrePaddingRequired / !IsPostPaddingRequired),
+		// trim it if another active or pending timer on the same tuner overlaps the padding window.
+		if (!t.IsPrePaddingRequired && t.PrePaddingSeconds > 0) || (!t.IsPostPaddingRequired && t.PostPaddingSeconds > 0) {
+			for oIdx, other := range h.state.Timers {
+				if oIdx == idx || (other.Status != "New" && other.Status != "InProgress") {
+					continue
+				}
+				otherCh, otherOK := chByID[other.ChannelId]
+				if !otherOK || otherCh.Disabled {
+					continue
+				}
+				sameTuner := (ch.TunerHostId != "" && ch.TunerHostId == otherCh.TunerHostId) || ch.Id == otherCh.Id
+				if !sameTuner {
+					continue
+				}
+				if !t.IsPrePaddingRequired && t.PrePaddingSeconds > 0 && !other.EndDate.After(t.StartDate) {
+					otherEnd := other.EndDate
+					if other.IsPostPaddingRequired && other.PostPaddingSeconds > 0 {
+						otherEnd = otherEnd.Add(time.Duration(other.PostPaddingSeconds) * time.Second)
+					}
+					if otherEnd.After(windowStart) {
+						if otherEnd.After(t.StartDate) {
+							windowStart = t.StartDate
+						} else {
+							windowStart = otherEnd
+						}
+					}
+				}
+				if !t.IsPostPaddingRequired && t.PostPaddingSeconds > 0 && !other.StartDate.Before(t.EndDate) {
+					otherStart := other.StartDate
+					if other.IsPrePaddingRequired && other.PrePaddingSeconds > 0 {
+						otherStart = otherStart.Add(-time.Duration(other.PrePaddingSeconds) * time.Second)
+					}
+					if otherStart.Before(windowEnd) {
+						if otherStart.Before(t.EndDate) {
+							windowEnd = t.EndDate
+						} else {
+							windowEnd = otherStart
+						}
+					}
+				}
+			}
+		}
+		if now.Before(windowStart) || !now.Before(windowEnd) {
 			continue
 		}
 		streamURL := strings.TrimSpace(ch.StreamUrl)
@@ -1353,6 +1409,17 @@ func (h *Handler) isSignedStreamUserAndTokenAllowedWithRemote(ctx context.Contex
 	return true
 }
 
+func (h *Handler) isLocalOrSubnetRequest(r *http.Request) bool {
+	if r == nil {
+		return true
+	}
+	var subnets []string
+	if h.cfg != nil {
+		subnets = h.cfg.Snapshot().LocalNetworkSubnets
+	}
+	return netutil.IsLocalOrSubnetRequest(r, subnets)
+}
+
 func (h *Handler) isSignedStreamAllowedForRequest(r *http.Request, rawUID string) bool {
 	return h.isSignedStreamAllowedForRequestWithTH(r, rawUID, "")
 }
@@ -1361,12 +1428,12 @@ func (h *Handler) isSignedStreamAllowedForRequestWithTH(r *http.Request, rawUID,
 	if r == nil {
 		return h.isSignedStreamUserAndTokenAllowedWithRemote(context.Background(), rawUID, rawTH, false)
 	}
-	isRemote := !netutil.IsLocalOrLANRequest(r)
+	isRemote := !h.isLocalOrSubnetRequest(r)
 	return h.isSignedStreamUserAndTokenAllowedWithRemote(r.Context(), rawUID, rawTH, isRemote)
 }
 
 func (h *Handler) isCallerRemoteAllowed(r *http.Request) bool {
-	if r == nil || netutil.IsLocalOrLANRequest(r) {
+	if r == nil || h.isLocalOrSubnetRequest(r) {
 		return true
 	}
 	if ac, ok := middleware.AuthFromContext(r.Context()); ok && ac != nil && ac.IsAPIKey {
@@ -1614,7 +1681,7 @@ func (h *Handler) callerAuthInfo(r *http.Request) (userID string, isAdmin bool, 
 
 func (h *Handler) serverID() string {
 	if h.cfg != nil {
-		return h.cfg.ServerID
+		return h.cfg.Snapshot().ServerID
 	}
 	return ""
 }
@@ -2151,7 +2218,7 @@ func (h *Handler) canCallerTranscodeAudio(r *http.Request) bool {
 	return pol.EnableAudioPlaybackTranscoding
 }
 
-func isExplicitAudioTranscodeRequest(r *http.Request) bool {
+func isAudioOnlyLiveRequest(r *http.Request) bool {
 	if r == nil || r.URL == nil {
 		return false
 	}
@@ -2159,13 +2226,54 @@ func isExplicitAudioTranscodeRequest(r *http.Request) bool {
 	if v := strings.TrimSpace(q.Get("AudioOnly")); v == "1" || strings.EqualFold(v, "true") {
 		return true
 	}
-	if strings.EqualFold(strings.TrimSpace(q.Get("VideoCodec")), "none") {
+	return strings.EqualFold(strings.TrimSpace(q.Get("VideoCodec")), "none")
+}
+
+func isExplicitAudioTranscodeRequest(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	if isAudioOnlyLiveRequest(r) {
 		return true
 	}
+	q := r.URL.Query()
 	if ac := strings.TrimSpace(q.Get("AudioCodec")); ac != "" && !strings.EqualFold(ac, "copy") {
 		return true
 	}
 	return false
+}
+
+func (h *Handler) tunerDisablesHWTranscoding(tunerHostID string) bool {
+	tunerHostID = strings.TrimSpace(tunerHostID)
+	if tunerHostID == "" {
+		return false
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, th := range h.state.TunerHosts {
+		if th.Id == tunerHostID {
+			return th.AllowHWTranscoding != nil && !*th.AllowHWTranscoding
+		}
+	}
+	return false
+}
+
+func (h *Handler) effectiveRemoteBitrateLimit(r *http.Request) int {
+	if r == nil || h.isLocalOrSubnetRequest(r) {
+		return 0
+	}
+	limit := 0
+	if h.cfg != nil {
+		if g := h.cfg.Snapshot().RemoteClientBitrateLimit; g > 0 {
+			limit = g
+		}
+	}
+	if pol, isAdmin, hasAuth := h.callerUserPolicy(r); hasAuth && !isAdmin && pol.RemoteClientBitrateLimit > 0 {
+		if limit == 0 || pol.RemoteClientBitrateLimit < limit {
+			limit = pol.RemoteClientBitrateLimit
+		}
+	}
+	return limit
 }
 
 func (h *Handler) handleChannelHLSMaster(w http.ResponseWriter, r *http.Request) {
@@ -2178,7 +2286,7 @@ func (h *Handler) handleChannelHLSMaster(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	defer releaseSlot()
-	h.serveTranscodedChannelHLSMasterWithParams(w, ch, params, childQ, false)
+	h.serveTranscodedChannelHLSMasterWithParams(w, r, ch, params, childQ, false)
 }
 
 func (h *Handler) prepareChannelTranscodeRequest(w http.ResponseWriter, r *http.Request) (*ChannelInfo, transcode.SessionParams, url.Values, func(), bool) {
@@ -2200,13 +2308,20 @@ func (h *Handler) prepareChannelTranscodeRequest(w http.ResponseWriter, r *http.
 		httpx.Error(w, http.StatusForbidden, "Remote access is disabled")
 		return nil, transcode.SessionParams{}, nil, nil, false
 	}
-	if !h.canCallerTranscodeVideo(r) {
-		httpx.Error(w, http.StatusForbidden, "Video transcoding is disabled for this user")
-		return nil, transcode.SessionParams{}, nil, nil, false
-	}
-	if !h.canCallerTranscodeAudio(r) && isExplicitAudioTranscodeRequest(r) {
-		httpx.Error(w, http.StatusForbidden, "Audio transcoding is disabled for this user")
-		return nil, transcode.SessionParams{}, nil, nil, false
+	if isAudioOnlyLiveRequest(r) {
+		if !h.canCallerTranscodeAudio(r) {
+			httpx.Error(w, http.StatusForbidden, "Audio transcoding is disabled for this user")
+			return nil, transcode.SessionParams{}, nil, nil, false
+		}
+	} else {
+		if !h.canCallerTranscodeVideo(r) {
+			httpx.Error(w, http.StatusForbidden, "Video transcoding is disabled for this user")
+			return nil, transcode.SessionParams{}, nil, nil, false
+		}
+		if !h.canCallerTranscodeAudio(r) && isExplicitAudioTranscodeRequest(r) {
+			httpx.Error(w, http.StatusForbidden, "Audio transcoding is disabled for this user")
+			return nil, transcode.SessionParams{}, nil, nil, false
+		}
 	}
 
 	if isCatchupTranscodeRequested(r) {
@@ -2278,6 +2393,7 @@ func (h *Handler) buildChannelTranscodeParams(r *http.Request, ch *ChannelInfo) 
 	if callerID, _, hasAuth := h.callerAuthInfo(r); hasAuth && callerID != "" {
 		userID = guid.Normalize(callerID)
 	}
+	audioOnly := isAudioOnlyLiveRequest(r)
 	vBitrate := 4_000_000
 	if raw := strings.TrimSpace(q.Get("VideoBitrate")); raw != "" {
 		if v, err := strconv.Atoi(raw); err == nil && v > 0 && v <= transcode.MaxVideoBitrate {
@@ -2289,6 +2405,34 @@ func (h *Handler) buildChannelTranscodeParams(r *http.Request, ch *ChannelInfo) 
 		if v, err := strconv.Atoi(raw); err == nil && v > 0 && v <= transcode.MaxAudioBitrate {
 			aBitrate = v
 		}
+	}
+	if audioOnly {
+		vBitrate = 0
+	}
+	if remoteLimit := h.effectiveRemoteBitrateLimit(r); remoteLimit > 0 {
+		if audioOnly {
+			if aBitrate > remoteLimit {
+				aBitrate = remoteLimit
+			}
+		} else if vBitrate+aBitrate > remoteLimit {
+			if remoteLimit > aBitrate {
+				vBitrate = remoteLimit - aBitrate
+			} else {
+				if aBitrate > remoteLimit/4 && remoteLimit/4 >= 32_000 {
+					aBitrate = remoteLimit / 4
+				} else if aBitrate > remoteLimit {
+					aBitrate = remoteLimit
+				}
+				vBitrate = remoteLimit - aBitrate
+				if vBitrate < 64_000 && remoteLimit >= 64_000 {
+					vBitrate = 64_000
+				}
+			}
+		}
+	}
+	videoCodec := "h264"
+	if audioOnly {
+		videoCodec = "none"
 	}
 	audioCodec := "aac"
 	rawAudioCodec := strings.TrimSpace(q.Get("AudioCodec"))
@@ -2310,8 +2454,9 @@ func (h *Handler) buildChannelTranscodeParams(r *http.Request, ch *ChannelInfo) 
 		ItemID:             "livetv-" + ch.Id,
 		MediaSourceID:      ch.Id,
 		InputPath:          strings.TrimSpace(ch.StreamUrl),
-		VideoCodec:         "h264",
+		VideoCodec:         videoCodec,
 		AudioCodec:         audioCodec,
+		AudioOnly:          audioOnly,
 		VideoBitrate:       vBitrate,
 		AudioBitrate:       aBitrate,
 		AudioChannels:      2,
@@ -2319,6 +2464,8 @@ func (h *Handler) buildChannelTranscodeParams(r *http.Request, ch *ChannelInfo) 
 		SegmentContainer:   "ts",
 		DurationSec:        3600,
 		DisallowPrivateLAN: !allowLAN,
+		DisableHWAccel:     h.tunerDisablesHWTranscoding(ch.TunerHostId),
+		IsLive:             true,
 	}
 	if ua := h.channelUserAgent(ch.Id); ua != "" {
 		params.InputHeaders = map[string]string{"User-Agent": ua}
@@ -2328,6 +2475,13 @@ func (h *Handler) buildChannelTranscodeParams(r *http.Request, ch *ChannelInfo) 
 	childQ.Set("transcode", "true")
 	childQ.Set("PlaySessionId", playSessionID)
 	childQ.Set("DeviceId", deviceID)
+	if audioOnly {
+		if raw := strings.TrimSpace(q.Get("AudioOnly")); raw != "" {
+			childQ.Set("AudioOnly", raw)
+		} else {
+			childQ.Set("VideoCodec", "none")
+		}
+	}
 	if rawAudioCodec != "" {
 		childQ.Set("AudioCodec", audioCodec)
 	}
@@ -2351,10 +2505,10 @@ func (h *Handler) serveTranscodedChannelHLSMaster(w http.ResponseWriter, r *http
 		return
 	}
 	defer releaseSlot()
-	h.serveTranscodedChannelHLSMasterWithParams(w, ch, params, childQ, fromStreamEndpoint)
+	h.serveTranscodedChannelHLSMasterWithParams(w, r, ch, params, childQ, fromStreamEndpoint)
 }
 
-func (h *Handler) serveTranscodedChannelHLSMasterWithParams(w http.ResponseWriter, _ *ChannelInfo, params transcode.SessionParams, childQ url.Values, fromStreamEndpoint bool) {
+func (h *Handler) serveTranscodedChannelHLSMasterWithParams(w http.ResponseWriter, r *http.Request, ch *ChannelInfo, params transcode.SessionParams, childQ url.Values, fromStreamEndpoint bool) {
 	if _, err := h.transcodeMgr.RegisterSession(params); err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "limit") {
 			httpx.Error(w, http.StatusTooManyRequests, err.Error())
@@ -2375,7 +2529,17 @@ func (h *Handler) serveTranscodedChannelHLSMasterWithParams(w http.ResponseWrite
 		AudioCodec:       params.AudioCodec,
 		Query:            childQ,
 	})
-	if fromStreamEndpoint {
+	reqID := ""
+	if r != nil {
+		reqID = strings.TrimSpace(r.PathValue("Id"))
+	}
+	if ch != nil && reqID != "" && ch.Id != "" && ch.Id != reqID {
+		if fromStreamEndpoint {
+			master = strings.Replace(master, "\nmain.m3u8", "\n../"+url.PathEscape(ch.Id)+"/hls/main.m3u8", 1)
+		} else {
+			master = strings.Replace(master, "\nmain.m3u8", "\n../../"+url.PathEscape(ch.Id)+"/hls/main.m3u8", 1)
+		}
+	} else if fromStreamEndpoint {
 		master = strings.Replace(master, "\nmain.m3u8", "\nhls/main.m3u8", 1)
 	}
 	writeLiveTVHLSResponse(w, master)
@@ -2405,6 +2569,7 @@ func (h *Handler) handleChannelHLSMedia(w http.ResponseWriter, r *http.Request) 
 		SegmentContainer: params.SegmentContainer,
 		VideoCodec:       params.VideoCodec,
 		AudioCodec:       params.AudioCodec,
+		IsLive:           params.IsLive,
 		Query:            childQ,
 	})
 	writeLiveTVHLSResponse(w, media)
@@ -2982,11 +3147,32 @@ func computeHLSProxyBase(r *http.Request, channelID string) string {
 	const marker = "/livestreamfiles/"
 	idx := strings.Index(lowerPath, marker)
 	if idx < 0 {
+		reqID := strings.TrimSpace(r.PathValue("Id"))
+		if reqID != "" && channelID != "" && reqID != channelID {
+			if strings.Contains(lowerPath, "/hls/") {
+				return "../../" + url.PathEscape(channelID) + "/Stream"
+			}
+			return "../" + url.PathEscape(channelID) + "/Stream"
+		}
 		return "Stream"
 	}
 	rest := strings.TrimPrefix(lowerPath[idx+len(marker):], "/")
 	ups := strings.Count(rest, "/") + 1
 	return strings.Repeat("../", ups) + "Channels/" + url.PathEscape(channelID) + "/Stream"
+}
+
+func withinTimeOfDayWindow(candidate, anchor time.Time, window time.Duration) bool {
+	candSec := candidate.Hour()*3600 + candidate.Minute()*60 + candidate.Second()
+	anchSec := anchor.Hour()*3600 + anchor.Minute()*60 + anchor.Second()
+	diff := candSec - anchSec
+	if diff < 0 {
+		diff = -diff
+	}
+	const daySec = 86400
+	if diff > daySec/2 {
+		diff = daySec - diff
+	}
+	return time.Duration(diff)*time.Second <= window
 }
 
 func (h *Handler) rewriteHLSPlaylistWithPolicy(playlist string, baseURL *url.URL, channelID, proxyBase, token string, allowPrivateLAN bool) string {
@@ -3658,10 +3844,27 @@ func resolvePathWithinDir(dir, target string) (string, bool) {
 }
 
 func (h *Handler) handleRecordingFolders(w http.ResponseWriter, r *http.Request) {
+	folderID := "livetv-recordings"
+	folderName := "Recordings"
+	if libRepo := h.resolveLibraryRepo(); libRepo != nil {
+		if libs, err := libRepo.ListLibraries(r.Context()); err == nil {
+			for _, lib := range libs {
+				if strings.EqualFold(lib.CollectionType, "livetv") || strings.EqualFold(lib.Name, "Recordings") {
+					if strings.TrimSpace(lib.ID) != "" {
+						folderID = lib.ID
+					}
+					if strings.TrimSpace(lib.Name) != "" {
+						folderName = lib.Name
+					}
+					break
+				}
+			}
+		}
+	}
 	folders := []dto.BaseItemDto{
 		{
-			Id:                "livetv-recordings",
-			Name:              "Recordings",
+			Id:                folderID,
+			Name:              folderName,
 			ServerId:          h.serverID(),
 			Type:              "Folder",
 			CollectionType:    "livetv",
@@ -4034,6 +4237,23 @@ func (h *Handler) scheduleTimersForSeriesLocked(st SeriesTimerInfo) {
 		}
 	}
 
+	var anchorTime time.Time
+	hasAnchorTime := false
+	if !st.RecordAnyTime {
+		if !st.StartDate.IsZero() {
+			anchorTime = st.StartDate.UTC()
+			hasAnchorTime = true
+		} else if pid := strings.TrimSpace(st.ProgramId); pid != "" {
+			for _, p := range h.state.Programs {
+				if p.Id == pid && !p.StartDate.IsZero() {
+					anchorTime = p.StartDate.UTC()
+					hasAnchorTime = true
+					break
+				}
+			}
+		}
+	}
+
 	for _, p := range h.state.Programs {
 		if len(h.state.Timers) >= maxTimers {
 			break
@@ -4057,6 +4277,9 @@ func (h *Handler) scheduleTimersForSeriesLocked(st SeriesTimerInfo) {
 			matched = true
 		}
 		if !matched {
+			continue
+		}
+		if !st.RecordAnyTime && hasAnchorTime && !withinTimeOfDayWindow(p.StartDate.UTC(), anchorTime, time.Hour) {
 			continue
 		}
 		if len(daySet) > 0 && !p.StartDate.IsZero() {
@@ -4347,7 +4570,7 @@ func (h *Handler) handleSaveTunerHost(w http.ResponseWriter, r *http.Request) {
 	if strings.EqualFold(host.Type, "m3u") {
 		var err error
 		if rawM3U != "" {
-			parsed, err = ParseM3UString(host.M3UContent)
+			parsed, err = ParseM3UWithFailover(strings.NewReader(host.M3UContent))
 		} else if rawURL != "" {
 			parsed, err = h.loadM3UFromSourceWithPolicy(r.Context(), host.Url, host.UserAgent, host.AllowPrivateNetwork)
 		}
@@ -4735,7 +4958,7 @@ func (h *Handler) loadM3UFromSourceWithPolicy(ctx context.Context, src, userAgen
 					return nil, fmt.Errorf("blocked redirected m3u url: %w", err)
 				}
 			}
-			return ParseM3U(io.LimitReader(resp.Body, maxM3UPlaylistBytes))
+			return ParseM3UWithFailover(io.LimitReader(resp.Body, maxM3UPlaylistBytes))
 		}
 		// Reject non-HTTP URL schemes (e.g. file://, ftp://, gopher://), while allowing
 		// single-letter Windows drive prefixes like C:\playlist.m3u.
@@ -4753,7 +4976,7 @@ func (h *Handler) loadM3UFromSourceWithPolicy(ctx context.Context, src, userAgen
 		return nil, err
 	}
 	defer f.Close()
-	return ParseM3U(io.LimitReader(f, maxM3UPlaylistBytes))
+	return ParseM3UWithFailover(io.LimitReader(f, maxM3UPlaylistBytes))
 }
 
 func (h *Handler) validateLocalM3UPath(ctx context.Context, rawPath string) (string, error) {
@@ -4797,8 +5020,10 @@ func (h *Handler) allowedLocalM3URoots(ctx context.Context) []string {
 		}
 	}
 
-	if h.cfg != nil && h.cfg.DataDir != "" {
-		addRoot(h.cfg.DataDir)
+	if h.cfg != nil {
+		if dataDir := strings.TrimSpace(h.cfg.Snapshot().DataDir); dataDir != "" {
+			addRoot(dataDir)
+		}
 	}
 	if h.store != nil {
 		libRepo := sqlite.NewLibraryRepo(h.store)
@@ -5361,13 +5586,14 @@ func (h *Handler) DiscoverTuners(ctx context.Context, probeURL string) []TunerHo
 					if friendly == "" {
 						friendly = "HDHomeRun"
 					}
+					allowHW := true
 					existing = append(existing, TunerHostInfo{
 						Url:                 normBase,
 						Type:                "hdhomerun",
 						DeviceId:            disc.DeviceID,
 						FriendlyName:        friendly,
 						TunerCount:          disc.TunerCount,
-						AllowHWTranscoding:  true,
+						AllowHWTranscoding:  &allowHW,
 						AllowPrivateNetwork: allowLAN,
 					})
 				}
@@ -6222,6 +6448,12 @@ func cloneLiveTVState(st liveTVState) liveTVState {
 	for i := range out.Channels {
 		if st.Channels[i].BackupURLs != nil {
 			out.Channels[i].BackupURLs = append([]string(nil), st.Channels[i].BackupURLs...)
+		}
+	}
+	for i := range out.TunerHosts {
+		if st.TunerHosts[i].AllowHWTranscoding != nil {
+			v := *st.TunerHosts[i].AllowHWTranscoding
+			out.TunerHosts[i].AllowHWTranscoding = &v
 		}
 	}
 	copy(out.SeriesTimers, st.SeriesTimers)

@@ -363,7 +363,7 @@ export function HealthAndAuditTab() {
         anchor.click()
         anchor.remove()
       } finally {
-        URL.revokeObjectURL(objectUrl)
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
       }
       setBackupFeedback({
         type: 'success',

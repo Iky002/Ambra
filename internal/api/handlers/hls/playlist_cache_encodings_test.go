@@ -42,6 +42,7 @@ func TestV0109Audit_ActiveEncodingsPlaylistCacheControlAndPrivatePlaylist(t *tes
 	bob, _ := authSvc.CreateUser(ctx, "bob", "bobpass", false)
 
 	h := New(libRepo, mgr, cfg)
+	h.allowTestLocalPaths = true
 	h.SetUserRepo(userRepo)
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux, AuthFuncs{})

@@ -72,6 +72,7 @@ func TestHLSSubtitleTracksAndPlaylistEndpoint(t *testing.T) {
 
 	mux := http.NewServeMux()
 	h := New(repo, mgr, cfg)
+	h.allowTestLocalPaths = true
 	h.RegisterRoutes(mux, AuthFuncs{})
 
 	// 1. master.m3u8 includes #EXT-X-MEDIA:TYPE=SUBTITLES for text tracks only (relative URIs) and preserves api_key.

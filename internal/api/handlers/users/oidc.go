@@ -3,6 +3,7 @@ package users
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"github.com/ambra-media/ambra/internal/api/httpx"
 	"github.com/ambra-media/ambra/internal/api/middleware"
 	"github.com/ambra-media/ambra/internal/core/auth"
+	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
@@ -174,6 +176,57 @@ func (h *Handler) saveOIDCBindingsLocked(ctx context.Context, bindings map[strin
 		return err
 	}
 	return h.userRepo.SetServerConfig(ctx, auth.OIDCBindingsKey, string(b))
+}
+
+// PruneOIDCBindingsForUser removes any persisted OIDC subject bindings linked to userID.
+func (h *Handler) PruneOIDCBindingsForUser(ctx context.Context, userID string) {
+	if h == nil {
+		return
+	}
+	normID := guid.Normalize(userID)
+	if normID == "" || h.userRepo == nil {
+		return
+	}
+	h.oidcMu.Lock()
+	defer h.oidcMu.Unlock()
+	bindings, err := h.loadOIDCBindingsLocked(ctx)
+	if err != nil || len(bindings) == 0 {
+		return
+	}
+	changed := false
+	for k, uid := range bindings {
+		if guid.Normalize(uid) == normID {
+			delete(bindings, k)
+			changed = true
+		}
+	}
+	if changed {
+		_ = h.saveOIDCBindingsLocked(ctx, bindings)
+	}
+}
+
+func verifyOIDCIDTokenNonce(idToken, expectedNonce string) error {
+	parts := strings.Split(strings.TrimSpace(idToken), ".")
+	if len(parts) != 3 || parts[1] == "" {
+		return errors.New("malformed OIDC id_token")
+	}
+	payloadB64 := strings.TrimRight(parts[1], "=")
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(payloadB64)
+	if err != nil {
+		return errors.New("invalid OIDC id_token payload encoding")
+	}
+	var claims struct {
+		Nonce string `json:"nonce"`
+	}
+	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+		return errors.New("invalid OIDC id_token payload JSON")
+	}
+	if expectedNonce != "" || claims.Nonce != "" {
+		if !constantTimeEqualNonEmpty(claims.Nonce, expectedNonce) {
+			return errors.New("OIDC id_token nonce mismatch")
+		}
+	}
+	return nil
 }
 
 func (h *Handler) createUniqueOIDCUser(ctx context.Context, candidates []string, randomPw string) (*sqlite.UserRecord, error) {
@@ -514,6 +567,12 @@ func (h *Handler) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		httpx.Error(w, http.StatusBadGateway, "failed to exchange OIDC authorization code")
 		return
+	}
+	if strings.TrimSpace(tokResp.IDToken) != "" {
+		if err := verifyOIDCIDTokenNonce(tokResp.IDToken, pending.Nonce); err != nil {
+			httpx.Error(w, http.StatusUnauthorized, err.Error())
+			return
+		}
 	}
 
 	if strings.TrimSpace(pending.UserInfoEndpoint) == "" {

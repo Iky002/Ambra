@@ -47,6 +47,81 @@ func NewLoader() *Loader {
 	}
 }
 
+// LoadPluginDir loads a single external HTTP plugin from <pluginDir>/manifest.json and registers it into reg.
+// Returns (nil, nil) when the directory has no manifest.json or declares a WASM-only plugin without an Endpoint.
+func (l *Loader) LoadPluginDir(pluginDir string, reg *plugins.Registry) (*HTTPPlugin, error) {
+	realPluginDir, err := filepath.EvalSymlinks(filepath.Clean(pluginDir))
+	if err != nil {
+		realPluginDir, err = filepath.Abs(filepath.Clean(pluginDir))
+		if err != nil {
+			return nil, fmt.Errorf("resolve plugin dir %q: %w", pluginDir, err)
+		}
+	}
+	return l.loadPluginDir(realPluginDir, pluginDir, reg)
+}
+
+func (l *Loader) loadPluginDir(realBaseDir, pluginDir string, reg *plugins.Registry) (*HTTPPlugin, error) {
+	manifestPath := filepath.Join(pluginDir, "manifest.json")
+	if _, statErr := os.Lstat(manifestPath); statErr != nil {
+		if os.IsNotExist(statErr) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("stat %s: %w", manifestPath, statErr)
+	}
+	if !isPathWithinBaseDir(realBaseDir, manifestPath) {
+		return nil, fmt.Errorf("read %s: symlink escapes plugins directory", manifestPath)
+	}
+	raw, err := readLimitedManifest(manifestPath)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", manifestPath, err)
+	}
+
+	var m ExternalManifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", manifestPath, err)
+	}
+	if strings.TrimSpace(m.WasmFile) != "" && strings.TrimSpace(m.Endpoint) == "" {
+		return nil, nil
+	}
+
+	p, err := NewHTTPPlugin(m)
+	if err != nil {
+		return nil, fmt.Errorf("init plugin %s: %w", manifestPath, err)
+	}
+	if reg != nil {
+		if existing, ok := reg.Get(p.Manifest().ID); ok && existing.Manifest().BuiltIn {
+			return nil, fmt.Errorf("init plugin %s: cannot overwrite built-in plugin %q", manifestPath, p.Manifest().ID)
+		}
+	}
+
+	l.mu.Lock()
+	if l.loaded == nil {
+		l.loaded = make(map[string]*HTTPPlugin)
+	}
+	l.loaded[p.Manifest().ID] = p
+	l.mu.Unlock()
+
+	if reg != nil {
+		reg.Register(p)
+	}
+	return p, nil
+}
+
+// Unload removes a previously loaded external HTTP plugin entry by ID.
+func (l *Loader) Unload(id string) {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return
+	}
+	l.mu.Lock()
+	for k := range l.loaded {
+		if strings.EqualFold(k, trimmed) {
+			delete(l.loaded, k)
+		}
+	}
+	l.mu.Unlock()
+}
+
 // LoadFromDir scans <dir>/*/manifest.json, instantiates HTTPPlugin instances,
 // and registers them into reg. Missing root dir is treated as 0 loaded with nil error.
 func (l *Loader) LoadFromDir(dir string, reg *plugins.Registry) (int, error) {
@@ -76,53 +151,14 @@ func (l *Loader) LoadFromDir(dir string, reg *plugins.Registry) (int, error) {
 			continue
 		}
 		pluginDir := filepath.Join(dir, entry.Name())
-		manifestPath := filepath.Join(pluginDir, "manifest.json")
-		if _, statErr := os.Lstat(manifestPath); statErr != nil {
-			if os.IsNotExist(statErr) {
-				continue
-			}
-			errs = append(errs, fmt.Errorf("stat %s: %w", manifestPath, statErr))
+		p, loadErr := l.loadPluginDir(realBaseDir, pluginDir, reg)
+		if loadErr != nil {
+			errs = append(errs, loadErr)
 			continue
 		}
-		if !isPathWithinBaseDir(realBaseDir, manifestPath) {
-			errs = append(errs, fmt.Errorf("read %s: symlink escapes plugins directory", manifestPath))
-			continue
+		if p != nil {
+			count++
 		}
-		raw, err := readLimitedManifest(manifestPath)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("read %s: %w", manifestPath, err))
-			continue
-		}
-
-		var m ExternalManifest
-		if err := json.Unmarshal(raw, &m); err != nil {
-			errs = append(errs, fmt.Errorf("parse %s: %w", manifestPath, err))
-			continue
-		}
-		if strings.TrimSpace(m.WasmFile) != "" && strings.TrimSpace(m.Endpoint) == "" {
-			continue
-		}
-
-		p, err := NewHTTPPlugin(m)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("init plugin %s: %w", manifestPath, err))
-			continue
-		}
-		if reg != nil {
-			if existing, ok := reg.Get(p.Manifest().ID); ok && existing.Manifest().BuiltIn {
-				errs = append(errs, fmt.Errorf("init plugin %s: cannot overwrite built-in plugin %q", manifestPath, p.Manifest().ID))
-				continue
-			}
-		}
-
-		l.mu.Lock()
-		l.loaded[p.Manifest().ID] = p
-		l.mu.Unlock()
-
-		if reg != nil {
-			reg.Register(p)
-		}
-		count++
 	}
 
 	return count, errors.Join(errs...)

@@ -630,6 +630,101 @@ func TestStartPeriodicSyncAndGracefulShutdown(t *testing.T) {
 	}
 }
 
+func TestSyncIfStaleAsync_OneShotFreshAndCancel(t *testing.T) {
+	store := openTestStore(t)
+	var doubanHits atomic.Int32
+
+	feedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/douban" {
+			doubanHits.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"rank":1,"title":"Test Movie","year":2020}]`))
+	}))
+	defer feedSrv.Close()
+
+	// 1. Empty cache -> runs exactly ONE delayed sync, never repeats on SyncInterval.
+	svc := New(store, nil, Options{
+		DoubanURL:              feedSrv.URL + "/douban",
+		IMDbURL:                feedSrv.URL + "/imdb",
+		DoubanTrendingMovieURL: feedSrv.URL + "/dm",
+		DoubanTrendingTVURL:    feedSrv.URL + "/dt",
+		HTTPClient:             feedSrv.Client(),
+		InitialDelay:           15 * time.Millisecond,
+		SyncInterval:           25 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	svc.SyncIfStaleAsync(ctx, 24*time.Hour)
+	// Duplicate call while in flight is a no-op.
+	svc.SyncIfStaleAsync(ctx, 24*time.Hour)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if doubanHits.Load() >= 1 && !svc.initialSyncRunning.Load() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if doubanHits.Load() != 1 {
+		t.Fatalf("expected exactly 1 initial sync hit, got %d", doubanHits.Load())
+	}
+	// Wait >3x SyncInterval to confirm no recurring ticker runs.
+	time.Sleep(100 * time.Millisecond)
+	if doubanHits.Load() != 1 {
+		t.Fatalf("expected SyncIfStaleAsync to be one-shot (no ticker), got %d hits", doubanHits.Load())
+	}
+
+	// 2. Fresh cache in a new service instance -> LoadCache sees fresh entries and skips syncing.
+	doubanHits.Store(0)
+	svc2 := New(store, nil, Options{
+		DoubanURL:              feedSrv.URL + "/douban",
+		IMDbURL:                feedSrv.URL + "/imdb",
+		DoubanTrendingMovieURL: feedSrv.URL + "/dm",
+		DoubanTrendingTVURL:    feedSrv.URL + "/dt",
+		HTTPClient:             feedSrv.Client(),
+		InitialDelay:           10 * time.Millisecond,
+		SyncInterval:           24 * time.Hour,
+	})
+	svc2.SyncIfStaleAsync(ctx, 0)
+	deadline = time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) && svc2.initialSyncRunning.Load() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if doubanHits.Load() != 0 {
+		t.Fatalf("expected fresh cache to skip SyncIfStaleAsync, got %d hits", doubanHits.Load())
+	}
+
+	// 3. Context canceled during InitialDelay -> exits without syncing.
+	store3 := openTestStore(t)
+	doubanHits.Store(0)
+	svc3 := New(store3, nil, Options{
+		DoubanURL:              feedSrv.URL + "/douban",
+		IMDbURL:                feedSrv.URL + "/imdb",
+		DoubanTrendingMovieURL: feedSrv.URL + "/dm",
+		DoubanTrendingTVURL:    feedSrv.URL + "/dt",
+		HTTPClient:             feedSrv.Client(),
+		InitialDelay:           5 * time.Second,
+		SyncInterval:           24 * time.Hour,
+	})
+	cancelCtx, cancelNow := context.WithCancel(context.Background())
+	svc3.SyncIfStaleAsync(cancelCtx, 24*time.Hour)
+	time.Sleep(20 * time.Millisecond)
+	cancelNow()
+	deadline = time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) && svc3.initialSyncRunning.Load() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if svc3.initialSyncRunning.Load() {
+		t.Fatal("expected SyncIfStaleAsync goroutine to exit promptly on ctx cancel")
+	}
+	if doubanHits.Load() != 0 {
+		t.Fatalf("expected 0 hits when canceled during InitialDelay, got %d", doubanHits.Load())
+	}
+}
+
 func TestHTTPHandlersAuthAndResponses(t *testing.T) {
 	store := openTestStore(t)
 	var failAll atomic.Bool

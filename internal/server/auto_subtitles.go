@@ -17,10 +17,12 @@ import (
 )
 
 type autoSubtitleOptions struct {
-	DownloadMovieSubtitles   bool     `json:"DownloadMovieSubtitles"`
-	DownloadEpisodeSubtitles bool     `json:"DownloadEpisodeSubtitles"`
-	DownloadLanguages        []string `json:"DownloadLanguages"`
-	RequireHashMatch         bool     `json:"RequireHashMatch"`
+	DownloadMovieSubtitles         bool     `json:"DownloadMovieSubtitles"`
+	DownloadEpisodeSubtitles       bool     `json:"DownloadEpisodeSubtitles"`
+	DownloadLanguages              []string `json:"DownloadLanguages"`
+	RequireHashMatch               bool     `json:"RequireHashMatch"`
+	SkipIfEmbeddedSubtitlesPresent bool     `json:"SkipIfEmbeddedSubtitlesPresent"`
+	SkipIfAudioTrackMatches        bool     `json:"SkipIfAudioTrackMatches"`
 }
 
 var autoAllowedSubFormats = map[string]bool{
@@ -35,6 +37,33 @@ const (
 	maxAutoSubtitleItemsPerRun = 100
 	maxAutoSubtitleBytes       = 5 << 20
 )
+
+func lookupProviderIDCI(ids map[string]string, keys ...string) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	for _, want := range keys {
+		for k, v := range ids {
+			if strings.EqualFold(strings.TrimSpace(k), want) {
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func cloneProviderIDsMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return make(map[string]string)
+	}
+	out := make(map[string]string, len(in)+2)
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
 
 func runAutoDownloadSubtitles(
 	ctx context.Context,
@@ -94,124 +123,224 @@ func runAutoDownloadSubtitles(
 		langs = []string{"zh-CN"}
 	}
 
-	items, _, err := libRepo.QueryItems(ctx, sqlite.ItemFilter{
-		IncludeItemTypes: types,
-		Limit:            maxAutoSubtitleItemsPerRun,
-		Recursive:        true,
-	})
-	if err != nil {
-		return err
-	}
-	if len(items) == 0 {
-		if reportProgress != nil {
-			reportProgress(100)
-		}
-		return nil
-	}
+	const pageSize = maxAutoSubtitleItemsPerRun
+	startIndex := 0
+	attempted := 0
+	scanned := 0
+	seriesCache := make(map[string]*sqlite.ItemRecord)
 
-	for idx, it := range items {
+	for attempted < maxAutoSubtitleItemsPerRun {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
 		}
-		if reportProgress != nil {
-			reportProgress(10 + 85*float64(idx+1)/float64(len(items)))
+
+		items, totalCount, err := libRepo.QueryItems(ctx, sqlite.ItemFilter{
+			IncludeItemTypes: types,
+			StartIndex:       startIndex,
+			Limit:            pageSize,
+			Recursive:        true,
+		})
+		if err != nil {
+			return err
 		}
-		rec, rErr := libRepo.GetItemRecordByID(ctx, it.Id)
-		if rErr != nil || rec == nil {
-			continue
-		}
-		sources, _ := libRepo.GetMediaSourcesByItemID(ctx, rec.ID)
-		var msID, mediaPath string
-		var existingSubs []sqlite.MediaStreamRecord
-		if len(sources) > 0 {
-			msID = sources[0].ID
-			mediaPath = sources[0].Path
-			for _, st := range sources[0].Streams {
-				if strings.EqualFold(st.StreamType, "Subtitle") {
-					existingSubs = append(existingSubs, st)
-				}
-			}
-		} else {
-			mediaPath = rec.Path
+		if len(items) == 0 {
+			break
 		}
 
-		for _, lang := range langs {
-			lang = strings.TrimSpace(lang)
-			if lang == "" || hasSubtitleForLang(existingSubs, lang) {
+		for _, it := range items {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+			}
+			scanned++
+			if reportProgress != nil && totalCount > 0 {
+				pct := 10 + 85*float64(scanned)/float64(totalCount)
+				if pct > 95 {
+					pct = 95
+				}
+				reportProgress(pct)
+			}
+
+			rec, rErr := libRepo.GetItemRecordByID(ctx, it.Id)
+			if rErr != nil || rec == nil {
 				continue
 			}
-			sq := plugins.SubtitleSearchQuery{
-				ItemID:        rec.ID,
-				ItemType:      rec.Type,
-				Title:         rec.Name,
-				OriginalTitle: rec.OriginalTitle,
-				Language:      lang,
-				ProviderIDs:   rec.Extra.ProviderIDs,
-				MediaPath:     mediaPath,
-			}
-			if rec.ProductionYear != nil {
-				sq.Year = *rec.ProductionYear
-			}
-			if rec.ParentIndexNumber != nil {
-				sq.SeasonNumber = *rec.ParentIndexNumber
-			}
-			if rec.IndexNumber != nil {
-				sq.EpisodeNumber = *rec.IndexNumber
+			sources, _ := libRepo.GetMediaSourcesByItemID(ctx, rec.ID)
+			var msID, mediaPath string
+			var existingSubs []sqlite.MediaStreamRecord
+			var audioStreams []sqlite.MediaStreamRecord
+			hasEmbeddedSub := false
+			if len(sources) > 0 {
+				msID = sources[0].ID
+				mediaPath = sources[0].Path
+				for _, st := range sources[0].Streams {
+					if strings.EqualFold(st.StreamType, "Subtitle") {
+						existingSubs = append(existingSubs, st)
+						if !st.IsExternal {
+							hasEmbeddedSub = true
+						}
+					} else if strings.EqualFold(st.StreamType, "Audio") {
+						audioStreams = append(audioStreams, st)
+					}
+				}
+			} else {
+				mediaPath = rec.Path
 			}
 
-			downloaded := false
-			for _, sp := range providers {
-				hits, sErr := sp.SearchSubtitles(ctx, sq)
-				if sErr != nil || len(hits) == 0 {
+			if opts.SkipIfEmbeddedSubtitlesPresent && hasEmbeddedSub {
+				continue
+			}
+
+			var neededLangs []string
+			for _, rawLang := range langs {
+				lang := strings.TrimSpace(rawLang)
+				if lang == "" || hasSubtitleForLang(existingSubs, lang) {
 					continue
 				}
-				var chosen *plugins.RemoteSubtitleInfo
-				for i := range hits {
-					if opts.RequireHashMatch && !hits[i].IsHashMatch {
+				if opts.SkipIfAudioTrackMatches && hasAudioForLang(audioStreams, lang) {
+					continue
+				}
+				neededLangs = append(neededLangs, lang)
+			}
+			if len(neededLangs) == 0 {
+				continue
+			}
+
+			attempted++
+
+			queryTitle := rec.Name
+			queryOrigTitle := rec.OriginalTitle
+			queryProviderIDs := cloneProviderIDsMap(rec.Extra.ProviderIDs)
+			var queryYear int
+			if rec.ProductionYear != nil {
+				queryYear = *rec.ProductionYear
+			}
+
+			if strings.EqualFold(rec.Type, "Episode") && strings.TrimSpace(rec.SeriesID) != "" {
+				seriesRec, cached := seriesCache[rec.SeriesID]
+				if !cached {
+					loaded, _ := libRepo.GetItemRecordByID(ctx, rec.SeriesID)
+					seriesCache[rec.SeriesID] = loaded
+					seriesRec = loaded
+				}
+				if seriesRec != nil {
+					if strings.TrimSpace(seriesRec.Name) != "" {
+						queryTitle = seriesRec.Name
+					}
+					if strings.TrimSpace(seriesRec.OriginalTitle) != "" {
+						queryOrigTitle = seriesRec.OriginalTitle
+					}
+					if queryYear == 0 && seriesRec.ProductionYear != nil {
+						queryYear = *seriesRec.ProductionYear
+					}
+					if pTMDB := lookupProviderIDCI(seriesRec.Extra.ProviderIDs, "tmdb"); pTMDB != "" && lookupProviderIDCI(queryProviderIDs, "parent_tmdb") == "" {
+						queryProviderIDs["parent_tmdb"] = pTMDB
+					}
+					if pIMDb := lookupProviderIDCI(seriesRec.Extra.ProviderIDs, "imdb"); pIMDb != "" && lookupProviderIDCI(queryProviderIDs, "parent_imdb") == "" {
+						queryProviderIDs["parent_imdb"] = pIMDb
+					}
+				}
+			}
+
+			for _, lang := range neededLangs {
+				if hasSubtitleForLang(existingSubs, lang) {
+					continue
+				}
+				sq := plugins.SubtitleSearchQuery{
+					ItemID:        rec.ID,
+					ItemType:      rec.Type,
+					Title:         queryTitle,
+					OriginalTitle: queryOrigTitle,
+					Year:          queryYear,
+					Language:      lang,
+					ProviderIDs:   queryProviderIDs,
+					MediaPath:     mediaPath,
+				}
+				if rec.ParentIndexNumber != nil {
+					sq.SeasonNumber = *rec.ParentIndexNumber
+				}
+				if rec.IndexNumber != nil {
+					sq.EpisodeNumber = *rec.IndexNumber
+				}
+
+				downloaded := false
+				for _, sp := range providers {
+					hits, sErr := sp.SearchSubtitles(ctx, sq)
+					if sErr != nil || len(hits) == 0 {
 						continue
 					}
-					chosen = &hits[i]
+					var chosen *plugins.RemoteSubtitleInfo
+					for i := range hits {
+						if opts.RequireHashMatch && !hits[i].IsHashMatch {
+							continue
+						}
+						chosen = &hits[i]
+						break
+					}
+					if chosen == nil {
+						continue
+					}
+					dlRes, dErr := sp.DownloadSubtitle(ctx, chosen.ID)
+					if dErr != nil || dlRes == nil || len(dlRes.Content) == 0 || len(dlRes.Content) > maxAutoSubtitleBytes {
+						continue
+					}
+					format := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(dlRes.Format)), ".")
+					if format == "" {
+						format = "srt"
+					}
+					if !autoAllowedSubFormats[format] {
+						continue
+					}
+					subLang := sanitizeAutoSubLang(dlRes.Language)
+					if subLang == "" {
+						subLang = sanitizeAutoSubLang(lang)
+					}
+					if subLang == "" {
+						subLang = "und"
+					}
+					if saveErr := persistAutoDownloadedSubtitle(ctx, store, cfg, rec.ID, msID, subLang, format, dlRes.Content); saveErr != nil {
+						slog.Warn("auto-subtitle: failed to persist subtitle", "item_id", rec.ID, "error", saveErr)
+						continue
+					}
+					downloaded = true
 					break
 				}
-				if chosen == nil {
-					continue
+				if downloaded {
+					existingSubs = append(existingSubs, sqlite.MediaStreamRecord{StreamType: "Subtitle", Language: lang})
 				}
-				dlRes, dErr := sp.DownloadSubtitle(ctx, chosen.ID)
-				if dErr != nil || dlRes == nil || len(dlRes.Content) == 0 || len(dlRes.Content) > maxAutoSubtitleBytes {
-					continue
-				}
-				format := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(dlRes.Format)), ".")
-				if format == "" {
-					format = "srt"
-				}
-				if !autoAllowedSubFormats[format] {
-					continue
-				}
-				subLang := sanitizeAutoSubLang(dlRes.Language)
-				if subLang == "" {
-					subLang = sanitizeAutoSubLang(lang)
-				}
-				if subLang == "" {
-					subLang = "und"
-				}
-				if saveErr := persistAutoDownloadedSubtitle(ctx, store, cfg, rec.ID, msID, subLang, format, dlRes.Content); saveErr != nil {
-					slog.Warn("auto-subtitle: failed to persist subtitle", "item_id", rec.ID, "error", saveErr)
-					continue
-				}
-				downloaded = true
+			}
+
+			if attempted >= maxAutoSubtitleItemsPerRun {
 				break
 			}
-			if downloaded {
-				existingSubs = append(existingSubs, sqlite.MediaStreamRecord{StreamType: "Subtitle", Language: lang})
-			}
+		}
+
+		startIndex += len(items)
+		if len(items) < pageSize || (totalCount > 0 && startIndex >= totalCount) {
+			break
 		}
 	}
+
 	if reportProgress != nil {
 		reportProgress(100)
 	}
 	return nil
+}
+
+func hasAudioForLang(audioStreams []sqlite.MediaStreamRecord, target string) bool {
+	want := normalizeAutoLangGroup(target)
+	if want == "" {
+		return false
+	}
+	for _, a := range audioStreams {
+		if normalizeAutoLangGroup(a.Language) == want {
+			return true
+		}
+	}
+	return false
 }
 
 func hasSubtitleForLang(subs []sqlite.MediaStreamRecord, target string) bool {

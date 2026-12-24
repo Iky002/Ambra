@@ -134,8 +134,9 @@ type SyncJobItem struct {
 	OutputPath  string  `json:"OutputPath,omitempty"`
 	SourcePath  string  `json:"SourcePath,omitempty"`
 	MediaType   string  `json:"MediaType,omitempty"`
-	Transcoded  bool    `json:"Transcoded,omitempty"`
-	MediaSource string  `json:"MediaSourceId,omitempty"`
+	Transcoded   bool    `json:"Transcoded,omitempty"`
+	MediaSource  string  `json:"MediaSourceId,omitempty"`
+	ErrorMessage string  `json:"ErrorMessage,omitempty"`
 }
 
 type SyncJobCreationResult struct {
@@ -355,7 +356,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, auth AuthFuncs) {
 
 func (h *Handler) serverID() string {
 	if h.cfg != nil {
-		return h.cfg.ServerID
+		return h.cfg.Snapshot().ServerID
 	}
 	return ""
 }
@@ -996,7 +997,11 @@ func (h *Handler) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 				MediaType:   itemDTO.MediaType,
 				MediaSource: mediaSourceID,
 			}
-			if wantTranscode && h.canQueueTranscode(srcPath) {
+			if wantTranscode {
+				if !h.canTranscodeSource(srcPath) {
+					httpx.Error(w, http.StatusServiceUnavailable, "offline sync transcoding is unavailable")
+					return
+				}
 				ji.Status = "Queued"
 				ji.OutputPath = ""
 				queuedAny = true
@@ -1212,6 +1217,29 @@ func (h *Handler) handleUpdateJob(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
+			qualityOrBitrateChanged := (req.Quality != "" && !strings.EqualFold(req.Quality, prevJob.Quality)) ||
+				(req.Bitrate != nil && effBitrate != prevJob.Bitrate)
+			wantTC, _ := needsSyncTranscode(effQuality, effBitrate)
+			if qualityOrBitrateChanged && wantTC && h.resolveFFmpegBinaryLocked() == "" {
+				hasSourceItem := false
+				for j := range h.state.JobItems {
+					ji := &h.state.JobItems[j]
+					if ji.JobId != id || ji.Status == "Cancelled" || ji.Status == "Removing" {
+						continue
+					}
+					if strings.TrimSpace(ji.SourcePath) != "" {
+						hasSourceItem = true
+						break
+					}
+				}
+				if hasSourceItem {
+					h.mu.Unlock()
+					httpx.Error(w, http.StatusServiceUnavailable, "offline sync transcoding is unavailable")
+					return
+				}
+			}
+			prevState := cloneSyncState(h.state)
+
 			if req.Name != "" {
 				h.state.Jobs[i].Name = req.Name
 			}
@@ -1233,16 +1261,73 @@ func (h *Handler) handleUpdateJob(w http.ResponseWriter, r *http.Request) {
 			if req.Status != "" {
 				h.state.Jobs[i].Status = req.Status
 			}
+
+			var cancelItemIDs []string
+			var staleCachePaths []string
+			wake := false
+			if qualityOrBitrateChanged {
+				for j := range h.state.JobItems {
+					ji := &h.state.JobItems[j]
+					if ji.JobId != id {
+						continue
+					}
+					if ji.Status == "Cancelled" || ji.Status == "Removing" {
+						continue
+					}
+					srcTrim := strings.TrimSpace(ji.SourcePath)
+					if wantTC {
+						if srcTrim != "" && h.canTranscodeSourceLocked(srcTrim) {
+							if ji.Status == "Converting" {
+								cancelItemIDs = append(cancelItemIDs, ji.Id)
+							}
+							if ji.Transcoded && ji.OutputPath != "" {
+								staleCachePaths = append(staleCachePaths, ji.OutputPath)
+							}
+							ji.Status = "Queued"
+							ji.OutputPath = ""
+							ji.Transcoded = false
+							ji.Progress = 0
+							ji.ErrorMessage = ""
+							wake = true
+						}
+					} else if srcTrim != "" && !strings.EqualFold(filepath.Ext(srcTrim), ".strm") && !isSyncHTTPURL(srcTrim) {
+						if ji.Status == "Converting" {
+							cancelItemIDs = append(cancelItemIDs, ji.Id)
+						}
+						if ji.Transcoded && ji.OutputPath != "" {
+							staleCachePaths = append(staleCachePaths, ji.OutputPath)
+						}
+						ji.Status = "ReadyToTransfer"
+						ji.OutputPath = ji.SourcePath
+						ji.Transcoded = false
+						ji.Progress = 0
+						ji.ErrorMessage = ""
+					}
+				}
+				if req.Status == "" {
+					h.recomputeJobLocked(id)
+				}
+			}
+
 			h.state.Jobs[i].DateLastModified = time.Now().UTC()
 			updated := h.state.Jobs[i]
 			err := h.saveStateLocked(r.Context())
 			if err != nil {
-				h.state.Jobs[i] = prevJob
+				h.state = prevState
 			}
 			h.mu.Unlock()
 			if err != nil {
 				httpx.Error(w, http.StatusInternalServerError, "failed to persist sync job")
 				return
+			}
+			if len(cancelItemIDs) > 0 {
+				h.cancelActiveTranscodeItems(cancelItemIDs...)
+			}
+			if len(staleCachePaths) > 0 {
+				h.cleanupSyncCacheFiles(staleCachePaths...)
+			}
+			if wake {
+				h.wakeWorker()
 			}
 			httpx.JSON(w, http.StatusOK, updated)
 			return

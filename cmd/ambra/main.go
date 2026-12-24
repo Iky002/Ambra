@@ -20,7 +20,6 @@ import (
 	"github.com/ambra-media/ambra/internal/api/handlers/system"
 	"github.com/ambra-media/ambra/internal/config"
 	"github.com/ambra-media/ambra/internal/core/migration"
-	"github.com/ambra-media/ambra/internal/core/rankings"
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
 	"github.com/ambra-media/ambra/internal/server"
 )
@@ -512,11 +511,11 @@ func runServerInstance(
 		}
 	}
 
-	if srv.Rankings != nil {
-		srv.Rankings.StartPeriodicSync(bgCtx, rankings.DefaultSyncInterval)
-	}
 	if srv.Watcher != nil {
 		go func() { _ = srv.Watcher.Start(bgCtx) }()
+	}
+	if srv.Rankings != nil {
+		srv.Rankings.SyncIfStaleAsync(bgCtx, 0)
 	}
 
 	httpSrv := &http.Server{

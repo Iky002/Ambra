@@ -3,6 +3,7 @@ package netutil
 import (
 	"bufio"
 	"encoding/binary"
+	"flag"
 	"log/slog"
 	"net"
 	"net/http"
@@ -12,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"testing"
 	"time"
 )
 
@@ -45,6 +45,10 @@ var testFallbackPrivatePrefixes = []netip.Prefix{
 	netip.MustParsePrefix("10.0.0.0/8"),
 	netip.MustParsePrefix("192.168.0.0/16"),
 	netip.MustParsePrefix("fc00::/7"),
+}
+
+func isTestingProcess() bool {
+	return flag.Lookup("test.v") != nil
 }
 
 // SetTrustedProxies configures an explicit allowlist of trusted reverse proxy
@@ -355,7 +359,7 @@ func currentDefaultRouteGateways() []netip.Addr {
 	if fn != nil {
 		return fn()
 	}
-	if testing.Testing() {
+	if isTestingProcess() {
 		return nil
 	}
 
@@ -428,7 +432,7 @@ func IsLANIP(ip netip.Addr) bool {
 	// Preserve deterministic testability in unit test binaries that synthesize
 	// standard LAN client addresses (192.168.x.x / 10.x.x.x / fc00::/7) without
 	// injecting a mock interface table.
-	if !injected && testing.Testing() {
+	if !injected && isTestingProcess() {
 		for _, p := range testFallbackPrivatePrefixes {
 			if p.Contains(ip) {
 				return true
@@ -701,3 +705,112 @@ func IsLocalOrLANRequest(r *http.Request) bool {
 	}
 	return IsLANIP(addr)
 }
+
+func parseSubnetPrefixes(subnets []string) []netip.Prefix {
+	var parsed []netip.Prefix
+	for _, raw := range subnets {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		switch strings.ToLower(s) {
+		case "none", "off", "false":
+			continue
+		}
+		if p, err := netip.ParsePrefix(s); err == nil {
+			parsed = append(parsed, p.Masked())
+			continue
+		}
+		if a, err := netip.ParseAddr(s); err == nil {
+			a = a.WithZone("").Unmap()
+			bits := 32
+			if a.Is6() {
+				bits = 128
+			}
+			parsed = append(parsed, netip.PrefixFrom(a, bits))
+		}
+	}
+	return parsed
+}
+
+func addrMatchesPrefixes(ip netip.Addr, prefixes []netip.Prefix) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	ip = ip.WithZone("").Unmap()
+	for _, p := range prefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsLocalOrSubnetRequest reports whether r originates from a local/LAN client
+// (via IsLocalOrLANRequest) OR its resolved ClientIP matches any valid CIDR or
+// single IP entry in subnets. It fails closed on nil requests, unparseable client
+// IPs, untrusted proxy forwarding headers, or unparseable trusted-proxy hops.
+func IsLocalOrSubnetRequest(r *http.Request, subnets []string) bool {
+	if r == nil {
+		return false
+	}
+	if IsLocalOrLANRequest(r) {
+		return true
+	}
+	if len(subnets) == 0 {
+		return false
+	}
+	prefixes := parseSubnetPrefixes(subnets)
+	if len(prefixes) == 0 {
+		return false
+	}
+	isLocalOrInSubnets := func(ip netip.Addr) bool {
+		return IsLANIP(ip) || addrMatchesPrefixes(ip, prefixes)
+	}
+	remoteAddr, hasRemote := parseAddrString(r.RemoteAddr)
+	if hasRemote {
+		if !IsTrustedProxyIP(remoteAddr) {
+			if isDefaultRouteGatewayIP(remoteAddr) || hasProxyForwardingHeaders(r) {
+				return false
+			}
+		} else {
+			if xriVals := r.Header.Values("X-Real-IP"); hasNonEmptyHeaderValues(xriVals) {
+				xri, ok := lastHeaderAddr(xriVals)
+				if !ok || (!IsTrustedProxyIP(xri) && !isLocalOrInSubnets(xri)) {
+					return false
+				}
+			}
+			if cfVals := r.Header.Values("CF-Connecting-IP"); hasNonEmptyHeaderValues(cfVals) {
+				cf, ok := lastHeaderAddr(cfVals)
+				if !ok || (!IsTrustedProxyIP(cf) && !isLocalOrInSubnets(cf)) {
+					return false
+				}
+			}
+			if xffVals := r.Header.Values("X-Forwarded-For"); hasNonEmptyHeaderValues(xffVals) {
+				res := scanXFFHops(xffVals)
+				if res.invalidHop {
+					return false
+				}
+				if res.foundUntrust && !isLocalOrInSubnets(res.addr) {
+					return false
+				}
+			}
+			if fwdVals := r.Header.Values("Forwarded"); hasNonEmptyHeaderValues(fwdVals) {
+				res := scanForwardedHops(fwdVals)
+				if res.invalidHop {
+					return false
+				}
+				if res.foundUntrust && !isLocalOrInSubnets(res.addr) {
+					return false
+				}
+			}
+		}
+	}
+	resolved := ClientIP(r)
+	addr, ok := parseAddrString(resolved)
+	if !ok {
+		return false
+	}
+	return addrMatchesPrefixes(addr, prefixes)
+}
+

@@ -438,6 +438,23 @@ export function SmartPlaylistsPanel({
           </div>
 
           <div>
+            <label
+              htmlFor="smart-pl-description"
+              className="mb-1 block text-xs font-medium text-zinc-300"
+            >
+              {t('smartPlaylists.descriptionLabel')}
+            </label>
+            <input
+              id="smart-pl-description"
+              type="text"
+              value={form.Description}
+              onChange={(e) => setForm((f) => ({ ...f, Description: e.target.value }))}
+              placeholder={t('smartPlaylists.descriptionPlaceholder')}
+              className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+            />
+          </div>
+
+          <div>
             <p className="mb-1.5 text-xs font-medium text-zinc-300">
               {t('smartPlaylists.mediaTypesLabel')}
             </p>

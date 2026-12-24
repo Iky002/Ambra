@@ -388,6 +388,7 @@ func TestMarketplaceEdgeCasesAndLimits(t *testing.T) {
 	})
 	zipWithDirAndFile := buildZipBytes(t, map[string][]byte{
 		"sub/hello.txt": []byte("hi"),
+		"plugin.wasm":   []byte{0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00},
 	}, func(zw *zip.Writer) {
 		_, _ = zw.Create("sub/")
 	})
@@ -692,15 +693,33 @@ func TestMarketplaceManifestShadowingAndNetworkPermissions(t *testing.T) {
 	if !errors.Is(err, ErrPermissionsRequired) {
 		t.Fatalf("expected ErrPermissionsRequired for bundle AllowedHosts when acceptPermissions=false, got %v", err)
 	}
-	// With acceptPermissions=true -> succeeds
+	// With acceptPermissions=true but catalog declaring NO permissions -> still rejected (sandbox escalation!)
 	if _, err := client.Install(ctx, CatalogPlugin{
 		ID:          "ext.net",
 		Name:        "Net Plugin",
 		Version:     "1.0.0",
 		DownloadURL: srv.URL + "/allowedhosts.zip",
 		SHA256:      sha256Hex(allowedHostsZip),
-	}, pluginsDir, nil, true); err != nil {
-		t.Fatalf("expected AllowedHosts install to succeed with acceptPermissions=true, got %v", err)
+	}, pluginsDir, nil, true); !errors.Is(err, ErrPermissionsRequired) {
+		t.Fatalf("expected ErrPermissionsRequired when bundle AllowedHosts exceeds catalog permissions, got %v", err)
+	}
+	// With matching catalog Permissions and acceptPermissions=true -> succeeds and canonicalizes AllowedHosts
+	netDir, err := client.Install(ctx, CatalogPlugin{
+		ID:          "ext.net",
+		Name:        "Net Plugin",
+		Version:     "1.0.0",
+		Permissions: []string{"network:api.example.com"},
+		DownloadURL: srv.URL + "/allowedhosts.zip",
+		SHA256:      sha256Hex(allowedHostsZip),
+	}, pluginsDir, nil, true)
+	if err != nil {
+		t.Fatalf("expected AllowedHosts install to succeed with matching catalog permissions, got %v", err)
+	}
+	netMFBytes, _ := os.ReadFile(filepath.Join(netDir, "manifest.json"))
+	var netMF map[string]any
+	_ = json.Unmarshal(netMFBytes, &netMF)
+	if _, hasLower := netMF["allowedhosts"]; hasLower {
+		t.Fatalf("expected lowercase allowedhosts stripped, got %+v", netMF)
 	}
 
 	// 3. Bundle declaring Endpoint without acceptPermissions -> ErrPermissionsRequired
@@ -743,6 +762,7 @@ func TestMarketplaceManifestShadowingAndNetworkPermissions(t *testing.T) {
 	}
 	// Canonical fields preserved when present in bundle manifest
 	canonDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(canonDir, "canon.wasm"), validWasm, 0o644)
 	_ = os.WriteFile(filepath.Join(canonDir, "manifest.json"), []byte(`{"Id":"wrong","BuiltIn":true,"Name":"Canon","Version":"2.0.0","Description":"CanonDesc","Author":"CanonAuth","WasmFile":"canon.wasm","Enabled":false,"Kinds":["metadata"],"Permissions":["evil"]}`), 0o644)
 	if err := ensureManifest(canonDir, CatalogPlugin{ID: "ext.canon"}, "", false); err != nil {
 		t.Fatalf("ensureManifest canonical failed: %v", err)

@@ -161,7 +161,7 @@ export function buildEmbyAuthHeader(token?: string): string {
     'Client="Ambra Web"',
     'Device="Web Browser"',
     `DeviceId="${deviceId}"`,
-    'Version="0.19.7"',
+    'Version="0.19.8"',
   ]
   if (token) {
     parts.push(`Token="${token}"`)
@@ -1579,10 +1579,10 @@ export const api = {
     }),
 
   getBackupDownloadUrl: (name: string) =>
-    `/emby/BackupRestore/Backups/${encodeURIComponent(name)}`,
+    `/emby/BackupRestore/Backups/${encodeURIComponent(name)}/Download`,
 
   downloadBackup: async (name: string): Promise<Blob> => {
-    const path = `/emby/BackupRestore/Backups/${encodeURIComponent(name)}`
+    const path = `/emby/BackupRestore/Backups/${encodeURIComponent(name)}/Download`
     if (isDemoMode()) {
       const demo = await loadDemoServer()
       return demo.demoFetch<Blob>(path, { method: 'GET' }, true)

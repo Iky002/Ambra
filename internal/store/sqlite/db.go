@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	sqlite3 "modernc.org/sqlite"
@@ -59,6 +60,32 @@ var migrationsFS embed.FS
 type Store struct {
 	Writer *sql.DB
 	Reader *sql.DB
+
+	activityHookMu       sync.RWMutex
+	onActivityLogCreated func(ActivityLogRecord)
+}
+
+// SetOnActivityLogCreated registers an optional callback invoked after a new ActivityLogRecord
+// is inserted into SQLite so callers can publish EventActivityLogCreated without coupling sqlite to eventbus.
+func (s *Store) SetOnActivityLogCreated(fn func(ActivityLogRecord)) {
+	if s == nil {
+		return
+	}
+	s.activityHookMu.Lock()
+	s.onActivityLogCreated = fn
+	s.activityHookMu.Unlock()
+}
+
+func (s *Store) notifyActivityLogCreated(entry ActivityLogRecord) {
+	if s == nil {
+		return
+	}
+	s.activityHookMu.RLock()
+	fn := s.onActivityLogCreated
+	s.activityHookMu.RUnlock()
+	if fn != nil {
+		fn(entry)
+	}
 }
 
 func envIntWithDefault(key string, defVal, minVal int) int {

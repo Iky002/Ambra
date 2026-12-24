@@ -44,7 +44,7 @@ func (m *Manager) Pause(ctx context.Context, deviceID string) error {
 	if !ok {
 		return ErrDeviceNotFound
 	}
-	_, err := m.sendSOAP(ctx, dev.AVTransportURL, avTransportService, "Pause", `<InstanceID>0</InstanceID><Speed>1</Speed>`)
+	_, err := m.sendSOAP(ctx, dev.AVTransportURL, avTransportService, "Pause", `<InstanceID>0</InstanceID>`)
 	return err
 }
 

@@ -69,6 +69,7 @@ type Watcher struct {
 	symlinkPolicy SymlinkPolicy
 
 	mu        sync.Mutex
+	watchOpMu map[string]*sync.Mutex
 	dirToLibs map[string]map[string]struct{}
 	libDirs   map[string]map[string]struct{}
 	libRoots  map[string][]string
@@ -93,6 +94,7 @@ func New(onChange ChangeHandler, opts ...Option) (*Watcher, error) {
 		onChange:      onChange,
 		debounce:      DefaultDebounce,
 		symlinkPolicy: SymlinkFollowDirect,
+		watchOpMu:     make(map[string]*sync.Mutex),
 		dirToLibs:     make(map[string]map[string]struct{}),
 		libDirs:       make(map[string]map[string]struct{}),
 		libRoots:      make(map[string][]string),
@@ -107,13 +109,31 @@ func New(onChange ChangeHandler, opts ...Option) (*Watcher, error) {
 	return w, nil
 }
 
+func (w *Watcher) lockLibraryOp(libraryID string) func() {
+	w.mu.Lock()
+	if w.watchOpMu == nil {
+		w.watchOpMu = make(map[string]*sync.Mutex)
+	}
+	mu := w.watchOpMu[libraryID]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		w.watchOpMu[libraryID] = mu
+	}
+	w.mu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
 // WatchLibrary recursively adds all non-hidden directories under roots to the watcher
 // for the specified libraryID. Re-calling WatchLibrary replaces previous watches for libraryID.
 func (w *Watcher) WatchLibrary(libraryID string, roots []string) error {
 	if libraryID == "" {
 		return fmt.Errorf("watcher: libraryID is required")
 	}
-	if err := w.UnwatchLibrary(libraryID); err != nil {
+	unlock := w.lockLibraryOp(libraryID)
+	defer unlock()
+
+	if err := w.unwatchLibraryInternal(libraryID); err != nil {
 		return err
 	}
 
@@ -154,6 +174,12 @@ func (w *Watcher) WatchLibrary(libraryID string, roots []string) error {
 // UnwatchLibrary stops watching all directories associated with libraryID and cancels
 // any pending debounced notifications for it.
 func (w *Watcher) UnwatchLibrary(libraryID string) error {
+	unlock := w.lockLibraryOp(libraryID)
+	defer unlock()
+	return w.unwatchLibraryInternal(libraryID)
+}
+
+func (w *Watcher) unwatchLibraryInternal(libraryID string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 

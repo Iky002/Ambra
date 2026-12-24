@@ -100,8 +100,8 @@ func TestCovV0112_AudioPureHelpersAndRBACBranches(t *testing.T) {
 	if isLocalOrSubnetAudioRequest(pubR, nil) {
 		t.Fatal("expected public false without subnets")
 	}
-	if isLocalOrSubnetAudioRequest(pubR, []string{"", "8.8.8.0/24"}) {
-		t.Fatal("expected legacy customSubnets argument ignored when delegating to netutil.IsLocalOrLANRequest")
+	if !isLocalOrSubnetAudioRequest(pubR, []string{"", "8.8.8.0/24"}) {
+		t.Fatal("expected matching customSubnets entry to be honored via netutil.IsLocalOrSubnetRequest")
 	}
 	spoofedLAN := httptest.NewRequest(http.MethodGet, "/", nil)
 	spoofedLAN.RemoteAddr = "192.168.1.50:9000"

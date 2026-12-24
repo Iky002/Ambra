@@ -55,6 +55,7 @@ type Handler struct {
 	marketplaceClient         *marketplace.Client
 	marketplaceRepos          []marketplace.Repository
 	onMarketplaceInstalled    func(pluginDir string) error
+	onPluginUninstalled       func(pluginID string)
 }
 
 // New constructs a plugin administration handler.
@@ -76,6 +77,14 @@ func New(registry *plugins.Registry, store *sqlite.Store) *Handler {
 func (h *Handler) SetPluginsDir(dir string) {
 	h.mu.Lock()
 	h.pluginsDir = strings.TrimSpace(dir)
+	h.mu.Unlock()
+}
+
+// SetOnPluginUninstalled registers an optional callback invoked after an external/WASM plugin
+// is uninstalled so loaders can evict stale cached entries.
+func (h *Handler) SetOnPluginUninstalled(fn func(pluginID string)) {
+	h.mu.Lock()
+	h.onPluginUninstalled = fn
 	h.mu.Unlock()
 }
 
@@ -566,12 +575,19 @@ func (h *Handler) UninstallPlugin(ctx context.Context, rawID string) error {
 				delete(h.configs, k)
 			}
 		}
+		onUninstalled := h.onPluginUninstalled
 		h.mu.Unlock()
 		h.cfgMu.Unlock()
-		h.lifecycleMu.Unlock()
 		if closer, ok := p.(interface{ Close(context.Context) error }); ok {
 			_ = closer.Close(ctx)
 		}
+		if onUninstalled != nil {
+			onUninstalled(canonicalID)
+			if !strings.EqualFold(canonicalID, id) {
+				onUninstalled(id)
+			}
+		}
+		h.lifecycleMu.Unlock()
 		return nil
 	}
 

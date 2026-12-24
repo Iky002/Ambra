@@ -39,6 +39,7 @@ func TestStreamingHandlerExtraBranches(t *testing.T) {
 
 	mux := http.NewServeMux()
 	h := New(repo, engine, imgSvc)
+	h.allowTestLocalPaths = true
 	h.RegisterRoutes(mux, AuthFuncs{
 		UserIDFromCtx: func(context.Context) string { return "ctx-user" },
 	})
