@@ -116,6 +116,26 @@ type StreamResolver interface {
 	ResolveStream(ctx context.Context, rawPath string) (*StreamResolveResult, error)
 }
 
+type streamUserIDCtxKey struct{}
+
+// WithStreamUserID attaches the verified authenticated user ID to ctx for StreamResolver plugins.
+// Passing an empty or whitespace-only userID clears any inherited stream user ID from ctx.
+func WithStreamUserID(ctx context.Context, userID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, streamUserIDCtxKey{}, strings.TrimSpace(userID))
+}
+
+// StreamUserIDFromContext returns the verified authenticated user ID attached to ctx, or "" when absent.
+func StreamUserIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	uid, _ := ctx.Value(streamUserIDCtxKey{}).(string)
+	return strings.TrimSpace(uid)
+}
+
 // SubtitleSearchQuery describes parameters for searching remote subtitles.
 type SubtitleSearchQuery struct {
 	ItemID        string

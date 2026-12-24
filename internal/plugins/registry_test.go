@@ -168,3 +168,23 @@ func TestRegistryBuiltInProtection(t *testing.T) {
 		t.Fatalf("expected exactly 1 demo entry after case-variant replacement, got %d", countDemo)
 	}
 }
+
+func TestStreamUserIDContext(t *testing.T) {
+	if got := StreamUserIDFromContext(nil); got != "" {
+		t.Fatalf("expected empty user ID for nil ctx, got %q", got)
+	}
+	if got := StreamUserIDFromContext(context.Background()); got != "" {
+		t.Fatalf("expected empty user ID for plain ctx, got %q", got)
+	}
+
+	ctx := WithStreamUserID(nil, "  user-abc-123  ")
+	if got := StreamUserIDFromContext(ctx); got != "user-abc-123" {
+		t.Fatalf("expected trimmed user ID, got %q", got)
+	}
+
+	// Clearing with empty/whitespace removes any inherited stream user ID.
+	cleared := WithStreamUserID(ctx, "   ")
+	if got := StreamUserIDFromContext(cleared); got != "" {
+		t.Fatalf("expected cleared stream user ID, got %q", got)
+	}
+}

@@ -610,7 +610,8 @@ func (h *Handler) processQueuedSyncItem(ctx context.Context, work *queuedSyncWor
 			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, "no stream resolver configured for strm media")
 			return
 		}
-		res, rErr := resolver(itemCtx, realStrm)
+		resolveCtx := plugins.WithStreamUserID(itemCtx, guid.Normalize(work.job.UserId))
+		res, rErr := resolver(resolveCtx, realStrm)
 		if rErr != nil || res == nil || !isSyncHTTPURL(strings.TrimSpace(res.URL)) {
 			h.markSyncItemFailed(ctx, work.job.Id, work.jobItem.Id, "failed to resolve strm media to remote http stream")
 			return

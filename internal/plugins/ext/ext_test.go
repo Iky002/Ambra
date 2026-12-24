@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -457,5 +458,70 @@ func TestHTTPPluginAuditV0104Hardening(t *testing.T) {
 	close(releaseProbe)
 	if err := <-done; err != nil {
 		t.Fatalf("expected single probe to succeed, got %v", err)
+	}
+}
+
+func TestHTTPPluginResolveStreamIncludesOptionalUserID(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		lastPayload map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/resolve" {
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		lastPayload = body
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(plugins.StreamResolveResult{
+			URL:   "https://93.184.216.34/video.mp4",
+			Is302: true,
+		})
+	}))
+	defer srv.Close()
+
+	hp, err := NewHTTPPlugin(ExternalManifest{
+		ID:        "ext.strm.user",
+		Name:      "User STRM",
+		Endpoint:  srv.URL,
+		TimeoutMs: 2000,
+		Kinds:     []plugins.Kind{plugins.KindStream},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Without stream user ID -> user_id key is omitted.
+	res, err := hp.ResolveStream(context.Background(), "/media/movie.strm")
+	if err != nil || res == nil || res.URL != "https://93.184.216.34/video.mp4" {
+		t.Fatalf("ResolveStream without user failed: res=%+v err=%v", res, err)
+	}
+	mu.Lock()
+	payload1 := lastPayload
+	mu.Unlock()
+	if gotPath, _ := payload1["path"].(string); gotPath != "/media/movie.strm" {
+		t.Fatalf("unexpected path: %+v", payload1)
+	}
+	if _, exists := payload1["user_id"]; exists {
+		t.Fatalf("expected user_id omitted when absent in ctx, got %+v", payload1)
+	}
+
+	// 2. With verified stream user ID -> user_id key is included.
+	ctxWithUser := plugins.WithStreamUserID(context.Background(), "user-9f8e7d")
+	res, err = hp.ResolveStream(ctxWithUser, "/media/movie.strm")
+	if err != nil || res == nil || !res.Is302 {
+		t.Fatalf("ResolveStream with user failed: res=%+v err=%v", res, err)
+	}
+	mu.Lock()
+	payload2 := lastPayload
+	mu.Unlock()
+	if gotUID, _ := payload2["user_id"].(string); gotUID != "user-9f8e7d" {
+		t.Fatalf("expected user_id=user-9f8e7d, got %+v", payload2)
 	}
 }

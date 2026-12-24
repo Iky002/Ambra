@@ -649,6 +649,7 @@ func TestHTTPHandlersAuthAndResponses(t *testing.T) {
 		IMDbURL:                feedSrv.URL,
 		DoubanTrendingMovieURL: feedSrv.URL,
 		DoubanTrendingTVURL:    feedSrv.URL,
+		TMDBTrendingBaseURL:    feedSrv.URL,
 		HTTPClient:             feedSrv.Client(),
 	})
 	h := NewHandler(svc)

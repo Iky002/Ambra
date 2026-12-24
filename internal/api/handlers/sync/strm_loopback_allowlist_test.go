@@ -75,7 +75,9 @@ func TestSyncWorkerStrmAllowedLoopbackHostsParity(t *testing.T) {
 	h.workerRunning = true
 	h.activeCancels = make(map[string]context.CancelFunc)
 	h.workerMu.Unlock()
-	h.SetStreamResolverWithHeaders(func(_ context.Context, _ string) (*plugins.StreamResolveResult, error) {
+	var capturedStreamUserID atomic.Value
+	h.SetStreamResolverWithHeaders(func(resolveCtx context.Context, _ string) (*plugins.StreamResolveResult, error) {
+		capturedStreamUserID.Store(plugins.StreamUserIDFromContext(resolveCtx))
 		return &plugins.StreamResolveResult{URL: allowedSrv.URL + "/video.mp4"}, nil
 	})
 
@@ -99,6 +101,9 @@ func TestSyncWorkerStrmAllowedLoopbackHostsParity(t *testing.T) {
 	// 1. Without plugin registry -> loopback STRM is blocked (Failed)
 	if res := runWork("ji-no-reg"); res.Status != "Failed" {
 		t.Fatalf("expected Failed when no plugin registry configured, got %+v", res)
+	}
+	if gotUID, _ := capturedStreamUserID.Load().(string); gotUID != "u1" {
+		t.Fatalf("expected sync worker to propagate job UserId=u1 to StreamResolver, got %q", gotUID)
 	}
 
 	// 2. With STRM plugin allowlisting allowedSrv.URL host:port -> allowedSrv succeeds, blockedSrv still fails!

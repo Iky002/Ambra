@@ -1019,3 +1019,207 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
+
+// buildWasiStreamEchoStdinModule builds a WASI module that reads up to 512 bytes from stdin,
+// replaces '"' (0x22) with '\'' (0x27) so it is safe inside a JSON string, and writes
+// {"URL":"https://93.184.216.34/v.mkv?req=<sanitized_stdin>","Is302":true} to stdout.
+func buildWasiStreamEchoStdinModule() []byte {
+	const (
+		prefixAddr = 256
+		stdinAddr  = 384
+		suffixAddr = 1024
+		iovInAddr  = 16
+		nreadAddr  = 32
+		iovOutAddr = 64
+		nwriteAddr = 128
+	)
+	prefix := `{"URL":"https://93.184.216.34/v.mkv?req=`
+	suffix := `","Is302":true}`
+
+	wasm := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}
+
+	// Type section:
+	// type 0: (i32, i32, i32, i32) -> (i32)  [fd_read, fd_write]
+	// type 1: () -> ()                        [_start]
+	typeSec := []byte{2,
+		0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f,
+		0x60, 0, 0,
+	}
+	wasm = appendSection(wasm, 1, typeSec)
+
+	// Import section:
+	// func 0: wasi_snapshot_preview1.fd_read (type 0)
+	// func 1: wasi_snapshot_preview1.fd_write (type 0)
+	var importSec []byte
+	importSec = appendULEB128(importSec, 2)
+	importSec = appendStr(importSec, "wasi_snapshot_preview1")
+	importSec = appendStr(importSec, "fd_read")
+	importSec = append(importSec, 0x00, 0x00)
+	importSec = appendStr(importSec, "wasi_snapshot_preview1")
+	importSec = appendStr(importSec, "fd_write")
+	importSec = append(importSec, 0x00, 0x00)
+	wasm = appendSection(wasm, 2, importSec)
+
+	// Function section: 1 local function (_start) of type 1
+	wasm = appendSection(wasm, 3, []byte{1, 1})
+
+	// Memory section: 1 memory, min 1 page
+	wasm = appendSection(wasm, 5, []byte{1, 0x00, 1})
+
+	// Export section: memory & _start (func index 2)
+	var exportSec []byte
+	exportSec = appendULEB128(exportSec, 2)
+	exportSec = appendStr(exportSec, "memory")
+	exportSec = append(exportSec, 0x02, 0x00)
+	exportSec = appendStr(exportSec, "_start")
+	exportSec = append(exportSec, 0x00, 0x02)
+	wasm = appendSection(wasm, 7, exportSec)
+
+	// Code section: _start with 2 locals (i32 nread, i32 idx)
+	var body []byte
+	body = append(body, 1, 2, 0x7f) // 2 locals of type i32
+
+	// fd_read(0, iovInAddr, 1, nreadAddr)
+	body = append(body, 0x41)
+	body = appendSLEB128(body, 0)
+	body = append(body, 0x41)
+	body = appendSLEB128(body, iovInAddr)
+	body = append(body, 0x41)
+	body = appendSLEB128(body, 1)
+	body = append(body, 0x41)
+	body = appendSLEB128(body, nreadAddr)
+	body = append(body, 0x10, 0x00, 0x1a) // call fd_read, drop
+
+	// local 0 (nread) = i32.load(nreadAddr)
+	body = append(body, 0x41)
+	body = appendSLEB128(body, nreadAddr)
+	body = append(body, 0x28, 0x02, 0x00) // i32.load align=4 offset=0
+	body = append(body, 0x21, 0x00)       // local.set 0
+
+	// Replace '"' (0x22) -> '\'' (0x27) in [stdinAddr, stdinAddr + nread)
+	// block { loop {
+	//   if idx >= nread { br 1 }
+	//   if mem[stdinAddr+idx] == 0x22 { mem[stdinAddr+idx] = 0x27 }
+	//   idx++; br 0
+	// } }
+	body = append(body, 0x02, 0x40) // block
+	body = append(body, 0x03, 0x40) // loop
+	body = append(body, 0x20, 0x01, 0x20, 0x00, 0x4f) // local.get 1; local.get 0; i32.ge_u
+	body = append(body, 0x0d, 0x01)                   // br_if 1 (exit block)
+	body = append(body, 0x41)
+	body = appendSLEB128(body, stdinAddr)
+	body = append(body, 0x20, 0x01, 0x6a)             // i32.add
+	body = append(body, 0x2d, 0x00, 0x00)             // i32.load8_u
+	body = append(body, 0x41, 0x22, 0x46)             // i32.const 0x22; i32.eq
+	body = append(body, 0x04, 0x40)                   // if
+	body = append(body, 0x41)
+	body = appendSLEB128(body, stdinAddr)
+	body = append(body, 0x20, 0x01, 0x6a)             // i32.add
+	body = append(body, 0x41, 0x27)                   // i32.const '\''
+	body = append(body, 0x3a, 0x00, 0x00)             // i32.store8
+	body = append(body, 0x0b)                         // end if
+	body = append(body, 0x20, 0x01, 0x41, 0x01, 0x6a, 0x21, 0x01) // idx++
+	body = append(body, 0x0c, 0x00) // br 0 (continue loop)
+	body = append(body, 0x0b)       // end loop
+	body = append(body, 0x0b)       // end block
+
+	// Write iovOut[1].len = nread at iovOutAddr + 12
+	body = append(body, 0x41)
+	body = appendSLEB128(body, iovOutAddr+12)
+	body = append(body, 0x20, 0x00)       // local.get 0 (nread)
+	body = append(body, 0x36, 0x02, 0x00) // i32.store
+
+	// fd_write(1, iovOutAddr, 3, nwriteAddr)
+	body = append(body, 0x41)
+	body = appendSLEB128(body, 1)
+	body = append(body, 0x41)
+	body = appendSLEB128(body, iovOutAddr)
+	body = append(body, 0x41)
+	body = appendSLEB128(body, 3)
+	body = append(body, 0x41)
+	body = appendSLEB128(body, nwriteAddr)
+	body = append(body, 0x10, 0x01, 0x1a) // call fd_write, drop
+	body = append(body, 0x0b)             // end func
+
+	var codeSec []byte
+	codeSec = appendULEB128(codeSec, 1)
+	codeSec = appendULEB128(codeSec, uint32(len(body)))
+	codeSec = append(codeSec, body...)
+	wasm = appendSection(wasm, 10, codeSec)
+
+	// Data section: iovIn, iovOut (3 iovs), prefix, suffix
+	iovIn := make([]byte, 8)
+	binary.LittleEndian.PutUint32(iovIn[0:4], stdinAddr)
+	binary.LittleEndian.PutUint32(iovIn[4:8], 512)
+
+	iovOut := make([]byte, 24)
+	binary.LittleEndian.PutUint32(iovOut[0:4], prefixAddr)
+	binary.LittleEndian.PutUint32(iovOut[4:8], uint32(len(prefix)))
+	binary.LittleEndian.PutUint32(iovOut[8:12], stdinAddr)
+	binary.LittleEndian.PutUint32(iovOut[12:16], 0) // patched at runtime with nread
+	binary.LittleEndian.PutUint32(iovOut[16:20], suffixAddr)
+	binary.LittleEndian.PutUint32(iovOut[20:24], uint32(len(suffix)))
+
+	appendDataSeg := func(dst []byte, offset int32, data []byte) []byte {
+		dst = append(dst, 0x00, 0x41)
+		dst = appendSLEB128(dst, offset)
+		dst = append(dst, 0x0b)
+		dst = appendULEB128(dst, uint32(len(data)))
+		return append(dst, data...)
+	}
+	var dataSec []byte
+	dataSec = appendULEB128(dataSec, 4)
+	dataSec = appendDataSeg(dataSec, iovInAddr, iovIn)
+	dataSec = appendDataSeg(dataSec, iovOutAddr, iovOut)
+	dataSec = appendDataSeg(dataSec, prefixAddr, []byte(prefix))
+	dataSec = appendDataSeg(dataSec, suffixAddr, []byte(suffix))
+	wasm = appendSection(wasm, 11, dataSec)
+	return wasm
+}
+
+func TestWasmPluginResolveStreamIncludesOptionalUserID(t *testing.T) {
+	ctx := context.Background()
+	host, err := NewHost(ctx)
+	if err != nil {
+		t.Fatalf("NewHost failed: %v", err)
+	}
+	defer host.Close(ctx)
+
+	plug, err := host.LoadModuleWithAllowedHosts(
+		ctx,
+		plugins.Manifest{
+			ID:       "ext.wasm.strm.uid",
+			Name:     "WASM STRM UID",
+			Enabled:  true,
+			Priority: 5,
+			Kinds:    []plugins.Kind{plugins.KindStream},
+		},
+		[]string{"93.184.216.34"},
+		buildWasiStreamEchoStdinModule(),
+		2*time.Second,
+	)
+	if err != nil {
+		t.Fatalf("LoadModuleWithAllowedHosts failed: %v", err)
+	}
+
+	// 1. Without user ID -> user_id omitted from stdin JSON.
+	resNoUser, err := plug.ResolveStream(ctx, "/media/demo.strm")
+	if err != nil || resNoUser == nil {
+		t.Fatalf("ResolveStream without user failed: res=%+v err=%v", resNoUser, err)
+	}
+	if strings.Contains(resNoUser.URL, "user_id") {
+		t.Fatalf("expected user_id omitted when absent in ctx, got %s", resNoUser.URL)
+	}
+	if !strings.Contains(resNoUser.URL, "'raw_path':'/media/demo.strm'") {
+		t.Fatalf("expected raw_path in stdin JSON, got %s", resNoUser.URL)
+	}
+
+	// 2. With verified stream user ID -> user_id present in stdin JSON.
+	resWithUser, err := plug.ResolveStream(plugins.WithStreamUserID(ctx, "wasm-user-42"), "/media/demo.strm")
+	if err != nil || resWithUser == nil {
+		t.Fatalf("ResolveStream with user failed: res=%+v err=%v", resWithUser, err)
+	}
+	if !strings.Contains(resWithUser.URL, "'user_id':'wasm-user-42'") {
+		t.Fatalf("expected user_id='wasm-user-42' in stdin JSON, got %s", resWithUser.URL)
+	}
+}
