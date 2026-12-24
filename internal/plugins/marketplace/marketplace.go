@@ -986,7 +986,7 @@ func ensureManifestWithOptions(stageDir string, plugin CatalogPlugin, wasmFile s
 	existingVersion := manifestStringField(m, "Version")
 	existingDesc := manifestStringField(m, "Description")
 	existingAuthor := manifestStringField(m, "Author")
-	existingWasm := manifestStringField(m, "WasmFile")
+	existingWasm := canonicalManifestStringField(m, "WasmFile")
 	existingEndpoint := canonicalManifestStringField(m, "Endpoint")
 	existingKinds, hasKinds := m["Kinds"]
 	existingEnabled, hasEnabled := m["Enabled"]
@@ -1004,11 +1004,22 @@ func ensureManifestWithOptions(stageDir string, plugin CatalogPlugin, wasmFile s
 	}
 
 	if existingEndpoint != "" {
+		if !acceptPermissions {
+			return fmt.Errorf("%w: bundle manifest declares Endpoint", ErrPermissionsRequired)
+		}
 		if err := netutil.ValidateRemoteURLNoLoopback(existingEndpoint, allowPrivateLAN); err != nil {
 			var dnsErr *net.DNSError
 			if !errors.As(err, &dnsErr) {
 				return fmt.Errorf("%w: unsafe manifest endpoint %q: %v", ErrInvalidURL, existingEndpoint, err)
 			}
+		}
+		parsedEP, err := url.Parse(existingEndpoint)
+		if err != nil || strings.TrimSpace(parsedEP.Hostname()) == "" {
+			return fmt.Errorf("%w: invalid manifest endpoint %q", ErrInvalidURL, existingEndpoint)
+		}
+		catalogPatterns := catalogAllowedHostPatterns(plugin.Permissions)
+		if !isHostPermittedByCatalog(parsedEP.Hostname(), catalogPatterns) {
+			return fmt.Errorf("%w: bundle Endpoint host %q is not permitted by catalog permissions", ErrPermissionsRequired, parsedEP.Hostname())
 		}
 		m["Endpoint"] = existingEndpoint
 		m["NoLoopback"] = true

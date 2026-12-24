@@ -494,9 +494,9 @@ export function SearchPage() {
               className="group relative flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/70 transition-all hover:-translate-y-0.5 hover:border-amber-400/50 hover:shadow-lg hover:shadow-black/40"
             >
               <div className="relative flex aspect-[2/3] w-full items-center justify-center bg-zinc-950/80 p-4">
-                {ch.ImageUrl ? (
+                {ch.LogoUrl || ch.ImageUrl ? (
                   <img
-                    src={ch.ImageUrl}
+                    src={ch.LogoUrl || ch.ImageUrl}
                     alt={ch.Name}
                     className="max-h-full max-w-full object-contain transition-transform duration-300 group-hover:scale-105"
                   />

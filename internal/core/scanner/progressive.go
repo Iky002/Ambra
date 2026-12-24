@@ -1938,6 +1938,7 @@ func (s *Scanner) fetchMetadataFiltered(ctx context.Context, q plugins.MediaQuer
 	if len(providers) == 0 {
 		return nil
 	}
+	q.ProviderIDs = cloneStringMap(q.ProviderIDs)
 	var merged *plugins.MetadataResult
 	for _, p := range providers {
 		if localOnly != isLocalMetadataProvider(p) {
@@ -1949,13 +1950,14 @@ func (s *Scanner) fetchMetadataFiltered(ctx context.Context, q plugins.MediaQuer
 		}
 		if merged == nil {
 			cp := *res
+			cp.ProviderIDs = cloneStringMap(res.ProviderIDs)
 			if cp.ProviderIDs == nil {
 				cp.ProviderIDs = make(map[string]string)
 			}
 			merged = &cp
 			if len(merged.ProviderIDs) > 0 {
 				if q.ProviderIDs == nil {
-					q.ProviderIDs = make(map[string]string)
+					q.ProviderIDs = make(map[string]string, len(merged.ProviderIDs))
 				}
 				for k, v := range merged.ProviderIDs {
 					q.ProviderIDs[k] = v

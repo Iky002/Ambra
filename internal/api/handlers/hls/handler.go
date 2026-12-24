@@ -396,8 +396,12 @@ func (h *Handler) authorizeAndAcquireHLS(w http.ResponseWriter, r *http.Request,
 		if pol, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
 			userLimit = pol.SimultaneousStreamLimit
 		}
-		if limit := effectiveStreamLimit(globalLimit, userLimit); limit > 0 {
-			release, ok := h.mgr.TryAcquireStreamSlot(limit, transcode.SessionKey(*params))
+		if globalLimit > 0 || userLimit > 0 {
+			callerID, _ := h.callerIdentity(r)
+			if callerID == "" {
+				callerID = params.UserID
+			}
+			release, ok := h.mgr.TryAcquireStreamSlotForUser(transcode.SessionKey(*params), callerID, globalLimit, userLimit)
 			if !ok {
 				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
 				return nil, false
@@ -409,6 +413,12 @@ func (h *Handler) authorizeAndAcquireHLS(w http.ResponseWriter, r *http.Request,
 }
 
 func effectiveStreamLimit(globalLimit, userLimit int) int {
+	if globalLimit > 0 && userLimit > 0 {
+		if userLimit < globalLimit {
+			return userLimit
+		}
+		return globalLimit
+	}
 	if userLimit > 0 {
 		return userLimit
 	}
@@ -416,6 +426,12 @@ func effectiveStreamLimit(globalLimit, userLimit int) int {
 }
 
 func effectiveRemoteBitrateLimit(globalLimit, userLimit int) int {
+	if globalLimit > 0 && userLimit > 0 {
+		if userLimit < globalLimit {
+			return userLimit
+		}
+		return globalLimit
+	}
 	if userLimit > 0 {
 		return userLimit
 	}
@@ -534,7 +550,7 @@ func (h *Handler) handleMasterPlaylist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	params, strmErr := h.buildSessionParamsChecked(r, item, src, q)
+	params, effectiveSrc, strmErr := h.buildSessionParamsCheckedWithSource(r, item, src, q)
 	if strmErr != nil {
 		writeHLSSourceError(w, item, strmErr)
 		return
@@ -549,7 +565,7 @@ func (h *Handler) handleMasterPlaylist(w http.ResponseWriter, r *http.Request) {
 	}
 	defer releaseSlot()
 
-	width, height := extractVideoDimensions(src)
+	width, height := extractVideoDimensions(effectiveSrc)
 	if params.MaxWidth > 0 && (width == 0 || params.MaxWidth < width) {
 		width = params.MaxWidth
 	}
@@ -563,7 +579,7 @@ func (h *Handler) handleMasterPlaylist(w http.ResponseWriter, r *http.Request) {
 
 	token := resolveRequestToken(r, q)
 	preservedQuery := preserveQueryWithToken(r.URL.Query(), token)
-	subtitles := extractTextSubtitles(item, src, token)
+	subtitles := extractTextSubtitles(item, effectiveSrc, token)
 
 	var m3u8 string
 	if isABREnabled(q) &&
@@ -575,7 +591,7 @@ func (h *Handler) handleMasterPlaylist(w http.ResponseWriter, r *http.Request) {
 	} else {
 		m3u8 = transcode.BuildMasterPlaylist(transcode.PlaylistParams{
 			ItemID:           item.ID,
-			DurationTicks:    resolveRuntimeTicks(item, src),
+			DurationTicks:    resolveRuntimeTicks(item, effectiveSrc),
 			SegmentDuration:  params.SegmentDuration,
 			SegmentContainer: params.SegmentContainer,
 			Bandwidth:        bw,
@@ -636,7 +652,7 @@ func (h *Handler) handleMediaPlaylist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	params, strmErr := h.buildSessionParamsChecked(r, item, src, q)
+	params, effectiveSrc, strmErr := h.buildSessionParamsCheckedWithSource(r, item, src, q)
 	if strmErr != nil {
 		writeHLSSourceError(w, item, strmErr)
 		return
@@ -655,7 +671,10 @@ func (h *Handler) handleMediaPlaylist(w http.ResponseWriter, r *http.Request) {
 	}
 
 	token := resolveRequestToken(r, q)
-	effectiveTicks := resolveRuntimeTicks(item, src)
+	effectiveTicks := resolveRuntimeTicks(item, effectiveSrc)
+	if effectiveTicks <= 0 && params.DurationSec > 0 {
+		effectiveTicks = int64(params.DurationSec * float64(transcode.TicksPerSecond))
+	}
 	if params.StartTimeTicks > 0 && effectiveTicks > 0 {
 		if params.StartTimeTicks < effectiveTicks {
 			effectiveTicks -= params.StartTimeTicks
@@ -1568,6 +1587,11 @@ func (h *Handler) buildSessionParams(r *http.Request, item *sqlite.ItemRecord, s
 }
 
 func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRecord, src *sqlite.MediaSourceRecord, q httpx.Query) (transcode.SessionParams, error) {
+	params, _, err := h.buildSessionParamsCheckedWithSource(r, item, src, q)
+	return params, err
+}
+
+func (h *Handler) buildSessionParamsCheckedWithSource(r *http.Request, item *sqlite.ItemRecord, src *sqlite.MediaSourceRecord, q httpx.Query) (transcode.SessionParams, *sqlite.MediaSourceRecord, error) {
 	inputPath := item.Path
 	msID := item.ID
 	if src != nil {
@@ -1581,6 +1605,7 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 	origMediaPath := inputPath
 	allowLoopback := h != nil && h.allowLoopbackStrm
 	sessionAllowLoopback := false
+	sessionSubtitleAllowLoopback := false
 	var strmErr error
 	var inputHeaders map[string]string
 	// Resolve .strm file to its target URL for FFmpeg input
@@ -1824,7 +1849,7 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 			if !isSafeStrmURLWithOpts(subPath, subAllowLoopback) {
 				subPath = ""
 			} else if subAllowLoopback {
-				sessionAllowLoopback = true
+				sessionSubtitleAllowLoopback = true
 			}
 		} else {
 			validLocalSub := false
@@ -1892,7 +1917,8 @@ func (h *Handler) buildSessionParamsChecked(r *http.Request, item *sqlite.ItemRe
 		DurationSec:           float64(runtimeTicks) / float64(transcode.TicksPerSecond),
 		InputHeaders:          inputHeaders,
 		AllowLoopback:         sessionAllowLoopback,
-	}, strmErr
+		SubtitleAllowLoopback: sessionSubtitleAllowLoopback,
+	}, src, strmErr
 }
 
 func extractSourceVideoCodec(src *sqlite.MediaSourceRecord) string {

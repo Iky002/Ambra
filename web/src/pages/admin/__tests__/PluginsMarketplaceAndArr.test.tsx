@@ -173,4 +173,87 @@ describe('PluginsTab Marketplace & Arr Tests', () => {
       })
     })
   })
+
+  it('displays marketplace repository errors banner, submits Ed25519 public_keys, and invalidates marketplaceCatalog on uninstall', async () => {
+    const removablePlugin: PluginInfo = {
+      Id: 'ambra.wasm.anilist',
+      Name: 'AniList Metadata Scraper',
+      Version: '1.2.0',
+      Description: 'External WASM plugin',
+      Author: 'Ambra Community',
+      BuiltIn: false,
+      Enabled: true,
+      Priority: 10,
+      Kinds: ['metadata'],
+      Status: 'Active',
+    }
+    vi.spyOn(api, 'getPlugins').mockResolvedValue([removablePlugin])
+    vi.spyOn(api, 'getMarketplaceRepositories').mockResolvedValue(MOCK_REPOS)
+    vi.spyOn(api, 'getMarketplaceCatalog').mockResolvedValue({
+      ...MOCK_CATALOG,
+      errors: ['https://broken.example.com/catalog.json: 503 Service Unavailable'],
+    })
+    const addRepoSpy = vi.spyOn(api, 'addMarketplaceRepository').mockResolvedValue({
+      repository: {
+        id: 'repo-signed',
+        name: 'Signed Repo',
+        url: 'https://signed.dev/catalog.json',
+        enabled: true,
+        public_keys: ['keyA==', 'keyB=='],
+      },
+    })
+    const clientMod = await import('../../../api/client')
+    const embyFetchSpy = vi.spyOn(clientMod, 'embyFetch').mockResolvedValue(undefined)
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries')
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <PluginsTab />
+      </QueryClientProvider>,
+    )
+
+    await screen.findByText('AniList Metadata Scraper')
+
+    // Switch to Marketplace -> verify repo errors banner and Ed25519 public_keys submission
+    fireEvent.click(screen.getByRole('button', { name: /插件市场|Plugin Marketplace/i }))
+    const errorsBanner = await screen.findByTestId('marketplace-catalog-errors')
+    expect(errorsBanner).toHaveTextContent('503 Service Unavailable')
+
+    fireEvent.change(screen.getByPlaceholderText(/仓库名称|Repository name/i), {
+      target: { value: 'Signed Repo' },
+    })
+    fireEvent.change(screen.getByPlaceholderText(/catalog\.json/i), {
+      target: { value: 'https://signed.dev/catalog.json' },
+    })
+    fireEvent.change(screen.getByTestId('marketplace-repo-public-keys'), {
+      target: { value: 'keyA==\nkeyB==' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /添加仓库|Add Repository/i }))
+
+    await waitFor(() => {
+      expect(addRepoSpy).toHaveBeenCalledWith('Signed Repo', 'https://signed.dev/catalog.json', [
+        'keyA==',
+        'keyB==',
+      ])
+    })
+
+    // Switch back to Installed and uninstall plugin -> must invalidate both plugins & marketplaceCatalog
+    fireEvent.click(screen.getByRole('button', { name: /已安装插件|Installed Plugins/i }))
+    fireEvent.click(await screen.findByRole('button', { name: /卸载|Uninstall/i }))
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: /确认卸载|Uninstall|Confirm/i }))
+
+    await waitFor(() => {
+      expect(embyFetchSpy).toHaveBeenCalledWith(
+        '/emby/Plugins/ambra.wasm.anilist',
+        expect.objectContaining({ method: 'DELETE' }),
+      )
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['admin', 'plugins'] })
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['admin', 'marketplaceCatalog'] })
+    })
+  })
 })

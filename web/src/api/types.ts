@@ -241,6 +241,7 @@ export interface LiveTvChannelInfo {
   ChannelType?: string
   Type?: string
   ImageUrl?: string
+  LogoUrl?: string
   StreamUrl?: string
   IsHls?: boolean
   StreamFormat?: string
@@ -1071,6 +1072,7 @@ export interface Party {
   Name: string
   HostUserId?: string
   Members: string[]
+  MemberNames?: Record<string, string>
   IsPublic: boolean
   InviteCode?: string
   State: PartyState
@@ -1180,12 +1182,16 @@ export interface CloudMountUpsertPayload {
   username?: string
   password?: string
   token?: string
+  clear_password?: boolean
+  clear_token?: boolean
   local_strm_dir: string
   stream_url_prefix?: string
   allow_private_lan?: boolean
   extensions?: string[]
   delete_orphans?: boolean
 }
+
+export type CloudMountInput = CloudMountUpsertPayload
 
 export interface CloudMountBrowseEntry {
   name: string
@@ -1365,6 +1371,7 @@ export interface MarketplaceRepository {
   name: string
   url: string
   enabled: boolean
+  public_keys?: string[]
 }
 
 export interface MarketplaceCatalogPlugin {

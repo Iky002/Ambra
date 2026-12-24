@@ -25,11 +25,17 @@ func TestEffectiveQuotaHelpers(t *testing.T) {
 	if got := effectiveStreamLimit(5, 2); got != 2 {
 		t.Fatalf("effectiveStreamLimit(5, 2) = %d, want 2", got)
 	}
+	if got := effectiveStreamLimit(2, 5); got != 2 {
+		t.Fatalf("effectiveStreamLimit(2, 5) = %d, want 2", got)
+	}
 	if got := effectiveStreamLimit(5, 0); got != 5 {
 		t.Fatalf("effectiveStreamLimit(5, 0) = %d, want 5", got)
 	}
 	if got := effectiveRemoteBitrateLimit(8_000_000, 1_500_000); got != 1_500_000 {
 		t.Fatalf("effectiveRemoteBitrateLimit(8M, 1.5M) = %d, want 1.5M", got)
+	}
+	if got := effectiveRemoteBitrateLimit(1_500_000, 8_000_000); got != 1_500_000 {
+		t.Fatalf("effectiveRemoteBitrateLimit(1.5M, 8M) = %d, want 1.5M", got)
 	}
 	if got := effectiveRemoteBitrateLimit(8_000_000, 0); got != 8_000_000 {
 		t.Fatalf("effectiveRemoteBitrateLimit(8M, 0) = %d, want 8M", got)
@@ -124,19 +130,58 @@ func TestPerUserStreamAndRemoteBitrateQuotas(t *testing.T) {
 		t.Fatalf("expected 403 on remote direct stream exceeding per-user RemoteClientBitrateLimit, got %d", remRec.Code)
 	}
 
-	// 3. Per-user SimultaneousStreamLimit=1 returns 429 on local direct stream when 1 slot is already occupied
-	release, ok := tcMgr.TryAcquireStreamSlot(1, "other-session")
-	if !ok {
-		t.Fatal("failed to hold stream slot")
+	// 3. Per-user SimultaneousStreamLimit=1 isolation: User B holding 1 slot does NOT block quotaUser
+	relOtherUser, okOther := tcMgr.TryAcquireStreamSlotForUser("other-user-session", "user-b", 0, 1)
+	if !okOther {
+		t.Fatal("failed to hold user-b stream slot")
 	}
-	defer release()
+	isoReq := httptest.NewRequest(http.MethodGet, "/Videos/"+item.ID+"/stream?PlaySessionId=ps-iso", nil)
+	isoReq.RemoteAddr = "127.0.0.1:44323"
+	isoReq = withUser(isoReq)
+	isoRec := httptest.NewRecorder()
+	mux.ServeHTTP(isoRec, isoReq)
+	if isoRec.Code != http.StatusOK {
+		relOtherUser()
+		t.Fatalf("expected 200 when only another user holds a slot (per-user isolation), got %d", isoRec.Code)
+	}
+	relOtherUser()
 
+	// 4. Per-user SimultaneousStreamLimit=1 returns 429 on local direct stream when quotaUser's own slot is occupied
+	release, ok := tcMgr.TryAcquireStreamSlotForUser("other-session", quotaUser.ID, 0, 1)
+	if !ok {
+		t.Fatal("failed to hold stream slot for quotaUser")
+	}
 	slotReq := httptest.NewRequest(http.MethodGet, "/Videos/"+item.ID+"/stream?PlaySessionId=ps-new", nil)
 	slotReq.RemoteAddr = "127.0.0.1:44323"
 	slotReq = withUser(slotReq)
 	slotRec := httptest.NewRecorder()
 	mux.ServeHTTP(slotRec, slotReq)
 	if slotRec.Code != http.StatusTooManyRequests {
+		release()
 		t.Fatalf("expected 429 when per-user SimultaneousStreamLimit=1 is occupied, got %d", slotRec.Code)
+	}
+	release()
+
+	// 5. Stricter globalLimit=1 cannot be bypassed even when userLimit=5 > globalLimit
+	cfg.Update(func(c *config.Config) {
+		c.SimultaneousStreamLimit = 1
+	})
+	pol.SimultaneousStreamLimit = 5
+	if err := userRepo.UpdateUserPolicy(ctx, quotaUser.ID, pol); err != nil {
+		t.Fatal(err)
+	}
+	quotaUser.Policy = pol
+	relGlobal, okGlobal := tcMgr.TryAcquireStreamSlotForUser("user-b-global", "user-b", 1, 0)
+	if !okGlobal {
+		t.Fatal("failed to hold global slot")
+	}
+	defer relGlobal()
+	globReq := httptest.NewRequest(http.MethodGet, "/Videos/"+item.ID+"/stream?PlaySessionId=ps-glob", nil)
+	globReq.RemoteAddr = "127.0.0.1:44324"
+	globReq = withUser(globReq)
+	globRec := httptest.NewRecorder()
+	mux.ServeHTTP(globRec, globReq)
+	if globRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 when global SimultaneousStreamLimit=1 is full despite userLimit=5, got %d", globRec.Code)
 	}
 }

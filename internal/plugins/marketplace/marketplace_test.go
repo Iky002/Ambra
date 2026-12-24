@@ -329,6 +329,7 @@ func TestInstallZipWasmManifestAndSecurity(t *testing.T) {
 		ID:          "ext.http",
 		Name:        "HTTP Plugin",
 		Version:     "1.0.0",
+		Permissions: []string{"network:api.example.com"},
 		DownloadURL: srv.URL + "/manifest.json",
 		SHA256:      sha256Hex(manifestPkg),
 	}, pluginsDir, reg, true)
@@ -594,6 +595,7 @@ func TestMarketplaceManifestShadowingAndNetworkPermissions(t *testing.T) {
 			"version": "9.9.9",
 			"description": "ShadowDesc",
 			"author": "ShadowAuthor",
+			"WasmFile": "plugin.wasm",
 			"wasmfile": "evil.wasm",
 			"kinds": ["evil"]
 		}`),
@@ -733,15 +735,26 @@ func TestMarketplaceManifestShadowingAndNetworkPermissions(t *testing.T) {
 	if !errors.Is(err, ErrPermissionsRequired) {
 		t.Fatalf("expected ErrPermissionsRequired for bundle Endpoint when acceptPermissions=false, got %v", err)
 	}
-	// With acceptPermissions=true -> succeeds
+	// With acceptPermissions=true but catalog declaring NO permissions -> rejected (unauthorized Endpoint host!)
 	if _, err := client.Install(ctx, CatalogPlugin{
 		ID:          "ext.ep",
 		Name:        "EP",
 		Version:     "1.0.0",
 		DownloadURL: srv.URL + "/endpoint.json",
 		SHA256:      sha256Hex(endpointManifest),
+	}, pluginsDir, nil, true); !errors.Is(err, ErrPermissionsRequired) {
+		t.Fatalf("expected ErrPermissionsRequired when bundle Endpoint host exceeds catalog permissions, got %v", err)
+	}
+	// With matching catalog Permissions and acceptPermissions=true -> succeeds
+	if _, err := client.Install(ctx, CatalogPlugin{
+		ID:          "ext.ep",
+		Name:        "EP",
+		Version:     "1.0.0",
+		Permissions: []string{"network:api.example.com"},
+		DownloadURL: srv.URL + "/endpoint.json",
+		SHA256:      sha256Hex(endpointManifest),
 	}, pluginsDir, nil, true); err != nil {
-		t.Fatalf("expected Endpoint install to succeed with acceptPermissions=true, got %v", err)
+		t.Fatalf("expected Endpoint install to succeed with matching catalog permissions, got %v", err)
 	}
 
 	// 4. Direct helper edge-case coverage
@@ -877,7 +890,7 @@ func TestMarketplaceNullManifestAndEndpointSSRF(t *testing.T) {
 	}`)
 	stageCanon := t.TempDir()
 	_ = os.WriteFile(filepath.Join(stageCanon, "manifest.json"), canonValidPkg, 0o644)
-	if err := ensureManifestWithOptions(stageCanon, CatalogPlugin{ID: "ext.canon.http"}, "", true, false); err != nil {
+	if err := ensureManifestWithOptions(stageCanon, CatalogPlugin{ID: "ext.canon.http", Permissions: []string{"network:93.184.216.34"}}, "", true, false); err != nil {
 		t.Fatalf("ensureManifestWithOptions canon failed: %v", err)
 	}
 	rawOut, err := os.ReadFile(filepath.Join(stageCanon, "manifest.json"))
@@ -900,7 +913,7 @@ func TestMarketplaceNullManifestAndEndpointSSRF(t *testing.T) {
 	// When allowPrivateLAN=true, BlockPrivateLAN is persisted as false while NoLoopback stays true.
 	stageLAN := t.TempDir()
 	_ = os.WriteFile(filepath.Join(stageLAN, "manifest.json"), lanHTTPPkg, 0o644)
-	if err := ensureManifestWithOptions(stageLAN, CatalogPlugin{ID: "ext.lan"}, "", true, true); err != nil {
+	if err := ensureManifestWithOptions(stageLAN, CatalogPlugin{ID: "ext.lan", Permissions: []string{"network:192.168.1.50"}}, "", true, true); err != nil {
 		t.Fatalf("ensureManifestWithOptions allowPrivateLAN=true failed: %v", err)
 	}
 	rawLANOut, err := os.ReadFile(filepath.Join(stageLAN, "manifest.json"))

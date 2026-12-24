@@ -121,10 +121,13 @@ function getProgramProgress(startIso?: string, endIso?: string, nowMs = Date.now
 }
 
 export function LiveTvPage() {
-  const { isAdmin, user } = useAuth()
+  const { isAdmin, user, userLoading } = useAuth()
   const { pause: pauseGlobalAudio } = useAudioPlayer()
   const pauseGlobalAudioRef = useRef(pauseGlobalAudio)
   pauseGlobalAudioRef.current = pauseGlobalAudio
+  const canAccessLiveTv = Boolean(
+    user?.Policy?.IsAdministrator || user?.Policy?.EnableLiveTvAccess,
+  )
   const canManageLiveTv = isAdmin || Boolean(user?.Policy?.EnableLiveTvManagement)
   const { t } = useI18n()
   const tRef = useRef(t)
@@ -183,6 +186,7 @@ export function LiveTvPage() {
   } = useQuery({
     queryKey: ['liveTv', 'channels'],
     queryFn: () => api.getLiveTvChannels(5000),
+    enabled: canAccessLiveTv,
   })
 
   const channels = useMemo(() => channelsData?.Items || [], [channelsData])
@@ -245,7 +249,7 @@ export function LiveTvPage() {
       const limit = Math.max(2000, channels.length * Math.ceil((spanHours / 24) * 16))
       return api.getLiveTvPrograms(undefined, limit, { minEndDate, maxStartDate })
     },
-    enabled: channels.length > 0,
+    enabled: canAccessLiveTv && channels.length > 0,
     placeholderData: keepPreviousData,
     staleTime: 60_000,
   })
@@ -261,7 +265,7 @@ export function LiveTvPage() {
   } = useQuery({
     queryKey: ['liveTv', 'timers'],
     queryFn: () => api.getLiveTvTimers(),
-    enabled: activeSubTab === 'timers' || channels.length > 0,
+    enabled: canAccessLiveTv && (activeSubTab === 'timers' || channels.length > 0),
   })
 
   const timers = useMemo(() => timersData?.Items || [], [timersData])
@@ -280,7 +284,7 @@ export function LiveTvPage() {
   } = useQuery({
     queryKey: ['liveTv', 'recordings'],
     queryFn: () => api.getLiveTvRecordings(),
-    enabled: activeSubTab === 'recordings',
+    enabled: canAccessLiveTv && activeSubTab === 'recordings',
   })
 
   const recordings = useMemo(() => recordingsData?.Items || [], [recordingsData])
@@ -294,7 +298,8 @@ export function LiveTvPage() {
   } = useQuery({
     queryKey: ['liveTv', 'seriesTimers'],
     queryFn: () => api.getSeriesTimers(),
-    enabled: activeSubTab === 'seriesTimers' || (canManageLiveTv && channels.length > 0),
+    enabled:
+      canAccessLiveTv && (activeSubTab === 'seriesTimers' || (canManageLiveTv && channels.length > 0)),
   })
 
   const seriesTimers = useMemo(() => seriesTimersData?.Items || [], [seriesTimersData])
@@ -312,7 +317,7 @@ export function LiveTvPage() {
   const { data: listingProvidersData, isLoading: listingProvidersLoading } = useQuery({
     queryKey: ['liveTv', 'listingProviders'],
     queryFn: () => api.getListingProviders(),
-    enabled: activeSubTab === 'mappings' && canManageLiveTv && isAdmin,
+    enabled: canAccessLiveTv && activeSubTab === 'mappings' && canManageLiveTv && isAdmin,
   })
 
   const listingProviders = useMemo(() => listingProvidersData || [], [listingProvidersData])
@@ -340,7 +345,10 @@ export function LiveTvPage() {
     queryKey: ['liveTv', 'channelMappings', queryMappingProviderId],
     queryFn: () => api.getChannelMappings(queryMappingProviderId),
     enabled:
-      activeSubTab === 'mappings' && canManageLiveTv && !effectiveListingProvidersLoading,
+      canAccessLiveTv &&
+      activeSubTab === 'mappings' &&
+      canManageLiveTv &&
+      !effectiveListingProvidersLoading,
   })
   const mappingsLoading = effectiveListingProvidersLoading || mappingsQueryLoading
 
@@ -688,9 +696,6 @@ export function LiveTvPage() {
           upcoming.push(prog)
         }
       }
-      if (!current && sorted.length > 0 && upcoming.length === 0) {
-        current = sorted[0]
-      }
       map.set(chId, { current, upcoming })
     }
 
@@ -1014,6 +1019,41 @@ export function LiveTvPage() {
       }
     }
   }, [shouldUseRecordingHls, playingRecording])
+
+  if (userLoading) {
+    return (
+      <div className="flex min-h-[50vh] items-center justify-center">
+        <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
+      </div>
+    )
+  }
+
+  if (!canAccessLiveTv) {
+    return (
+      <div
+        data-testid="livetv-access-denied"
+        className="mx-auto max-w-2xl px-4 py-16 text-center"
+      >
+        <div className="rounded-2xl border border-white/10 bg-white/[0.02] p-10">
+          <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-red-500/15 text-red-400 ring-1 ring-red-500/30">
+            <AlertCircle className="h-7 w-7" />
+          </div>
+          <h1 className="text-lg font-semibold text-white">
+            {t('liveTvUi.accessDeniedTitle')}
+          </h1>
+          <p className="mt-2 text-xs leading-relaxed text-zinc-400">
+            {t('liveTvUi.accessDeniedDesc')}
+          </p>
+          <Link
+            to="/"
+            className="mt-6 inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-5 py-2.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-400"
+          >
+            {t('auth.backHome')}
+          </Link>
+        </div>
+      </div>
+    )
+  }
 
   if (channelsLoading) {
     return (

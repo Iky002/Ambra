@@ -187,7 +187,10 @@ func runAutoDownloadSubtitles(
 					}
 				}
 			} else {
-				mediaPath = rec.Path
+				mediaPath = strings.TrimSpace(rec.Path)
+			}
+			if msID == "" && mediaPath == "" {
+				continue
 			}
 
 			if opts.SkipIfEmbeddedSubtitlesPresent && hasEmbeddedSub {
@@ -301,9 +304,13 @@ func runAutoDownloadSubtitles(
 					if subLang == "" {
 						subLang = "und"
 					}
-					if saveErr := persistAutoDownloadedSubtitle(ctx, store, cfg, rec.ID, msID, subLang, format, dlRes.Content); saveErr != nil {
+					resolvedMSID, saveErr := persistAutoDownloadedSubtitle(ctx, store, cfg, rec, msID, subLang, format, dlRes.Content)
+					if saveErr != nil {
 						slog.Warn("auto-subtitle: failed to persist subtitle", "item_id", rec.ID, "error", saveErr)
 						continue
+					}
+					if resolvedMSID != "" {
+						msID = resolvedMSID
 					}
 					downloaded = true
 					break
@@ -384,34 +391,56 @@ func persistAutoDownloadedSubtitle(
 	ctx context.Context,
 	store *sqlite.Store,
 	cfg *config.Config,
-	itemID, mediaSourceID, lang, format string,
+	rec *sqlite.ItemRecord,
+	mediaSourceID, lang, format string,
 	content []byte,
-) error {
-	cacheDir := filepath.Join(os.TempDir(), "ambra-subtitles", itemID)
-	if cfg != nil && strings.TrimSpace(cfg.SubtitleCacheDir()) != "" {
-		cacheDir = filepath.Join(cfg.SubtitleCacheDir(), "downloaded", itemID)
+) (string, error) {
+	if rec == nil || strings.TrimSpace(rec.ID) == "" {
+		return "", fmt.Errorf("missing item record for auto-downloaded subtitle")
 	}
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		return err
-	}
-	destPath := filepath.Join(cacheDir, fmt.Sprintf("%s.%s.%s", itemID, lang, format))
-	tmpPath := destPath + ".tmp." + guid.New()[:8]
-	if err := os.WriteFile(tmpPath, content, 0o644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
+	itemID := rec.ID
 	if mediaSourceID == "" {
 		_ = store.Reader.QueryRowContext(ctx,
 			`SELECT id FROM item_media_sources WHERE item_id = ? ORDER BY rowid ASC LIMIT 1`,
 			itemID,
 		).Scan(&mediaSourceID)
 	}
+	needCreateMediaSource := false
+	var msName, msPath, msContainer string
 	if mediaSourceID == "" {
+		msPath = strings.TrimSpace(rec.Path)
+		if msPath == "" {
+			return "", nil
+		}
 		mediaSourceID = itemID
+		msName = strings.TrimSpace(rec.Name)
+		if msName == "" {
+			msName = strings.TrimSuffix(filepath.Base(msPath), filepath.Ext(msPath))
+		}
+		msContainer = strings.TrimSpace(rec.Container)
+		if msContainer == "" {
+			msContainer = strings.TrimPrefix(strings.ToLower(filepath.Ext(msPath)), ".")
+		}
+		needCreateMediaSource = true
 	}
+
+	cacheDir := filepath.Join(os.TempDir(), "ambra-subtitles", itemID)
+	if cfg != nil && strings.TrimSpace(cfg.SubtitleCacheDir()) != "" {
+		cacheDir = filepath.Join(cfg.SubtitleCacheDir(), "downloaded", itemID)
+	}
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		return "", err
+	}
+	destPath := filepath.Join(cacheDir, fmt.Sprintf("%s.%s.%s", itemID, lang, format))
+	tmpPath := destPath + ".tmp." + guid.New()[:8]
+	if err := os.WriteFile(tmpPath, content, 0o644); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+
 	cls := scanner.ClassifySubtitle(filepath.Base(destPath), format)
 	streamLang := lang
 	if cls.Language != "" && cls.Language != "und" {
@@ -419,18 +448,22 @@ func persistAutoDownloadedSubtitle(
 	}
 	tx, err := store.Writer.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer func() { _ = tx.Rollback() }()
-	_, _ = tx.ExecContext(ctx, `
-		INSERT OR IGNORE INTO item_media_sources (id, item_id, name, path, protocol, container)
-		VALUES (?, ?, '', '', 'File', '')`, mediaSourceID, itemID)
+	if needCreateMediaSource {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO item_media_sources (id, item_id, name, path, protocol, container)
+			VALUES (?, ?, ?, ?, 'File', ?)`, mediaSourceID, itemID, msName, msPath, msContainer); err != nil {
+			return "", err
+		}
+	}
 	var maxIdx int
 	if err := tx.QueryRowContext(ctx,
 		`SELECT COALESCE(MAX(stream_index), -1) FROM item_media_streams WHERE item_id = ?`,
 		itemID,
 	).Scan(&maxIdx); err != nil {
-		return err
+		return "", err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO item_media_streams (
@@ -441,7 +474,10 @@ func persistAutoDownloadedSubtitle(
 		mediaSourceID, itemID, maxIdx+1, format, streamLang, cls.SubVariant,
 		cls.DisplayTitle, filepath.Base(destPath), destPath,
 	); err != nil {
-		return err
+		return "", err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return mediaSourceID, nil
 }

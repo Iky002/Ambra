@@ -378,4 +378,116 @@ func TestHandler_SyncInProgressConflict(t *testing.T) {
 	}
 }
 
+func TestHandler_ClearSecretsAndPreserveOmittedFieldsOnEdit(t *testing.T) {
+	mux, _ := setupHandlerTest(t)
+	strmDir := filepath.Join(t.TempDir(), "strm-edit")
+
+	// 1. Create mount with non-default optional fields and secrets.
+	createPayload := map[string]any{
+		"name":              "Public WebDAV",
+		"provider":          "webdav",
+		"enabled":           true,
+		"base_url":          "https://dav.example.com/root",
+		"remote_path":       "/movies",
+		"username":          "alice",
+		"password":          "secret-pass",
+		"token":             "secret-tok",
+		"local_strm_dir":    strmDir,
+		"stream_url_prefix": "https://cdn.example.com/stream",
+		"allow_private_lan": false,
+		"delete_orphans":    false,
+		"extensions":        []string{".mkv", ".mp4"},
+	}
+	rec := doReq(t, mux, http.MethodPost, "/api/admin/cloud-mounts", "admin", createPayload)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST create: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var created corecloud.MountConfig
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode created: %v", err)
+	}
+	if created.Password != corecloud.MaskedSecret || created.Token != corecloud.MaskedSecret {
+		t.Fatalf("expected masked secrets on create, got %+v", created)
+	}
+	if created.AllowPrivateLAN || created.DeleteOrphans {
+		t.Fatalf("expected allow_private_lan=false & delete_orphans=false, got %+v", created)
+	}
+	if created.StreamURLPrefix != "https://cdn.example.com/stream" {
+		t.Fatalf("expected stream_url_prefix preserved on create, got %q", created.StreamURLPrefix)
+	}
+	if len(created.Extensions) != 2 || created.Extensions[0] != ".mkv" || created.Extensions[1] != ".mp4" {
+		t.Fatalf("expected custom extensions [.mkv .mp4], got %v", created.Extensions)
+	}
+
+	// 2. Edit mount omitting stream_url_prefix, extensions, allow_private_lan, delete_orphans -> all preserved!
+	editOmitted := map[string]any{
+		"id":             created.ID,
+		"name":           "Public WebDAV Renamed",
+		"provider":       "webdav",
+		"enabled":        true,
+		"base_url":       "https://dav.example.com/root",
+		"remote_path":    "/movies",
+		"username":       "alice",
+		"local_strm_dir": strmDir,
+	}
+	rec = doReq(t, mux, http.MethodPost, "/api/admin/cloud-mounts", "admin", editOmitted)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST edit omitted: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var edited corecloud.MountConfig
+	if err := json.Unmarshal(rec.Body.Bytes(), &edited); err != nil {
+		t.Fatalf("decode edited: %v", err)
+	}
+	if edited.Name != "Public WebDAV Renamed" {
+		t.Fatalf("expected renamed mount, got %q", edited.Name)
+	}
+	if edited.AllowPrivateLAN || edited.DeleteOrphans {
+		t.Fatalf("omitted allow_private_lan/delete_orphans must preserve false, got allow=%v del=%v", edited.AllowPrivateLAN, edited.DeleteOrphans)
+	}
+	if edited.StreamURLPrefix != "https://cdn.example.com/stream" {
+		t.Fatalf("omitted stream_url_prefix must be preserved, got %q", edited.StreamURLPrefix)
+	}
+	if len(edited.Extensions) != 2 || edited.Extensions[0] != ".mkv" || edited.Extensions[1] != ".mp4" {
+		t.Fatalf("omitted extensions must be preserved, got %v", edited.Extensions)
+	}
+	if edited.Password != corecloud.MaskedSecret || edited.Token != corecloud.MaskedSecret {
+		t.Fatalf("secrets must remain preserved when clear flags are omitted, got pass=%q tok=%q", edited.Password, edited.Token)
+	}
+
+	// 3. Edit mount with clear_password=true, clear_token=true, explicit empty stream_url_prefix, and new extensions.
+	editClear := map[string]any{
+		"id":                created.ID,
+		"name":              "Public WebDAV Cleared",
+		"provider":          "webdav",
+		"enabled":           true,
+		"base_url":          "https://dav.example.com/root",
+		"remote_path":       "/movies",
+		"username":          "alice",
+		"clear_password":    true,
+		"clear_token":       true,
+		"local_strm_dir":    strmDir,
+		"stream_url_prefix": "",
+		"extensions":        []string{".ts"},
+	}
+	rec = doReq(t, mux, http.MethodPost, "/api/admin/cloud-mounts", "admin", editClear)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST edit clear: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var cleared corecloud.MountConfig
+	if err := json.Unmarshal(rec.Body.Bytes(), &cleared); err != nil {
+		t.Fatalf("decode cleared: %v", err)
+	}
+	if cleared.Password != "" || cleared.Token != "" {
+		t.Fatalf("expected password and token cleared, got pass=%q tok=%q", cleared.Password, cleared.Token)
+	}
+	if cleared.StreamURLPrefix != "" {
+		t.Fatalf("expected explicit empty stream_url_prefix to clear prefix, got %q", cleared.StreamURLPrefix)
+	}
+	if len(cleared.Extensions) != 1 || cleared.Extensions[0] != ".ts" {
+		t.Fatalf("expected updated extensions [.ts], got %v", cleared.Extensions)
+	}
+	if cleared.AllowPrivateLAN || cleared.DeleteOrphans {
+		t.Fatalf("expected still-omitted booleans preserved as false, got allow=%v del=%v", cleared.AllowPrivateLAN, cleared.DeleteOrphans)
+	}
+}
 

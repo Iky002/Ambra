@@ -255,6 +255,31 @@ func (h *Handler) resolveBookItem(w http.ResponseWriter, r *http.Request) (*reso
 			httpx.Error(w, http.StatusForbidden, "book path escapes library root")
 			return nil, false
 		}
+	} else {
+		libs, libErr := h.repo.ListLibraries(r.Context())
+		if libErr != nil {
+			httpx.Error(w, http.StatusForbidden, "book path escapes library root")
+			return nil, false
+		}
+		contained := false
+		allowed := false
+		for _, lib := range libs {
+			if len(lib.Paths) > 0 && isWithinLibraryPaths(resolvedPath, lib.Paths) {
+				contained = true
+				if isAdmin || pol == nil || h.repo.CanUserAccessLibrary(r.Context(), *pol, lib.ID) {
+					allowed = true
+					break
+				}
+			}
+		}
+		if !contained {
+			httpx.Error(w, http.StatusForbidden, "book path escapes library root")
+			return nil, false
+		}
+		if !allowed {
+			httpx.Error(w, http.StatusForbidden, "access denied")
+			return nil, false
+		}
 	}
 
 	return &resolvedBook{

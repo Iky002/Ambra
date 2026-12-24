@@ -754,3 +754,158 @@ func TestPartyJoinTOCTOUAndPlaystateWSMemberScrubbing(t *testing.T) {
 		t.Fatalf("expected restricted kid member to receive Playstate with scrubbed ItemId=\"\", got %+v", kidPlay)
 	}
 }
+
+func TestPartyMemberNamesAndPurgeUserHostTransferWS(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	cfg, err := config.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := sqlite.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	userRepo := sqlite.NewUserRepo(st)
+	bus := eventbus.New()
+	authSvc := auth.NewService(userRepo, cfg)
+	t.Cleanup(authSvc.Close)
+	sessMgr := session.NewManager(userRepo, cfg, bus)
+	wsHub := ws.NewHub(authSvc, sessMgr, bus)
+	t.Cleanup(wsHub.Close)
+
+	alice, err := authSvc.CreateUser(ctx, "AliceHost", "pass1234", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, err := authSvc.CreateUser(ctx, "BobMember", "pass1234", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobAuth, err := authSvc.AuthenticateByName(ctx, "BobMember", "pass1234", "", auth.ClientInfo{DeviceID: "bob-dev", Client: "Web"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := New(st, cfg, userRepo, bus)
+	h.SetWSHub(wsHub)
+	t.Cleanup(h.Close)
+
+	authMW := middleware.NewAuth(authSvc, sessMgr)
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, AuthFuncs{
+		RequireAuth:  authMW.RequireAuth,
+		RequireAdmin: authMW.RequireAdmin,
+	})
+	mux.Handle("/embywebsocket", wsHub)
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/embywebsocket?api_key=" + bobAuth.AccessToken + "&deviceId=bob-dev"
+	dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer dialCancel()
+	wsConn, _, err := websocket.Dial(dialCtx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer wsConn.Close(websocket.StatusNormalClosure, "done")
+	{
+		initCtx, initCancel := context.WithTimeout(ctx, 2*time.Second)
+		var initMsg ws.Message
+		if err := wsjson.Read(initCtx, wsConn, &initMsg); err != nil {
+			initCancel()
+			t.Fatalf("read initial ws greeting: %v", err)
+		}
+		initCancel()
+	}
+
+	readWSMsg := func() ws.Message {
+		t.Helper()
+		for {
+			rCtx, rCancel := context.WithTimeout(ctx, 2*time.Second)
+			var msg ws.Message
+			err := wsjson.Read(rCtx, wsConn, &msg)
+			rCancel()
+			if err != nil {
+				t.Fatalf("read ws json: %v", err)
+			}
+			if msg.MessageType == "ForceKeepAlive" || msg.MessageType == "KeepAlive" {
+				continue
+			}
+			return msg
+		}
+	}
+
+	aliceAC := &middleware.AuthContext{User: alice}
+	bobAC := &middleware.AuthContext{User: bob}
+
+	// 1. Alice creates a party -> MemberNames hydrated with AliceHost
+	createRec := doAuthReq(t, mux, aliceAC, http.MethodPost, "/Parties", map[string]any{
+		"Name":     "Movie Night",
+		"IsPublic": true,
+	})
+	if createRec.Code != http.StatusOK {
+		t.Fatalf("create party failed: %d %s", createRec.Code, createRec.Body.String())
+	}
+	var created Party
+	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.MemberNames[alice.ID] != "AliceHost" {
+		t.Fatalf("expected MemberNames[%s]=AliceHost on create, got %+v", alice.ID, created.MemberNames)
+	}
+
+	// 2. Bob joins -> both HTTP response and GET /Parties/Info hydrate AliceHost and BobMember
+	joinRec := doAuthReq(t, mux, bobAC, http.MethodPost, "/Parties/"+created.Id+"/Join", nil)
+	if joinRec.Code != http.StatusOK {
+		t.Fatalf("bob join failed: %d %s", joinRec.Code, joinRec.Body.String())
+	}
+	var joined Party
+	if err := json.Unmarshal(joinRec.Body.Bytes(), &joined); err != nil {
+		t.Fatal(err)
+	}
+	if joined.MemberNames[alice.ID] != "AliceHost" || joined.MemberNames[bob.ID] != "BobMember" {
+		t.Fatalf("expected hydrated MemberNames on join, got %+v", joined.MemberNames)
+	}
+	joinWS := readWSMsg()
+	if joinWS.MessageType != "PartyUpdated" {
+		t.Fatalf("expected PartyUpdated WS on join, got %+v", joinWS)
+	}
+
+	infoRec := doAuthReq(t, mux, bobAC, http.MethodGet, "/Parties/Info", nil)
+	if infoRec.Code != http.StatusOK {
+		t.Fatalf("GET /Parties/Info status=%d", infoRec.Code)
+	}
+	var infoResp struct {
+		InParty bool  `json:"InParty"`
+		Party   Party `json:"Party"`
+	}
+	if err := json.Unmarshal(infoRec.Body.Bytes(), &infoResp); err != nil {
+		t.Fatal(err)
+	}
+	if !infoResp.InParty || infoResp.Party.MemberNames[alice.ID] != "AliceHost" || infoResp.Party.MemberNames[bob.ID] != "BobMember" {
+		t.Fatalf("expected hydrated MemberNames on /Parties/Info, got %+v", infoResp)
+	}
+
+	// 3. PurgeUser(alice.ID) transfers host to Bob via selectNextHostLocked and broadcasts PartyUpdated over WS
+	h.PurgeUser(ctx, alice.ID)
+
+	purgeWS := readWSMsg()
+	if purgeWS.MessageType != "PartyUpdated" {
+		t.Fatalf("expected PartyUpdated WS on PurgeUser, got %+v", purgeWS)
+	}
+	rawData, _ := json.Marshal(purgeWS.Data)
+	var wsParty Party
+	if err := json.Unmarshal(rawData, &wsParty); err != nil {
+		t.Fatal(err)
+	}
+	if wsParty.HostUserId != bob.ID || len(wsParty.Members) != 1 || wsParty.Members[0] != bob.ID {
+		t.Fatalf("expected host transferred to Bob (%s) and Alice removed, got %+v", bob.ID, wsParty)
+	}
+	if wsParty.MemberNames[bob.ID] != "BobMember" {
+		t.Fatalf("expected hydrated MemberNames on PurgeUser WS payload, got %+v", wsParty.MemberNames)
+	}
+}
+

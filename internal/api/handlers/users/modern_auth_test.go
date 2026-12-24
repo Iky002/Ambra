@@ -529,7 +529,7 @@ func TestModernAuth_OIDCFullFlow(t *testing.T) {
 		t.Fatalf("expected 302 from OIDCLogin, got %d: %s", rec.Code, rec.Body.String())
 	}
 	sessCookie := extractOIDCSessionCookie(t, rec)
-	if !sessCookie.HttpOnly || !sessCookie.Secure || sessCookie.SameSite != http.SameSiteLaxMode || sessCookie.Path != "/" || sessCookie.MaxAge != 300 {
+	if !sessCookie.HttpOnly || !sessCookie.Secure || sessCookie.SameSite != http.SameSiteLaxMode || sessCookie.Path != "/" || sessCookie.MaxAge != oidcSessionCookieMax {
 		t.Fatalf("unexpected OIDC session cookie attributes: %+v", sessCookie)
 	}
 	loc, err := url.Parse(rec.Header().Get("Location"))
@@ -869,7 +869,7 @@ func TestModernAuth_EdgeCasesAndEviction(t *testing.T) {
 	if _, ok := env.handler.consumeOIDCState("expired-st", "tok", now); ok {
 		t.Fatal("expected expired OIDC state to be rejected")
 	}
-	env.handler.storeOIDCExchangeCode("expired-code", "tok", &dto.AuthenticationResult{}, now.Add(-2*oidcExchangeTTL))
+	env.handler.storeOIDCExchangeCode("expired-code", "tok", env.viewer.ID, auth.ClientInfo{}, now.Add(-2*oidcExchangeTTL))
 	if _, ok := env.handler.consumeOIDCExchangeCode("expired-code", "tok", now); ok {
 		t.Fatal("expected expired OIDC exchange code to be rejected")
 	}
@@ -887,7 +887,8 @@ func TestModernAuth_EdgeCasesAndEviction(t *testing.T) {
 		env.handler.storeOIDCExchangeCode(
 			"ex-"+string(rune('a'+i%26))+"-"+time.Unix(int64(i), 0).UTC().Format("150405"),
 			"tok",
-			&dto.AuthenticationResult{},
+			env.viewer.ID,
+			auth.ClientInfo{},
 			now.Add(time.Duration(i)*time.Millisecond),
 		)
 	}

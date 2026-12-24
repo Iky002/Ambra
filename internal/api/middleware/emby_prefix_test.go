@@ -370,3 +370,100 @@ func TestEmbyPrefixBackupsUpdates2FAAndTrending(t *testing.T) {
 	}
 }
 
+func TestEmbyPrefixAmbraSegmentsAndContextSensitiveRules(t *testing.T) {
+	mux := http.NewServeMux()
+	echo := func(label string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(label + ":" + r.URL.Path))
+		}
+	}
+	mux.HandleFunc("POST /Cast/Play", echo("cast:play"))
+	mux.HandleFunc("POST /Cast/Devices/Manual", echo("cast:manual"))
+	mux.HandleFunc("GET /Cast/Stream/{Id}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("cast:stream:" + r.PathValue("Id") + ":" + r.URL.Path))
+	})
+	mux.HandleFunc("GET /Books/{Id}/Manifest", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("books:manifest:" + r.PathValue("Id") + ":" + r.URL.Path))
+	})
+	mux.HandleFunc("GET /Books/{Id}/Page/{Index}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("books:page:" + r.PathValue("Id") + ":" + r.PathValue("Index") + ":" + r.URL.Path))
+	})
+	mux.HandleFunc("GET /Books/{Id}/Resource/{Path...}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("books:res:" + r.PathValue("Id") + ":" + r.PathValue("Path")))
+	})
+	mux.HandleFunc("GET /Plugins/Marketplace/Repositories", echo("mp:repos"))
+	mux.HandleFunc("DELETE /Plugins/Marketplace/Repositories/{Id}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("mp:delrepo:" + r.PathValue("Id") + ":" + r.URL.Path))
+	})
+	mux.HandleFunc("GET /Plugins/Marketplace/Catalog", echo("mp:catalog"))
+	mux.HandleFunc("POST /Plugins/Marketplace/Install", echo("mp:install"))
+	mux.HandleFunc("POST /Plugins/{Id}/Uninstall", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("plug:uninstall:" + r.PathValue("Id") + ":" + r.URL.Path))
+	})
+	mux.HandleFunc("POST /Requests/{Id}/Approve", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("req:approve:" + r.PathValue("Id") + ":" + r.URL.Path))
+	})
+	mux.HandleFunc("POST /Requests/{Id}/Decline", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("req:decline:" + r.PathValue("Id") + ":" + r.URL.Path))
+	})
+	mux.HandleFunc("POST /Requests/SyncAvailable", echo("req:sync"))
+	mux.HandleFunc("POST /Requests/Arr/Test", echo("req:arr"))
+	mux.HandleFunc("GET /System/Info/Storage", echo("sys:storage"))
+	mux.HandleFunc("GET /Users/Prefix", echo("users:prefix"))
+	mux.HandleFunc("GET /System/Fonts/Fallback", echo("sys:fallback"))
+	mux.HandleFunc("POST /Encoding/FullSubtitleDeliveryEncode", echo("enc:fullsub"))
+	mux.HandleFunc("GET /Videos/{Id}/hls1/{PlaylistId}/init.mp4", echo("hls:init"))
+	mux.HandleFunc("GET /LiveTv/Channels/{Id}/Stream", echo("livetv:stream"))
+	mux.HandleFunc("GET /LiveTv/Channels/{Id}/hls/hls1/main/{Segment}", echo("livetv:hlsseg"))
+	mux.HandleFunc("GET /LiveTv/LiveRecordings/{Id}/stream", echo("livetv:recstream"))
+	mux.HandleFunc("GET /Dlna/{UuId}/stream/{Id}", echo("dlna:stream"))
+	mux.HandleFunc("GET /Videos/{Id}/stream", echo("video:stream"))
+	mux.HandleFunc("GET /Audio/{Id}/stream", echo("audio:stream"))
+	mux.HandleFunc("GET /Videos/{Id}/{MediaSourceId}/Attachments/{Index}/Stream", echo("video:attstream"))
+
+	handler := EmbyPrefixAndCase(mux)
+	cases := []struct {
+		method string
+		path   string
+		want   string
+	}{
+		{http.MethodPost, "/emby/cast/play", "cast:play:/Cast/Play"},
+		{http.MethodPost, "/emby/CAST/DEVICES/MANUAL", "cast:manual:/Cast/Devices/Manual"},
+		{http.MethodGet, "/emby/cast/stream/movies", "cast:stream:movies:/Cast/Stream/movies"},
+		{http.MethodGet, "/emby/books/movies/manifest", "books:manifest:movies:/Books/movies/Manifest"},
+		{http.MethodGet, "/emby/BOOKS/users/PAGE/2", "books:page:users:2:/Books/users/Page/2"},
+		{http.MethodGet, "/emby/books/movies/resource/OEBPS/images/cover.jpg", "books:res:movies:OEBPS/images/cover.jpg"},
+		{http.MethodGet, "/emby/plugins/marketplace/repositories", "mp:repos:/Plugins/Marketplace/Repositories"},
+		{http.MethodDelete, "/emby/plugins/marketplace/repositories/default", "mp:delrepo:default:/Plugins/Marketplace/Repositories/default"},
+		{http.MethodGet, "/emby/PLUGINS/MARKETPLACE/CATALOG", "mp:catalog:/Plugins/Marketplace/Catalog"},
+		{http.MethodPost, "/emby/plugins/marketplace/install", "mp:install:/Plugins/Marketplace/Install"},
+		{http.MethodPost, "/emby/plugins/movies/uninstall", "plug:uninstall:movies:/Plugins/movies/Uninstall"},
+		{http.MethodPost, "/emby/requests/req1/approve", "req:approve:req1:/Requests/req1/Approve"},
+		{http.MethodPost, "/emby/REQUESTS/req1/DECLINE", "req:decline:req1:/Requests/req1/Decline"},
+		{http.MethodPost, "/emby/requests/syncavailable", "req:sync:/Requests/SyncAvailable"},
+		{http.MethodPost, "/emby/requests/arr/test", "req:arr:/Requests/Arr/Test"},
+		{http.MethodGet, "/emby/system/info/storage", "sys:storage:/System/Info/Storage"},
+		{http.MethodGet, "/emby/users/prefix", "users:prefix:/Users/Prefix"},
+		{http.MethodGet, "/emby/system/fonts/fallback", "sys:fallback:/System/Fonts/Fallback"},
+		{http.MethodPost, "/emby/encoding/fullsubtitledeliveryencode", "enc:fullsub:/Encoding/FullSubtitleDeliveryEncode"},
+		{http.MethodGet, "/emby/videos/v1/HLS1/p1/INIT.MP4", "hls:init:/Videos/v1/hls1/p1/init.mp4"},
+		{http.MethodGet, "/emby/livetv/channels/ch1/stream", "livetv:stream:/LiveTv/Channels/ch1/Stream"},
+		{http.MethodGet, "/emby/LIVETV/CHANNELS/ch1/STREAM", "livetv:stream:/LiveTv/Channels/ch1/Stream"},
+		{http.MethodGet, "/emby/livetv/channels/ch1/HLS/HLS1/MAIN/seg0.ts", "livetv:hlsseg:/LiveTv/Channels/ch1/hls/hls1/main/seg0.ts"},
+		{http.MethodGet, "/emby/livetv/liverecordings/rec1/STREAM", "livetv:recstream:/LiveTv/LiveRecordings/rec1/stream"},
+		{http.MethodGet, "/emby/dlna/srv1/STREAM/item1", "dlna:stream:/Dlna/srv1/stream/item1"},
+		{http.MethodGet, "/emby/videos/v1/STREAM", "video:stream:/Videos/v1/stream"},
+		{http.MethodGet, "/emby/audio/a1/STREAM", "audio:stream:/Audio/a1/stream"},
+		{http.MethodGet, "/emby/videos/v1/ms1/attachments/0/stream", "video:attstream:/Videos/v1/ms1/Attachments/0/Stream"},
+	}
+
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != http.StatusOK || rec.Body.String() != tc.want {
+			t.Errorf("%s %s: got status=%d body=%q, want 200 %q", tc.method, tc.path, rec.Code, rec.Body.String(), tc.want)
+		}
+	}
+}
+
+

@@ -184,3 +184,58 @@ func TestRankingsSkipsLockedTagsAndDatelessTrendingRequiresRecentYear(t *testing
 		t.Fatalf("expected LockedFields=[Tags] item tags untouched, got %q", ltTags)
 	}
 }
+
+func TestSyncIfStaleAsync_CloseCancelsAndWaits(t *testing.T) {
+	store := openTestStore(t)
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+
+	svc := New(store, nil, Options{
+		InitialDelay: 10 * time.Millisecond,
+		DoubanURL:    "http://127.0.0.1:1",
+		IMDbURL:      "http://127.0.0.1:1",
+		TMDBTrendingFetcher: func(ctx context.Context) ([]ChartEntry, string, error) {
+			close(started)
+			<-ctx.Done()
+			close(canceled)
+			return nil, "", ctx.Err()
+		},
+		DoubanTrendingMovieFetcher: func(ctx context.Context) ([]ChartEntry, string, error) {
+			return nil, "", ctx.Err()
+		},
+		DoubanTrendingTVFetcher: func(ctx context.Context) ([]ChartEntry, string, error) {
+			return nil, "", ctx.Err()
+		},
+	})
+
+	// Launch with an un-canceled parent context; Close() alone must cancel and wait cleanly.
+	svc.SyncIfStaleAsync(context.Background(), time.Hour)
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SyncIfStaleAsync fetcher to start")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		svc.Close()
+		close(done)
+	}()
+
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected Close() to cancel SyncIfStaleAsync internal context")
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected Close() to return promptly after goroutine exits")
+	}
+
+	// After Close(), calling SyncIfStaleAsync again must be a no-op and Wait() must return immediately.
+	svc.SyncIfStaleAsync(context.Background(), time.Hour)
+	svc.Wait()
+}
+

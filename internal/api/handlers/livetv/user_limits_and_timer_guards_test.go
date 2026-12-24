@@ -282,4 +282,37 @@ func TestLiveTVAuditHardening_StreamLimitsAudioPolicyAndTimers(t *testing.T) {
 	if rec := postTimer("t-new", map[string]any{"Name": "After Cancel"}); rec.Code != http.StatusConflict {
 		t.Fatalf("Cancelled timer subsequent update expected 409, got %d body=%s", rec.Code, rec.Body.String())
 	}
+
+	// 6. Per-user SimultaneousStreamLimit isolation in Live TV:
+	//    User B (fullUser) holding 1 active stream MUST NOT block User A (limitUser, SimultaneousStreamLimit=1) when globalLimit=5!
+	relOther, okOther := h.tryAcquireLiveStreamSlot(withUser(httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/ch-1/Stream?PlaySessionId=s-other", nil), fullUser), "ch-1")
+	if !okOther {
+		t.Fatal("expected fullUser stream slot to succeed")
+	}
+	relLimitA, okLimitA := h.tryAcquireLiveStreamSlot(withUser(httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/ch-2/Stream?PlaySessionId=s-lim-a", nil), limitUser), "ch-2")
+	if !okLimitA {
+		relOther()
+		t.Fatal("expected limitUser (SimultaneousStreamLimit=1) to NOT be blocked by fullUser's active stream")
+	}
+	relLimitA()
+	relOther()
+
+	// 7. Stricter globalLimit=1 cannot be bypassed even when userLimit=5 > globalLimit.
+	cfg.Update(func(c *config.Config) {
+		c.SimultaneousStreamLimit = 1
+	})
+	limitPol.SimultaneousStreamLimit = 5
+	if err := userRepo.UpdateUserPolicy(ctx, limitUser.ID, limitPol); err != nil {
+		t.Fatal(err)
+	}
+	limitUser.Policy = limitPol
+	relGlobal, okGlobal := h.tryAcquireLiveStreamSlot(withUser(httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/ch-1/Stream?PlaySessionId=s-glob-b", nil), fullUser), "ch-1")
+	if !okGlobal {
+		t.Fatal("expected fullUser to acquire single global slot")
+	}
+	if _, okBypass := h.tryAcquireLiveStreamSlot(withUser(httptest.NewRequest(http.MethodGet, "/LiveTv/Channels/ch-2/Stream?PlaySessionId=s-glob-a", nil), limitUser), "ch-2"); okBypass {
+		relGlobal()
+		t.Fatal("expected userLimit=5 to NOT bypass stricter globalLimit=1")
+	}
+	relGlobal()
 }

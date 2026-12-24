@@ -316,8 +316,8 @@ func (h *Handler) prepareCatchupTranscodeSession(w http.ResponseWriter, r *http.
 		params, childQ := h.buildCatchupTranscodeParams(r, cand.ch, cand.catchupURL, start, end, cand.allowPrivateLAN)
 		sessKey := transcode.SessionKey(params)
 		releaseSlot := func() {}
-		if limit := h.effectiveStreamLimitForRequest(r, ""); limit > 0 {
-			rel, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, sessKey)
+		if slotUID, globalLimit, userLimit := h.streamLimitsForRequest(r, params.UserID); globalLimit > 0 || userLimit > 0 {
+			rel, allowed := h.transcodeMgr.TryAcquireStreamSlotForUser(sessKey, slotUID, globalLimit, userLimit)
 			if !allowed {
 				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
 				return nil, transcode.SessionParams{}, nil, nil, false
@@ -361,21 +361,58 @@ func (h *Handler) handleChannelCatchup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var streamUID string
+	if callerID, _, hasAuth := h.callerAuthInfo(r); hasAuth && callerID != "" {
+		streamUID = guid.Normalize(callerID)
+	}
+	streamTH := h.callerStreamTokenHash(r)
+	sessionIAT := now.Unix()
+	leaseTTL := h.leaseTTL
+	if leaseTTL <= 0 {
+		leaseTTL = defaultLiveStreamLeaseTTL
+	}
+
 	// Enforce TunerCount across active LiveTV streams and DVR recordings.
 	// Only fail over to alternate channels that have valid catchup config and URL.
+	// For HLS catchup URLs, acquire a sliding TTL "hls:" tuner lease matching signed sub-target refreshes.
 	releaseTuner := func() {}
+	var promoteTunerLease func() bool
 	if r.Method != http.MethodHead {
 		cands := h.catchupCandidates(ch, catchupURL, allowPrivateLAN, start, end, now)
 		acquired := false
 		for _, cand := range cands {
-			leaseID := "catchup:" + cand.ch.Id + ":" + guid.New()
-			if rel, ok := h.tryAcquireTunerLease(cand.ch.TunerHostId, leaseID, 0, false); ok {
-				ch = cand.ch
-				catchupURL = cand.catchupURL
-				allowPrivateLAN = cand.allowPrivateLAN
-				releaseTuner = rel
-				acquired = true
-				break
+			if isHLSStreamURLForHub(cand.catchupURL) {
+				hlsKey := "hls:" + cand.ch.Id + ":" + streamUID + ":" + strconv.FormatInt(sessionIAT, 10)
+				if _, ok := h.tryAcquireTunerLease(cand.ch.TunerHostId, hlsKey, leaseTTL, false); ok {
+					ch = cand.ch
+					catchupURL = cand.catchupURL
+					allowPrivateLAN = cand.allowPrivateLAN
+					releaseTuner = func() {}
+					promoteTunerLease = nil
+					acquired = true
+					break
+				}
+			} else {
+				leaseID := "catchup:" + cand.ch.Id + ":" + guid.New()
+				if rel, ok := h.tryAcquireTunerLease(cand.ch.TunerHostId, leaseID, 0, false); ok {
+					ch = cand.ch
+					catchupURL = cand.catchupURL
+					allowPrivateLAN = cand.allowPrivateLAN
+					releaseTuner = rel
+					tunerHostID := cand.ch.TunerHostId
+					candChID := cand.ch.Id
+					syncLeaseKey := leaseID
+					promoteTunerLease = func() bool {
+						hlsKey := "hls:" + candChID + ":" + streamUID + ":" + strconv.FormatInt(sessionIAT, 10)
+						if !h.promoteTunerLeaseToTTL(tunerHostID, syncLeaseKey, hlsKey, leaseTTL) {
+							return false
+						}
+						releaseTuner = func() {}
+						return true
+					}
+					acquired = true
+					break
+				}
 			}
 		}
 		if !acquired {
@@ -383,14 +420,9 @@ func (h *Handler) handleChannelCatchup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	defer releaseTuner()
+	defer func() { releaseTuner() }()
 
-	var streamUID string
-	if callerID, _, hasAuth := h.callerAuthInfo(r); hasAuth && callerID != "" {
-		streamUID = guid.Normalize(callerID)
-	}
-	streamTH := h.callerStreamTokenHash(r)
-	h.proxyDirectCatchupStream(w, r, ch.Id, catchupURL, allowPrivateLAN, now.Unix(), streamUID, streamTH)
+	h.proxyDirectCatchupStream(w, r, ch.Id, catchupURL, allowPrivateLAN, sessionIAT, streamUID, streamTH, promoteTunerLease)
 }
 
 func (h *Handler) handleCatchupTranscode(w http.ResponseWriter, r *http.Request, ch *ChannelInfo, catchupURL string, start, end, now time.Time, allowPrivateLAN bool) {
@@ -423,20 +455,23 @@ func (h *Handler) handleCatchupTranscode(w http.ResponseWriter, r *http.Request,
 	h.serveTranscodedChannelHLSMasterWithParams(w, r, resolvedCh, params, childQ, true)
 }
 
-func (h *Handler) proxyDirectCatchupStream(w http.ResponseWriter, r *http.Request, channelID, catchupURL string, allowPrivateLAN bool, sessionIAT int64, streamUID, streamTH string) {
+func (h *Handler) proxyDirectCatchupStream(w http.ResponseWriter, r *http.Request, channelID, catchupURL string, allowPrivateLAN bool, sessionIAT int64, streamUID, streamTH string, promoteTunerLease func() bool) {
+	isHLSURL := isHLSStreamURLForHub(catchupURL)
+	releaseStreamSlot := func() {}
 	if r == nil || r.Method != http.MethodHead {
-		if isHLSStreamURLForHub(catchupURL) {
+		if isHLSURL {
 			if !h.touchOrAcquireLiveStreamLease(r, channelID, sessionIAT, streamUID) {
 				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
 				return
 			}
 		} else {
-			releaseSlot, allowed := h.tryAcquireLiveStreamSlot(r, channelID)
+			rel, allowed := h.tryAcquireLiveStreamSlot(r, channelID)
 			if !allowed {
 				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
 				return
 			}
-			defer releaseSlot()
+			releaseStreamSlot = rel
+			defer func() { releaseStreamSlot() }()
 		}
 	}
 
@@ -512,6 +547,22 @@ func (h *Handler) proxyDirectCatchupStream(w http.ResponseWriter, r *http.Reques
 		if len(raw) > maxHLSPlaylistBytes {
 			httpx.Error(w, http.StatusBadGateway, "upstream HLS playlist exceeds 2 MiB limit")
 			return
+		}
+		if r == nil || r.Method != http.MethodHead {
+			if promoteTunerLease != nil {
+				if !promoteTunerLease() {
+					httpx.Error(w, http.StatusTooManyRequests, "all tuner slots are currently in use")
+					return
+				}
+			}
+			if !isHLSURL {
+				releaseStreamSlot()
+				releaseStreamSlot = func() {}
+				if !h.touchOrAcquireLiveStreamLease(r, channelID, sessionIAT, streamUID) {
+					httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
+					return
+				}
+			}
 		}
 		proxyBase := computeHLSProxyBase(r, channelID)
 		rewritten := h.rewriteHLSPlaylistWithSessionUserAndTH(string(raw), originURL, baseURL, channelID, proxyBase, "", allowPrivateLAN, sessionIAT, 0, streamUID, streamTH)

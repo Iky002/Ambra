@@ -263,7 +263,104 @@ describe('Live TV EPG past-window, RBAC gating, and UsersTab admin download badg
     expect(getItemsSpy.mock.calls[0]?.[1]?.includeItemTypes).not.toContain('LiveTvChannel')
   })
 
-  it('UsersTab shows download-allowed badge for admins even when EnableContentDownloading is false', async () => {
+  it('LiveTvPage does NOT promote ended past catchup programs as Now Playing or show Schedule Recording for an ended broadcast', async () => {
+    seedSession({ userId: 'u-admin-epg', userName: 'admin', isAdmin: true, enableLiveTvAccess: true })
+    const nowMs = Date.now()
+
+    vi.spyOn(api, 'getLiveTvChannels').mockResolvedValue({
+      Items: [
+        {
+          Id: 'ch-ended',
+          Name: 'Catchup Only HD',
+          Number: '8',
+          Catchup: 'default',
+          CatchupDays: 7,
+        },
+      ],
+      TotalRecordCount: 1,
+    })
+    vi.spyOn(api, 'getLiveTvTimers').mockResolvedValue({ Items: [], TotalRecordCount: 0 })
+    vi.spyOn(api, 'getSeriesTimers').mockResolvedValue({ Items: [], TotalRecordCount: 0 })
+    vi.spyOn(api, 'getLiveTvRecordings').mockResolvedValue({ Items: [], TotalRecordCount: 0 })
+    vi.spyOn(api, 'getLiveTvPrograms').mockResolvedValue({
+      Items: [
+        {
+          Id: 'prog-ended-only',
+          ChannelId: 'ch-ended',
+          Name: 'Finished Morning News',
+          StartDate: new Date(nowMs - 3 * 3_600_000).toISOString(),
+          EndDate: new Date(nowMs - 2 * 3_600_000).toISOString(),
+        },
+      ],
+      TotalRecordCount: 1,
+    })
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/livetv" element={<LiveTvPage />} />
+      </Routes>,
+      ['/livetv'],
+    )
+
+    const epgPanel = await screen.findByTestId('livetv-epg-panel')
+    expect(within(epgPanel).queryByText(/Now Playing/i)).toBeNull()
+    expect(within(epgPanel).queryByText('Finished Morning News')).toBeNull()
+    expect(within(epgPanel).queryByRole('button', { name: /Schedule Recording/i })).toBeNull()
+  })
+
+  it('LiveTvPage renders access-denied view and blocks all Live TV API calls when direct /livetv is visited without EnableLiveTvAccess', async () => {
+    seedSession({ userId: 'u-no-tv', userName: 'NoTvUser', isAdmin: false, enableLiveTvAccess: false })
+    const channelsSpy = vi.spyOn(api, 'getLiveTvChannels')
+    const programsSpy = vi.spyOn(api, 'getLiveTvPrograms')
+    const timersSpy = vi.spyOn(api, 'getLiveTvTimers')
+    const recordingsSpy = vi.spyOn(api, 'getLiveTvRecordings')
+    const seriesTimersSpy = vi.spyOn(api, 'getSeriesTimers')
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/livetv" element={<LiveTvPage />} />
+      </Routes>,
+      ['/livetv'],
+    )
+
+    const denied = await screen.findByTestId('livetv-access-denied')
+    expect(denied).toBeInTheDocument()
+    expect(within(denied).getByText(/Live TV Access Denied/i)).toBeInTheDocument()
+
+    expect(channelsSpy).not.toHaveBeenCalled()
+    expect(programsSpy).not.toHaveBeenCalled()
+    expect(timersSpy).not.toHaveBeenCalled()
+    expect(recordingsSpy).not.toHaveBeenCalled()
+    expect(seriesTimersSpy).not.toHaveBeenCalled()
+  })
+
+  it('SearchPage renders Live TV channel LogoUrl when provided', async () => {
+    seedSession({ userId: 'u-search-tv', userName: 'TvViewer', isAdmin: false, enableLiveTvAccess: true })
+    vi.spyOn(api, 'getItems').mockResolvedValue({ Items: [], TotalRecordCount: 0 })
+    vi.spyOn(api, 'getLiveTvChannels').mockResolvedValue({
+      Items: [
+        {
+          Id: 'ch-logo',
+          Name: 'Discovery HD',
+          Number: '12',
+          LogoUrl: 'https://cdn.example.com/logos/discovery.png',
+        },
+      ],
+      TotalRecordCount: 1,
+    })
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/search" element={<SearchPage />} />
+      </Routes>,
+      ['/search?q=Discovery'],
+    )
+
+    const img = (await screen.findByAltText('Discovery HD')) as HTMLImageElement
+    expect(img.src).toBe('https://cdn.example.com/logos/discovery.png')
+  })
+
+  it('UsersTab shows admin-override badges (all libraries, transcode, download, delete) even when policy flags are false', async () => {
     seedSession({ userId: 'u-admin', userName: 'AdminUser', isAdmin: true, enableLiveTvAccess: true })
     vi.spyOn(api, 'getUsers').mockResolvedValue([
       {
@@ -274,7 +371,9 @@ describe('Live TV EPG past-window, RBAC gating, and UsersTab admin download badg
           IsAdministrator: true,
           EnableContentDownloading: false,
           EnableVideoPlaybackTranscoding: false,
-          EnableAllFolders: true,
+          EnableContentDeletion: false,
+          EnableAllFolders: false,
+          EnabledFolders: [],
         },
       },
       {
@@ -285,7 +384,9 @@ describe('Live TV EPG past-window, RBAC gating, and UsersTab admin download badg
           IsAdministrator: false,
           EnableContentDownloading: false,
           EnableVideoPlaybackTranscoding: false,
-          EnableAllFolders: true,
+          EnableContentDeletion: false,
+          EnableAllFolders: false,
+          EnabledFolders: [],
         },
       },
     ])
@@ -299,8 +400,14 @@ describe('Live TV EPG past-window, RBAC gating, and UsersTab admin download badg
     const adminCard = adminNameEl.closest('.rounded-2xl') as HTMLElement
     const memberCard = memberNameEl.closest('.rounded-2xl') as HTMLElement
 
+    expect(within(adminCard).getByText('Libraries: All')).toBeInTheDocument()
     expect(within(adminCard).getByText('Download: Allowed')).toBeInTheDocument()
     expect(within(adminCard).queryByText('Download: Denied')).toBeNull()
+    expect(within(adminCard).getByText('Delete: Allowed')).toBeInTheDocument()
+    expect(within(adminCard).queryByText('Delete: Denied')).toBeNull()
+
+    expect(within(memberCard).queryByText('Libraries: All')).toBeNull()
     expect(within(memberCard).getByText('Download: Denied')).toBeInTheDocument()
+    expect(within(memberCard).getByText('Delete: Denied')).toBeInTheDocument()
   })
 })

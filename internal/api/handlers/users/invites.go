@@ -14,6 +14,7 @@ import (
 	"github.com/ambra-media/ambra/internal/api/httpx"
 	"github.com/ambra-media/ambra/internal/api/middleware"
 	"github.com/ambra-media/ambra/internal/core/auth"
+	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
@@ -314,24 +315,32 @@ func (h *Handler) RegisterWithInvite(w http.ResponseWriter, r *http.Request) {
 	}
 	username := strings.TrimSpace(req.Username)
 	if username == "" || auth.ContainsControlChar(req.Username) {
+		h.recordLoginFailure(ip, "", now)
 		httpx.Error(w, http.StatusBadRequest, "username is invalid or empty")
 		return
 	}
 	if len(req.Password) < minInvitePasswordChars {
+		h.recordLoginFailure(ip, "", now)
 		httpx.Error(w, http.StatusBadRequest, "password must be at least 6 characters")
 		return
 	}
 	if len(req.Password) > auth.MaxPasswordBytes {
+		h.recordLoginFailure(ip, "", now)
 		httpx.Error(w, http.StatusBadRequest, "password exceeds maximum length")
 		return
 	}
 
 	code := strings.TrimSpace(chi.URLParam(r, "Code"))
 
+	// Validate username/invite before running expensive Argon2id hashing outside inviteMu.
+	if auth.ContainsControlChar(req.Username) {
+		h.recordLoginFailure(ip, "", now)
+		httpx.Error(w, http.StatusBadRequest, auth.ErrInvalidUsername.Error())
+		return
+	}
 	h.inviteMu.Lock()
-	defer h.inviteMu.Unlock()
-
 	list, err := h.loadInvitesLocked(r.Context())
+	h.inviteMu.Unlock()
 	if err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "failed to load invites")
 		return
@@ -342,22 +351,43 @@ func (h *Handler) RegisterWithInvite(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusNotFound, "invite not found or expired")
 		return
 	}
+	if existing, err := h.userRepo.GetUserByName(r.Context(), username); err == nil && existing != nil {
+		h.recordLoginFailure(ip, "", now)
+		httpx.Error(w, http.StatusConflict, "User already exists")
+		return
+	}
 
-	u, err := h.authSvc.CreateUser(r.Context(), username, req.Password, false)
+	hash, err := auth.HashPassword(req.Password)
 	if err != nil {
-		switch {
-		case errors.Is(err, auth.ErrUserExists):
-			httpx.Error(w, http.StatusConflict, "User already exists")
-		case errors.Is(err, auth.ErrInvalidUsername), errors.Is(err, auth.ErrPasswordTooLong):
+		if errors.Is(err, auth.ErrPasswordTooLong) {
+			h.recordLoginFailure(ip, "", now)
 			httpx.Error(w, http.StatusBadRequest, err.Error())
-		default:
-			httpx.Error(w, http.StatusInternalServerError, "failed to create user")
+			return
 		}
+		httpx.Error(w, http.StatusInternalServerError, "failed to hash password")
+		return
+	}
+
+	// Re-acquire inviteMu to atomically re-validate the invite, create the user with the invite policy
+	// already applied (no transient default-policy window), and increment invite usage.
+	h.inviteMu.Lock()
+	list, err = h.loadInvitesLocked(r.Context())
+	if err != nil {
+		h.inviteMu.Unlock()
+		httpx.Error(w, http.StatusInternalServerError, "failed to load invites")
+		return
+	}
+	idx = findInviteIndex(list, code)
+	consumeNow := h.now()
+	if idx < 0 || !list[idx].isActive(consumeNow.Unix()) {
+		h.inviteMu.Unlock()
+		h.recordLoginFailure(ip, "", consumeNow)
+		httpx.Error(w, http.StatusGone, "invite is no longer valid or has been exhausted")
 		return
 	}
 
 	inv := list[idx]
-	pol := u.Policy
+	pol := sqlite.DefaultUserPolicy(false)
 	pol.IsAdministrator = false
 	pol.EnableAllFolders = inv.EnableAllFolders
 	if inv.EnableAllFolders {
@@ -366,23 +396,42 @@ func (h *Handler) RegisterWithInvite(w http.ResponseWriter, r *http.Request) {
 		pol.EnabledFolders = append([]string(nil), inv.EnabledFolders...)
 	}
 	pol.EnableRemoteAccess = inv.EnableRemoteAccess
-	if err := h.userRepo.UpdateUserPolicy(r.Context(), u.ID, pol); err != nil {
-		delCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = h.userRepo.DeleteUser(delCtx, u.ID)
-		cancel()
-		httpx.Error(w, http.StatusInternalServerError, "failed to apply invite policy")
+
+	u := &sqlite.UserRecord{
+		ID:           guid.New(),
+		Name:         username,
+		PasswordHash: hash,
+		IsAdmin:      false,
+		IsDisabled:   false,
+		Policy:       pol,
+		Config:       sqlite.DefaultUserConfig(),
+		CreatedAt:    consumeNow.UTC(),
+	}
+	if err := h.userRepo.CreateUser(r.Context(), u); err != nil {
+		h.inviteMu.Unlock()
+		if errors.Is(err, sqlite.ErrUserExists) {
+			h.recordLoginFailure(ip, "", consumeNow)
+			httpx.Error(w, http.StatusConflict, "User already exists")
+			return
+		}
+		httpx.Error(w, http.StatusInternalServerError, "failed to create user")
 		return
 	}
-	u.Policy = pol
 
 	list[idx].UsedCount++
 	if err := h.saveInvitesLocked(r.Context(), list); err != nil {
+		h.inviteMu.Unlock()
 		delCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if h.authSvc != nil {
+			_ = h.authSvc.RevokeUserTokens(delCtx, u.ID)
+			h.authSvc.InvalidateUserCache(u.ID)
+		}
 		_ = h.userRepo.DeleteUser(delCtx, u.ID)
 		cancel()
 		httpx.Error(w, http.StatusInternalServerError, "failed to update invite usage")
 		return
 	}
+	h.inviteMu.Unlock()
 
 	if h.userRepo != nil {
 		_ = h.userRepo.CreateActivityLog(r.Context(), &sqlite.ActivityLogRecord{

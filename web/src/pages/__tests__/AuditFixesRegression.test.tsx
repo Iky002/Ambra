@@ -580,14 +580,16 @@ describe('Audit fixes regression tests', () => {
     )
 
     const detailDownloadLink = await screen.findByRole('link', { name: /Download Original/i })
-    expect(detailDownloadLink.getAttribute('href')).toBe('/emby/Items/m-detail-1/Download')
+    expect(detailDownloadLink.getAttribute('href')).toBe(
+      '/emby/Items/m-detail-1/Download?MediaSourceId=ms-1',
+    )
     expect(detailDownloadLink.getAttribute('href')).not.toContain('api_key')
     fetchSpy.mockClear()
     clickedAnchors.length = 0
     fireEvent.click(detailDownloadLink)
     expect(fetchSpy).not.toHaveBeenCalled()
     expect(clickedAnchors).toContainEqual({
-      href: '/emby/Items/m-detail-1/Download?api_key=audit-secret-token',
+      href: '/emby/Items/m-detail-1/Download?MediaSourceId=ms-1&api_key=audit-secret-token',
       download: 'Blade Runner',
       isConnected: false,
     })

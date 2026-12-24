@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -368,6 +369,161 @@ func TestBuildSessionParamsDolbyVisionStripping(t *testing.T) {
 		if p.StripDolbyVision {
 			t.Fatalf("%s: expected StripDolbyVision=false", tc.name)
 		}
+	}
+}
+
+func TestUnprobedStrmFirstRequestMasterAndMediaPlaylists(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := sqlite.Open(filepath.Join(tmp, "hls_unprobed_strm.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	libRepo := sqlite.NewLibraryRepo(store)
+	cfg := config.Default(tmp)
+	cfg.FFmpegPath = "/nonexistent/ffmpeg"
+	mgr := transcode.NewManager(cfg, transcode.WithCapabilities(transcode.SoftwareOnlyCapabilities()))
+	defer mgr.Close()
+
+	strmPlugin := strm.New(false)
+	if err := strmPlugin.Configure(map[string]any{
+		"allowed_loopback_hosts": []string{"127.0.0.1:18080"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg := plugins.NewRegistry()
+	reg.Register(strmPlugin)
+
+	lib, err := libRepo.CreateLibrary(ctx, "Movies", "movies", []string{tmp})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeUnprobedStrm := func(name string) *sqlite.ItemRecord {
+		strmPath := filepath.Join(tmp, name+".strm")
+		if err := os.WriteFile(strmPath, []byte("http://127.0.0.1:18080/"+name+".mp4\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		item := &sqlite.ItemRecord{
+			ID:        guid.New(),
+			LibraryID: lib.ID,
+			ParentID:  lib.ID,
+			Type:      "Movie",
+			MediaType: "Video",
+			Name:      name,
+			Path:      strmPath,
+		}
+		if err := libRepo.UpsertItem(ctx, item); err != nil {
+			t.Fatal(err)
+		}
+		if err := libRepo.UpsertMediaSourceAndStreams(ctx, item.ID, sqlite.MediaSourceRecord{
+			ID:     item.ID,
+			ItemID: item.ID,
+			Path:   strmPath,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return item
+	}
+
+	itemMaster := makeUnprobedStrm("first_master")
+	itemMedia := makeUnprobedStrm("first_media")
+
+	h := New(libRepo, mgr, cfg)
+	h.SetPluginRegistry(reg)
+	h.probeFunc = func(_ context.Context, _ string) (*scanner.ProbeResult, error) {
+		return &scanner.ProbeResult{
+			RuntimeTicks: 120 * transcode.TicksPerSecond,
+			Container:    "mp4",
+			Bitrate:      4_000_000,
+			Streams: []scanner.ProbedStream{
+				{Index: 0, StreamType: "Video", Codec: "h264", Width: 1920, Height: 1080},
+				{Index: 1, StreamType: "Audio", Codec: "aac", Channels: 2},
+				{Index: 2, StreamType: "Subtitle", Codec: "subrip", Language: "eng", Title: "English"},
+			},
+		}, nil
+	}
+
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, AuthFuncs{})
+
+	// 1. Very first request to master.m3u8 on an unprobed .strm must immediately include probed resolution & text subtitle track.
+	recMaster := httptest.NewRecorder()
+	mux.ServeHTTP(recMaster, httptest.NewRequest(http.MethodGet, "/Videos/"+itemMaster.ID+"/master.m3u8?VideoCodec=h264", nil))
+	if recMaster.Code != http.StatusOK {
+		t.Fatalf("master.m3u8 status=%d body=%s", recMaster.Code, recMaster.Body.String())
+	}
+	masterBody := recMaster.Body.String()
+	if !strings.Contains(masterBody, "RESOLUTION=1920x1080") {
+		t.Fatalf("expected first-request master.m3u8 to contain probed RESOLUTION=1920x1080, got:\n%s", masterBody)
+	}
+	if !strings.Contains(masterBody, "#EXT-X-MEDIA:TYPE=SUBTITLES") {
+		t.Fatalf("expected first-request master.m3u8 to contain probed text subtitle track, got:\n%s", masterBody)
+	}
+
+	// 2. Very first request to main.m3u8 on a fresh unprobed .strm must immediately emit all 20 segments (120s / 6s), NOT 1 truncated segment.
+	recMedia := httptest.NewRecorder()
+	mux.ServeHTTP(recMedia, httptest.NewRequest(http.MethodGet, "/Videos/"+itemMedia.ID+"/main.m3u8?VideoCodec=h264&SegmentLength=6", nil))
+	if recMedia.Code != http.StatusOK {
+		t.Fatalf("main.m3u8 status=%d body=%s", recMedia.Code, recMedia.Body.String())
+	}
+	mediaBody := recMedia.Body.String()
+	if segCount := strings.Count(mediaBody, "#EXTINF:"); segCount != 20 {
+		t.Fatalf("expected first-request main.m3u8 to emit 20 segments for 120s probed .strm, got %d:\n%s", segCount, mediaBody)
+	}
+}
+
+func TestExternalSubtitleLoopbackDoesNotWidenInputAllowLoopback(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := sqlite.Open(filepath.Join(tmp, "hls_sub_lb.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	libRepo := sqlite.NewLibraryRepo(store)
+	cfg := config.Default(tmp)
+	strmPlugin := strm.New(false)
+	if err := strmPlugin.Configure(map[string]any{
+		"allowed_loopback_hosts": []string{"127.0.0.1:18099"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg := plugins.NewRegistry()
+	reg.Register(strmPlugin)
+
+	h := New(libRepo, nil, cfg)
+	h.SetPluginRegistry(reg)
+
+	item := &sqlite.ItemRecord{
+		ID:        guid.New(),
+		Type:      "Movie",
+		MediaType: "Video",
+		Path:      "https://93.184.216.34/video.mp4",
+	}
+	src := &sqlite.MediaSourceRecord{
+		ID:     item.ID,
+		ItemID: item.ID,
+		Path:   "https://93.184.216.34/video.mp4",
+		Streams: []sqlite.MediaStreamRecord{
+			{StreamIndex: 0, StreamType: "Video", Codec: "h264"},
+			{StreamIndex: 1, StreamType: "Audio", Codec: "aac"},
+			{StreamIndex: 2, StreamType: "Subtitle", Codec: "srt", IsExternal: true, Path: "http://127.0.0.1:18099/sub.srt"},
+		},
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/Videos/"+item.ID+"/main.m3u8?SubtitleStreamIndex=2&SubtitleMethod=Encode", nil)
+	params, err := h.buildSessionParamsChecked(req, item, src, httpx.ParseQuery(req))
+	if err != nil {
+		t.Fatalf("buildSessionParamsChecked failed: %v", err)
+	}
+	if !params.SubtitleAllowLoopback {
+		t.Fatal("expected SubtitleAllowLoopback=true for allowlisted loopback external subtitle URL")
+	}
+	if params.AllowLoopback {
+		t.Fatal("expected AllowLoopback=false so loopback external subtitle URL does NOT widen InputPath loopback permission")
 	}
 }
 

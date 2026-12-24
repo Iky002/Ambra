@@ -576,23 +576,33 @@ func TestCatchupAndTunerLeases_EdgeCases(t *testing.T) {
 	if rec := doJSON(t, mux, http.MethodGet, "/LiveTv/Channels/ch-bad/Catchup?start="+sParam+"&end="+eParam, nil); rec.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502 for upstream error, got %d", rec.Code)
 	}
-	// Sniffed HLS playlist without HLS content-type.
+	// Sniffed HLS playlist without HLS content-type must retain sliding TTL tuner lease after manifest return.
 	recSniff := doJSON(t, mux, http.MethodGet, "/LiveTv/Channels/ch-sniff/Catchup?start="+sParam+"&end="+eParam, nil)
 	if recSniff.Code != http.StatusOK || !strings.Contains(recSniff.Body.String(), "target=") {
 		t.Fatalf("expected 200 rewritten sniffed HLS, got %d: %s", recSniff.Code, recSniff.Body.String())
 	}
+	if got := h.ActiveTunerLeaseCount("th-cap1"); got != 1 {
+		t.Fatalf("expected sniffed HLS catchup to retain 1 sliding TTL tuner lease on th-cap1, got %d", got)
+	}
+	h.clearAllTunerLeases()
 	// Catchup transcode without transcodeMgr -> 404.
 	if rec := doJSON(t, mux, http.MethodGet, "/LiveTv/Channels/ch-sniff/Catchup?start="+sParam+"&end="+eParam+"&transcode=true", nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 when transcodeMgr nil, got %d", rec.Code)
 	}
 	// Hold th-cap1 slot -> ch-sniff catchup fails over to ch-sniff-alt on th-cap2!
-	relHold, _ := h.tryAcquireTunerLease("th-cap1", "busy", 0, false)
+	relHold, okHold := h.tryAcquireTunerLease("th-cap1", "busy", 0, false)
+	if !okHold {
+		t.Fatal("failed to hold th-cap1 slot")
+	}
 	recAlt := doJSON(t, mux, http.MethodGet, "/LiveTv/Channels/ch-sniff/Catchup?start="+sParam+"&end="+eParam, nil)
 	if recAlt.Code != http.StatusOK || recAlt.Body.String() != "ALT_CATCHUP" {
 		t.Fatalf("expected catchup failover to th-cap2, got %d %q", recAlt.Code, recAlt.Body.String())
 	}
 	// Hold both th-cap1 and th-cap2 -> catchup direct and transcode both return 429!
-	relHold2, _ := h.tryAcquireTunerLease("th-cap2", "busy2", 0, false)
+	relHold2, okHold2 := h.tryAcquireTunerLease("th-cap2", "busy2", 0, false)
+	if !okHold2 {
+		t.Fatal("failed to hold th-cap2 slot")
+	}
 	if rec := doJSON(t, mux, http.MethodGet, "/LiveTv/Channels/ch-sniff/Catchup?start="+sParam+"&end="+eParam, nil); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 when all tuner slots full on catchup, got %d", rec.Code)
 	}
@@ -604,6 +614,117 @@ func TestCatchupAndTunerLeases_EdgeCases(t *testing.T) {
 	}
 	relHold()
 	relHold2()
+}
+
+func TestDirectCatchupHLSSlidingLeases(t *testing.T) {
+	h, mux, _, cfg := setupLiveTVTest(t)
+	defer h.Close()
+
+	cfg.SimultaneousStreamLimit = 1
+	mgr := transcode.NewManager(cfg, transcode.WithCapabilities(transcode.SoftwareOnlyCapabilities()))
+	defer mgr.Close()
+	h.SetTranscodeManager(mgr)
+
+	var upURL string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/archive.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:4.0,\n" + upURL + "/seg0.ts\n"))
+		case "/archive-sniff":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:4.0,\n" + upURL + "/seg0.ts\n"))
+		case "/seg0.ts":
+			w.Header().Set("Content-Type", "video/mp2t")
+			_, _ = w.Write([]byte("CATCHUP-SEG-0"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+	upURL = upstream.URL
+	h.SetStreamClient(upstream.Client())
+
+	fixedNow := time.Now().UTC()
+	sParam := strconv.FormatInt(fixedNow.Add(-2*time.Hour).Unix(), 10)
+	eParam := strconv.FormatInt(fixedNow.Add(-1*time.Hour).Unix(), 10)
+
+	h.mu.Lock()
+	h.state.TunerHosts = []TunerHostInfo{
+		{Id: "th-m3u8", Type: "m3u", AllowPrivateNetwork: true, TunerCount: 1},
+		{Id: "th-sniff", Type: "m3u", AllowPrivateNetwork: true, TunerCount: 1},
+	}
+	h.state.Channels = []ChannelInfo{
+		{
+			Id:            "ch-cu-m3u8",
+			Name:          "Catchup M3U8",
+			Type:          "TvChannel",
+			ChannelType:   "TV",
+			TunerHostId:   "th-m3u8",
+			StreamUrl:     upURL + "/live.ts",
+			Catchup:       "default",
+			CatchupSource: upURL + "/archive.m3u8?start=${start}&end=${end}",
+			CatchupDays:   7,
+		},
+		{
+			Id:            "ch-cu-sniff",
+			Name:          "Catchup Sniff",
+			Type:          "TvChannel",
+			ChannelType:   "TV",
+			TunerHostId:   "th-sniff",
+			StreamUrl:     upURL + "/live.ts",
+			Catchup:       "default",
+			CatchupSource: upURL + "/archive-sniff?start=${start}&end=${end}",
+			CatchupDays:   7,
+		},
+	}
+	h.mu.Unlock()
+
+	for _, tc := range []struct {
+		name        string
+		channelID   string
+		tunerHostID string
+	}{
+		{"url_pattern_m3u8", "ch-cu-m3u8", "th-m3u8"},
+		{"sniffed_extm3u", "ch-cu-sniff", "th-sniff"},
+	} {
+		h.releaseStreamLeases()
+		h.clearAllTunerLeases()
+
+		rec := doJSON(t, mux, http.MethodGet, "/LiveTv/Channels/"+tc.channelID+"/Catchup?start="+sParam+"&end="+eParam, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: expected 200 on catchup manifest, got %d: %s", tc.name, rec.Code, rec.Body.String())
+		}
+		if got := h.ActiveTunerLeaseCount(tc.tunerHostID); got != 1 {
+			t.Fatalf("%s: expected sliding TTL tuner lease retained (1) after manifest return, got %d", tc.name, got)
+		}
+		if got := mgr.TotalActiveTranscodes(); got != 1 {
+			t.Fatalf("%s: expected sliding stream lease retained (1) after manifest return, got %d", tc.name, got)
+		}
+
+		// Follow-up signed segment request refreshes the SAME tuner + stream lease without consuming a 2nd slot.
+		var signedSegPath string
+		for _, ln := range strings.Split(rec.Body.String(), "\n") {
+			ln = strings.TrimSpace(ln)
+			if strings.HasPrefix(ln, "Stream?target=") {
+				signedSegPath = "/LiveTv/Channels/" + tc.channelID + "/" + ln
+				break
+			}
+		}
+		if signedSegPath == "" {
+			t.Fatalf("%s: missing rewritten segment URI in:\n%s", tc.name, rec.Body.String())
+		}
+		recSeg := doJSON(t, mux, http.MethodGet, signedSegPath, nil)
+		if recSeg.Code != http.StatusOK || recSeg.Body.String() != "CATCHUP-SEG-0" {
+			t.Fatalf("%s: expected 200 CATCHUP-SEG-0 reusing sliding lease, got %d %q", tc.name, recSeg.Code, recSeg.Body.String())
+		}
+		if got := h.ActiveTunerLeaseCount(tc.tunerHostID); got != 1 {
+			t.Fatalf("%s: expected tuner lease count to stay 1 after segment refresh, got %d", tc.name, got)
+		}
+		if got := mgr.TotalActiveTranscodes(); got != 1 {
+			t.Fatalf("%s: expected stream lease count to stay 1 after segment refresh, got %d", tc.name, got)
+		}
+	}
 }
 
 func TestCatchupTranscodeEndToEnd_SingleLeaseAndFailover(t *testing.T) {

@@ -511,7 +511,7 @@ function createInitialDemoMarketplaceCatalog(): MarketplaceCatalogPlugin[] {
       download_url: 'https://plugins.ambra.dev/wasm/anilist-1.2.0.wasm',
       sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
       homepage: 'https://github.com/ambra-plugins/anilist',
-      min_ambra_version: '0.19.8',
+      min_ambra_version: '0.19.9',
       repository_id: 'repo-ambra-official',
       repository_name: 'Ambra Official Repository',
       installed: false,
@@ -529,7 +529,7 @@ function createInitialDemoMarketplaceCatalog(): MarketplaceCatalogPlugin[] {
       download_url: 'https://community.ambra.dev/cn/danmaku-2.1.0.tar.gz',
       sha256: '8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4',
       homepage: 'https://github.com/ambra-plugins/danmaku',
-      min_ambra_version: '0.19.8',
+      min_ambra_version: '0.19.9',
       repository_id: 'repo-community-cn',
       repository_name: 'Ambra Community CN',
       installed: false,
@@ -546,7 +546,7 @@ function createInitialDemoMarketplaceCatalog(): MarketplaceCatalogPlugin[] {
       permissions: ['read:media-streams', 'write:chapters'],
       download_url: 'https://plugins.ambra.dev/wasm/intro-skipper-1.4.2.wasm',
       sha256: '2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae',
-      min_ambra_version: '0.19.8',
+      min_ambra_version: '0.19.9',
       repository_id: 'repo-ambra-official',
       repository_name: 'Ambra Official Repository',
       installed: false,
@@ -632,14 +632,23 @@ function evaluateDemoSmartPlaylistItems(rules: SmartPlaylistRules): BaseItemDto[
     return true
   })
 
+  const sortOrder = rules.SortOrder
+  const asc =
+    sortOrder === 'Ascending'
+      ? true
+      : sortOrder === 'Descending'
+        ? false
+        : rules.SortBy === 'SortName'
+  const dir = asc ? 1 : -1
+
   if (rules.SortBy === 'CommunityRating') {
-    list.sort((a, b) => (b.CommunityRating ?? 0) - (a.CommunityRating ?? 0))
+    list.sort((a, b) => ((a.CommunityRating ?? 0) - (b.CommunityRating ?? 0)) * dir)
   } else if (rules.SortBy === 'PremiereDate') {
-    list.sort((a, b) => (b.ProductionYear ?? 0) - (a.ProductionYear ?? 0))
+    list.sort((a, b) => ((a.ProductionYear ?? 0) - (b.ProductionYear ?? 0)) * dir)
   } else if (rules.SortBy === 'SortName') {
-    list.sort((a, b) => (a.SortName || a.Name).localeCompare(b.SortName || b.Name))
+    list.sort((a, b) => (a.SortName || a.Name).localeCompare(b.SortName || b.Name) * dir)
   } else {
-    list.sort((a, b) => (b.DateCreated || '').localeCompare(a.DateCreated || ''))
+    list.sort((a, b) => (a.DateCreated || '').localeCompare(b.DateCreated || '') * dir)
   }
 
   const limit = rules.Limit && rules.Limit > 0 ? rules.Limit : 50
@@ -1441,7 +1450,7 @@ function createInitialDemoNotifications(): DemoNotificationRecord[] {
     {
       Id: 'notif-demo-01',
       Date: new Date(now - 15 * 60_000).toISOString(),
-      Name: '欢迎体验 Ambra v0.19.8',
+      Name: '欢迎体验 Ambra v0.19.9',
       Description: '已上线应用内通知中心、家长控制分级过滤与 Quick Connect 设备授权码登录。',
       Level: 'Normal',
       readByUsers: new Set(),
@@ -1574,14 +1583,14 @@ interface DemoOidcConfigState {
 
 function createInitialDemoUpdateInfo(): DemoUpdateInfoState {
   return {
-    CurrentVersion: 'v0.19.8',
-    LatestVersion: 'v0.19.8',
+    CurrentVersion: 'v0.19.9',
+    LatestVersion: 'v0.19.9',
     UpdateAvailable: true,
     IgnoredVersion: '',
     ReleaseNotes:
-      '### Ambra v0.19.8\n- Admin Update Checker & Playback Reports\n- TOTP 2FA, Invite Links & OIDC SSO\n- Mobile Player Gestures, Photo Lightbox & 2D EPG Guide',
-    ReleaseUrl: 'https://github.com/Iky002/Ambra/releases/tag/v0.19.8',
-    AssetUrl: 'https://github.com/Iky002/Ambra/releases/download/v0.19.8/ambra-linux-amd64.tar.gz',
+      '### Ambra v0.19.9\n- Admin Update Checker & Playback Reports\n- TOTP 2FA, Invite Links & OIDC SSO\n- Mobile Player Gestures, Photo Lightbox & 2D EPG Guide',
+    ReleaseUrl: 'https://github.com/Iky002/Ambra/releases/tag/v0.19.9',
+    AssetUrl: 'https://github.com/Iky002/Ambra/releases/download/v0.19.9/ambra-linux-amd64.tar.gz',
     DeploymentType: 'docker',
     PublishedAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
     CheckedAt: new Date().toISOString(),
@@ -4216,7 +4225,7 @@ export async function demoFetch<T>(
           UserId: sessionUserId,
           UserName: caller.user?.Name || sessionUserId,
           Client: 'Ambra Web',
-          ApplicationVersion: '0.19.8',
+          ApplicationVersion: '0.19.9',
           DeviceName: 'Web Browser (Demo)',
           DeviceId: `dev-web-${sessionUserId}`,
           LastActivityDate: new Date().toISOString(),
@@ -7744,7 +7753,7 @@ export async function demoFetch<T>(
       DeviceId: 'dev-demo-web-01',
       DeviceName: 'Ambra Web Demo',
       AppName: 'Ambra Web',
-      AppVersion: '0.19.8',
+      AppVersion: '0.19.9',
       DateAdded: new Date().toISOString(),
     }
     demoQuickConnectSessions.set(secret, session)
@@ -8550,17 +8559,37 @@ export async function demoFetch<T>(
     const existing = demoCloudMounts.find((m) => m.id === id)
     const incomingPass = typeof body.password === 'string' ? body.password.trim() : ''
     const incomingTok = typeof body.token === 'string' ? body.token.trim() : ''
+    const clearPassword = body.clear_password === true
+    const clearToken = body.clear_token === true
+    const resolvedPassword = incomingPass
+      ? '********'
+      : clearPassword
+        ? undefined
+        : existing?.password
+    const resolvedToken = incomingTok
+      ? '********'
+      : clearToken
+        ? undefined
+        : existing?.token
     const saved: CloudMountConfig = {
       id,
-      name: (typeof body.name === 'string' && body.name.trim()) || 'Cloud Mount',
-      provider: (typeof body.provider === 'string' && body.provider) || 'webdav',
-      enabled: Boolean(body.enabled),
-      base_url: (typeof body.base_url === 'string' && body.base_url.trim()) || '',
-      remote_path: (typeof body.remote_path === 'string' && body.remote_path.trim()) || '/',
+      name: (typeof body.name === 'string' && body.name.trim()) || existing?.name || 'Cloud Mount',
+      provider:
+        (typeof body.provider === 'string' && body.provider) || existing?.provider || 'webdav',
+      enabled: typeof body.enabled === 'boolean' ? body.enabled : (existing?.enabled ?? false),
+      base_url:
+        typeof body.base_url === 'string' ? body.base_url.trim() : (existing?.base_url ?? ''),
+      remote_path:
+        typeof body.remote_path === 'string'
+          ? body.remote_path.trim() || '/'
+          : existing?.remote_path || '/',
       username: typeof body.username === 'string' ? body.username.trim() : existing?.username,
-      password: incomingPass ? '********' : existing?.password,
-      token: incomingTok ? '********' : existing?.token,
-      local_strm_dir: (typeof body.local_strm_dir === 'string' && body.local_strm_dir.trim()) || '',
+      password: resolvedPassword,
+      token: resolvedToken,
+      local_strm_dir:
+        typeof body.local_strm_dir === 'string'
+          ? body.local_strm_dir.trim()
+          : (existing?.local_strm_dir ?? ''),
       stream_url_prefix:
         typeof body.stream_url_prefix === 'string'
           ? body.stream_url_prefix.trim()
@@ -8570,7 +8599,12 @@ export async function demoFetch<T>(
           ? body.allow_private_lan
           : (existing?.allow_private_lan ?? true),
       extensions: Array.isArray(body.extensions)
-        ? (body.extensions as string[])
+        ? (() => {
+            const list = (body.extensions as string[])
+              .map((ext) => String(ext).trim())
+              .filter(Boolean)
+            return list.length > 0 ? list : undefined
+          })()
         : existing?.extensions,
       delete_orphans:
         typeof body.delete_orphans === 'boolean'
@@ -8641,7 +8675,7 @@ export async function demoFetch<T>(
     return undefined as T
   }
 
-  // ==================== v0.19.8: Media Requests, Discovery & Missing ====================
+  // ==================== v0.19.9: Media Requests, Discovery & Missing ====================
 
   if (pathname === '/emby/Requests' && method === 'GET') {
     const mine = qs.get('mine') === 'true'
@@ -9028,7 +9062,7 @@ export async function demoFetch<T>(
     return { Items: missingItems, TotalRecordCount: missingItems.length } as T
   }
 
-  // ==================== v0.19.8: Remote Plugin Marketplace ====================
+  // ==================== v0.19.9: Remote Plugin Marketplace ====================
 
   if (pathname === '/emby/Plugins/Marketplace/Repositories' && method === 'GET') {
     requireDemoAdmin(caller)
@@ -9042,11 +9076,17 @@ export async function demoFetch<T>(
     if (!url) throw new ApiError(400, '请输入仓库 URL')
     const name =
       typeof body.name === 'string' && body.name.trim() ? body.name.trim() : 'Custom Repository'
+    const publicKeys = Array.isArray(body.public_keys)
+      ? (body.public_keys as unknown[])
+          .map((k) => (typeof k === 'string' ? k.trim() : ''))
+          .filter(Boolean)
+      : []
     const repo: MarketplaceRepository = {
       id: `repo-${Date.now().toString(36)}`,
       name,
       url,
       enabled: true,
+      ...(publicKeys.length > 0 ? { public_keys: publicKeys } : {}),
     }
     demoMarketplaceRepos = [...demoMarketplaceRepos, repo]
     return { repository: { ...repo } } as T
@@ -9132,7 +9172,7 @@ export async function demoFetch<T>(
     } as T
   }
 
-  // ==================== v0.19.8: DLNA PlayTo Casting ====================
+  // ==================== v0.19.9: DLNA PlayTo Casting ====================
 
   if (pathname === '/emby/Cast/Devices' && method === 'GET') {
     return { devices: demoCastDevices.map((d) => ({ ...d })) } as T
@@ -9226,7 +9266,7 @@ export async function demoFetch<T>(
     return { status: 'ok' } as T
   }
 
-  // ==================== v0.19.8: Books / Comics / PDF Reader ====================
+  // ==================== v0.19.9: Books / Comics / PDF Reader ====================
 
   const bookManifestMatch = pathname.match(/^\/emby\/Books\/([^/]+)\/Manifest$/)
   if (bookManifestMatch && method === 'GET') {

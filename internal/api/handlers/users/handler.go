@@ -698,6 +698,9 @@ func RegisterRoutes(r chi.Router, authMW *middleware.Auth, h *Handler) {
 
 		pr.Get("/DisplayPreferences/{Id}", h.GetDisplayPreferences)
 		pr.Post("/DisplayPreferences/{Id}", h.UpdateDisplayPreferences)
+
+		// OIDC account-linking unlink (admin or self)
+		pr.Delete("/api/auth/oidc/bindings/{UserId}", h.UnlinkOIDCBinding)
 	})
 
 	// Admin-only routes
@@ -718,6 +721,8 @@ func RegisterRoutes(r chi.Router, authMW *middleware.Auth, h *Handler) {
 		ar.Delete("/api/admin/invites/{Code}", h.DeleteInvite)
 		ar.Get("/api/admin/auth/oidc", h.GetOIDCConfig)
 		ar.Post("/api/admin/auth/oidc", h.UpdateOIDCConfig)
+		ar.Get("/api/auth/oidc/bindings", h.ListOIDCBindings)
+		ar.Post("/api/auth/oidc/bindings", h.BindOIDCSubject)
 	})
 }
 
@@ -1150,7 +1155,7 @@ func (h *Handler) UpdateUserPassword(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "password exceeds maximum length")
 		return
 	}
-	now := time.Now().UTC()
+	now := h.now()
 	ip := netutil.ClientIP(r)
 	requireCurrentPw := isSelf || !ac.IsAdmin()
 	if requireCurrentPw {

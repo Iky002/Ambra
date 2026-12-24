@@ -151,6 +151,20 @@ describe('Stream 3 (v0.9.2): LiveTv HLS/DVR/EPG, Cache Invalidation, InstantMix 
 
   it('LiveTvPage: hls.js MEDIA_ERROR 最多恢复 10 次，第 11 次展示错误与「重试」按钮，且非 HLS 源触发 MEDIA_ERR_SRC_NOT_SUPPORTED 时自动回退 hls.js', async () => {
     setDemoModeOverride(false)
+    saveAuth({
+      accessToken: 'tok_admin_hls',
+      userId: 'user-demo-admin',
+      serverId: 'ambra-serverless-demo-01',
+      userName: 'admin',
+      isAdmin: true,
+      deviceId: 'dev-test-v092',
+    })
+    vi.spyOn(api, 'getUser').mockResolvedValue({
+      Id: 'user-demo-admin',
+      Name: 'admin',
+      ServerId: 'ambra-serverless-demo-01',
+      Policy: { IsAdministrator: true, EnableLiveTvAccess: true },
+    })
     vi.spyOn(api, 'getLiveTvChannels').mockResolvedValue({
       Items: [
         {

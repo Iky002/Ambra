@@ -66,20 +66,22 @@ func (h *Handler) handleListMounts(w http.ResponseWriter, r *http.Request) {
 }
 
 type upsertMountRequest struct {
-	ID              string   `json:"id"`
-	Name            string   `json:"name"`
-	Provider        string   `json:"provider"`
-	Enabled         bool     `json:"enabled"`
-	BaseURL         string   `json:"base_url"`
-	RemotePath      string   `json:"remote_path"`
-	Username        string   `json:"username"`
-	Password        string   `json:"password"`
-	Token           string   `json:"token"`
-	LocalStrmDir    string   `json:"local_strm_dir"`
-	StreamURLPrefix string   `json:"stream_url_prefix"`
-	AllowPrivateLAN *bool    `json:"allow_private_lan"`
-	Extensions      []string `json:"extensions"`
-	DeleteOrphans   *bool    `json:"delete_orphans"`
+	ID              string    `json:"id"`
+	Name            string    `json:"name"`
+	Provider        string    `json:"provider"`
+	Enabled         bool      `json:"enabled"`
+	BaseURL         string    `json:"base_url"`
+	RemotePath      string    `json:"remote_path"`
+	Username        string    `json:"username"`
+	Password        string    `json:"password"`
+	Token           string    `json:"token"`
+	ClearPassword   bool      `json:"clear_password,omitempty"`
+	ClearToken      bool      `json:"clear_token,omitempty"`
+	LocalStrmDir    string    `json:"local_strm_dir"`
+	StreamURLPrefix *string   `json:"stream_url_prefix"`
+	AllowPrivateLAN *bool     `json:"allow_private_lan"`
+	Extensions      *[]string `json:"extensions"`
+	DeleteOrphans   *bool     `json:"delete_orphans"`
 }
 
 func (h *Handler) handleUpsertMount(w http.ResponseWriter, r *http.Request) {
@@ -94,12 +96,34 @@ func (h *Handler) handleUpsertMount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	allowPrivateLAN := true
+	deleteOrphans := true
+	var streamURLPrefix string
+	var extensions []string
+
+	if id := strings.TrimSpace(req.ID); id != "" {
+		existing, err := h.svc.GetMount(r.Context(), id)
+		if err == nil {
+			allowPrivateLAN = existing.AllowPrivateLAN
+			deleteOrphans = existing.DeleteOrphans
+			streamURLPrefix = existing.StreamURLPrefix
+			extensions = existing.Extensions
+		} else if !errors.Is(err, corecloud.ErrMountNotFound) {
+			writeServiceError(w, err)
+			return
+		}
+	}
+
 	if req.AllowPrivateLAN != nil {
 		allowPrivateLAN = *req.AllowPrivateLAN
 	}
-	deleteOrphans := true
 	if req.DeleteOrphans != nil {
 		deleteOrphans = *req.DeleteOrphans
+	}
+	if req.StreamURLPrefix != nil {
+		streamURLPrefix = *req.StreamURLPrefix
+	}
+	if req.Extensions != nil {
+		extensions = *req.Extensions
 	}
 
 	cfg := corecloud.MountConfig{
@@ -112,10 +136,12 @@ func (h *Handler) handleUpsertMount(w http.ResponseWriter, r *http.Request) {
 		Username:        req.Username,
 		Password:        req.Password,
 		Token:           req.Token,
+		ClearPassword:   req.ClearPassword,
+		ClearToken:      req.ClearToken,
 		LocalStrmDir:    req.LocalStrmDir,
-		StreamURLPrefix: req.StreamURLPrefix,
+		StreamURLPrefix: streamURLPrefix,
 		AllowPrivateLAN: allowPrivateLAN,
-		Extensions:      req.Extensions,
+		Extensions:      extensions,
 		DeleteOrphans:   deleteOrphans,
 	}
 

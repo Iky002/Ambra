@@ -20,11 +20,17 @@ func TestEffectiveAudioQuotaHelpers(t *testing.T) {
 	if got := effectiveStreamLimit(3, 1); got != 1 {
 		t.Fatalf("effectiveStreamLimit(3, 1) = %d, want 1", got)
 	}
+	if got := effectiveStreamLimit(1, 3); got != 1 {
+		t.Fatalf("effectiveStreamLimit(1, 3) = %d, want 1", got)
+	}
 	if got := effectiveStreamLimit(3, 0); got != 3 {
 		t.Fatalf("effectiveStreamLimit(3, 0) = %d, want 3", got)
 	}
 	if got := effectiveRemoteBitrateLimit(320_000, 128_000); got != 128_000 {
 		t.Fatalf("effectiveRemoteBitrateLimit(320k, 128k) = %d, want 128k", got)
+	}
+	if got := effectiveRemoteBitrateLimit(128_000, 320_000); got != 128_000 {
+		t.Fatalf("effectiveRemoteBitrateLimit(128k, 320k) = %d, want 128k", got)
 	}
 	if got := effectiveRemoteBitrateLimit(320_000, 0); got != 320_000 {
 		t.Fatalf("effectiveRemoteBitrateLimit(320k, 0) = %d, want 320k", got)
@@ -110,13 +116,26 @@ func TestPerUserAudioBitrateAndStreamQuotas(t *testing.T) {
 		t.Fatalf("expected BANDWIDTH=128000 clamped by per-user limit, got:\n%s", recHLS.Body.String())
 	}
 
-	// 3. Per-user SimultaneousStreamLimit=1 returns 429 on LAN direct stream and universal direct play when 1 slot is occupied
-	release, ok := mgr.TryAcquireStreamSlot(1, "occupied-audio-slot")
+	// 3. Per-user SimultaneousStreamLimit=1 isolation: User B holding 1 slot does NOT block u
+	relOther, okOther := mgr.TryAcquireStreamSlotForUser("occupied-other-audio", "user-b", 0, 1)
+	if !okOther {
+		t.Fatal("failed to hold user-b slot")
+	}
+	reqIso := httptest.NewRequest(http.MethodGet, "/Audio/"+song.ID+"/stream?PlaySessionId=ps-iso", nil)
+	reqIso.RemoteAddr = "127.0.0.1:40003"
+	reqIso = withUser(reqIso)
+	recIso := httptest.NewRecorder()
+	mux.ServeHTTP(recIso, reqIso)
+	relOther()
+	if recIso.Code != http.StatusOK {
+		t.Fatalf("expected 200 when only another user holds a slot, got %d", recIso.Code)
+	}
+
+	// 4. Per-user SimultaneousStreamLimit=1 returns 429 on LAN direct stream, universal direct play, and HLS when u's own slot is occupied
+	release, ok := mgr.TryAcquireStreamSlotForUser("occupied-audio-slot", u.ID, 0, 1)
 	if !ok {
 		t.Fatal("failed to hold slot")
 	}
-	defer release()
-
 	for _, uPath := range []string{
 		"/Audio/" + song.ID + "/stream?PlaySessionId=ps-1",
 		"/Audio/" + song.ID + "/universal?Container=flac&PlaySessionId=ps-2",
@@ -128,16 +147,77 @@ func TestPerUserAudioBitrateAndStreamQuotas(t *testing.T) {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, req)
 		if rec.Code != http.StatusTooManyRequests {
+			release()
 			t.Fatalf("expected 429 for %s when per-user SimultaneousStreamLimit=1 is occupied, got %d", uPath, rec.Code)
 		}
 	}
+	release()
 
-	// 4. Default regular user (EnableAudioPlaybackTranscoding=false) gets 403 on audio HLS transcode
+	// 5. Stricter globalLimit=1 cannot be bypassed even when userLimit=5 > globalLimit
+	cfg.Update(func(c *config.Config) {
+		c.SimultaneousStreamLimit = 1
+	})
+	pol.SimultaneousStreamLimit = 5
+	if err := userRepo.UpdateUserPolicy(ctx, u.ID, pol); err != nil {
+		t.Fatal(err)
+	}
+	u.Policy = pol
+	relGlobal, okGlobal := mgr.TryAcquireStreamSlotForUser("user-b-global-audio", "user-b", 1, 0)
+	if !okGlobal {
+		t.Fatal("failed to hold global slot")
+	}
+	reqGlob := httptest.NewRequest(http.MethodGet, "/Audio/"+song.ID+"/main.m3u8?PlaySessionId=ps-glob", nil)
+	reqGlob.RemoteAddr = "127.0.0.1:40004"
+	reqGlob = withUser(reqGlob)
+	recGlob := httptest.NewRecorder()
+	mux.ServeHTTP(recGlob, reqGlob)
+	relGlobal()
+	if recGlob.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 when global SimultaneousStreamLimit=1 is full despite userLimit=5, got %d", recGlob.Code)
+	}
+	cfg.Update(func(c *config.Config) {
+		c.SimultaneousStreamLimit = 0
+	})
+
+	// 6. Default regular user (EnableAudioPlaybackTranscoding=false) gets 403 on audio HLS transcode
 	reqDefault := httptest.NewRequest(http.MethodGet, "/Audio/"+song.ID+"/master.m3u8?AudioBitrate=128000", nil)
 	reqDefault = reqDefault.WithContext(middleware.WithAuthContext(reqDefault.Context(), &middleware.AuthContext{User: defaultUser}))
 	recDefault := httptest.NewRecorder()
 	mux.ServeHTTP(recDefault, reqDefault)
 	if recDefault.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for default regular user on audio HLS transcode, got %d body=%s", recDefault.Code, recDefault.Body.String())
+	}
+
+	// 7. Book and Photo items are rejected with 403 Forbidden on Audio HLS playlist and segment endpoints
+	for _, tc := range []struct {
+		name      string
+		itemType  string
+		mediaType string
+		filename  string
+	}{
+		{"book", "Book", "Book", "novel.epub"},
+		{"photo", "Photo", "Photo", "pic.jpg"},
+	} {
+		fp := filepath.Join(tmp, tc.filename)
+		_ = os.WriteFile(fp, []byte("DUMMY-DATA"), 0o644)
+		it := &sqlite.ItemRecord{
+			ID: guid.New(), LibraryID: musicLib.ID, ParentID: musicLib.ID,
+			Type: tc.itemType, MediaType: tc.mediaType, Name: tc.name, Path: fp,
+		}
+		if err := libRepo.UpsertItem(ctx, it); err != nil {
+			t.Fatal(err)
+		}
+		for _, ep := range []string{
+			"/Audio/" + it.ID + "/master.m3u8",
+			"/Audio/" + it.ID + "/main.m3u8",
+			"/Audio/" + it.ID + "/hls1/main/0.ts",
+		} {
+			req := withUser(httptest.NewRequest(http.MethodGet, ep, nil))
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s on %s: expected 403 Forbidden, got %d body=%s", tc.name, ep, rec.Code, rec.Body.String())
+			}
+		}
 	}
 }

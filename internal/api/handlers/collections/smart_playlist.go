@@ -20,10 +20,9 @@ import (
 )
 
 const (
-	maxSmartPlaylistsPerUser      = 200
-	defaultSmartPlaylistLimit     = 50
-	maxSmartPlaylistLimit         = 500
-	smartPlaylistPostFetchCap     = 2000
+	maxSmartPlaylistsPerUser         = 200
+	defaultSmartPlaylistLimit        = 50
+	maxSmartPlaylistLimit            = 500
 	maxSmartPlaylistNameRunes        = 200
 	maxSmartPlaylistDescriptionRunes = 500
 	maxSmartPlaylistListItems        = 50
@@ -201,15 +200,7 @@ func (h *Handler) saveSmartPlaylists(ctx context.Context, userID string, playlis
 	return err
 }
 
-func (h *Handler) countSmartPlaylistItems(ctx context.Context, userID string, rawRule SmartPlaylistRule, allowed []string, userPol dto.UserPolicy) int {
-	if h.repo == nil {
-		return 0
-	}
-	rule, err := normalizeSmartPlaylistRule(rawRule)
-	if err != nil {
-		return 0
-	}
-
+func (h *Handler) buildSmartPlaylistItemFilter(userID string, rule SmartPlaylistRule, allowed []string, userPol dto.UserPolicy, fields []string) sqlite.ItemFilter {
 	var maxRating *int
 	var blockUnrated, blockedTags, allowedTags []string
 	if !userPol.IsAdministrator {
@@ -232,13 +223,20 @@ func (h *Handler) countSmartPlaylistItems(ctx context.Context, userID string, ra
 		IsFolder:          &isFolder,
 		ExcludeItemTypes:  []string{"Playlist", "BoxSet", "Folder", "CollectionFolder"},
 		Genres:            rule.Genres,
+		MinYear:           rule.YearFrom,
+		MaxYear:           rule.YearTo,
 		SortBy:            []string{rule.SortBy},
 		SortOrder:         rule.SortOrder,
+		Fields:            fields,
 	}
 
-	mediaTypes, itemTypes, postFilterMedia := classifySmartPlaylistMediaTypes(rule.MediaTypes)
-	filter.MediaTypes = mediaTypes
-	filter.IncludeItemTypes = itemTypes
+	mediaTypes, itemTypes, mixedMedia := classifySmartPlaylistMediaTypes(rule.MediaTypes)
+	if mixedMedia {
+		filter.MediaOrItemTypes = rule.MediaTypes
+	} else {
+		filter.MediaTypes = mediaTypes
+		filter.IncludeItemTypes = itemTypes
+	}
 
 	if rule.MinRating > 0 {
 		mr := rule.MinRating
@@ -252,52 +250,31 @@ func (h *Handler) countSmartPlaylistItems(ctx context.Context, userID string, ra
 		t := true
 		filter.IsFavorite = &t
 	}
-
-	needsPostFilter := postFilterMedia || rule.YearFrom > 0 || rule.YearTo > 0 || rule.AddedWithinDays > 0
-	if needsPostFilter {
-		filter.Fields = []string{"DateCreated"}
-		filter.StartIndex = 0
-		filter.Limit = smartPlaylistPostFetchCap
-	} else {
-		filter.StartIndex = 0
-		filter.Limit = 1
+	if rule.AddedWithinDays > 0 {
+		cutoff := time.Now().UTC().AddDate(0, 0, -rule.AddedWithinDays).Unix()
+		filter.MinDateCreated = &cutoff
 	}
+	return filter
+}
 
-	items, total, err := h.repo.QueryItems(ctx, filter)
+func (h *Handler) countSmartPlaylistItems(ctx context.Context, userID string, rawRule SmartPlaylistRule, allowed []string, userPol dto.UserPolicy) int {
+	if h.repo == nil {
+		return 0
+	}
+	rule, err := normalizeSmartPlaylistRule(rawRule)
 	if err != nil {
 		return 0
 	}
-	if !needsPostFilter {
-		if total > rule.Limit {
-			return rule.Limit
-		}
-		return total
-	}
 
-	var cutoff time.Time
-	if rule.AddedWithinDays > 0 {
-		cutoff = time.Now().UTC().AddDate(0, 0, -rule.AddedWithinDays)
+	filter := h.buildSmartPlaylistItemFilter(userID, rule, allowed, userPol, nil)
+	total, err := h.repo.CountItems(ctx, filter)
+	if err != nil {
+		return 0
 	}
-	count := 0
-	for _, item := range items {
-		if postFilterMedia && !itemMatchesMediaTypes(item, rule.MediaTypes) {
-			continue
-		}
-		if rule.YearFrom > 0 && (item.ProductionYear == nil || *item.ProductionYear < rule.YearFrom) {
-			continue
-		}
-		if rule.YearTo > 0 && (item.ProductionYear == nil || *item.ProductionYear > rule.YearTo) {
-			continue
-		}
-		if rule.AddedWithinDays > 0 && (item.DateCreated == nil || item.DateCreated.Before(cutoff)) {
-			continue
-		}
-		count++
-		if count >= rule.Limit {
-			break
-		}
+	if total > rule.Limit {
+		return rule.Limit
 	}
-	return count
+	return total
 }
 
 func (h *Handler) handleListSmartPlaylists(w http.ResponseWriter, r *http.Request) {
@@ -540,51 +517,8 @@ func (h *Handler) handleGetSmartPlaylistItems(w http.ResponseWriter, r *http.Req
 	allowed := h.allowedLibrariesForRequest(r, userID)
 	userPol := h.userPolicyForRequest(r, userID)
 
-	var maxRating *int
-	var blockUnrated, blockedTags, allowedTags []string
-	if !userPol.IsAdministrator {
-		maxRating = userPol.MaxParentalRating
-		blockUnrated = userPol.BlockUnratedItems
-		blockedTags = userPol.BlockedTags
-		allowedTags = userPol.AllowedTags
-	}
+	filter := h.buildSmartPlaylistItemFilter(userID, rule, allowed, userPol, []string{"Overview", "Genres", "ProviderIds", "DateCreated"})
 
-	isFolder := false
-	filter := sqlite.ItemFilter{
-		ServerID:          h.serverID(),
-		UserID:            userID,
-		AllowedLibraryIDs: allowed,
-		MaxParentalRating: maxRating,
-		BlockUnratedItems: blockUnrated,
-		BlockedTags:       blockedTags,
-		AllowedTags:       allowedTags,
-		Recursive:         true,
-		IsFolder:          &isFolder,
-		ExcludeItemTypes:  []string{"Playlist", "BoxSet", "Folder", "CollectionFolder"},
-		Genres:            rule.Genres,
-		SortBy:            []string{rule.SortBy},
-		SortOrder:         rule.SortOrder,
-		Fields:            []string{"Overview", "Genres", "ProviderIds", "DateCreated"},
-	}
-
-	mediaTypes, itemTypes, postFilterMedia := classifySmartPlaylistMediaTypes(rule.MediaTypes)
-	filter.MediaTypes = mediaTypes
-	filter.IncludeItemTypes = itemTypes
-
-	if rule.MinRating > 0 {
-		mr := rule.MinRating
-		filter.MinCommunityRating = &mr
-	}
-	if rule.UnplayedOnly {
-		t := true
-		filter.IsUnplayed = &t
-	}
-	if rule.FavoritesOnly {
-		t := true
-		filter.IsFavorite = &t
-	}
-
-	needsPostFilter := postFilterMedia || rule.YearFrom > 0 || rule.YearTo > 0 || rule.AddedWithinDays > 0
 	q := httpx.ParseQuery(r)
 	startIndex := max(0, q.Int("StartIndex", 0))
 	reqLimit := q.Int("Limit", rule.Limit)
@@ -592,70 +526,33 @@ func (h *Handler) handleGetSmartPlaylistItems(w http.ResponseWriter, r *http.Req
 		reqLimit = rule.Limit
 	}
 
-	overRuleLimit := false
-	if needsPostFilter {
-		filter.StartIndex = 0
-		filter.Limit = smartPlaylistPostFetchCap
-	} else if startIndex >= rule.Limit {
-		overRuleLimit = true
-		filter.StartIndex = 0
-		filter.Limit = 1
+	var (
+		items []dto.BaseItemDto
+		total int
+	)
+	if startIndex >= rule.Limit {
+		total, err = h.repo.CountItems(r.Context(), filter)
+		if err != nil {
+			slog.Error("failed to count smart playlist items", "playlist_id", targetID, "error", err)
+			httpx.Error(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+		items = []dto.BaseItemDto{}
 	} else {
 		filter.StartIndex = startIndex
 		filter.Limit = min(reqLimit, rule.Limit-startIndex)
+		items, total, err = h.repo.QueryItems(r.Context(), filter)
+		if err != nil {
+			slog.Error("failed to evaluate smart playlist", "playlist_id", targetID, "error", err)
+			httpx.Error(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
 	}
-
-	items, total, err := h.repo.QueryItems(r.Context(), filter)
-	if err != nil {
-		slog.Error("failed to evaluate smart playlist", "playlist_id", targetID, "error", err)
-		httpx.Error(w, http.StatusInternalServerError, "internal server error")
-		return
+	if total > rule.Limit {
+		total = rule.Limit
 	}
-
-	if needsPostFilter {
-		var cutoff time.Time
-		if rule.AddedWithinDays > 0 {
-			cutoff = time.Now().UTC().AddDate(0, 0, -rule.AddedWithinDays)
-		}
-		filtered := make([]dto.BaseItemDto, 0, min(len(items), rule.Limit))
-		for _, item := range items {
-			if postFilterMedia && !itemMatchesMediaTypes(item, rule.MediaTypes) {
-				continue
-			}
-			if rule.YearFrom > 0 {
-				if item.ProductionYear == nil || *item.ProductionYear < rule.YearFrom {
-					continue
-				}
-			}
-			if rule.YearTo > 0 {
-				if item.ProductionYear == nil || *item.ProductionYear > rule.YearTo {
-					continue
-				}
-			}
-			if rule.AddedWithinDays > 0 {
-				if item.DateCreated == nil || item.DateCreated.Before(cutoff) {
-					continue
-				}
-			}
-			filtered = append(filtered, item)
-			if len(filtered) >= rule.Limit {
-				break
-			}
-		}
-		total = len(filtered)
-		if startIndex >= total {
-			items = []dto.BaseItemDto{}
-		} else {
-			end := min(total, startIndex+reqLimit)
-			items = filtered[startIndex:end]
-		}
-	} else {
-		if total > rule.Limit {
-			total = rule.Limit
-		}
-		if overRuleLimit {
-			items = []dto.BaseItemDto{}
-		}
+	if items == nil {
+		items = []dto.BaseItemDto{}
 	}
 
 	h.hydratePhotoEXIFSlice(r.Context(), items)

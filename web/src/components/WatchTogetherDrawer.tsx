@@ -471,7 +471,9 @@ export function WatchTogetherDrawer({
                   className="inline-flex items-center gap-1 rounded-full bg-white/[0.06] px-2 py-0.5 text-[11px] text-zinc-300"
                 >
                   {memberId === activeParty.HostUserId ? '★ ' : ''}
-                  {memberId === currentUserId ? t('watchTogether.you') : memberId}
+                  {memberId === currentUserId
+                    ? t('watchTogether.you')
+                    : activeParty.MemberNames?.[memberId] || memberId}
                 </span>
               ))}
             </div>
@@ -496,7 +498,9 @@ export function WatchTogetherDrawer({
                   <div className="mb-0.5 flex items-center justify-between text-[10px] text-zinc-400">
                     <span className="font-medium text-amber-300">
                       {msg.UserName ||
-                        (msg.UserId === currentUserId ? t('watchTogether.you') : msg.UserId)}
+                        (msg.UserId === currentUserId
+                          ? t('watchTogether.you')
+                          : activeParty.MemberNames?.[msg.UserId] || msg.UserId)}
                     </span>
                     <span>
                       {msg.SentAt ? new Date(msg.SentAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}

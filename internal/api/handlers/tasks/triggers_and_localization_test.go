@@ -124,3 +124,64 @@ func TestTasksV0107AuditTriggerValidationAndLocalization(t *testing.T) {
 		t.Fatalf("expected fallback to en-US, got %q", fb.Name)
 	}
 }
+
+func TestScheduledTasksAdditionalLocalizationsAndApplicationCategory(t *testing.T) {
+	mgr := scheduler.New(nil)
+	defs := []scheduler.TaskDefinition{
+		{ID: "auto-backup", Key: "AutoBackup", Name: "default", Category: "Maintenance", Description: "default"},
+		{ID: "auto-download-subtitles", Key: "AutoDownloadSubtitles", Name: "default", Category: "Library", Description: "default"},
+		{ID: "check-application-update", Key: "CheckApplicationUpdate", Name: "default", Category: "Application", Description: "default"},
+		{ID: "sync-cloud-mounts", Key: "SyncCloudMounts", Name: "default", Category: "Library", Description: "default"},
+		{ID: "detect-media-markers", Key: "DetectMediaMarkers", Name: "default", Category: "Library", Description: "default"},
+	}
+	for _, d := range defs {
+		mgr.Register(d)
+	}
+
+	mux := http.NewServeMux()
+	New(mgr).RegisterRoutes(mux, AuthFuncs{})
+
+	cases := []struct {
+		id       string
+		locale   string
+		wantName string
+		wantCat  string
+	}{
+		{"auto-backup", "en-US", "Automatic Backup", "Maintenance"},
+		{"auto-backup", "zh-CN", "定时自动备份", "维护"},
+		{"auto-download-subtitles", "en-US", "Auto Download Missing Subtitles", "Library"},
+		{"auto-download-subtitles", "zh-CN", "自动下载缺失字幕", "媒体库"},
+		{"check-application-update", "en-US", "Check for Application Updates", "Application"},
+		{"check-application-update", "zh-CN", "检查版本更新", "应用程序"},
+		{"check-application-update", "ja-JP", "アプリケーション更新を確認", "アプリケーション"},
+		{"sync-cloud-mounts", "en-US", "Sync Cloud Mounts (STRM)", "Library"},
+		{"sync-cloud-mounts", "zh-CN", "同步云盘挂载 (STRM)", "媒体库"},
+		{"detect-media-markers", "en-US", "Detect Intro & Credits Markers", "Library"},
+		{"detect-media-markers", "zh-CN", "检测剧集片头与片尾标记", "媒体库"},
+	}
+
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, "/ScheduledTasks/"+tc.id, nil)
+		req.Header.Set("Accept-Language", tc.locale)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s (%s): status=%d", tc.id, tc.locale, rec.Code)
+		}
+		var info scheduler.TaskInfo
+		if err := json.Unmarshal(rec.Body.Bytes(), &info); err != nil {
+			t.Fatal(err)
+		}
+		if info.Name != tc.wantName || info.Category != tc.wantCat || info.Description == "" || info.Description == "default" {
+			t.Fatalf("GET %s (%s): got Name=%q Cat=%q Desc=%q, want Name=%q Cat=%q",
+				tc.id, tc.locale, info.Name, info.Category, info.Description, tc.wantName, tc.wantCat)
+		}
+	}
+
+	// Unsupported locale falls back to en-US for both task and Application category
+	fb := localizeTaskInfo(scheduler.TaskInfo{Key: "CheckApplicationUpdate", Category: "Application"}, "xx-XX")
+	if fb.Name != "Check for Application Updates" || fb.Category != "Application" {
+		t.Fatalf("expected en-US fallback for CheckApplicationUpdate/Application, got Name=%q Cat=%q", fb.Name, fb.Category)
+	}
+}
+

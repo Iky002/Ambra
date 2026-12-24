@@ -321,6 +321,12 @@ describe('LiveTV Playback Hardening & Tuner Host Refresh UI', () => {
     vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => undefined)
     vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => undefined)
     vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
+    vi.spyOn(api, 'getUser').mockResolvedValue({
+      Id: 'user-demo-admin',
+      Name: 'admin',
+      ServerId: 'ambra-test-server',
+      Policy: { IsAdministrator: true, EnableLiveTvAccess: true, EnableLiveTvManagement: true },
+    })
     vi.spyOn(api, 'getLiveTvPrograms').mockResolvedValue({ Items: [], TotalRecordCount: 0 })
     vi.spyOn(api, 'getLiveTvTimers').mockResolvedValue({ Items: [], TotalRecordCount: 0 })
     vi.spyOn(api, 'getSeriesTimers').mockResolvedValue({ Items: [], TotalRecordCount: 0 })

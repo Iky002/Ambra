@@ -68,15 +68,16 @@ type PartyMessage struct {
 }
 
 type Party struct {
-	Id          string         `json:"Id"`
-	Name        string         `json:"Name"`
-	HostUserId  string         `json:"HostUserId,omitempty"`
-	Members     []string       `json:"Members"`
-	IsPublic    bool           `json:"IsPublic"`
-	InviteCode  string         `json:"InviteCode,omitempty"`
-	State       PartyState     `json:"State"`
-	Messages    []PartyMessage `json:"Messages,omitempty"`
-	DateCreated time.Time      `json:"DateCreated"`
+	Id          string            `json:"Id"`
+	Name        string            `json:"Name"`
+	HostUserId  string            `json:"HostUserId,omitempty"`
+	Members     []string          `json:"Members"`
+	MemberNames map[string]string `json:"MemberNames,omitempty"`
+	IsPublic    bool              `json:"IsPublic"`
+	InviteCode  string            `json:"InviteCode,omitempty"`
+	State       PartyState        `json:"State"`
+	Messages    []PartyMessage    `json:"Messages,omitempty"`
+	DateCreated time.Time         `json:"DateCreated"`
 }
 
 func callerAuth(r *http.Request) (callerID string, isAdmin bool, hasAuth bool) {
@@ -99,7 +100,7 @@ func (h *Handler) canAccessPartyItem(r *http.Request, explicitUserID, itemID str
 	if ac, ok := middleware.AuthFromContext(r.Context()); ok && ac != nil && (ac.User != nil || ac.IsAPIKey) {
 		normExplicit := guid.Normalize(explicitUserID)
 		if normExplicit != "" && normExplicit != guid.Normalize(ac.UserID()) {
-			return h.canMemberAccessPartyItem(r, normExplicit, trimmedItem)
+			return h.canMemberAccessPartyItemCtx(r.Context(), normExplicit, trimmedItem)
 		}
 		if ac.IsAdmin() {
 			return true
@@ -124,6 +125,13 @@ func (h *Handler) canAccessPartyItem(r *http.Request, explicitUserID, itemID str
 }
 
 func (h *Handler) canMemberAccessPartyItem(r *http.Request, memberUserID, itemID string) bool {
+	return h.canMemberAccessPartyItemCtx(r.Context(), memberUserID, itemID)
+}
+
+func (h *Handler) canMemberAccessPartyItemCtx(ctx context.Context, memberUserID, itemID string) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	trimmedItem := strings.TrimSpace(itemID)
 	if trimmedItem == "" {
 		return true
@@ -137,7 +145,7 @@ func (h *Handler) canMemberAccessPartyItem(r *http.Request, memberUserID, itemID
 		return false
 	}
 	if h.userRepo != nil {
-		u, err := h.userRepo.GetUserByID(r.Context(), uid)
+		u, err := h.userRepo.GetUserByID(ctx, uid)
 		if err == nil && u != nil {
 			if u.IsDisabled || u.Policy.IsDisabled {
 				return false
@@ -145,14 +153,14 @@ func (h *Handler) canMemberAccessPartyItem(r *http.Request, memberUserID, itemID
 			if u.IsAdmin || u.Policy.IsAdministrator {
 				return true
 			}
-			return checker(r.Context(), u, trimmedItem)
+			return checker(ctx, u, trimmedItem)
 		}
 	}
-	if ac, ok := middleware.AuthFromContext(r.Context()); ok && ac != nil && ac.User != nil && guid.Normalize(ac.User.ID) == uid {
+	if ac, ok := middleware.AuthFromContext(ctx); ok && ac != nil && ac.User != nil && guid.Normalize(ac.User.ID) == uid {
 		if ac.IsAdmin() {
 			return true
 		}
-		return checker(r.Context(), ac.User, trimmedItem)
+		return checker(ctx, ac.User, trimmedItem)
 	}
 	return false
 }
@@ -198,9 +206,23 @@ func (h *Handler) resolveUserID(r *http.Request, explicit string) string {
 	return ""
 }
 
+func cloneStringMap(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
 func cloneParty(p Party) Party {
 	if p.Members != nil {
 		p.Members = append([]string(nil), p.Members...)
+	}
+	if p.MemberNames != nil {
+		p.MemberNames = cloneStringMap(p.MemberNames)
 	}
 	if p.Messages != nil {
 		p.Messages = append([]PartyMessage(nil), p.Messages...)
@@ -211,6 +233,9 @@ func cloneParty(p Party) Party {
 func sanitizePartyForCaller(p Party, callerID string, isAdmin, hasAuth bool) Party {
 	if len(p.Members) > 0 {
 		p.Members = append([]string(nil), p.Members...)
+	}
+	if p.MemberNames != nil {
+		p.MemberNames = cloneStringMap(p.MemberNames)
 	}
 	if len(p.Messages) > 0 {
 		p.Messages = append([]PartyMessage(nil), p.Messages...)
@@ -228,10 +253,52 @@ func sanitizePartyForEvent(p Party) Party {
 	if len(p.Members) > 0 {
 		p.Members = append([]string(nil), p.Members...)
 	}
+	if p.MemberNames != nil {
+		p.MemberNames = cloneStringMap(p.MemberNames)
+	}
 	if len(p.Messages) > 0 {
 		p.Messages = append([]PartyMessage(nil), p.Messages...)
 	}
 	p.InviteCode = ""
+	return p
+}
+
+func (h *Handler) hydratePartyMemberNames(ctx context.Context, p Party) Party {
+	if h.userRepo == nil {
+		return p
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ids := make([]string, 0, len(p.Members)+1)
+	seen := make(map[string]struct{}, len(p.Members)+1)
+	addID := func(raw string) {
+		if raw == "" {
+			return
+		}
+		if _, ok := seen[raw]; !ok {
+			seen[raw] = struct{}{}
+			ids = append(ids, raw)
+		}
+	}
+	if p.HostUserId != "" {
+		addID(p.HostUserId)
+	}
+	for _, m := range p.Members {
+		addID(m)
+	}
+	if len(ids) == 0 {
+		return p
+	}
+	names := make(map[string]string, len(ids))
+	for _, id := range ids {
+		if u, err := h.userRepo.GetUserByID(ctx, id); err == nil && u != nil && strings.TrimSpace(u.Name) != "" {
+			names[id] = u.Name
+		}
+	}
+	if len(names) > 0 {
+		p.MemberNames = names
+	}
 	return p
 }
 
@@ -240,6 +307,13 @@ func (h *Handler) PurgeUser(ctx context.Context, userID string) {
 	norm := guid.Normalize(userID)
 	if norm == "" {
 		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var notifyLists []struct {
+		members []string
+		party   Party
 	}
 	h.mu.Lock()
 	changed := false
@@ -257,12 +331,29 @@ func (h *Handler) PurgeUser(ctx context.Context, userID string) {
 		if removedMember || guid.Normalize(p.HostUserId) == norm {
 			changed = true
 			if len(kept) == 0 {
+				if h.partyLastPersisted != nil {
+					delete(h.partyLastPersisted, p.Id)
+				}
 				continue
 			}
 			p.Members = kept
 			if guid.Normalize(p.HostUserId) == norm {
-				p.HostUserId = kept[0]
+				nextHost, ok := h.selectNextHostLocked(p.Id, kept)
+				if !ok {
+					if h.partyLastPersisted != nil {
+						delete(h.partyLastPersisted, p.Id)
+					}
+					continue
+				}
+				p.HostUserId = nextHost
 			}
+			notifyLists = append(notifyLists, struct {
+				members []string
+				party   Party
+			}{
+				members: append([]string(nil), kept...),
+				party:   sanitizePartyForEvent(p),
+			})
 		}
 		nextParties = append(nextParties, p)
 	}
@@ -271,6 +362,11 @@ func (h *Handler) PurgeUser(ctx context.Context, userID string) {
 		_ = h.saveStateLocked(ctx)
 	}
 	h.mu.Unlock()
+
+	for _, n := range notifyLists {
+		evParty := h.hydratePartyMemberNames(ctx, n.party)
+		h.pushPartyUpdatedWSWithCtx(ctx, n.members, evParty)
+	}
 }
 
 func (h *Handler) pushPartyWS(members []string, msg ws.Message) {
@@ -280,6 +376,10 @@ func (h *Handler) pushPartyWS(members []string, msg ws.Message) {
 }
 
 func (h *Handler) pushPartyUpdatedWS(r *http.Request, members []string, eventParty Party) {
+	h.pushPartyUpdatedWSWithCtx(r.Context(), members, eventParty)
+}
+
+func (h *Handler) pushPartyUpdatedWSWithCtx(ctx context.Context, members []string, eventParty Party) {
 	hub := h.getWSHub()
 	if hub == nil || len(members) == 0 {
 		return
@@ -287,7 +387,7 @@ func (h *Handler) pushPartyUpdatedWS(r *http.Request, members []string, eventPar
 	if strings.TrimSpace(eventParty.State.ItemId) != "" && h.getItemAccessChecker() != nil {
 		var allowedMembers, scrubbedMembers []string
 		for _, m := range members {
-			if h.canMemberAccessPartyItem(r, m, eventParty.State.ItemId) {
+			if h.canMemberAccessPartyItemCtx(ctx, m, eventParty.State.ItemId) {
 				allowedMembers = append(allowedMembers, m)
 			} else {
 				scrubbedMembers = append(scrubbedMembers, m)
@@ -467,7 +567,7 @@ func (h *Handler) handleListParties(w http.ResponseWriter, r *http.Request) {
 			}
 			p.State.ItemId = ""
 		}
-		items = append(items, sanitizePartyForCaller(p, callerID, isAdmin, hasAuth))
+		items = append(items, h.hydratePartyMemberNames(r.Context(), sanitizePartyForCaller(p, callerID, isAdmin, hasAuth)))
 	}
 	httpx.JSON(w, http.StatusOK, items)
 }
@@ -500,6 +600,7 @@ func (h *Handler) handleGetCurrentPartyInfo(w http.ResponseWriter, r *http.Reque
 		if found.State.ItemId != "" && !h.canAccessPartyItem(r, userID, found.State.ItemId) {
 			found.State.ItemId = ""
 		}
+		*found = h.hydratePartyMemberNames(r.Context(), *found)
 		httpx.JSON(w, http.StatusOK, map[string]any{
 			"InParty": true,
 			"Party":   *found,
@@ -795,7 +896,7 @@ func (h *Handler) handleLeaveCurrentParty(w http.ResponseWriter, r *http.Request
 	h.mu.Unlock()
 
 	for _, n := range notifyLists {
-		h.pushPartyUpdatedWS(r, n.members, n.party)
+		h.pushPartyUpdatedWS(r, n.members, h.hydratePartyMemberNames(r.Context(), n.party))
 	}
 	httpx.NoContent(w)
 }
@@ -911,7 +1012,7 @@ func (h *Handler) handleCreateParty(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	httpx.JSON(w, http.StatusOK, respParty)
+	httpx.JSON(w, http.StatusOK, h.hydratePartyMemberNames(r.Context(), respParty))
 }
 
 func (h *Handler) handleGetParty(w http.ResponseWriter, r *http.Request) {
@@ -940,7 +1041,7 @@ func (h *Handler) handleGetParty(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusForbidden, "access to party item denied")
 		return
 	}
-	httpx.JSON(w, http.StatusOK, sanitizePartyForCaller(*found, callerID, isAdmin, hasAuth))
+	httpx.JSON(w, http.StatusOK, h.hydratePartyMemberNames(r.Context(), sanitizePartyForCaller(*found, callerID, isAdmin, hasAuth)))
 }
 
 func (h *Handler) handleDeleteParty(w http.ResponseWriter, r *http.Request) {
@@ -1116,7 +1217,9 @@ func (h *Handler) handleJoinParty(w http.ResponseWriter, r *http.Request) {
 			members := append([]string(nil), p.Members...)
 			h.mu.Unlock()
 
+			party = h.hydratePartyMemberNames(r.Context(), party)
 			if !exists {
+				eventParty = h.hydratePartyMemberNames(r.Context(), eventParty)
 				h.pushPartyUpdatedWS(r, members, eventParty)
 			}
 			httpx.JSON(w, http.StatusOK, party)
@@ -1211,7 +1314,8 @@ func (h *Handler) handleLeaveParty(w http.ResponseWriter, r *http.Request) {
 			h.mu.Unlock()
 
 			if eventParty != nil {
-				h.pushPartyUpdatedWS(r, notifyMembers, *eventParty)
+				hydrated := h.hydratePartyMemberNames(r.Context(), *eventParty)
+				h.pushPartyUpdatedWS(r, notifyMembers, hydrated)
 			}
 			httpx.NoContent(w)
 			return
@@ -1324,6 +1428,8 @@ func (h *Handler) handleUpdatePartyState(w http.ResponseWriter, r *http.Request)
 			if !isAdmin && respParty.State.ItemId != "" && !h.canAccessPartyItem(r, callerID, respParty.State.ItemId) {
 				respParty.State.ItemId = ""
 			}
+			respParty = h.hydratePartyMemberNames(r.Context(), respParty)
+			eventParty = h.hydratePartyMemberNames(r.Context(), eventParty)
 
 			if h.bus != nil {
 				h.bus.Publish(r.Context(), eventbus.Event{

@@ -3846,6 +3846,8 @@ func sanitizeCompatVideoCodec(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "":
 		return ""
+	case "none":
+		return "none"
 	case "h264", "avc":
 		return "h264"
 	case "hevc", "h265":
@@ -3972,14 +3974,16 @@ func (h *Handler) serveCompatDynamicHLSSegment(w http.ResponseWriter, r *http.Re
 		}
 	}
 
+	effectiveAudioOnly := audioOnly || vCodec == "none"
+
 	ct := "video/mp2t"
 	if isInit || segExt == "mp4" || segExt == "m4s" {
-		if audioOnly {
+		if effectiveAudioOnly {
 			ct = "audio/mp4"
 		} else {
 			ct = "video/mp4"
 		}
-	} else if audioOnly {
+	} else if effectiveAudioOnly {
 		ct = "audio/mp2t"
 	}
 	if r.Method == http.MethodHead {
@@ -4002,11 +4006,13 @@ func (h *Handler) serveCompatDynamicHLSSegment(w http.ResponseWriter, r *http.Re
 		remoteLimit = h.cfg.Snapshot().RemoteClientBitrateLimit
 	}
 	if !pol.IsAdministrator && pol.RemoteClientBitrateLimit > 0 {
-		remoteLimit = pol.RemoteClientBitrateLimit
+		if remoteLimit <= 0 || pol.RemoteClientBitrateLimit < remoteLimit {
+			remoteLimit = pol.RemoteClientBitrateLimit
+		}
 	}
 	if remoteLimit > 0 && isCompatRemoteClientRequest(r, h.cfg) {
 		limit := min(remoteLimit, transcode.MaxVideoBitrate)
-		if audioOnly {
+		if effectiveAudioOnly {
 			if aBitrate > limit {
 				aBitrate = max(32_000, min(limit, transcode.MaxAudioBitrate))
 				if aBitrate > limit {
@@ -4050,22 +4056,31 @@ func (h *Handler) serveCompatDynamicHLSSegment(w http.ResponseWriter, r *http.Re
 		MaxHeight:        maxH,
 		SegmentDuration:  segDur,
 		SegmentContainer: segExt,
-		AudioOnly:        audioOnly,
+		AudioOnly:        effectiveAudioOnly,
 		StartTimeTicks:   startTicks,
 	}
-	if audioOnly {
+	if effectiveAudioOnly {
 		params.VideoCodec = "none"
 	}
 
-	streamLimit := 0
+	globalStreamLimit := 0
 	if h.cfg != nil {
-		streamLimit = h.cfg.Snapshot().SimultaneousStreamLimit
+		globalStreamLimit = h.cfg.Snapshot().SimultaneousStreamLimit
 	}
-	if !pol.IsAdministrator && pol.SimultaneousStreamLimit > 0 {
-		streamLimit = pol.SimultaneousStreamLimit
+	userStreamLimit := 0
+	if !pol.IsAdministrator && !isAdmin && pol.SimultaneousStreamLimit > 0 {
+		userStreamLimit = pol.SimultaneousStreamLimit
+		if globalStreamLimit > 0 && userStreamLimit > globalStreamLimit {
+			userStreamLimit = globalStreamLimit
+		}
 	}
-	if streamLimit > 0 {
-		releaseSlot, allowed := h.transcodeMgr.TryAcquireStreamSlot(streamLimit, transcode.SessionKey(params))
+	if globalStreamLimit > 0 || userStreamLimit > 0 {
+		releaseSlot, allowed := h.transcodeMgr.TryAcquireStreamSlotForUser(
+			transcode.SessionKey(params),
+			callerID,
+			globalStreamLimit,
+			userStreamLimit,
+		)
 		if !allowed {
 			httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
 			return
