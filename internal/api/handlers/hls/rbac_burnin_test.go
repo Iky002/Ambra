@@ -184,6 +184,7 @@ func TestBuildSessionParamsSubtitleBurnIn(t *testing.T) {
 	realAss, _ := filepath.EvalSymlinks(assFile)
 
 	h := New(nil, nil, nil)
+	h.allowTestLocalPaths = true
 	item := &sqlite.ItemRecord{ID: "item1", Path: vidFile}
 	src := &sqlite.MediaSourceRecord{
 		ID:   "ms1",

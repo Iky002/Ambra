@@ -500,7 +500,7 @@ func (e *Engine) decideOne(
 	if allowDirectPlay && bitrateOK && resOK && directPlayOK && !subtitleNeedsBurnIn {
 		msDTO.SupportsDirectPlay = true
 		msDTO.SupportsDirectStream = true
-		msDTO.SupportsTranscoding = allowTranscoding
+		msDTO.SupportsTranscoding = allowTranscoding && allowVideoTranscode
 		dsURL := buildDirectStreamURL("Videos", item.ID, src.Container, msDTO.Id, sessionID)
 		if resolved != nil {
 			msDTO.Protocol = "Http"
@@ -519,7 +519,7 @@ func (e *Engine) decideOne(
 	if allowDirectPlay && bitrateOK && resOK && !subtitleNeedsBurnIn && wasmOK {
 		msDTO.SupportsDirectPlay = true
 		msDTO.SupportsDirectStream = true
-		msDTO.SupportsTranscoding = allowTranscoding
+		msDTO.SupportsTranscoding = allowTranscoding && allowVideoTranscode
 		dsURL := buildDirectStreamURL("Videos", item.ID, src.Container, msDTO.Id, sessionID)
 		if resolved != nil {
 			msDTO.Protocol = "Http"
@@ -554,6 +554,9 @@ func (e *Engine) decideOne(
 		msDTO.TranscodingContainer = tcContainer
 		msDTO.TranscodeReasons = transcodeReasons
 		baseURL := fmt.Sprintf("/Videos/%s/master.m3u8?MediaSourceId=%s&PlaySessionId=%s&VideoCodec=copy&AudioCodec=%s", item.ID, msDTO.Id, sessionID, dsAudioCodec)
+		if tcContainer == "mp4" {
+			baseURL += "&SegmentContainer=mp4"
+		}
 		msDTO.TranscodingUrl = appendTranscodeQueryParams(baseURL, req, msDTO.DefaultAudioStreamIndex, maxBitrate)
 		reason := "Video codec copy with server remux/audio transcode"
 		if audioCopyOK {
@@ -591,6 +594,9 @@ func (e *Engine) decideOne(
 	msDTO.TranscodingContainer = tcContainer
 	msDTO.TranscodeReasons = transcodeReasons
 	baseURL := fmt.Sprintf("/Videos/%s/master.m3u8?MediaSourceId=%s&PlaySessionId=%s&VideoCodec=%s&AudioCodec=%s", item.ID, msDTO.Id, sessionID, tcVideoCodec, dsAudioCodec)
+	if tcContainer == "mp4" {
+		baseURL += "&SegmentContainer=mp4"
+	}
 	transcodingURL := appendTranscodeQueryParams(baseURL, req, msDTO.DefaultAudioStreamIndex, maxBitrate)
 	if subtitleNeedsBurnIn && selectedSub != nil {
 		transcodingURL += fmt.Sprintf("&SubtitleStreamIndex=%d&SubtitleMethod=Encode", selectedSub.Index)

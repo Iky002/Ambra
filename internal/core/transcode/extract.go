@@ -42,6 +42,10 @@ func resolveMediaInputPath(mediaPath string) (string, error) {
 }
 
 func resolveMediaInputPathWithClient(mediaPath string, client *http.Client) (string, error) {
+	return resolveMediaInputPathWithOpts(mediaPath, client, false)
+}
+
+func resolveMediaInputPathWithOpts(mediaPath string, client *http.Client, allowLoopback bool) (string, error) {
 	p := strings.TrimSpace(mediaPath)
 	if p == "" {
 		return "", fmt.Errorf("media path is empty")
@@ -51,7 +55,7 @@ func resolveMediaInputPathWithClient(mediaPath string, client *http.Client) (str
 	}
 	if isHTTPInput(p) {
 		var err error
-		if client != nil {
+		if client != nil || allowLoopback {
 			err = netutil.ValidateRemoteURL(p, true)
 		} else {
 			err = netutil.ValidateRemoteURLNoLoopback(p, true)
@@ -90,11 +94,12 @@ func NewExtractor(cfg *config.Config) *Extractor {
 	ffmpegPath := "ffmpeg"
 	ffprobePath := "ffprobe"
 	if cfg != nil {
-		if strings.TrimSpace(cfg.FFmpegPath) != "" {
-			ffmpegPath = cfg.FFmpegPath
+		snap := cfg.Snapshot()
+		if strings.TrimSpace(snap.FFmpegPath) != "" {
+			ffmpegPath = snap.FFmpegPath
 		}
-		if strings.TrimSpace(cfg.FFprobePath) != "" {
-			ffprobePath = cfg.FFprobePath
+		if strings.TrimSpace(snap.FFprobePath) != "" {
+			ffprobePath = snap.FFprobePath
 		}
 	}
 	return &Extractor{
@@ -124,6 +129,10 @@ func startExtractorInputProxyWithClient(mediaPath string, headers map[string]str
 }
 
 func startExtractorInputProxyWithOptions(mediaPath string, headers map[string]string, client *http.Client, allowPrivateLAN bool) (string, func(), error) {
+	return startExtractorInputProxyWithPolicy(mediaPath, headers, client, allowPrivateLAN, false)
+}
+
+func startExtractorInputProxyWithPolicy(mediaPath string, headers map[string]string, client *http.Client, allowPrivateLAN, allowLoopback bool) (string, func(), error) {
 	if !isHTTPInput(mediaPath) {
 		return mediaPath, func() {}, nil
 	}
@@ -131,7 +140,7 @@ func startExtractorInputProxyWithOptions(mediaPath string, headers map[string]st
 		TargetURL:        mediaPath,
 		Headers:          headers,
 		AllowPrivateLAN:  allowPrivateLAN,
-		DisallowLoopback: client == nil,
+		DisallowLoopback: client == nil && !allowLoopback,
 		Client:           client,
 	})
 	if err != nil {
@@ -149,7 +158,12 @@ func (e *Extractor) ExtractSubtitle(ctx context.Context, mediaPath, itemID, medi
 // ExtractSubtitleWithHeaders extracts an embedded subtitle track, routing remote HTTP(S) inputs
 // through a pinned-IP loopback stream proxy with optional upstream headers.
 func (e *Extractor) ExtractSubtitleWithHeaders(ctx context.Context, mediaPath string, headers map[string]string, itemID, mediaSourceID string, streamIndex int, targetExt string) (string, error) {
-	resolvedMedia, err := resolveMediaInputPathWithClient(mediaPath, e.httpClient)
+	return e.ExtractSubtitleWithOptions(ctx, mediaPath, headers, false, itemID, mediaSourceID, streamIndex, targetExt)
+}
+
+// ExtractSubtitleWithOptions extracts an embedded subtitle track with explicit loopback allowlist control.
+func (e *Extractor) ExtractSubtitleWithOptions(ctx context.Context, mediaPath string, headers map[string]string, allowLoopback bool, itemID, mediaSourceID string, streamIndex int, targetExt string) (string, error) {
+	resolvedMedia, err := resolveMediaInputPathWithOpts(mediaPath, e.httpClient, allowLoopback)
 	if err != nil {
 		return "", err
 	}
@@ -179,7 +193,7 @@ func (e *Extractor) ExtractSubtitleWithHeaders(ctx context.Context, mediaPath st
 		runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultExtractTimeout)
 		defer cancel()
 
-		ffInput, closeProxy, proxyErr := startExtractorInputProxyWithClient(resolvedMedia, headers, e.httpClient)
+		ffInput, closeProxy, proxyErr := startExtractorInputProxyWithPolicy(resolvedMedia, headers, e.httpClient, true, allowLoopback)
 		if proxyErr != nil {
 			return "", proxyErr
 		}
@@ -249,7 +263,12 @@ func (e *Extractor) ExtractFonts(ctx context.Context, mediaPath, itemID, mediaSo
 // ExtractFontsWithHeaders extracts embedded font attachments while forwarding optional upstream HTTP headers
 // (e.g. from StreamResolver for .strm cloud storage containers) via LoopbackStreamProxy.
 func (e *Extractor) ExtractFontsWithHeaders(ctx context.Context, mediaPath string, headers map[string]string, itemID, mediaSourceID string) ([]string, error) {
-	resolvedMedia, err := resolveMediaInputPathWithClient(mediaPath, e.httpClient)
+	return e.ExtractFontsWithOptions(ctx, mediaPath, headers, false, itemID, mediaSourceID)
+}
+
+// ExtractFontsWithOptions extracts embedded font attachments with explicit loopback allowlist control.
+func (e *Extractor) ExtractFontsWithOptions(ctx context.Context, mediaPath string, headers map[string]string, allowLoopback bool, itemID, mediaSourceID string) ([]string, error) {
+	resolvedMedia, err := resolveMediaInputPathWithOpts(mediaPath, e.httpClient, allowLoopback)
 	if err != nil {
 		return nil, err
 	}
@@ -282,7 +301,7 @@ func (e *Extractor) ExtractFontsWithHeaders(ctx context.Context, mediaPath strin
 		runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultExtractTimeout)
 		defer cancel()
 
-		ffInput, closeProxy, proxyErr := startExtractorInputProxyWithClient(resolvedMedia, headers, e.httpClient)
+		ffInput, closeProxy, proxyErr := startExtractorInputProxyWithPolicy(resolvedMedia, headers, e.httpClient, true, allowLoopback)
 		if proxyErr != nil {
 			return nil, proxyErr
 		}

@@ -12,11 +12,13 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/ambra-media/ambra/internal/api/dto"
 	"github.com/ambra-media/ambra/internal/api/httpx"
 	"github.com/ambra-media/ambra/internal/api/ws"
 	"github.com/ambra-media/ambra/internal/config"
 	"github.com/ambra-media/ambra/internal/core/auth"
 	"github.com/ambra-media/ambra/internal/core/session"
+	"github.com/ambra-media/ambra/internal/pkg/eventbus"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/plugins"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
@@ -83,6 +85,7 @@ type Handler struct {
 	registry *plugins.Registry
 	authSvc  *auth.Service
 	wsHub    WSSender
+	bus      *eventbus.Bus
 	auth     AuthFuncs
 
 	mu                      sync.RWMutex
@@ -139,6 +142,47 @@ func (h *Handler) SetWSHub(hub WSSender) {
 	h.mu.Lock()
 	h.wsHub = hub
 	h.mu.Unlock()
+}
+
+// SetEventBus attaches an EventBus so manual played/favorite mutations publish EventUserDataChanged.
+func (h *Handler) SetEventBus(bus *eventbus.Bus) {
+	h.mu.Lock()
+	h.bus = bus
+	h.mu.Unlock()
+}
+
+func (h *Handler) publishUserDataChanged(ctx context.Context, userID, itemID string, ud *dto.UserItemDataDto, changeReason string) {
+	if ud == nil {
+		return
+	}
+	h.mu.RLock()
+	bus := h.bus
+	h.mu.RUnlock()
+	if bus == nil {
+		return
+	}
+	uid := guid.Normalize(userID)
+	iid := guid.Normalize(itemID)
+	if uid == "" || iid == "" {
+		return
+	}
+	bus.Publish(ctx, eventbus.Event{
+		Type: eventbus.EventUserDataChanged,
+		Payload: session.UserDataChangedPayload{
+			UserId:       uid,
+			ChangeReason: changeReason,
+			UserDataList: []session.UserDataChangedEntry{
+				{
+					ItemId:                iid,
+					PlaybackPositionTicks: ud.PlaybackPositionTicks,
+					PlayCount:             ud.PlayCount,
+					IsFavorite:            ud.IsFavorite,
+					Played:                ud.Played,
+					LastPlayedDate:        ud.LastPlayedDate,
+				},
+			},
+		},
+	})
 }
 
 func (h *Handler) getWSHub() WSSender {

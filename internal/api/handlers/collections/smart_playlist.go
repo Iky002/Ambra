@@ -53,6 +53,7 @@ type SmartPlaylist struct {
 	Description string            `json:"Description,omitempty"`
 	UserID      string            `json:"UserId"`
 	Rule        SmartPlaylistRule `json:"Rule"`
+	ItemCount   int               `json:"ItemCount"`
 	CreatedAt   int64             `json:"CreatedAt"`
 	UpdatedAt   int64             `json:"UpdatedAt"`
 }
@@ -200,6 +201,105 @@ func (h *Handler) saveSmartPlaylists(ctx context.Context, userID string, playlis
 	return err
 }
 
+func (h *Handler) countSmartPlaylistItems(ctx context.Context, userID string, rawRule SmartPlaylistRule, allowed []string, userPol dto.UserPolicy) int {
+	if h.repo == nil {
+		return 0
+	}
+	rule, err := normalizeSmartPlaylistRule(rawRule)
+	if err != nil {
+		return 0
+	}
+
+	var maxRating *int
+	var blockUnrated, blockedTags, allowedTags []string
+	if !userPol.IsAdministrator {
+		maxRating = userPol.MaxParentalRating
+		blockUnrated = userPol.BlockUnratedItems
+		blockedTags = userPol.BlockedTags
+		allowedTags = userPol.AllowedTags
+	}
+
+	isFolder := false
+	filter := sqlite.ItemFilter{
+		ServerID:          h.serverID(),
+		UserID:            userID,
+		AllowedLibraryIDs: allowed,
+		MaxParentalRating: maxRating,
+		BlockUnratedItems: blockUnrated,
+		BlockedTags:       blockedTags,
+		AllowedTags:       allowedTags,
+		Recursive:         true,
+		IsFolder:          &isFolder,
+		ExcludeItemTypes:  []string{"Playlist", "BoxSet", "Folder", "CollectionFolder"},
+		Genres:            rule.Genres,
+		SortBy:            []string{rule.SortBy},
+		SortOrder:         rule.SortOrder,
+	}
+
+	mediaTypes, itemTypes, postFilterMedia := classifySmartPlaylistMediaTypes(rule.MediaTypes)
+	filter.MediaTypes = mediaTypes
+	filter.IncludeItemTypes = itemTypes
+
+	if rule.MinRating > 0 {
+		mr := rule.MinRating
+		filter.MinCommunityRating = &mr
+	}
+	if rule.UnplayedOnly {
+		t := true
+		filter.IsUnplayed = &t
+	}
+	if rule.FavoritesOnly {
+		t := true
+		filter.IsFavorite = &t
+	}
+
+	needsPostFilter := postFilterMedia || rule.YearFrom > 0 || rule.YearTo > 0 || rule.AddedWithinDays > 0
+	if needsPostFilter {
+		filter.Fields = []string{"DateCreated"}
+		filter.StartIndex = 0
+		filter.Limit = smartPlaylistPostFetchCap
+	} else {
+		filter.StartIndex = 0
+		filter.Limit = 1
+	}
+
+	items, total, err := h.repo.QueryItems(ctx, filter)
+	if err != nil {
+		return 0
+	}
+	if !needsPostFilter {
+		if total > rule.Limit {
+			return rule.Limit
+		}
+		return total
+	}
+
+	var cutoff time.Time
+	if rule.AddedWithinDays > 0 {
+		cutoff = time.Now().UTC().AddDate(0, 0, -rule.AddedWithinDays)
+	}
+	count := 0
+	for _, item := range items {
+		if postFilterMedia && !itemMatchesMediaTypes(item, rule.MediaTypes) {
+			continue
+		}
+		if rule.YearFrom > 0 && (item.ProductionYear == nil || *item.ProductionYear < rule.YearFrom) {
+			continue
+		}
+		if rule.YearTo > 0 && (item.ProductionYear == nil || *item.ProductionYear > rule.YearTo) {
+			continue
+		}
+		if rule.AddedWithinDays > 0 && (item.DateCreated == nil || item.DateCreated.Before(cutoff)) {
+			continue
+		}
+		count++
+		if count >= rule.Limit {
+			break
+		}
+	}
+	return count
+}
+
 func (h *Handler) handleListSmartPlaylists(w http.ResponseWriter, r *http.Request) {
 	userID, ok := h.resolveWatchlistUserID(w, r)
 	if !ok {
@@ -210,6 +310,13 @@ func (h *Handler) handleListSmartPlaylists(w http.ResponseWriter, r *http.Reques
 		slog.Error("failed to load smart playlists", "user_id", userID, "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal server error")
 		return
+	}
+	if len(playlists) > 0 {
+		allowed := h.allowedLibrariesForRequest(r, userID)
+		userPol := h.userPolicyForRequest(r, userID)
+		for i := range playlists {
+			playlists[i].ItemCount = h.countSmartPlaylistItems(r.Context(), userID, playlists[i].Rule, allowed, userPol)
+		}
 	}
 	httpx.JSON(w, http.StatusOK, dto.QueryResult[SmartPlaylist]{
 		Items:            playlists,
@@ -271,12 +378,17 @@ func (h *Handler) handleUpsertSmartPlaylist(w http.ResponseWriter, r *http.Reque
 				playlists[i].Description = description
 				playlists[i].Rule = normRule
 				playlists[i].UpdatedAt = now
+				playlists[i].ItemCount = 0
 				if err := h.saveSmartPlaylists(r.Context(), userID, playlists); err != nil {
 					slog.Error("failed to save smart playlists", "user_id", userID, "error", err)
 					httpx.Error(w, http.StatusInternalServerError, "internal server error")
 					return
 				}
-				httpx.JSON(w, http.StatusOK, playlists[i])
+				resp := playlists[i]
+				allowed := h.allowedLibrariesForRequest(r, userID)
+				userPol := h.userPolicyForRequest(r, userID)
+				resp.ItemCount = h.countSmartPlaylistItems(r.Context(), userID, resp.Rule, allowed, userPol)
+				httpx.JSON(w, http.StatusOK, resp)
 				return
 			}
 		}
@@ -305,6 +417,9 @@ func (h *Handler) handleUpsertSmartPlaylist(w http.ResponseWriter, r *http.Reque
 		httpx.Error(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
+	allowed := h.allowedLibrariesForRequest(r, userID)
+	userPol := h.userPolicyForRequest(r, userID)
+	created.ItemCount = h.countSmartPlaylistItems(r.Context(), userID, created.Rule, allowed, userPol)
 	httpx.JSON(w, http.StatusOK, created)
 }
 

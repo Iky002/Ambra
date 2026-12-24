@@ -65,6 +65,8 @@ type MountConfig struct {
 	Username        string     `json:"username,omitempty"`
 	Password        string     `json:"password,omitempty"`
 	Token           string     `json:"token,omitempty"`
+	ClearPassword   bool       `json:"clear_password,omitempty"`
+	ClearToken      bool       `json:"clear_token,omitempty"`
 	LocalStrmDir    string     `json:"local_strm_dir"`
 	StreamURLPrefix string     `json:"stream_url_prefix,omitempty"`
 	AllowPrivateLAN bool       `json:"allow_private_lan"`
@@ -233,14 +235,18 @@ func (s *Service) UpsertMount(ctx context.Context, cfg MountConfig) (MountConfig
 		prev := mounts[existingIdx]
 		sameProvider := strings.EqualFold(strings.TrimSpace(prev.Provider), strings.TrimSpace(cfg.Provider))
 		canInheritSecrets := sameProvider && sameURLOrigin(prev.BaseURL, cfg.BaseURL)
-		if cfg.Password == "" || cfg.Password == MaskedSecret {
+		if cfg.ClearPassword {
+			cfg.Password = ""
+		} else if cfg.Password == "" || cfg.Password == MaskedSecret {
 			if canInheritSecrets {
 				cfg.Password = prev.Password
 			} else {
 				cfg.Password = ""
 			}
 		}
-		if cfg.Token == "" || cfg.Token == MaskedSecret {
+		if cfg.ClearToken {
+			cfg.Token = ""
+		} else if cfg.Token == "" || cfg.Token == MaskedSecret {
 			if canInheritSecrets {
 				cfg.Token = prev.Token
 			} else {
@@ -251,13 +257,15 @@ func (s *Service) UpsertMount(ctx context.Context, cfg MountConfig) (MountConfig
 		cfg.LastSyncStats = prev.LastSyncStats
 		cfg.LastError = prev.LastError
 	} else {
-		if cfg.Password == MaskedSecret {
+		if cfg.ClearPassword || cfg.Password == MaskedSecret {
 			cfg.Password = ""
 		}
-		if cfg.Token == MaskedSecret {
+		if cfg.ClearToken || cfg.Token == MaskedSecret {
 			cfg.Token = ""
 		}
 	}
+	cfg.ClearPassword = false
+	cfg.ClearToken = false
 
 	normalized, err := validateAndNormalizeMount(cfg)
 	if err != nil {

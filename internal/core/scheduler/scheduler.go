@@ -46,6 +46,7 @@ type TaskTriggerInfo struct {
 	TimeOfDayTicks  *int64 `json:"TimeOfDayTicks,omitempty"`
 	IntervalTicks   *int64 `json:"IntervalTicks,omitempty"`
 	DayOfWeek       string `json:"DayOfWeek,omitempty"`
+	SystemEvent     string `json:"SystemEvent,omitempty"`
 	MaxRuntimeTicks *int64 `json:"MaxRuntimeTicks,omitempty"`
 }
 
@@ -235,6 +236,48 @@ func (m *Manager) runStartupTasks() {
 	for _, id := range startupIDs {
 		_ = m.Run(id)
 	}
+}
+
+// TriggerBySystemEvent evaluates all idle enabled tasks configured with a SystemEventTrigger
+// matching eventName (case-insensitive, or wildcard "*") and triggers them asynchronously.
+// Returns the number of tasks successfully started.
+func (m *Manager) TriggerBySystemEvent(eventName string) int {
+	want := strings.TrimSpace(eventName)
+	if want == "" {
+		return 0
+	}
+	m.mu.RLock()
+	nowFn := m.nowFn
+	m.mu.RUnlock()
+	now := nowFn()
+
+	var matchedIDs []string
+	m.mu.Lock()
+	for _, mt := range m.tasks {
+		if mt.state != StateIdle || len(mt.def.Triggers) == 0 {
+			continue
+		}
+		for _, tr := range mt.def.Triggers {
+			if !strings.EqualFold(strings.TrimSpace(tr.Type), "SystemEventTrigger") {
+				continue
+			}
+			ev := strings.TrimSpace(tr.SystemEvent)
+			if ev == "*" || strings.EqualFold(ev, want) {
+				mt.lastScheduledAt = now
+				matchedIDs = append(matchedIDs, mt.def.ID)
+				break
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	triggered := 0
+	for _, id := range matchedIDs {
+		if err := m.Run(id); err == nil {
+			triggered++
+		}
+	}
+	return triggered
 }
 
 // StopAll cancels the context of every currently running scheduled task.

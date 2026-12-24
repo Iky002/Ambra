@@ -386,3 +386,70 @@ func TestClientIPXFFPrecedenceAndFailClosedUnparseableRightmostHop(t *testing.T)
 	}
 }
 
+func TestIsLocalOrSubnetRequest(t *testing.T) {
+	SetTrustedProxies(nil)
+	SetLocalNetworkSubnets(nil)
+	t.Cleanup(func() {
+		SetTrustedProxies(nil)
+		SetLocalNetworkSubnets(nil)
+	})
+
+	if IsLocalOrSubnetRequest(nil, []string{"100.64.0.0/10"}) {
+		t.Fatal("expected nil request to return false")
+	}
+
+	// Local/LAN request still returns true even with empty subnets.
+	localReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	localReq.RemoteAddr = "127.0.0.1:12345"
+	if !IsLocalOrSubnetRequest(localReq, nil) {
+		t.Fatal("expected loopback request to return true with nil subnets")
+	}
+
+	// Direct client in CGNAT / Tailscale subnet matches configured CIDR.
+	vpnReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	vpnReq.RemoteAddr = "100.64.12.34:54321"
+	if IsLocalOrSubnetRequest(vpnReq, nil) {
+		t.Fatal("expected CGNAT client to be non-LAN without configured subnets")
+	}
+	if !IsLocalOrSubnetRequest(vpnReq, []string{"invalid-entry", "100.64.0.0/10"}) {
+		t.Fatal("expected CGNAT client to match configured CIDR subnet")
+	}
+	if !IsLocalOrSubnetRequest(vpnReq, []string{"100.64.12.34"}) {
+		t.Fatal("expected CGNAT client to match exact single IP entry")
+	}
+	if IsLocalOrSubnetRequest(vpnReq, []string{"203.0.113.0/24"}) {
+		t.Fatal("expected CGNAT client not to match unrelated subnet")
+	}
+
+	// Trusted proxy forwarding a client inside configured subnet returns true.
+	proxiedVPN := httptest.NewRequest(http.MethodGet, "/", nil)
+	proxiedVPN.RemoteAddr = "127.0.0.1:44444"
+	proxiedVPN.Header.Set("X-Forwarded-For", "100.64.12.34")
+	if !IsLocalOrSubnetRequest(proxiedVPN, []string{"100.64.0.0/10"}) {
+		t.Fatal("expected trusted-proxy forwarded subnet client to return true")
+	}
+
+	// Trusted proxy with unparseable rightmost hop fails closed even if subnet includes loopback.
+	badHop := httptest.NewRequest(http.MethodGet, "/", nil)
+	badHop.RemoteAddr = "127.0.0.1:44445"
+	badHop.Header.Set("X-Forwarded-For", "100.64.12.34, unknown")
+	if IsLocalOrSubnetRequest(badHop, []string{"100.64.0.0/10", "127.0.0.1/32"}) {
+		t.Fatal("expected unparseable rightmost hop to fail closed")
+	}
+
+	// Direct unparseable RemoteAddr fails closed even against 0.0.0.0/0.
+	unparseableReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	unparseableReq.RemoteAddr = "not-an-ip-address"
+	if IsLocalOrSubnetRequest(unparseableReq, []string{"0.0.0.0/0", "::/0"}) {
+		t.Fatal("expected unparseable ClientIP to fail closed")
+	}
+
+	// Direct non-trusted peer carrying spoofed forwarding headers fails closed.
+	spoofed := httptest.NewRequest(http.MethodGet, "/", nil)
+	spoofed.RemoteAddr = "100.64.12.34:1234"
+	spoofed.Header.Set("X-Forwarded-For", "198.51.100.5")
+	if IsLocalOrSubnetRequest(spoofed, []string{"100.64.0.0/10"}) {
+		t.Fatal("expected untrusted peer carrying X-Forwarded-For to fail closed")
+	}
+}
+

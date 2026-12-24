@@ -400,6 +400,13 @@ func isUpdateAvailable(candidate, installed string) bool {
 
 // Install downloads, SHA-256 verifies, unpacks, and atomically installs a marketplace plugin into pluginsDir.
 func (c *Client) Install(ctx context.Context, plugin CatalogPlugin, pluginsDir string, reg *plugins.Registry, acceptPermissions bool) (string, error) {
+	return c.InstallWithVerify(ctx, plugin, pluginsDir, reg, acceptPermissions, nil)
+}
+
+// InstallWithVerify downloads, SHA-256 verifies, unpacks, and atomically installs a marketplace plugin
+// into pluginsDir. When verifyFn is non-nil, it is invoked after swapping the staged bundle into targetDir;
+// if verifyFn returns an error, the broken install is removed and any prior plugin directory is restored.
+func (c *Client) InstallWithVerify(ctx context.Context, plugin CatalogPlugin, pluginsDir string, reg *plugins.Registry, acceptPermissions bool, verifyFn func(installedDir string) error) (string, error) {
 	if strings.TrimSpace(pluginsDir) == "" {
 		return "", errors.New("marketplace: plugins directory is not configured")
 	}
@@ -448,7 +455,7 @@ func (c *Client) Install(ctx context.Context, plugin CatalogPlugin, pluginsDir s
 	}
 
 	targetDir := filepath.Join(pluginsDir, plugin.ID)
-	if err := atomicSwapDir(pluginsDir, stageDir, targetDir, plugin.ID); err != nil {
+	if err := atomicSwapDir(pluginsDir, stageDir, targetDir, plugin.ID, verifyFn); err != nil {
 		return "", err
 	}
 	cleanupStage = false
@@ -747,6 +754,175 @@ func ensureManifest(stageDir string, plugin CatalogPlugin, wasmFile string, acce
 	return ensureManifestWithOptions(stageDir, plugin, wasmFile, acceptPermissions, false)
 }
 
+func extractManifestStringSlice(v any) ([]string, bool) {
+	if v == nil {
+		return nil, true
+	}
+	switch val := v.(type) {
+	case []any:
+		out := make([]string, 0, len(val))
+		for _, item := range val {
+			s, ok := item.(string)
+			if !ok {
+				return nil, false
+			}
+			trimmed := strings.TrimSpace(s)
+			if trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out, true
+	case []string:
+		out := make([]string, 0, len(val))
+		for _, s := range val {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out, true
+	case string:
+		trimmed := strings.TrimSpace(val)
+		if trimmed == "" {
+			return nil, true
+		}
+		return []string{trimmed}, true
+	default:
+		return nil, false
+	}
+}
+
+func normalizeHostPattern(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if s == "*" {
+		return "*"
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
+			s = u.Hostname()
+		}
+	} else {
+		if slash := strings.IndexByte(s, '/'); slash >= 0 {
+			s = s[:slash]
+		}
+		if host, _, err := net.SplitHostPort(s); err == nil && host != "" {
+			s = host
+		}
+	}
+	s = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+	return s
+}
+
+func catalogAllowedHostPatterns(perms []string) []string {
+	var patterns []string
+	seen := make(map[string]struct{})
+	add := func(pat string) {
+		if pat == "" {
+			return
+		}
+		if _, exists := seen[pat]; exists {
+			return
+		}
+		seen[pat] = struct{}{}
+		patterns = append(patterns, pat)
+	}
+	prefixes := []string{"network:", "http:", "https:", "host:", "hosts:", "allowed_host:"}
+	for _, raw := range perms {
+		trimmed := strings.TrimSpace(raw)
+		lower := strings.ToLower(trimmed)
+		if lower == "*" {
+			add("*")
+			continue
+		}
+		if schemeIdx := strings.Index(trimmed, "://"); schemeIdx > 0 && !strings.Contains(trimmed[:schemeIdx], ":") {
+			add(normalizeHostPattern(trimmed))
+			continue
+		}
+		for _, pfx := range prefixes {
+			if strings.HasPrefix(lower, pfx) {
+				rest := strings.TrimSpace(trimmed[len(pfx):])
+				add(normalizeHostPattern(rest))
+				break
+			}
+		}
+	}
+	return patterns
+}
+
+func isHostPermittedByCatalog(requestedHost string, catalogPatterns []string) bool {
+	req := normalizeHostPattern(requestedHost)
+	if req == "" {
+		return false
+	}
+	if req == "*" {
+		for _, pat := range catalogPatterns {
+			if pat == "*" {
+				return true
+			}
+		}
+		return false
+	}
+	if strings.HasPrefix(req, "*.") {
+		reqSuffix := req[1:]
+		if len(reqSuffix) <= 1 {
+			return false
+		}
+		for _, pat := range catalogPatterns {
+			if pat == "*" || pat == req {
+				return true
+			}
+			if strings.HasPrefix(pat, "*.") {
+				patSuffix := pat[1:]
+				if len(patSuffix) > 1 && strings.HasSuffix(reqSuffix, patSuffix) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, pat := range catalogPatterns {
+		if pat == "*" || pat == req {
+			return true
+		}
+		if strings.HasPrefix(pat, "*.") {
+			suffix := pat[1:]
+			if len(suffix) > 1 && strings.HasSuffix(req, suffix) && len(req) > len(suffix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validateStageWasmFile(stageDir, wasmFile string) error {
+	trimmed := strings.TrimSpace(wasmFile)
+	if trimmed == "" {
+		return fmt.Errorf("%w: empty WasmFile", ErrUnsafeArchive)
+	}
+	if strings.Contains(trimmed, `\`) || strings.HasPrefix(trimmed, "/") || !strings.HasSuffix(strings.ToLower(trimmed), ".wasm") {
+		return fmt.Errorf("%w: invalid WasmFile %q", ErrUnsafeArchive, wasmFile)
+	}
+	absStage, err := filepath.Abs(stageDir)
+	if err != nil {
+		return err
+	}
+	target := filepath.Clean(filepath.Join(absStage, filepath.FromSlash(trimmed)))
+	rel, err := filepath.Rel(absStage, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("%w: WasmFile %q escapes plugin directory", ErrUnsafeArchive, wasmFile)
+	}
+	info, err := os.Lstat(target)
+	if err != nil {
+		return fmt.Errorf("%w: WasmFile %q not found in plugin bundle", ErrUnsafeArchive, wasmFile)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: WasmFile %q must be a regular file", ErrUnsafeArchive, wasmFile)
+	}
+	return nil
+}
+
 func ensureManifestWithOptions(stageDir string, plugin CatalogPlugin, wasmFile string, acceptPermissions, allowPrivateLAN bool) error {
 	manifestPath := filepath.Join(stageDir, "manifest.json")
 	m := make(map[string]any)
@@ -760,10 +936,47 @@ func ensureManifestWithOptions(stageDir string, plugin CatalogPlugin, wasmFile s
 	}
 
 	// Inspect bundle manifest for network-capable fields (AllowedHosts / Endpoint) case-insensitively.
+	var allowedHostKeys []string
 	for k, v := range m {
+		if strings.EqualFold(k, "AllowedHosts") {
+			allowedHostKeys = append(allowedHostKeys, k)
+		}
 		if (strings.EqualFold(k, "AllowedHosts") || strings.EqualFold(k, "Endpoint")) && hasNonEmptyManifestValue(v) {
 			if !acceptPermissions {
 				return fmt.Errorf("%w: bundle manifest declares network access (%s)", ErrPermissionsRequired, k)
+			}
+		}
+	}
+	sort.Strings(allowedHostKeys)
+	var requestedAllowedHosts []string
+	seenReqHosts := make(map[string]struct{})
+	for _, k := range allowedHostKeys {
+		hosts, ok := extractManifestStringSlice(m[k])
+		if !ok {
+			return fmt.Errorf("%w: invalid AllowedHosts field in bundle manifest", ErrUnsafeArchive)
+		}
+		for _, h := range hosts {
+			norm := normalizeHostPattern(h)
+			if norm == "" {
+				return fmt.Errorf("%w: invalid AllowedHosts entry %q", ErrUnsafeArchive, h)
+			}
+			if _, dup := seenReqHosts[norm]; dup {
+				continue
+			}
+			seenReqHosts[norm] = struct{}{}
+			requestedAllowedHosts = append(requestedAllowedHosts, norm)
+		}
+	}
+
+	// Validate requested AllowedHosts against catalog-declared permissions to prevent sandbox escalation.
+	if len(requestedAllowedHosts) > 0 {
+		if !acceptPermissions {
+			return fmt.Errorf("%w: bundle manifest declares AllowedHosts", ErrPermissionsRequired)
+		}
+		catalogPatterns := catalogAllowedHostPatterns(plugin.Permissions)
+		for _, host := range requestedAllowedHosts {
+			if !isHostPermittedByCatalog(host, catalogPatterns) {
+				return fmt.Errorf("%w: bundle AllowedHosts entry %q is not permitted by catalog permissions", ErrPermissionsRequired, host)
 			}
 		}
 	}
@@ -781,9 +994,13 @@ func ensureManifestWithOptions(stageDir string, plugin CatalogPlugin, wasmFile s
 	// Remove all case-insensitive colliding keys to prevent Go encoding/json case-variant shadowing.
 	for k := range m {
 		switch strings.ToLower(k) {
-		case "id", "builtin", "permissions", "name", "version", "description", "author", "wasmfile", "kinds", "enabled", "endpoint", "noloopback", "blockprivatelan":
+		case "id", "builtin", "permissions", "name", "version", "description", "author", "wasmfile", "kinds", "enabled", "endpoint", "noloopback", "blockprivatelan", "allowedhosts":
 			delete(m, k)
 		}
+	}
+
+	if len(requestedAllowedHosts) > 0 {
+		m["AllowedHosts"] = requestedAllowedHosts
 	}
 
 	if existingEndpoint != "" {
@@ -847,6 +1064,17 @@ func ensureManifestWithOptions(stageDir string, plugin CatalogPlugin, wasmFile s
 		m["WasmFile"] = found
 	}
 
+	finalWasm := manifestStringField(m, "WasmFile")
+	finalEndpoint := manifestStringField(m, "Endpoint")
+	if finalWasm != "" {
+		if err := validateStageWasmFile(stageDir, finalWasm); err != nil {
+			return err
+		}
+	}
+	if finalWasm == "" && finalEndpoint == "" {
+		return fmt.Errorf("%w: plugin bundle must contain a valid .wasm module or declare a valid Endpoint", ErrUnsafeArchive)
+	}
+
 	out, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marketplace: marshal manifest.json: %w", err)
@@ -867,7 +1095,7 @@ func findFirstWasmFile(dir string) string {
 	return ""
 }
 
-func atomicSwapDir(pluginsDir, stageDir, targetDir, pluginID string) error {
+func atomicSwapDir(pluginsDir, stageDir, targetDir, pluginID string, verifyFn func(installedDir string) error) error {
 	if _, err := os.Stat(targetDir); err == nil {
 		backupDir := filepath.Join(pluginsDir, fmt.Sprintf(".backup-%s-%d", pluginID, time.Now().UnixNano()))
 		if err := os.Rename(targetDir, backupDir); err != nil {
@@ -877,6 +1105,15 @@ func atomicSwapDir(pluginsDir, stageDir, targetDir, pluginID string) error {
 			_ = os.Rename(backupDir, targetDir)
 			return fmt.Errorf("marketplace: activate staged plugin dir: %w", err)
 		}
+		if verifyFn != nil {
+			if err := verifyFn(targetDir); err != nil {
+				_ = os.RemoveAll(targetDir)
+				if restoreErr := os.Rename(backupDir, targetDir); restoreErr != nil {
+					return fmt.Errorf("%w (rollback restore failed: %v)", err, restoreErr)
+				}
+				return err
+			}
+		}
 		_ = os.RemoveAll(backupDir)
 		return nil
 	} else if !os.IsNotExist(err) {
@@ -884,6 +1121,12 @@ func atomicSwapDir(pluginsDir, stageDir, targetDir, pluginID string) error {
 	}
 	if err := os.Rename(stageDir, targetDir); err != nil {
 		return fmt.Errorf("marketplace: activate staged plugin dir: %w", err)
+	}
+	if verifyFn != nil {
+		if err := verifyFn(targetDir); err != nil {
+			_ = os.RemoveAll(targetDir)
+			return err
+		}
 	}
 	return nil
 }

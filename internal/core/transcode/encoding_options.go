@@ -188,7 +188,7 @@ func (m *Manager) ReloadEncodingOptions(ctx context.Context) {
 			if rawPath != "" {
 				dataDir := ""
 				if m.cfg != nil {
-					dataDir = m.cfg.DataDir
+					dataDir = m.cfg.Snapshot().DataDir
 				}
 				if validated, err := ValidateTranscodingTempPath(rawPath, dataDir); err == nil {
 					opts.TranscodingTempPath = validated

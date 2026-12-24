@@ -52,9 +52,9 @@ fi
 EFFECTIVE_DATA_DIR="${DATA_DIR:-${CMDLINE_DATA:-/data}}"
 CONFIG_FILE="${EFFECTIVE_DATA_DIR}/config/ambra.json"
 
-RAW_ADDR="${AMBRA_HTTP_ADDR:-}"
-if [ -z "$RAW_ADDR" ] && [ -n "$CMDLINE_ADDR" ]; then
-  RAW_ADDR="$CMDLINE_ADDR"
+RAW_ADDR="$CMDLINE_ADDR"
+if [ -z "$RAW_ADDR" ]; then
+  RAW_ADDR="${AMBRA_HTTP_ADDR:-}"
 fi
 if [ -z "$RAW_ADDR" ] && [ ! -L "$CONFIG_FILE" ] && [ -f "$CONFIG_FILE" ] && [ -r "$CONFIG_FILE" ]; then
   RAW_ADDR="$(sed -n 's/.*"http_addr"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CONFIG_FILE" 2>/dev/null | sed -n '1p' || true)"

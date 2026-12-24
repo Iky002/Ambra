@@ -1,6 +1,7 @@
 package streaming
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -18,7 +19,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"testing"
 	"time"
 
 	"golang.org/x/sync/singleflight"
@@ -82,6 +82,7 @@ type Handler struct {
 	systemFontCandidates []string
 	httpClient           *http.Client
 	customProxyClient    bool
+	allowTestLocalPaths  bool
 	probeGroup           singleflight.Group
 	probeFunc            func(ctx context.Context, targetURL string) (*scanner.ProbeResult, error)
 	auth                 AuthFuncs
@@ -400,8 +401,8 @@ func (h *Handler) canAccessItem(r *http.Request, itemID string) bool {
 	return err == nil && !blocked
 }
 
-func isLocalOrSubnetRequest(r *http.Request, _ []string) bool {
-	return netutil.IsLocalOrLANRequest(r)
+func isLocalOrSubnetRequest(r *http.Request, subnets []string) bool {
+	return netutil.IsLocalOrSubnetRequest(r, subnets)
 }
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, auth AuthFuncs) {
@@ -777,6 +778,15 @@ func (h *Handler) serveMediaFile(w http.ResponseWriter, r *http.Request, asAttac
 		httpx.Error(w, http.StatusForbidden, "access denied")
 		return
 	}
+	if !asAttachment && h.repo != nil {
+		if rec, recErr := h.repo.GetItemRecordByID(r.Context(), itemID); recErr == nil && rec != nil {
+			if strings.EqualFold(rec.Type, "Book") || strings.EqualFold(rec.MediaType, "Book") ||
+				strings.EqualFold(rec.Type, "Photo") || strings.EqualFold(rec.MediaType, "Photo") {
+				httpx.Error(w, http.StatusForbidden, "book and photo items cannot be streamed via video stream endpoint")
+				return
+			}
+		}
+	}
 	q := httpx.ParseQuery(r)
 	mediaSourceID := guid.Normalize(q.Get("MediaSourceId"))
 
@@ -794,14 +804,17 @@ func (h *Handler) serveMediaFile(w http.ResponseWriter, r *http.Request, asAttac
 	// [M-02] Enforce RemoteClientBitrateLimit on remote direct streams (downloads exempt).
 	if !asAttachment {
 		globalRemote := 0
+		var localSubnets []string
 		if h.engine != nil && h.engine.Config() != nil {
-			globalRemote = h.engine.Config().Snapshot().RemoteClientBitrateLimit
+			snap := h.engine.Config().Snapshot()
+			globalRemote = snap.RemoteClientBitrateLimit
+			localSubnets = snap.LocalNetworkSubnets
 		}
 		userRemote := 0
 		if pol, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
 			userRemote = pol.RemoteClientBitrateLimit
 		}
-		if limit := effectiveRemoteBitrateLimit(globalRemote, userRemote); limit > 0 && !netutil.IsLocalOrLANRequest(r) {
+		if limit := effectiveRemoteBitrateLimit(globalRemote, userRemote); limit > 0 && !isLocalOrSubnetRequest(r, localSubnets) {
 			if mediaSrc != nil && mediaSrc.Bitrate > limit {
 				httpx.Error(w, http.StatusForbidden, "direct stream exceeds remote client bitrate limit")
 				return
@@ -994,7 +1007,7 @@ func (h *Handler) isPathWithinRegisteredLibraries(ctx context.Context, realTarge
 		return false
 	}
 	if h.repo == nil {
-		return testing.Testing()
+		return h.allowTestLocalPaths
 	}
 	libs, err := h.repo.ListLibraries(ctx)
 	if err != nil {
@@ -1015,7 +1028,7 @@ func (h *Handler) isPathWithinRegisteredLibraries(ctx context.Context, realTarge
 		}
 	}
 	if !hasRoots {
-		return testing.Testing()
+		return h.allowTestLocalPaths
 	}
 	return false
 }
@@ -1187,7 +1200,8 @@ func (h *Handler) handleSubtitle(w http.ResponseWriter, r *http.Request) {
 		if extractExt == "" {
 			extractExt = foundStream.Codec
 		}
-		extractedPath, err := h.extractor.ExtractSubtitleWithHeaders(r.Context(), mediaPath, extractHeaders, itemID, sourceID, foundStream.StreamIndex, extractExt)
+		allowLoopback := h.isAllowedStrmLoopback(mediaPath)
+		extractedPath, err := h.extractor.ExtractSubtitleWithOptions(r.Context(), mediaPath, extractHeaders, allowLoopback, itemID, sourceID, foundStream.StreamIndex, extractExt)
 		if err != nil {
 			if errors.Is(err, os.ErrPermission) {
 				logAndWritePermissionDenied(w, mediaPath, err)
@@ -1331,7 +1345,11 @@ func (h *Handler) isGlobalRemoteAccessEnabled() bool {
 }
 
 func (h *Handler) resolveImageCaller(r *http.Request) (req *http.Request, authed bool, denied bool, deniedMsg string) {
-	isLocal := netutil.IsLocalOrLANRequest(r)
+	var localSubnets []string
+	if h.engine != nil && h.engine.Config() != nil {
+		localSubnets = h.engine.Config().Snapshot().LocalNetworkSubnets
+	}
+	isLocal := isLocalOrSubnetRequest(r, localSubnets)
 	checkUser := func(u *sqlite.UserRecord) (bool, bool, string) {
 		if u == nil || u.IsDisabled || u.Policy.IsDisabled {
 			return false, true, "user account is disabled"
@@ -1888,10 +1906,16 @@ func (h *Handler) maybeLazyProbeStrm(ctx context.Context, itemID, mediaSourceID 
 	if err := h.validateRemoteStreamURL(targetURL); err != nil {
 		return
 	}
-	_, _ = h.lazyProbeStrmSource(ctx, itemID, src, targetURL)
+	allowLoopback := h.customProxyClient || h.isAllowedStrmLoopback(targetURL)
+	_, _ = h.lazyProbeStrmSourceWithOpts(ctx, itemID, src, targetURL, resolved.Headers, allowLoopback)
 }
 
 func (h *Handler) lazyProbeStrmSource(ctx context.Context, itemID string, src *sqlite.MediaSourceRecord, resolvedURL string) (*sqlite.MediaSourceRecord, error) {
+	allowLoopback := h != nil && (h.customProxyClient || h.isAllowedStrmLoopback(resolvedURL))
+	return h.lazyProbeStrmSourceWithOpts(ctx, itemID, src, resolvedURL, nil, allowLoopback)
+}
+
+func (h *Handler) lazyProbeStrmSourceWithOpts(ctx context.Context, itemID string, src *sqlite.MediaSourceRecord, resolvedURL string, headers map[string]string, allowLoopback bool) (*sqlite.MediaSourceRecord, error) {
 	if h == nil || h.repo == nil || src == nil || strings.TrimSpace(itemID) == "" || strings.TrimSpace(resolvedURL) == "" {
 		return nil, nil
 	}
@@ -1916,9 +1940,7 @@ func (h *Handler) lazyProbeStrmSource(ctx context.Context, itemID string, src *s
 			if _, lpErr := exec.LookPath(ffprobePath); lpErr != nil {
 				return nil, nil
 			}
-			prober := scanner.NewProber(ffprobePath)
-			prober.SetTimeout(lazyStrmProbeTimeout)
-			res, err = prober.Probe(probeCtx, resolvedURL)
+			res, err = probeRemoteStrmWithFFprobe(probeCtx, ffprobePath, resolvedURL, headers, allowLoopback, h.httpClient, h.customProxyClient)
 		}
 		if err != nil || res == nil || res.RuntimeTicks <= 0 {
 			return nil, err
@@ -1959,6 +1981,73 @@ func (h *Handler) lazyProbeStrmSource(ctx context.Context, itemID string, src *s
 		return updated, nil
 	}
 	return nil, nil
+}
+
+const maxLazyProbeOutputBytes = 4 << 20
+
+type limitedLazyProbeBuf struct {
+	buf       bytes.Buffer
+	max       int
+	truncated bool
+}
+
+func (l *limitedLazyProbeBuf) Write(p []byte) (int, error) {
+	if l.max <= 0 {
+		l.truncated = true
+		return len(p), nil
+	}
+	rem := l.max - l.buf.Len()
+	if rem <= 0 {
+		l.truncated = true
+		return len(p), nil
+	}
+	if len(p) > rem {
+		_, _ = l.buf.Write(p[:rem])
+		l.truncated = true
+		return len(p), nil
+	}
+	_, _ = l.buf.Write(p)
+	return len(p), nil
+}
+
+func probeRemoteStrmWithFFprobe(ctx context.Context, ffprobePath, resolvedURL string, headers map[string]string, allowLoopback bool, customClient *http.Client, useCustomClient bool) (*scanner.ProbeResult, error) {
+	opts := transcode.LoopbackProxyOptions{
+		TargetURL:        resolvedURL,
+		Headers:          headers,
+		AllowPrivateLAN:  true,
+		DisallowLoopback: !allowLoopback,
+	}
+	if useCustomClient && customClient != nil {
+		opts.Client = customClient
+	}
+	proxy, err := transcode.StartLoopbackStreamProxy(opts)
+	if err != nil {
+		return nil, err
+	}
+	defer proxy.Close()
+
+	args := netutil.FilterFFmpegArgs(ffprobePath, []string{
+		"-v", "quiet",
+		"-protocol_whitelist", "http,https,tcp,tls,crypto",
+		"-follow_redirects", "0",
+		"-rw_timeout", "15000000",
+		"-print_format", "json",
+		"-show_format",
+		"-show_streams",
+		"-show_chapters",
+		"--",
+		proxy.URL(),
+	})
+	cmd := exec.CommandContext(ctx, ffprobePath, args...)
+	stdout := &limitedLazyProbeBuf{max: maxLazyProbeOutputBytes}
+	cmd.Stdout = stdout
+	if err := cmd.Run(); err != nil {
+		return nil, err
+	}
+	if stdout.truncated {
+		return nil, fmt.Errorf("ffprobe output exceeds maximum size of %d bytes", maxLazyProbeOutputBytes)
+	}
+	return scanner.ParseFFprobeJSON(stdout.buf.Bytes())
 }
 
 func mergeProbedStreams(itemID, mediaSourceID string, existing []sqlite.MediaStreamRecord, probed []scanner.ProbedStream) []sqlite.MediaStreamRecord {

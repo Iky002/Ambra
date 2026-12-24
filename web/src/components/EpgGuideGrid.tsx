@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight, Clock, History, Play, Tv } from 'lucide-react'
 import type { LiveTvChannelInfo } from '../api/types'
 import { useI18n } from '../i18n/I18nContext'
@@ -30,6 +30,7 @@ interface EpgGuideGridProps {
   nowMs: number
   onSelectChannel: (channelId: string) => void
   onPlayCatchup?: (channel: LiveTvChannelInfo, program: EpgGridProgram) => void
+  onWindowChange?: (windowStartMs: number, windowEndMs: number) => void
 }
 
 const SLOT_MINUTES = 30
@@ -49,6 +50,7 @@ export function EpgGuideGrid({
   nowMs,
   onSelectChannel,
   onPlayCatchup,
+  onWindowChange,
 }: EpgGuideGridProps) {
   const { t } = useI18n()
   const [hourOffset, setHourOffset] = useState(0)
@@ -56,6 +58,8 @@ export function EpgGuideGrid({
     program: EpgGridProgram
     channel: LiveTvChannelInfo
   } | null>(null)
+  const onWindowChangeRef = useRef(onWindowChange)
+  onWindowChangeRef.current = onWindowChange
 
   const windowStartMs = useMemo(() => {
     const halfHourMs = SLOT_MINUTES * 60_000
@@ -64,6 +68,10 @@ export function EpgGuideGrid({
   }, [nowMs, hourOffset])
 
   const windowEndMs = windowStartMs + TOTAL_WINDOW_MS
+
+  useEffect(() => {
+    onWindowChangeRef.current?.(windowStartMs, windowEndMs)
+  }, [windowStartMs, windowEndMs])
 
   const timeSlots = useMemo(() => {
     return Array.from({ length: SLOT_COUNT }, (_, idx) => windowStartMs + idx * SLOT_MINUTES * 60_000)

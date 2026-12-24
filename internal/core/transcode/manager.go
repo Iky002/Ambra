@@ -17,7 +17,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"testing"
 	"time"
 
 	"github.com/ambra-media/ambra/internal/api/dto"
@@ -169,6 +168,9 @@ type SessionParams struct {
 	FMP4InitFilename      string            // optional custom fMP4 init filename inside outDir
 	AudioOnly             bool              // true for audio-only HLS (-vn)
 	DisallowPrivateLAN    bool              // when true, remote HTTP(S) inputs/subtitles disallow private/LAN IPs
+	AllowLoopback         bool              // when true, allowlisted loopback remote HTTP(S) inputs are permitted
+	DisableHWAccel        bool              // when true, force software encoding even if HW accel is available
+	IsLive                bool              // true for unbounded live streams (e.g. Live TV)
 }
 
 var allowedVideoCodecs = map[string]bool{
@@ -395,6 +397,11 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 	var encoder string
 	var hwAccel string
 	if !isAudioOnly && !isVideoCopy {
+		effectiveCaps := caps
+		if params.DisableHWAccel {
+			effectiveCaps = SoftwareOnlyCapabilities()
+		}
+		caps = effectiveCaps
 		vCodec := params.VideoCodec
 		if strings.EqualFold(vCodec, "copy") {
 			vCodec = "h264"
@@ -649,6 +656,7 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 				args = append(args, "-vf", strings.Join(vfParts, ","))
 			}
 
+			useCRF := false
 			// Pixel format & encoder presets
 			switch {
 			case strings.HasPrefix(encoder, "libx"):
@@ -656,6 +664,7 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 				args = append(args, "-preset", preset, "-pix_fmt", "yuv420p")
 				if params.SoftwareCRF > 0 && params.SoftwareCRF <= 51 {
 					args = append(args, "-crf", strconv.Itoa(params.SoftwareCRF))
+					useCRF = true
 				}
 			case encoder == "libsvtav1":
 				// Omit -crf because -b:v is always set below; SVT-AV1 treats CRF + VBR as conflicting flags.
@@ -688,8 +697,10 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 			if textBurnInSeek && hasStartSeek {
 				keyframeExpr = fmt.Sprintf("expr:gte(t-%s,n_forced*%d)", startSeekArg, segDur)
 			}
+			if !useCRF {
+				args = append(args, "-b:v", strconv.Itoa(vBitrate))
+			}
 			args = append(args,
-				"-b:v", strconv.Itoa(vBitrate),
 				"-maxrate", strconv.Itoa(vBitrate),
 				"-bufsize", strconv.Itoa(vBitrate*2),
 				"-force_key_frames", keyframeExpr,
@@ -833,8 +844,9 @@ type Manager struct {
 	idleTimeout        time.Duration
 	cleanupInterval    time.Duration
 	maxSessions        int
-	maxSessionsPerUser int
-	maxCacheBytes      int64
+	maxSessionsPerUser      int
+	maxCacheBytes           int64
+	allowTestLocalSubtitles bool
 
 	encMu              sync.RWMutex
 	store              *sqlite.Store
@@ -856,8 +868,10 @@ type Manager struct {
 // NewManager initializes the transcoding Manager and starts its idle-session reaper.
 func NewManager(cfg *config.Config, opts ...ManagerOption) *Manager {
 	ffmpegPath := "ffmpeg"
-	if cfg != nil && cfg.FFmpegPath != "" {
-		ffmpegPath = cfg.FFmpegPath
+	if cfg != nil {
+		if fp := cfg.Snapshot().FFmpegPath; fp != "" {
+			ffmpegPath = fp
+		}
 	}
 	m := &Manager{
 		cfg:                cfg,
@@ -884,10 +898,11 @@ func NewManager(cfg *config.Config, opts ...ManagerOption) *Manager {
 // Capabilities returns the cached hardware acceleration capabilities (or software-only when
 // hardware acceleration/encoding is disabled in /Encoding/FfmpegOptions).
 func (m *Manager) Capabilities(ctx context.Context) *HWCapabilities {
-	if !m.EncodingOptionsSnapshot().isHardwareAllowed() {
+	opts := m.EncodingOptionsSnapshot()
+	if !opts.isHardwareAllowed() {
 		return SoftwareOnlyCapabilities()
 	}
-	return m.detector.Detect(ctx)
+	return m.detector.Detect(ctx).WithPreferredMode(opts.HardwareAccelerationMode)
 }
 
 // HasSession reports whether a live session with the given key already exists.
@@ -1045,7 +1060,7 @@ func validateSessionPathsWithClient(params SessionParams, requireInput bool, cli
 		return errors.New("invalid control character in media or subtitle path")
 	}
 	validateURL := netutil.ValidateRemoteURLNoLoopback
-	if client != nil {
+	if client != nil || params.AllowLoopback {
 		validateURL = netutil.ValidateRemoteURL
 	}
 	allowPrivateLAN := !params.DisallowPrivateLAN
@@ -1101,6 +1116,9 @@ func (m *Manager) GetSegment(ctx context.Context, params SessionParams, segIndex
 		return "", err
 	}
 	segPath, err := sess.getSegment(ctx, segIndex, func() *HWCapabilities {
+		if params.DisableHWAccel {
+			return SoftwareOnlyCapabilities()
+		}
 		return m.Capabilities(ctx)
 	})
 	if err == nil && m.maxCacheBytes > 0 {
@@ -1122,6 +1140,9 @@ func (m *Manager) GetInitSegment(ctx context.Context, params SessionParams) (str
 		return "", err
 	}
 	return sess.getInitSegment(ctx, func() *HWCapabilities {
+		if params.DisableHWAccel {
+			return SoftwareOnlyCapabilities()
+		}
 		return m.Capabilities(ctx)
 	})
 }
@@ -1173,6 +1194,9 @@ func sessionParamsDiffer(a, b SessionParams) bool {
 		a.ToneMappingPeak != b.ToneMappingPeak ||
 		a.AudioOnly != b.AudioOnly ||
 		a.DisallowPrivateLAN != b.DisallowPrivateLAN ||
+		a.AllowLoopback != b.AllowLoopback ||
+		a.DisableHWAccel != b.DisableHWAccel ||
+		a.IsLive != b.IsLive ||
 		headersDiffer(a.InputHeaders, b.InputHeaders) ||
 		!strings.EqualFold(strings.TrimSpace(a.SegmentContainer), strings.TrimSpace(b.SegmentContainer)) ||
 		!strings.EqualFold(strings.TrimSpace(a.VideoCodec), strings.TrimSpace(b.VideoCodec)) ||
@@ -1289,8 +1313,10 @@ func (m *Manager) getOrCreateSession(params SessionParams) (*transcodeSession, e
 		}
 
 		ffmpegPath := "ffmpeg"
-		if m.cfg != nil && m.cfg.FFmpegPath != "" {
-			ffmpegPath = m.cfg.FFmpegPath
+		if m.cfg != nil {
+			if fp := m.cfg.Snapshot().FFmpegPath; fp != "" {
+				ffmpegPath = fp
+			}
 		}
 
 		sessionCtx, sessionCancel := context.WithCancel(context.Background())
@@ -2333,7 +2359,7 @@ func isAllowedTranscodeSubtitlePath(ctx context.Context, mgr *Manager, realSub, 
 			if mediaDir != "" && isTranscodePathWithinDir(mediaDir, realSub) {
 				return true
 			}
-		} else if testing.Testing() {
+		} else if mgr != nil && mgr.allowTestLocalSubtitles {
 			return true
 		}
 	}
@@ -2404,14 +2430,25 @@ func downloadRemoteSubtitleAtomicCtx(parentCtx context.Context, rawURL, dst stri
 }
 
 func downloadRemoteSubtitleAtomicWithPolicy(parentCtx context.Context, rawURL, dst string, client *http.Client, allowPrivateLAN bool) error {
+	return downloadRemoteSubtitleAtomicWithOpts(parentCtx, rawURL, dst, client, allowPrivateLAN, false)
+}
+
+func downloadRemoteSubtitleAtomicWithOpts(parentCtx context.Context, rawURL, dst string, client *http.Client, allowPrivateLAN, allowLoopback bool) error {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 	if client == nil {
-		if err := netutil.ValidateRemoteURLNoLoopback(rawURL, allowPrivateLAN); err != nil {
-			return err
+		if allowLoopback {
+			if err := netutil.ValidateRemoteURL(rawURL, allowPrivateLAN); err != nil {
+				return err
+			}
+			client = netutil.NewSafeHTTPClient(remoteSubtitleDownloadTimeout, allowPrivateLAN)
+		} else {
+			if err := netutil.ValidateRemoteURLNoLoopback(rawURL, allowPrivateLAN); err != nil {
+				return err
+			}
+			client = netutil.NewSafeHTTPClientNoLoopback(remoteSubtitleDownloadTimeout, allowPrivateLAN)
 		}
-		client = netutil.NewSafeHTTPClientNoLoopback(remoteSubtitleDownloadTimeout, allowPrivateLAN)
 		defer client.CloseIdleConnections()
 	} else if !allowPrivateLAN {
 		if err := netutil.ValidateRemoteURL(rawURL, false); err != nil {
@@ -2481,13 +2518,17 @@ func extractRemoteEmbeddedSubtitleWithClient(parentCtx context.Context, ffmpegPa
 }
 
 func extractRemoteEmbeddedSubtitleWithPolicy(parentCtx context.Context, ffmpegPath, mediaURL string, headers map[string]string, streamIndex int, subCodec, dst string, httpClient *http.Client, allowPrivateLAN bool) error {
+	return extractRemoteEmbeddedSubtitleWithOpts(parentCtx, ffmpegPath, mediaURL, headers, streamIndex, subCodec, dst, httpClient, allowPrivateLAN, false)
+}
+
+func extractRemoteEmbeddedSubtitleWithOpts(parentCtx context.Context, ffmpegPath, mediaURL string, headers map[string]string, streamIndex int, subCodec, dst string, httpClient *http.Client, allowPrivateLAN, allowLoopback bool) error {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 	if strings.TrimSpace(ffmpegPath) == "" {
 		ffmpegPath = "ffmpeg"
 	}
-	if httpClient != nil {
+	if httpClient != nil || allowLoopback {
 		if err := netutil.ValidateRemoteURL(mediaURL, allowPrivateLAN); err != nil {
 			return err
 		}
@@ -2505,7 +2546,7 @@ func extractRemoteEmbeddedSubtitleWithPolicy(parentCtx context.Context, ffmpegPa
 	_ = tmpFile.Close()
 	defer os.Remove(tmpPath)
 
-	ffInput, closeProxy, err := startExtractorInputProxyWithOptions(mediaURL, headers, httpClient, allowPrivateLAN)
+	ffInput, closeProxy, err := startExtractorInputProxyWithPolicy(mediaURL, headers, httpClient, allowPrivateLAN, allowLoopback)
 	if err != nil {
 		return err
 	}
@@ -2559,7 +2600,7 @@ func stageBurnInFilesForManager(ctx context.Context, mgr *Manager, params Sessio
 				params.SubtitlePath = dst
 				return params
 			}
-			if err := downloadRemoteSubtitleAtomicWithPolicy(ctx, subPath, dst, httpClient, allowPrivateLAN); err == nil {
+			if err := downloadRemoteSubtitleAtomicWithOpts(ctx, subPath, dst, httpClient, allowPrivateLAN, params.AllowLoopback); err == nil {
 				params.SubtitlePath = dst
 				return params
 			}
@@ -2605,7 +2646,7 @@ func stageBurnInFilesForManager(ctx context.Context, mgr *Manager, params Sessio
 				params.SubtitlePath = dst
 				return params
 			}
-			if err := extractRemoteEmbeddedSubtitleWithPolicy(ctx, ffmpegPath, inputPath, params.InputHeaders, *params.SubtitleStreamIndex, params.SubtitleCodec, dst, httpClient, allowPrivateLAN); err == nil {
+			if err := extractRemoteEmbeddedSubtitleWithOpts(ctx, ffmpegPath, inputPath, params.InputHeaders, *params.SubtitleStreamIndex, params.SubtitleCodec, dst, httpClient, allowPrivateLAN, params.AllowLoopback); err == nil {
 				params.SubtitlePath = dst
 				return params
 			}
@@ -2716,7 +2757,7 @@ func (s *transcodeSession) startProcessUnlockRelock(ctx context.Context, startSe
 			TargetURL:        rawIn,
 			Headers:          effectiveParams.InputHeaders,
 			AllowPrivateLAN:  !effectiveParams.DisallowPrivateLAN,
-			DisallowLoopback: customClient == nil,
+			DisallowLoopback: customClient == nil && !effectiveParams.AllowLoopback,
 			Client:           customClient,
 		})
 		if proxyErr != nil {
@@ -2762,7 +2803,7 @@ func (s *transcodeSession) startProcessLocked(startSeg int, caps *HWCapabilities
 			TargetURL:        rawIn,
 			Headers:          effectiveParams.InputHeaders,
 			AllowPrivateLAN:  !effectiveParams.DisallowPrivateLAN,
-			DisallowLoopback: customClient == nil,
+			DisallowLoopback: customClient == nil && !effectiveParams.AllowLoopback,
 			Client:           customClient,
 		})
 		if proxyErr != nil {
@@ -2803,7 +2844,7 @@ func (s *transcodeSession) startProcessWithStagedLocked(startSeg int, caps *HWCa
 	}
 
 	effectiveCaps := caps
-	if s.forceSoftware {
+	if s.forceSoftware || s.params.DisableHWAccel || effectiveParams.DisableHWAccel {
 		effectiveCaps = SoftwareOnlyCapabilities()
 	}
 	vCodec := s.params.VideoCodec

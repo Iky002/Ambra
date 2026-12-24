@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1398,14 +1399,218 @@ func (s *Scanner) enrichItemWithProgress(ctx context.Context, task enrichTask, t
 						if strings.EqualFold(rec.Type, "Movie") && onlineMeta.Collection != nil {
 							s.ensureAutoBoxSet(ctx, rec, onlineMeta.Collection)
 						}
+						s.notifyLowConfidenceIfNeeded(ctx, lib, task, rec, onlineMeta)
 					}
 					updated = true
 				}
 			}
+		} else if existingRec != nil {
+			s.notifyLowConfidenceIfNeeded(ctx, lib, task, existingRec, nil)
 		}
 	}
 
 	return updated
+}
+
+func normalizeAuditTitle(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r > 127 {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func scoreMetadataConfidence(q plugins.MediaQuery, res plugins.MetadataResult) float64 {
+	qNorm := normalizeAuditTitle(q.Title)
+	nameNorm := normalizeAuditTitle(res.Name)
+	origNorm := normalizeAuditTitle(res.OriginalTitle)
+	if qNorm == "" {
+		return 0.5
+	}
+	score := 0.35
+	if qNorm == nameNorm || (origNorm != "" && qNorm == origNorm) {
+		score = 0.95
+	} else if (nameNorm != "" && (strings.Contains(nameNorm, qNorm) || strings.Contains(qNorm, nameNorm))) ||
+		(origNorm != "" && (strings.Contains(origNorm, qNorm) || strings.Contains(qNorm, origNorm))) {
+		score = 0.65
+	}
+	if q.Year > 0 && res.Year > 0 {
+		diff := q.Year - res.Year
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > 1 {
+			if score > 0.55 {
+				score = 0.55
+			}
+		} else if diff == 1 && score > 0.85 {
+			score = 0.85
+		}
+	}
+	return score
+}
+
+func hasExplicitOnlineProviderID(ids map[string]string) bool {
+	if len(ids) == 0 {
+		return false
+	}
+	for k, v := range ids {
+		if strings.TrimSpace(v) == "" {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "tmdb", "imdb", "tvdb":
+			return true
+		}
+	}
+	return false
+}
+
+func extractCandidateProviderID(ids map[string]string) (providerName, providerID string) {
+	if len(ids) == 0 {
+		return "", ""
+	}
+	for _, key := range []string{"tmdb", "TMDB", "Tmdb", "tvdb", "TVDB", "Tvdb", "imdb", "IMDb", "Imdb"} {
+		if v := strings.TrimSpace(ids[key]); v != "" {
+			return strings.ToLower(key), v
+		}
+	}
+	for k, v := range ids {
+		if tv := strings.TrimSpace(v); tv != "" {
+			return strings.ToLower(strings.TrimSpace(k)), tv
+		}
+	}
+	return "", ""
+}
+
+func metadataResultToAuditCandidate(q plugins.MediaQuery, res plugins.MetadataResult, fallbackProvider string) LowConfidenceCandidate {
+	pName, pID := extractCandidateProviderID(res.ProviderIDs)
+	if pName == "" {
+		pName = fallbackProvider
+	}
+	title := strings.TrimSpace(res.Name)
+	if title == "" {
+		title = strings.TrimSpace(res.OriginalTitle)
+	}
+	var yearPtr *int
+	if res.Year > 0 {
+		y := res.Year
+		yearPtr = &y
+	}
+	var ratingPtr *float64
+	if res.CommunityRating > 0 {
+		r := res.CommunityRating
+		ratingPtr = &r
+	}
+	return LowConfidenceCandidate{
+		ProviderID:    pID,
+		ProviderName:  pName,
+		Title:         title,
+		OriginalTitle: strings.TrimSpace(res.OriginalTitle),
+		Year:          yearPtr,
+		Overview:      strings.TrimSpace(res.Overview),
+		Rating:        ratingPtr,
+		PosterURL:     strings.TrimSpace(res.PosterURL),
+		Confidence:    scoreMetadataConfidence(q, res),
+		Genres:        append([]string(nil), res.Genres...),
+		Tags:          append([]string(nil), res.Tags...),
+	}
+}
+
+func (s *Scanner) notifyLowConfidenceIfNeeded(ctx context.Context, lib *sqlite.LibraryRecord, task enrichTask, rec *sqlite.ItemRecord, onlineMeta *plugins.MetadataResult) {
+	s.mu.Lock()
+	fn := s.onLowConfidenceMatch
+	s.mu.Unlock()
+	if fn == nil || rec == nil {
+		return
+	}
+	if !strings.EqualFold(task.ItemType, "Movie") && !strings.EqualFold(task.ItemType, "Series") {
+		return
+	}
+	if hasExplicitOnlineProviderID(task.Query.ProviderIDs) {
+		return
+	}
+
+	const maxAuditCandidates = 5
+	var candidates []LowConfidenceCandidate
+	seenCand := make(map[string]struct{})
+	for _, p := range s.metadataProvidersForLibrary(lib, task.Query.ItemType) {
+		if isLocalMetadataProvider(p) {
+			continue
+		}
+		searcher, ok := p.(CandidateSearcher)
+		if !ok {
+			continue
+		}
+		hits, err := searcher.SearchCandidates(ctx, task.Query.ItemType, task.Query.Title, task.Query.Year, task.Query.Language)
+		if err != nil || len(hits) == 0 {
+			continue
+		}
+		pName := p.Manifest().Name
+		for _, h := range hits {
+			cand := metadataResultToAuditCandidate(task.Query, h, pName)
+			dedupKey := cand.ProviderName + ":" + cand.ProviderID + ":" + normalizeAuditTitle(cand.Title)
+			if _, exists := seenCand[dedupKey]; exists {
+				continue
+			}
+			seenCand[dedupKey] = struct{}{}
+			candidates = append(candidates, cand)
+			if len(candidates) >= maxAuditCandidates {
+				break
+			}
+		}
+		if len(candidates) >= maxAuditCandidates {
+			break
+		}
+	}
+
+	if onlineMeta == nil && len(candidates) == 0 {
+		return
+	}
+
+	confidence := 0.0
+	if onlineMeta != nil {
+		confidence = scoreMetadataConfidence(task.Query, *onlineMeta)
+		if len(candidates) == 0 {
+			candidates = append(candidates, metadataResultToAuditCandidate(task.Query, *onlineMeta, ""))
+		}
+	}
+
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].Confidence > candidates[j].Confidence
+	})
+
+	ambiguous := false
+	if len(candidates) >= 2 {
+		// Multiple plausible candidates with close scores trigger manual audit.
+		c0, c1 := candidates[0].Confidence, candidates[1].Confidence
+		if c1 >= 0.60 && (c0-c1) <= 0.15 {
+			ambiguous = true
+		}
+	}
+
+	if onlineMeta != nil && confidence >= 0.80 && !ambiguous {
+		return
+	}
+
+	itemName := rec.Name
+	if itemName == "" {
+		itemName = task.Query.Title
+	}
+	mediaPath := task.MediaPath
+	if mediaPath == "" {
+		mediaPath = rec.Path
+	}
+	fn(ctx, LowConfidenceMatch{
+		ItemID:     rec.ID,
+		ItemName:   itemName,
+		ItemType:   rec.Type,
+		Path:       mediaPath,
+		Confidence: confidence,
+		Candidates: candidates,
+	})
 }
 
 func (s *Scanner) extractAudioAttachedPic(ctx context.Context, rec *sqlite.ItemRecord, mediaPath string) bool {

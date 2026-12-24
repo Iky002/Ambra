@@ -179,6 +179,23 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		slog.Warn("failed to initialize WASM plugin host", "error", err)
 	}
 
+	store.SetOnActivityLogCreated(func(rec sqlite.ActivityLogRecord) {
+		bus.Publish(context.Background(), eventbus.Event{
+			Type: eventbus.EventActivityLogCreated,
+			Payload: system.ActivityLogEntryDto{
+				Id:            rec.ID,
+				Name:          rec.Name,
+				Overview:      rec.Overview,
+				ShortOverview: rec.ShortOverview,
+				Type:          rec.Type,
+				ItemId:        rec.ItemID,
+				Date:          rec.CreatedAt,
+				UserId:        rec.UserID,
+				Severity:      rec.Severity,
+			},
+		})
+	})
+
 	userRepo := sqlite.NewUserRepo(store)
 	traktPlugin.SetUserConfigStore(userRepo)
 	libRepo := sqlite.NewLibraryRepo(store)
@@ -347,22 +364,36 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 			return err
 		},
 	)
-	if err := taskMgr.LoadPersistedTriggers(ctx); err != nil {
-		slog.Warn("failed to load persisted scheduler triggers", "error", err)
-	}
-
 	pluginAdminH := pluginadmin.New(registry, store)
 	pluginAdminH.SetPluginsDir(pluginsDir)
-	pluginAdminH.SetOnMarketplaceInstalled(func(_ string) error {
-		if _, lErr := extLoader.LoadFromDir(pluginsDir, registry); lErr != nil {
-			slog.Warn("marketplace reload external HTTP plugins warning", "dir", pluginsDir, "error", lErr)
+	pluginAdminH.SetOnPluginUninstalled(func(pluginID string) {
+		extLoader.Unload(pluginID)
+		if wHost != nil {
+			wHost.Unload(pluginID)
+		}
+	})
+	pluginAdminH.SetOnMarketplaceInstalled(func(installedDir string) error {
+		httpPlug, lErr := extLoader.LoadPluginDir(installedDir, registry)
+		if lErr != nil {
+			return fmt.Errorf("load installed HTTP plugin: %w", lErr)
+		}
+		if httpPlug != nil {
+			if wHost != nil {
+				wHost.Unload(httpPlug.Manifest().ID)
+			}
+			return nil
 		}
 		if wHost != nil {
-			if _, wErr := wHost.LoadFromDir(context.Background(), pluginsDir, registry); wErr != nil {
-				slog.Warn("marketplace reload WASM plugins warning", "dir", pluginsDir, "error", wErr)
+			wasmPlug, wErr := wHost.LoadPluginDir(context.Background(), installedDir, registry)
+			if wErr != nil {
+				return fmt.Errorf("load installed WASM plugin: %w", wErr)
+			}
+			if wasmPlug != nil {
+				extLoader.Unload(wasmPlug.Manifest().ID)
+				return nil
 			}
 		}
-		return nil
+		return fmt.Errorf("installed plugin directory %q does not contain a loadable HTTP or WASM plugin", filepath.Base(installedDir))
 	})
 	pluginAdminH.SetOnConfigSavedWithIncoming(func(pluginID string, saved, incoming map[string]any) {
 		normSaved := make(map[string]any, len(saved))
@@ -468,6 +499,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	libH.SetUserRepo(userRepo)
 	libH.SetWatcher(libWatcher)
 	libH.SetStore(store)
+	libH.SetEventBus(bus)
 	libH.RegisterRoutes(mediaMux, library.AuthFuncs{
 		RequireAuth:   authMW.RequireAuth,
 		RequireAdmin:  authMW.RequireAdmin,
@@ -629,6 +661,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		UserIDFromCtx: userIDFromCtx,
 	})
 	notifH := notifications.New(store)
+	notifH.SetPluginRegistry(registry)
 	notifH.SubscribeEvents(bus)
 	notifH.RegisterRoutes(mediaMux, notifications.AuthFuncs{
 		RequireAuth:   authMW.RequireAuth,
@@ -677,7 +710,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	updSvc.SetNotifyFunc(func(c context.Context, info updater.UpdateInfo) {
 		title := fmt.Sprintf("Ambra 新版本可用: %s", info.LatestVersion)
 		desc := fmt.Sprintf("当前版本 %s，最新版本 %s（%s）", info.CurrentVersion, info.LatestVersion, info.DeploymentType)
-		_ = notifH.NotifyAdmin(c, title, desc, info.ReleaseUrl, "ApplicationUpdateAvailable")
+		_ = notifH.NotifyAdmin(c, title, desc, info.ReleaseUrl, "SystemUpdateAvailable")
 	})
 	taskMgr.Register(scheduler.TaskDefinition{
 		ID:          "check-application-update",
@@ -809,6 +842,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	})
 
 	purgeUserArtifacts := func(c context.Context, userID string) {
+		usersHandler.PruneOIDCBindingsForUser(c, userID)
 		notifH.PurgeUser(c, userID)
 		opsH.PurgeUser(c, userID)
 		syncH.PurgeUser(c, userID)
@@ -883,6 +917,34 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		_ = store.Close()
 		return nil, fmt.Errorf("init governance service: %w", err)
 	}
+	sc.SetOnLowConfidenceMatch(func(c context.Context, match scanner.LowConfidenceMatch) {
+		cands := make([]governance.ScrapeCandidate, 0, len(match.Candidates))
+		for _, cand := range match.Candidates {
+			cands = append(cands, governance.ScrapeCandidate{
+				ProviderID:    cand.ProviderID,
+				ProviderName:  cand.ProviderName,
+				Title:         cand.Title,
+				OriginalTitle: cand.OriginalTitle,
+				Year:          cand.Year,
+				Overview:      cand.Overview,
+				Rating:        cand.Rating,
+				PosterURL:     cand.PosterURL,
+				Confidence:    cand.Confidence,
+				Genres:        cand.Genres,
+				Tags:          cand.Tags,
+			})
+		}
+		if _, err := govSvc.EnqueueAudit(c, governance.EnqueueAuditInput{
+			ItemID:     match.ItemID,
+			ItemName:   match.ItemName,
+			ItemType:   match.ItemType,
+			Path:       match.Path,
+			Confidence: match.Confidence,
+			Candidates: cands,
+		}); err != nil {
+			slog.Warn("failed to enqueue low-confidence scrape match", "item_id", match.ItemID, "error", err)
+		}
+	})
 	govhandler.New(govSvc).RegisterRoutes(mediaMux, govhandler.AuthFuncs{
 		RequireAuth:   authMW.RequireAuth,
 		RequireAdmin:  authMW.RequireAdmin,
@@ -911,6 +973,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	})
 	compatCoreSvc := compatcore.New(cfg, store, userRepo, libRepo, sessionMgr, registry)
 	compatCoreSvc.SetAuthService(authSvc)
+	compatCoreSvc.SetEventBus(bus)
 	compatCoreSvc.Set2FAVerifier(usersHandler.Verify2FAForLogin)
 	compatCoreSvc.SetWSHub(wsHub)
 	compatCoreSvc.SetOnUserDeleted(purgeUserArtifacts)
@@ -931,6 +994,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		UserIDFromCtx: userIDFromCtx,
 	})
 	compatExtSvc = compatext.New(store, cfg)
+	compatExtSvc.SetEventBus(bus)
 	compatExtSvc.SetLiveTV(livetvH)
 	livetvH.SetOnPruneChannelMappings(compatExtSvc.PruneOrphanedChannelMappings)
 	compatExtSvc.SetSyncHandler(syncH)
@@ -1006,6 +1070,9 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	r.NotFound(fallbackHandler.ServeHTTP)
 	r.MethodNotAllowed(fallbackHandler.ServeHTTP)
 
+	if err := taskMgr.LoadPersistedTriggers(ctx); err != nil {
+		slog.Warn("failed to load persisted scheduler triggers", "error", err)
+	}
 	dvrCtx, dvrCancel := context.WithCancel(ctx)
 	dvrDone := make(chan struct{})
 	taskMgr.Start(dvrCtx)
@@ -1291,6 +1358,9 @@ func (s *Server) Close() error {
 	}
 	if s.WasmHost != nil {
 		_ = s.WasmHost.Close(context.Background())
+	}
+	if s.Auth != nil {
+		s.Auth.Close()
 	}
 	if s.Store != nil {
 		return s.Store.Close()

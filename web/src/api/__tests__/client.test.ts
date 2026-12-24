@@ -614,4 +614,34 @@ describe('api/client - 管理控制台全部 API 方法', () => {
       MaxStartDate: '2026-11-28T00:00:00.000Z',
     })
   })
+
+  it('uses /emby/BackupRestore/Backups/{Name}/Download for getBackupDownloadUrl and downloadBackup', async () => {
+    saveAuth({
+      accessToken: 'tok-backup',
+      userId: 'u-admin',
+      serverId: 'srv-1',
+      userName: 'admin',
+      isAdmin: true,
+      deviceId: 'dev-1',
+    })
+
+    expect(api.getBackupDownloadUrl('ambra-backup 2026.zip')).toBe(
+      '/emby/BackupRestore/Backups/ambra-backup%202026.zip/Download',
+    )
+
+    const expectedBlob = new Blob(['zip-bytes'], { type: 'application/zip' })
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      blob: async () => expectedBlob,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const blob = await api.downloadBackup('ambra-backup-2026.zip')
+    expect(blob).toBe(expectedBlob)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      '/emby/BackupRestore/Backups/ambra-backup-2026.zip/Download',
+    )
+  })
 })

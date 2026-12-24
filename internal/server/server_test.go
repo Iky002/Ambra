@@ -505,7 +505,7 @@ func TestServerSecurityOptionsAndHardening(t *testing.T) {
 	}
 
 	// Boot a second Server against the same dataDir to exercise persisted trigger loading & pre-existing library watching
-	cfg.EnableDLNA = true
+	cfg.Update(func(c *config.Config) { c.EnableDLNA = true })
 	srv2, err := New(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("second server.New failed: %v", err)

@@ -1163,6 +1163,28 @@ func (h *Handler) handleItemsAccess(w http.ResponseWriter, r *http.Request) {
 	httpx.NoContent(w)
 }
 
+const maxSharedLeaveBatchSize = 100
+
+func rawUsersContainsUser(rawUsers []any, targetUserID string) bool {
+	for _, u := range rawUsers {
+		switch uv := u.(type) {
+		case string:
+			if guid.Normalize(uv) == targetUserID {
+				return true
+			}
+		case map[string]any:
+			uid, _ := uv["UserId"].(string)
+			if uid == "" {
+				uid, _ = uv["Id"].(string)
+			}
+			if guid.Normalize(uid) == targetUserID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (h *Handler) handleSharedLeave(w http.ResponseWriter, r *http.Request) {
 	q := httpx.ParseQuery(r)
 	var body map[string]any
@@ -1174,13 +1196,33 @@ func (h *Handler) handleSharedLeave(w http.ResponseWriter, r *http.Request) {
 		callerID = guid.Normalize(strings.TrimSpace(q.Get("UserId")))
 	}
 	itemIDs := extractNormalizedIDs(body, q)
+	if len(itemIDs) > maxSharedLeaveBatchSize {
+		httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("too many item ids (max %d)", maxSharedLeaveBatchSize))
+		return
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	if callerID != "" && len(itemIDs) > 0 {
 		for _, itemID := range itemIDs {
 			rec := map[string]any{}
-			_, _ = h.getConfigJSON(r.Context(), "item_access:"+itemID, &rec)
-			if rawUsers, ok := rec["Users"].([]any); ok {
+			hasAccessRec, _ := h.getConfigJSON(r.Context(), "item_access:"+itemID, &rec)
+			rawUsers, _ := rec["Users"].([]any)
+			listedInAccess := hasAccessRec && rawUsersContainsUser(rawUsers, callerID)
+
+			if h.repo != nil {
+				itemRec, err := h.repo.GetItemRecordByID(r.Context(), itemID)
+				if err != nil || itemRec == nil {
+					if !listedInAccess {
+						continue
+					}
+				} else if !h.canAccessItemID(r, itemID) && !listedInAccess {
+					continue
+				}
+			} else if !listedInAccess {
+				continue
+			}
+
+			if rawUsers != nil {
 				filtered := make([]any, 0, len(rawUsers))
 				for _, u := range rawUsers {
 					switch uv := u.(type) {
@@ -3338,7 +3380,8 @@ func (h *Handler) handleSubtitleStream(w http.ResponseWriter, r *http.Request) {
 		if extractExt == "" {
 			extractExt = codec.String
 		}
-		extractedPath, err := h.extractor.ExtractSubtitleWithHeaders(r.Context(), mediaPath, extractHeaders, itemID, effectiveMSID, idx, extractExt)
+		allowLoopback := h.isAllowedStrmLoopback(mediaPath)
+		extractedPath, err := h.extractor.ExtractSubtitleWithOptions(r.Context(), mediaPath, extractHeaders, allowLoopback, itemID, effectiveMSID, idx, extractExt)
 		if err != nil {
 			if errors.Is(err, os.ErrPermission) {
 				logAndWritePermissionDenied(w, mediaPath, err)
@@ -3594,7 +3637,8 @@ func (h *Handler) handleListVideoAttachments(w http.ResponseWriter, r *http.Requ
 		httpx.Error(w, http.StatusBadGateway, "failed to resolve strm stream")
 		return
 	}
-	fonts, err := h.extractor.ExtractFontsWithHeaders(r.Context(), mediaPath, extractHeaders, itemID, mediaSourceID)
+	allowLoopback := h.isAllowedStrmLoopback(mediaPath)
+	fonts, err := h.extractor.ExtractFontsWithOptions(r.Context(), mediaPath, extractHeaders, allowLoopback, itemID, mediaSourceID)
 	if err != nil || len(fonts) == 0 {
 		httpx.JSON(w, http.StatusOK, []videoAttachmentDTO{})
 		return
@@ -3646,7 +3690,8 @@ func (h *Handler) handleVideoAttachmentStream(w http.ResponseWriter, r *http.Req
 		httpx.Error(w, http.StatusBadGateway, "failed to resolve strm stream")
 		return
 	}
-	fonts, err := h.extractor.ExtractFontsWithHeaders(r.Context(), mediaPath, extractHeaders, itemID, mediaSourceID)
+	allowLoopback := h.isAllowedStrmLoopback(mediaPath)
+	fonts, err := h.extractor.ExtractFontsWithOptions(r.Context(), mediaPath, extractHeaders, allowLoopback, itemID, mediaSourceID)
 	if err != nil || idx >= len(fonts) {
 		httpx.Error(w, http.StatusNotFound, "attachment stream not found")
 		return
@@ -3894,13 +3939,19 @@ func (h *Handler) serveCompatDynamicHLSSegment(w http.ResponseWriter, r *http.Re
 	}
 
 	vCodec := sanitizeCompatVideoCodec(q.Get("VideoCodec"))
-	aCodec := sanitizeCompatAudioCodec(nonEmpty(q.Get("AudioCodec"), "aac"))
+	rawAudioCodec := strings.TrimSpace(q.Get("AudioCodec"))
+	aCodec := sanitizeCompatAudioCodec(nonEmpty(rawAudioCodec, "aac"))
+	isAudioTarget := audioOnly ||
+		strings.EqualFold(vCodec, "none") ||
+		strings.EqualFold(rec.Type, "Audio") ||
+		strings.EqualFold(rec.Type, "AudioBook") ||
+		strings.EqualFold(rec.MediaType, "Audio")
 	if !pol.IsAdministrator {
-		if audioOnly && !pol.EnableAudioPlaybackTranscoding {
+		if isAudioTarget && !pol.EnableAudioPlaybackTranscoding {
 			httpx.Error(w, http.StatusForbidden, "audio playback transcoding is disabled for this user")
 			return
 		}
-		if !audioOnly {
+		if !isAudioTarget {
 			if vCodec == "copy" {
 				if !pol.EnablePlaybackRemuxing && !pol.EnableVideoPlaybackTranscoding {
 					httpx.Error(w, http.StatusForbidden, "playback remuxing is disabled for this user")
@@ -3909,6 +3960,14 @@ func (h *Handler) serveCompatDynamicHLSSegment(w http.ResponseWriter, r *http.Re
 			} else if !pol.EnableVideoPlaybackTranscoding {
 				httpx.Error(w, http.StatusForbidden, "video playback transcoding is disabled for this user")
 				return
+			}
+			if !pol.EnableAudioPlaybackTranscoding {
+				if rawAudioCodec == "" {
+					aCodec = "copy"
+				} else if aCodec != "copy" {
+					httpx.Error(w, http.StatusForbidden, "audio playback transcoding is disabled for this user")
+					return
+				}
 			}
 		}
 	}
@@ -3938,30 +3997,35 @@ func (h *Handler) serveCompatDynamicHLSSegment(w http.ResponseWriter, r *http.Re
 	segDur := min(max(1, q.Int("SegmentLength", transcode.DefaultSegmentDuration)), transcode.MaxSegmentDuration)
 	startTicks := max(int64(0), q.Int64("StartTimeTicks", 0))
 
+	remoteLimit := 0
 	if h.cfg != nil {
-		if remoteLimit := h.cfg.Snapshot().RemoteClientBitrateLimit; remoteLimit > 0 && isCompatRemoteClientRequest(r, h.cfg) {
-			limit := min(remoteLimit, transcode.MaxVideoBitrate)
-			if audioOnly {
+		remoteLimit = h.cfg.Snapshot().RemoteClientBitrateLimit
+	}
+	if !pol.IsAdministrator && pol.RemoteClientBitrateLimit > 0 {
+		remoteLimit = pol.RemoteClientBitrateLimit
+	}
+	if remoteLimit > 0 && isCompatRemoteClientRequest(r, h.cfg) {
+		limit := min(remoteLimit, transcode.MaxVideoBitrate)
+		if audioOnly {
+			if aBitrate > limit {
+				aBitrate = max(32_000, min(limit, transcode.MaxAudioBitrate))
 				if aBitrate > limit {
-					aBitrate = max(32_000, min(limit, transcode.MaxAudioBitrate))
-					if aBitrate > limit {
-						aBitrate = limit
-					}
+					aBitrate = limit
 				}
-			} else {
-				if aBitrate >= limit {
-					aBitrate = max(32_000, min(limit/4, 192_000))
-					if aBitrate > limit {
-						aBitrate = limit
-					}
+			}
+		} else {
+			if aBitrate >= limit {
+				aBitrate = max(32_000, min(limit/4, 192_000))
+				if aBitrate > limit {
+					aBitrate = limit
 				}
-				maxAllowedV := max(64_000, limit-aBitrate)
-				if maxAllowedV > limit {
-					maxAllowedV = limit
-				}
-				if vBitrate <= 0 || vBitrate > maxAllowedV {
-					vBitrate = maxAllowedV
-				}
+			}
+			maxAllowedV := max(64_000, limit-aBitrate)
+			if maxAllowedV > limit {
+				maxAllowedV = limit
+			}
+			if vBitrate <= 0 || vBitrate > maxAllowedV {
+				vBitrate = maxAllowedV
 			}
 		}
 	}
@@ -3993,15 +4057,20 @@ func (h *Handler) serveCompatDynamicHLSSegment(w http.ResponseWriter, r *http.Re
 		params.VideoCodec = "none"
 	}
 
+	streamLimit := 0
 	if h.cfg != nil {
-		if limit := h.cfg.Snapshot().SimultaneousStreamLimit; limit > 0 {
-			releaseSlot, allowed := h.transcodeMgr.TryAcquireStreamSlot(limit, transcode.SessionKey(params))
-			if !allowed {
-				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
-				return
-			}
-			defer releaseSlot()
+		streamLimit = h.cfg.Snapshot().SimultaneousStreamLimit
+	}
+	if !pol.IsAdministrator && pol.SimultaneousStreamLimit > 0 {
+		streamLimit = pol.SimultaneousStreamLimit
+	}
+	if streamLimit > 0 {
+		releaseSlot, allowed := h.transcodeMgr.TryAcquireStreamSlot(streamLimit, transcode.SessionKey(params))
+		if !allowed {
+			httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
+			return
 		}
+		defer releaseSlot()
 	}
 
 	var segPath string

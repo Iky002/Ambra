@@ -123,8 +123,7 @@ export function CastButton({
 
   const chromeCastApi =
     typeof window !== 'undefined' ? (window as ChromeCastWindow).chrome?.cast : undefined
-  const chromeCastAvailable = Boolean(chromeCastApi?.isAvailable)
-  const chromecastSupported = chromeCastAvailable
+  const chromecastAvailable = Boolean(chromeCastApi?.isAvailable)
 
   const loadDevices = useCallback(async () => {
     setLoadingDevices(true)
@@ -724,30 +723,29 @@ export function CastButton({
             )}
 
             {/* Chromecast */}
-            <div className="border-t border-white/10 pt-2.5">
-              <button
-                type="button"
-                data-testid="cast-chromecast-btn"
-                onClick={handleChromecast}
-                className="flex w-full items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-left text-xs font-medium text-zinc-100 transition-colors hover:bg-white/10"
-              >
-                <span className="inline-flex items-center gap-2.5">
-                  <Cast className="h-4 w-4 text-emerald-400" />
-                  <span>{t('cast.chromecast')}</span>
-                </span>
-                {!chromecastSupported && (
-                  <span className="text-[10px] text-zinc-500">{t('cast.unavailableShort')}</span>
-                )}
-              </button>
-              {chromecastMsg && (
-                <p
-                  data-testid="cast-chromecast-hint"
-                  className="mt-1.5 px-1 text-[11px] text-zinc-400"
+            {chromecastAvailable && (
+              <div className="border-t border-white/10 pt-2.5">
+                <button
+                  type="button"
+                  data-testid="cast-chromecast-btn"
+                  onClick={handleChromecast}
+                  className="flex w-full items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-left text-xs font-medium text-zinc-100 transition-colors hover:bg-white/10"
                 >
-                  {chromecastMsg}
-                </p>
-              )}
-            </div>
+                  <span className="inline-flex items-center gap-2.5">
+                    <Cast className="h-4 w-4 text-emerald-400" />
+                    <span>{t('cast.chromecast')}</span>
+                  </span>
+                </button>
+                {chromecastMsg && (
+                  <p
+                    data-testid="cast-chromecast-hint"
+                    className="mt-1.5 px-1 text-[11px] text-zinc-400"
+                  >
+                    {chromecastMsg}
+                  </p>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}

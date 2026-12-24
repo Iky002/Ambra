@@ -1,13 +1,25 @@
 package governance
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
+	"io"
 	"io/fs"
+	"log/slog"
 	"math"
+	"mime"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,7 +32,13 @@ import (
 	"github.com/ambra-media/ambra/internal/core/budget"
 	"github.com/ambra-media/ambra/internal/core/scheduler"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
+	"github.com/ambra-media/ambra/internal/pkg/netutil"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
+)
+
+const (
+	maxApprovedPosterBytes = 15 << 20 // 15 MiB
+	approvedPosterTimeout  = 10 * time.Second
 )
 
 // Options configures the governance service dependencies.
@@ -35,12 +53,14 @@ type Options struct {
 // Service provides media governance, scrape audit queue, NFO atomic writeback,
 // library health auditing, and real-time system health diagnostics.
 type Service struct {
-	store      *sqlite.Store
-	mu         sync.RWMutex
-	libRepo    *sqlite.LibraryRepo
-	cfg        *config.Config
-	scheduler  *scheduler.Manager
-	budgetPool *budget.Pool
+	store             *sqlite.Store
+	mu                sync.RWMutex
+	libRepo           *sqlite.LibraryRepo
+	cfg               *config.Config
+	scheduler         *scheduler.Manager
+	budgetPool        *budget.Pool
+	httpClient        *http.Client
+	defaultHTTPClient *http.Client
 
 	// beforeOrphanDeleteTx is an optional test hook invoked between Phase 1 scan and Phase 2 tx.
 	beforeOrphanDeleteTx func()
@@ -73,6 +93,45 @@ func (s *Service) SetLibraryRepo(repo *sqlite.LibraryRepo) {
 	s.mu.Lock()
 	s.libRepo = repo
 	s.mu.Unlock()
+}
+
+// SetHTTPClient overrides the HTTP client used to download approved candidate posters (for testing).
+func (s *Service) SetHTTPClient(client *http.Client) {
+	s.mu.Lock()
+	s.httpClient = client
+	s.mu.Unlock()
+}
+
+func (s *Service) hasCustomHTTPClient() bool {
+	s.mu.RLock()
+	custom := s.httpClient != nil
+	s.mu.RUnlock()
+	return custom
+}
+
+func (s *Service) getHTTPClient() *http.Client {
+	s.mu.RLock()
+	if s.httpClient != nil {
+		c := s.httpClient
+		s.mu.RUnlock()
+		return c
+	}
+	if s.defaultHTTPClient != nil {
+		c := s.defaultHTTPClient
+		s.mu.RUnlock()
+		return c
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.httpClient != nil {
+		return s.httpClient
+	}
+	if s.defaultHTTPClient == nil {
+		s.defaultHTTPClient = netutil.NewSafeHTTPClient(approvedPosterTimeout, false)
+	}
+	return s.defaultHTTPClient
 }
 
 func (s *Service) getLibraryRepo() *sqlite.LibraryRepo {
@@ -243,7 +302,9 @@ func (s *Service) ApproveAudit(ctx context.Context, auditID string, candidate Sc
 	if auditID == "" {
 		return nil, fmt.Errorf("%w: audit id is required", ErrInvalidArgument)
 	}
-	if isCandidateEmpty(candidate) {
+	posterURL := strings.TrimSpace(candidate.PosterURL)
+	validPosterURL := s.isAllowedPosterURL(posterURL)
+	if isCandidateEmptyWithPoster(candidate, validPosterURL) {
 		return nil, fmt.Errorf("%w: non-empty candidate metadata is required", ErrInvalidArgument)
 	}
 
@@ -316,6 +377,9 @@ func (s *Service) ApproveAudit(ctx context.Context, auditID string, candidate Sc
 	if strings.TrimSpace(candidate.Overview) != "" {
 		extra["overview"] = strings.TrimSpace(candidate.Overview)
 	}
+	if validPosterURL {
+		extra["poster_url"] = posterURL
+	}
 	if strings.TrimSpace(candidate.ProviderID) != "" {
 		providers := extractProviderIDs(extra)
 		provName := strings.TrimSpace(candidate.ProviderName)
@@ -382,20 +446,171 @@ func (s *Service) ApproveAudit(ctx context.Context, auditID string, candidate Sc
 		return nil, err
 	}
 
+	if validPosterURL {
+		s.applyApprovedPoster(ctx, rec.ItemID, posterURL)
+	}
+
 	rec.Status = AuditStatusApproved
 	rec.UpdatedAt = now
 	return &rec, nil
 }
 
 func isCandidateEmpty(c ScrapeCandidate) bool {
+	return isCandidateEmptyWithPoster(c, isSafePosterURL(c.PosterURL))
+}
+
+func isCandidateEmptyWithPoster(c ScrapeCandidate, validPosterURL bool) bool {
 	return strings.TrimSpace(c.Title) == "" &&
 		strings.TrimSpace(c.OriginalTitle) == "" &&
 		strings.TrimSpace(c.ProviderID) == "" &&
 		strings.TrimSpace(c.Overview) == "" &&
+		!validPosterURL &&
 		c.Year == nil &&
 		c.Rating == nil &&
 		len(c.Genres) == 0 &&
 		len(c.Tags) == 0
+}
+
+func isSafePosterURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 2048 {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.User != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	return (scheme == "http" || scheme == "https") && strings.TrimSpace(u.Host) != ""
+}
+
+func (s *Service) isAllowedPosterURL(raw string) bool {
+	if !isSafePosterURL(raw) {
+		return false
+	}
+	if s.hasCustomHTTPClient() {
+		return true
+	}
+	return netutil.ValidateRemoteURLNoLoopback(raw, false) == nil
+}
+
+func (s *Service) applyApprovedPoster(ctx context.Context, itemID, posterURL string) {
+	itemID = guid.Normalize(itemID)
+	if itemID == "" || !s.isAllowedPosterURL(posterURL) || s.store == nil || s.store.Writer == nil {
+		return
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, approvedPosterTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, posterURL, nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("User-Agent", "Ambra/1.0")
+
+	resp, err := s.getHTTPClient().Do(req)
+	if err != nil {
+		slog.Warn("governance: failed to download approved candidate poster", "item_id", itemID, "err", err)
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		slog.Warn("governance: approved candidate poster returned non-200 status", "item_id", itemID, "status", resp.StatusCode)
+		return
+	}
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	if mt, _, parseErr := mime.ParseMediaType(ct); parseErr == nil {
+		ct = mt
+	}
+	if strings.HasPrefix(ct, "text/") || strings.Contains(ct, "json") || strings.Contains(ct, "xml") {
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxApprovedPosterBytes+1))
+	if err != nil || len(data) == 0 || len(data) > maxApprovedPosterBytes {
+		return
+	}
+	ext, ok := detectApprovedPosterExt(data)
+	if !ok {
+		return
+	}
+
+	baseDir := filepath.Join(os.TempDir(), "ambra-images", itemID)
+	if s.cfg != nil {
+		if dataDir := strings.TrimSpace(s.cfg.Snapshot().DataDir); dataDir != "" {
+			baseDir = filepath.Join(dataDir, "metadata", "images", itemID)
+		}
+	}
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		slog.Warn("governance: failed to create image directory for approved poster", "item_id", itemID, "err", err)
+		return
+	}
+	destPath := filepath.Join(baseDir, "primary"+ext)
+	tmpFile, err := os.CreateTemp(baseDir, ".poster-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return
+	}
+	if err := tmpFile.Close(); err != nil {
+		return
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		return
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return
+	}
+	cleanupTmp = false
+
+	width, height := 0, 0
+	if cfg, _, decErr := image.DecodeConfig(bytes.NewReader(data)); decErr == nil {
+		width, height = cfg.Width, cfg.Height
+	}
+	sum := sha256.Sum256(data)
+	tag := hex.EncodeToString(sum[:8])
+
+	if _, err := s.store.Writer.ExecContext(ctx, `
+		INSERT OR REPLACE INTO item_images (item_id, image_type, image_index, path, tag, width, height)
+		VALUES (?, 'Primary', 0, ?, ?, ?, ?)`,
+		itemID, destPath, tag, width, height,
+	); err != nil {
+		slog.Warn("governance: failed to upsert item_images for approved poster", "item_id", itemID, "err", err)
+	}
+}
+
+func detectApprovedPosterExt(data []byte) (string, bool) {
+	if len(data) == 0 {
+		return "", false
+	}
+	switch http.DetectContentType(data) {
+	case "image/jpeg":
+		return ".jpg", true
+	case "image/png":
+		return ".png", true
+	case "image/webp":
+		return ".webp", true
+	case "image/gif":
+		return ".gif", true
+	case "image/bmp":
+		return ".bmp", true
+	}
+	if len(data) >= 12 && string(data[4:8]) == "ftyp" {
+		switch string(data[8:12]) {
+		case "avif", "avis", "mif1":
+			return ".avif", true
+		}
+	}
+	return "", false
 }
 
 func replaceItemTaxonomiesTx(ctx context.Context, tx *sql.Tx, itemID, kind string, names []string) error {

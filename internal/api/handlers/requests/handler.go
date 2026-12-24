@@ -1073,11 +1073,53 @@ func (h *Handler) buildLibraryIndexForPolicy(ctx context.Context, policy *dto.Us
 	defer rows.Close()
 
 	enforcePolicy := policy != nil && !policy.IsAdministrator && h.repo != nil
+	var allowedLibSet map[string]bool
+	var liveTVLibSet map[string]bool
+	needsItemPolicy := false
+	if enforcePolicy {
+		if !policy.EnableAllFolders {
+			allowedLibs := h.repo.AllowedLibraryIDsForPolicy(ctx, *policy)
+			allowedLibSet = make(map[string]bool, len(allowedLibs))
+			for _, lid := range allowedLibs {
+				if norm := guid.Normalize(lid); norm != "" {
+					allowedLibSet[norm] = true
+				}
+			}
+		}
+		if !policy.EnableLiveTvAccess {
+			libs, lErr := h.repo.ListLibraries(ctx)
+			if lErr != nil {
+				return nil, lErr
+			}
+			for _, lib := range libs {
+				if strings.EqualFold(strings.TrimSpace(lib.CollectionType), "livetv") {
+					if liveTVLibSet == nil {
+						liveTVLibSet = make(map[string]bool)
+					}
+					liveTVLibSet[guid.Normalize(lib.ID)] = true
+				}
+			}
+		}
+		needsItemPolicy = policy.MaxParentalRating != nil ||
+			len(policy.BlockedTags) > 0 ||
+			len(policy.BlockUnratedItems) > 0 ||
+			len(policy.AllowedTags) > 0
+	}
+
 	for rows.Next() {
 		var id, libID, parentID, itemType, name, origTitle, officialRating, extraJSON string
 		var year int
 		if err := rows.Scan(&id, &libID, &parentID, &itemType, &name, &origTitle, &year, &officialRating, &extraJSON); err != nil {
 			return nil, err
+		}
+		if enforcePolicy && libID != "" {
+			normLibID := guid.Normalize(libID)
+			if allowedLibSet != nil && !allowedLibSet[normLibID] {
+				continue
+			}
+			if liveTVLibSet != nil && liveTVLibSet[normLibID] {
+				continue
+			}
 		}
 		var extra sqlite.ItemExtra
 		if extraJSON != "" {
@@ -1093,10 +1135,7 @@ func (h *Handler) buildLibraryIndexForPolicy(ctx context.Context, policy *dto.Us
 			OfficialRating: officialRating,
 			Extra:          extra,
 		}
-		if enforcePolicy {
-			if libID != "" && !h.repo.CanUserAccessLibrary(ctx, *policy, libID) {
-				continue
-			}
+		if enforcePolicy && needsItemPolicy {
 			blocked, bErr := h.repo.IsItemBlockedByPolicy(ctx, rec, *policy)
 			if bErr != nil {
 				return nil, bErr

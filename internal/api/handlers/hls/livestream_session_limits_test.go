@@ -41,6 +41,7 @@ func TestHLSStreamResolverAndLiveStreamOpenNotFound(t *testing.T) {
 	_ = repo.UpsertItem(ctx, item)
 
 	h := New(repo, mgr, cfg)
+	h.allowTestLocalPaths = true
 
 	// 1. Without SetStreamResolver, falls back to readFirstLineURL
 	req := httptest.NewRequest(http.MethodGet, "/Videos/"+item.ID+"/master.m3u8", nil)

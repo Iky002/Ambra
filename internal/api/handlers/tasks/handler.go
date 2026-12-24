@@ -327,7 +327,13 @@ func validateTriggers(triggers []scheduler.TaskTriggerInfo) error {
 			if !isValidDayOfWeek(tr.DayOfWeek) {
 				return fmt.Errorf("trigger[%d]: valid DayOfWeek is required for WeeklyTrigger", i)
 			}
-		case "StartupTrigger", "SystemEventTrigger":
+		case "StartupTrigger":
+		case "SystemEventTrigger":
+			if ev := strings.TrimSpace(tr.SystemEvent); ev != "" {
+				if len([]rune(ev)) > 128 || strings.ContainsAny(ev, "\r\n\x00") {
+					return fmt.Errorf("trigger[%d]: invalid SystemEvent %q", i, tr.SystemEvent)
+				}
+			}
 		default:
 			return fmt.Errorf("trigger[%d]: unsupported trigger type %q", i, tr.Type)
 		}

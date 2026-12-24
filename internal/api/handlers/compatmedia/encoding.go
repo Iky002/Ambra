@@ -1822,7 +1822,7 @@ func (h *Handler) handleCollectionProviderItems(w http.ResponseWriter, r *http.R
 	userID := h.resolveUserID(r, q)
 	allowed := h.allowedLibrariesForRequest(r, userID)
 	pol := h.userExtendedPolicyForRequest(r, userID)
-	if hasPolicyItemRestriction(pol) {
+	if hasPolicyItemRestriction(pol) || allowed != nil {
 		blocked, bErr := h.repo.IsItemBlockedByPolicy(r.Context(), containerRec, pol)
 		if bErr != nil {
 			slog.Error("failed to check parental policy", "container_id", containerID, "error", bErr)

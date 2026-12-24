@@ -20,8 +20,8 @@ func TestAudioLANDelegationAndFailClosedListLibraries(t *testing.T) {
 
 	pubReq := httptest.NewRequest(http.MethodGet, "/", nil)
 	pubReq.RemoteAddr = "203.0.113.42:12345"
-	if isLocalOrSubnetAudioRequest(pubReq, []string{"203.0.113.0/24"}) {
-		t.Fatal("expected legacy customSubnets slice to be ignored in favor of netutil.IsLocalOrLANRequest")
+	if !isLocalOrSubnetAudioRequest(pubReq, []string{"203.0.113.0/24"}) {
+		t.Fatal("expected customSubnets slice to be honored via netutil.IsLocalOrSubnetRequest")
 	}
 
 	netutil.SetLocalNetworkSubnets([]string{"203.0.113.0/24"})

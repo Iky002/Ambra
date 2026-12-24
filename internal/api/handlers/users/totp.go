@@ -15,6 +15,7 @@ import (
 	"github.com/ambra-media/ambra/internal/api/middleware"
 	"github.com/ambra-media/ambra/internal/core/auth"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
+	"github.com/ambra-media/ambra/internal/pkg/netutil"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
 
@@ -63,6 +64,18 @@ func (h *Handler) save2FAStateLocked(ctx context.Context, userID string, st user
 		return err
 	}
 	return h.userRepo.SetServerConfig(ctx, user2FAKey(userID), string(b))
+}
+
+func (h *Handler) delete2FAState(ctx context.Context, userID string) {
+	normID := guid.Normalize(userID)
+	if normID == "" || h.userRepo == nil {
+		return
+	}
+	h.twoFAMu.Lock()
+	defer h.twoFAMu.Unlock()
+	if st := h.userRepo.Store(); st != nil && st.Writer != nil {
+		_, _ = st.Writer.ExecContext(ctx, `DELETE FROM server_config WHERE key = ?`, user2FAKey(normID))
+	}
 }
 
 func (h *Handler) serverIssuerName() string {
@@ -247,26 +260,38 @@ func (h *Handler) Verify2FA(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := h.now()
-	h.twoFAMu.Lock()
-	defer h.twoFAMu.Unlock()
+	ip := netutil.ClientIP(r)
+	rateKey := "2fa:" + targetID
+	if !h.tryReserveLoginAttempt(ip, rateKey, now) {
+		httpx.Error(w, http.StatusTooManyRequests, "Too many two-factor authentication attempts")
+		return
+	}
 
+	h.twoFAMu.Lock()
 	st, err := h.load2FAStateLocked(r.Context(), targetID)
 	if err != nil {
+		h.twoFAMu.Unlock()
+		h.refundLoginAttempt(ip, rateKey, now)
 		httpx.Error(w, http.StatusInternalServerError, "failed to load 2FA state")
 		return
 	}
 	if strings.TrimSpace(st.PendingSecret) == "" {
+		h.twoFAMu.Unlock()
+		h.refundLoginAttempt(ip, rateKey, now)
 		httpx.Error(w, http.StatusBadRequest, "no pending two-factor authentication setup")
 		return
 	}
 	step, ok := auth.VerifyTOTPCodeStep(st.PendingSecret, req.Code, now)
 	if !ok {
+		h.twoFAMu.Unlock()
 		httpx.Error(w, http.StatusBadRequest, "invalid verification code")
 		return
 	}
 
 	plain, hashes, err := auth.GenerateRecoveryCodes(8)
 	if err != nil {
+		h.twoFAMu.Unlock()
+		h.refundLoginAttempt(ip, rateKey, now)
 		httpx.Error(w, http.StatusInternalServerError, "failed to generate recovery codes")
 		return
 	}
@@ -278,10 +303,14 @@ func (h *Handler) Verify2FA(w http.ResponseWriter, r *http.Request) {
 	st.LastUsedStep = step
 	st.UpdatedAt = now.Unix()
 	if err := h.save2FAStateLocked(r.Context(), targetID, st); err != nil {
+		h.twoFAMu.Unlock()
+		h.refundLoginAttempt(ip, rateKey, now)
 		httpx.Error(w, http.StatusInternalServerError, "failed to enable 2FA")
 		return
 	}
+	h.twoFAMu.Unlock()
 
+	h.clearLoginFailures(ip, rateKey, now)
 	httpx.JSON(w, http.StatusOK, map[string]any{
 		"Enabled":       true,
 		"RecoveryCodes": plain,
@@ -332,9 +361,16 @@ func (h *Handler) Disable2FA(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := h.now()
-	h.twoFAMu.Lock()
-	defer h.twoFAMu.Unlock()
+	ip := netutil.ClientIP(r)
+	rateKey := "2fa:" + targetID
+	if requireCurrentPw {
+		if !h.tryReserveLoginAttempt(ip, rateKey, now) {
+			httpx.Error(w, http.StatusTooManyRequests, "Too many two-factor authentication attempts")
+			return
+		}
+	}
 
+	h.twoFAMu.Lock()
 	if requireCurrentPw && !verifyUserPassword(u, req.CurrentPw, "") {
 		code := strings.TrimSpace(req.Code)
 		if code == "" {
@@ -344,6 +380,8 @@ func (h *Handler) Disable2FA(w http.ResponseWriter, r *http.Request) {
 		if code != "" {
 			st, loadErr := h.load2FAStateLocked(r.Context(), targetID)
 			if loadErr != nil {
+				h.twoFAMu.Unlock()
+				h.refundLoginAttempt(ip, rateKey, now)
 				httpx.Error(w, http.StatusInternalServerError, "failed to load 2FA state")
 				return
 			}
@@ -358,6 +396,7 @@ func (h *Handler) Disable2FA(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if !codeOK {
+			h.twoFAMu.Unlock()
 			httpx.Error(w, http.StatusBadRequest, "Current password or valid two-factor code is required")
 			return
 		}
@@ -367,11 +406,18 @@ func (h *Handler) Disable2FA(w http.ResponseWriter, r *http.Request) {
 		Enabled:   false,
 		UpdatedAt: now.Unix(),
 	})
+	h.twoFAMu.Unlock()
 	if err != nil {
+		if requireCurrentPw {
+			h.refundLoginAttempt(ip, rateKey, now)
+		}
 		httpx.Error(w, http.StatusInternalServerError, "failed to disable 2FA")
 		return
 	}
 
+	if requireCurrentPw {
+		h.clearLoginFailures(ip, rateKey, now)
+	}
 	httpx.JSON(w, http.StatusOK, map[string]bool{
 		"Enabled": false,
 	})

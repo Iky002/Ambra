@@ -296,6 +296,7 @@ func (h *Handler) buildCatchupTranscodeParams(r *http.Request, ch *ChannelInfo, 
 	params.ItemID = "livetv-catchup-" + ch.Id
 	params.InputPath = catchupURL
 	params.DisallowPrivateLAN = !allowPrivateLAN
+	params.IsLive = false
 	if dur := end.Sub(start).Seconds(); dur > 0 {
 		params.DurationSec = dur
 	}
@@ -393,13 +394,20 @@ func (h *Handler) handleChannelCatchup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleCatchupTranscode(w http.ResponseWriter, r *http.Request, ch *ChannelInfo, catchupURL string, start, end, now time.Time, allowPrivateLAN bool) {
-	if !h.canCallerTranscodeVideo(r) {
-		httpx.Error(w, http.StatusForbidden, "Video transcoding is disabled for this user")
-		return
-	}
-	if !h.canCallerTranscodeAudio(r) && isExplicitAudioTranscodeRequest(r) {
-		httpx.Error(w, http.StatusForbidden, "Audio transcoding is disabled for this user")
-		return
+	if isAudioOnlyLiveRequest(r) {
+		if !h.canCallerTranscodeAudio(r) {
+			httpx.Error(w, http.StatusForbidden, "Audio transcoding is disabled for this user")
+			return
+		}
+	} else {
+		if !h.canCallerTranscodeVideo(r) {
+			httpx.Error(w, http.StatusForbidden, "Video transcoding is disabled for this user")
+			return
+		}
+		if !h.canCallerTranscodeAudio(r) && isExplicitAudioTranscodeRequest(r) {
+			httpx.Error(w, http.StatusForbidden, "Audio transcoding is disabled for this user")
+			return
+		}
 	}
 	if h.transcodeMgr == nil {
 		httpx.Error(w, http.StatusNotFound, "transcoding is not available")
@@ -412,7 +420,7 @@ func (h *Handler) handleCatchupTranscode(w http.ResponseWriter, r *http.Request,
 	}
 	defer releaseSlot()
 
-	h.serveTranscodedChannelHLSMasterWithParams(w, resolvedCh, params, childQ, true)
+	h.serveTranscodedChannelHLSMasterWithParams(w, r, resolvedCh, params, childQ, true)
 }
 
 func (h *Handler) proxyDirectCatchupStream(w http.ResponseWriter, r *http.Request, channelID, catchupURL string, allowPrivateLAN bool, sessionIAT int64, streamUID, streamTH string) {

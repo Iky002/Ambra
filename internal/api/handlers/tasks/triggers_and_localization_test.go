@@ -51,6 +51,8 @@ func TestTasksV0107AuditTriggerValidationAndLocalization(t *testing.T) {
 		{{Type: "StartupTrigger", DayOfWeek: "InvalidDay"}},
 		// Negative MaxRuntimeTicks
 		{{Type: "StartupTrigger", MaxRuntimeTicks: &negRuntime}},
+		// Control character in SystemEvent
+		{{Type: "SystemEventTrigger", SystemEvent: "Wake\nInject"}},
 	}
 	for i, triggers := range badPayloads {
 		raw, _ := json.Marshal(triggers)
@@ -80,6 +82,7 @@ func TestTasksV0107AuditTriggerValidationAndLocalization(t *testing.T) {
 		{Type: "WeeklyTrigger", TimeOfDayTicks: &validTOD, DayOfWeek: "Sunday"},
 		{Type: "StartupTrigger"},
 		{Type: "SystemEventTrigger"},
+		{Type: "SystemEventTrigger", SystemEvent: "WakeFromSleep"},
 	}
 	rawValid, _ := json.Marshal(validPayload)
 	rec = httptest.NewRecorder()

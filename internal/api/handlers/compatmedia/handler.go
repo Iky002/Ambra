@@ -38,6 +38,25 @@ const (
 	maxChannelLatestIDs     = 50
 )
 
+type strmLoopbackAllowlister interface {
+	IsAllowedLoopbackHost(rawURL string) bool
+}
+
+func (h *Handler) isAllowedStrmLoopback(targetURL string) bool {
+	if h == nil || h.registry == nil {
+		return false
+	}
+	p, ok := h.registry.Get("ambra.builtin.strm")
+	if !ok || p == nil {
+		return false
+	}
+	checker, ok := p.(strmLoopbackAllowlister)
+	if !ok {
+		return false
+	}
+	return checker.IsAllowedLoopbackHost(targetURL)
+}
+
 // Handler implements the remaining Emby 4.10.2.0 media, item, metadata, image,
 // encoding, library, taxonomy, audio, and video compatibility endpoints.
 type Handler struct {

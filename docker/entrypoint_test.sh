@@ -292,6 +292,10 @@ printf '/usr/local/bin/ambra\000--addr=[fd00::1]:8877\000' > "$CMDLINE_EQ"
 hc_out="$(run_hc_case cmdline_eq AMBRA_PROC_CMDLINE="$CMDLINE_EQ")"
 assert_contains "$hc_out" "CURL|-g -fsS --max-time 4 http://[fd00::1]:8877/System/Ping" "hc cmdline --addr="
 
+# 9d2. CLI -addr from /proc/1/cmdline takes precedence over AMBRA_HTTP_ADDR (matching cmd/ambra/main.go)
+hc_out="$(run_hc_case cmdline_overrides_env AMBRA_PROC_CMDLINE="$CMDLINE_SEPARATE" AMBRA_HTTP_ADDR=":9090")"
+assert_contains "$hc_out" "CURL|-g -fsS --max-time 4 http://127.0.0.1:8899/System/Ping" "hc cmdline -addr overrides AMBRA_HTTP_ADDR"
+
 # 9e. ${DATA_DIR}/config/ambra.json "http_addr" resolution
 HC_DATA_DIR="${TMP_DIR}/hc_data"
 mkdir -p "${HC_DATA_DIR}/config"

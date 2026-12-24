@@ -93,10 +93,14 @@ export function Layout() {
     staleTime: 60_000,
   })
 
+  const canAccessLiveTv = Boolean(
+    user?.Policy?.IsAdministrator || user?.Policy?.EnableLiveTvAccess,
+  )
+
   const { data: liveTvInfo } = useQuery({
-    queryKey: ['liveTvInfo'],
+    queryKey: ['liveTvInfo', auth?.userId, canAccessLiveTv],
     queryFn: () => api.getLiveTvInfo().catch(() => null),
-    enabled: Boolean(auth?.userId),
+    enabled: Boolean(auth?.userId) && canAccessLiveTv,
     staleTime: 60_000,
     retry: false,
   })
@@ -225,7 +229,7 @@ export function Layout() {
             <Heart className="h-4 w-4 shrink-0" />
             {!collapsed && <span>{t('nav.favorites')}</span>}
           </NavLink>
-          {liveTvInfo?.IsEnabled && (
+          {liveTvInfo?.IsEnabled && canAccessLiveTv && (
             <NavLink to="/livetv" className={navLinkClass} title={t('nav.livetv')}>
               <Radio className="h-4 w-4 shrink-0" />
               {!collapsed && <span>{t('nav.livetv')}</span>}

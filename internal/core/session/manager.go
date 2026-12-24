@@ -113,6 +113,7 @@ type UserDataChangedEntry struct {
 
 type UserDataChangedPayload struct {
 	UserId       string                 `json:"UserId"`
+	ChangeReason string                 `json:"ChangeReason,omitempty"`
 	UserDataList []UserDataChangedEntry `json:"UserDataList"`
 }
 
@@ -823,7 +824,7 @@ func (m *Manager) ReportPlaybackProgress(ctx context.Context, user *sqlite.UserR
 		if err != nil {
 			slog.Warn("session: failed to persist playback progress", "user_id", user.ID, "item_id", itemID, "err", err)
 		} else if ud != nil {
-			m.publishUserDataChanged(ctx, user.ID, ud)
+			m.publishUserDataChanged(ctx, user.ID, ud, "PlaybackProgress")
 		}
 	}
 
@@ -1012,17 +1013,18 @@ func (m *Manager) ReportPlaybackStopped(ctx context.Context, user *sqlite.UserRe
 					continue
 				}
 				if coUD, pErr := m.repo.UpsertPlaybackProgress(ctx, coUser.ID, itemID, 0, true, nil, nil); pErr == nil && coUD != nil {
-					m.publishUserDataChanged(ctx, coUser.ID, coUD)
+					m.publishUserDataChanged(ctx, coUser.ID, coUD, "PlaybackStopped")
 				}
 			}
 		}
 	}
 
 	if updatedData != nil {
-		m.publishUserDataChanged(ctx, user.ID, updatedData)
+		m.publishUserDataChanged(ctx, user.ID, updatedData, "PlaybackStopped")
 	} else if itemID != "" {
 		m.publish(ctx, eventbus.EventUserDataChanged, UserDataChangedPayload{
-			UserId: user.ID,
+			UserId:       user.ID,
+			ChangeReason: "PlaybackStopped",
 			UserDataList: []UserDataChangedEntry{
 				{
 					ItemId:                itemID,
@@ -1373,14 +1375,15 @@ func (m *Manager) publish(ctx context.Context, evType eventbus.EventType, payloa
 	})
 }
 
-func (m *Manager) publishUserDataChanged(ctx context.Context, userID string, ud *sqlite.UserItemDataRecord) {
+func (m *Manager) publishUserDataChanged(ctx context.Context, userID string, ud *sqlite.UserItemDataRecord, changeReason string) {
 	var lastPlayed *time.Time
 	if ud.LastPlayedDate != nil {
 		t := time.Unix(*ud.LastPlayedDate, 0).UTC()
 		lastPlayed = &t
 	}
 	m.publish(ctx, eventbus.EventUserDataChanged, UserDataChangedPayload{
-		UserId: userID,
+		UserId:       userID,
+		ChangeReason: changeReason,
 		UserDataList: []UserDataChangedEntry{
 			{
 				ItemId:                ud.ItemID,

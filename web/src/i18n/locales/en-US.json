@@ -2480,6 +2480,8 @@
   "smartPlaylists.deleteFailed": "Failed to delete smart playlist",
   "smartPlaylists.deleteModalTitle": "Delete Smart Playlist",
   "smartPlaylists.deletedSuccess": "Deleted smart playlist \"{{name}}\"",
+  "smartPlaylists.descriptionLabel": "Description (optional)",
+  "smartPlaylists.descriptionPlaceholder": "e.g. Curated sci-fi favorites from the last decade",
   "smartPlaylists.emptyDesc": "Create rule-based dynamic playlists by genre, rating, year, or favorites.",
   "smartPlaylists.emptyTitle": "No Smart Playlists Yet",
   "smartPlaylists.errNameRequired": "Please enter a playlist name.",

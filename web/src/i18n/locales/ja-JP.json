@@ -2480,6 +2480,8 @@
   "smartPlaylists.deleteFailed": "削除に失敗しました",
   "smartPlaylists.deleteModalTitle": "スマートプレイリストを削除",
   "smartPlaylists.deletedSuccess": "スマートプレイリスト「{{name}}」を削除しました",
+  "smartPlaylists.descriptionLabel": "説明（任意）",
+  "smartPlaylists.descriptionPlaceholder": "例：過去10年の高評価SF作品を自動収集",
   "smartPlaylists.emptyDesc": "ジャンル、評価、公開年、お気に入りなどのルールで自動プレイリストを作成できます。",
   "smartPlaylists.emptyTitle": "スマートプレイリストがありません",
   "smartPlaylists.errNameRequired": "プレイリスト名を入力してください。",

@@ -2787,6 +2787,7 @@ func (h *Handler) deleteUserFavoriteItem(w http.ResponseWriter, r *http.Request)
 	}
 	if h.libRepo != nil && uid != "" && itemID != "" {
 		if ud, err := h.libRepo.UnmarkFavorite(r.Context(), uid, itemID); err == nil && ud != nil {
+			h.publishUserDataChanged(r.Context(), uid, itemID, ud, "ToggleFavorite")
 			httpx.JSON(w, http.StatusOK, ud)
 			return
 		}
@@ -2960,21 +2961,30 @@ func (h *Handler) postUserItemUserData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	playedHandled := false
+	var latestUD *dto.UserItemDataDto
 	if h.libRepo != nil && uid != "" && itemID != "" {
 		if body.Played != nil {
 			playedHandled = true
 			_, targetPol := h.fullUserPolicyForUser(r, uid)
 			if *body.Played {
-				_, _ = h.libRepo.MarkPlayedWithPolicy(r.Context(), uid, itemID, targetPol)
+				if ud, err := h.libRepo.MarkPlayedWithPolicy(r.Context(), uid, itemID, targetPol); err == nil && ud != nil {
+					latestUD = ud
+				}
 			} else {
-				_, _ = h.libRepo.MarkUnplayedWithPolicy(r.Context(), uid, itemID, targetPol)
+				if ud, err := h.libRepo.MarkUnplayedWithPolicy(r.Context(), uid, itemID, targetPol); err == nil && ud != nil {
+					latestUD = ud
+				}
 			}
 		}
 		if body.IsFavorite != nil {
 			if *body.IsFavorite {
-				_, _ = h.libRepo.MarkFavorite(r.Context(), uid, itemID)
+				if ud, err := h.libRepo.MarkFavorite(r.Context(), uid, itemID); err == nil && ud != nil {
+					latestUD = ud
+				}
 			} else {
-				_, _ = h.libRepo.UnmarkFavorite(r.Context(), uid, itemID)
+				if ud, err := h.libRepo.UnmarkFavorite(r.Context(), uid, itemID); err == nil && ud != nil {
+					latestUD = ud
+				}
 			}
 		}
 	}
@@ -2984,7 +2994,19 @@ func (h *Handler) postUserItemUserData(w http.ResponseWriter, r *http.Request) {
 			pos = 0
 		}
 		markPlayed := !playedHandled && body.Played != nil && *body.Played
-		_, _ = h.userRepo.UpsertPlaybackProgress(r.Context(), uid, itemID, pos, markPlayed, nil, nil)
+		if rec, err := h.userRepo.UpsertPlaybackProgress(r.Context(), uid, itemID, pos, markPlayed, nil, nil); err == nil && rec != nil {
+			converted := userItemDataDtoFromRecord(rec, itemID)
+			latestUD = &converted
+		}
+	}
+	if latestUD != nil {
+		reason := "UpdateUserData"
+		if body.Played != nil {
+			reason = "TogglePlayed"
+		} else if body.IsFavorite != nil && body.PlaybackPositionTicks == nil {
+			reason = "ToggleFavorite"
+		}
+		h.publishUserDataChanged(r.Context(), uid, itemID, latestUD, reason)
 	}
 	httpx.NoContent(w)
 }
@@ -3003,6 +3025,7 @@ func (h *Handler) deleteUserPlayedItem(w http.ResponseWriter, r *http.Request) {
 	if h.libRepo != nil && uid != "" && itemID != "" {
 		_, targetPol := h.fullUserPolicyForUser(r, uid)
 		if ud, err := h.libRepo.MarkUnplayedWithPolicy(r.Context(), uid, itemID, targetPol); err == nil && ud != nil {
+			h.publishUserDataChanged(r.Context(), uid, itemID, ud, "TogglePlayed")
 			httpx.JSON(w, http.StatusOK, ud)
 			return
 		}

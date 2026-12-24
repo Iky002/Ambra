@@ -42,6 +42,7 @@ type PlaylistParams struct {
 	AudioCodec       string
 	Query            url.Values // preserved query parameters for child playlist / segment URLs
 	Subtitles        []SubtitleTrackInfo
+	IsLive           bool // emit live/event media playlist without VOD or ENDLIST
 }
 
 // SegmentDurations computes the exact segment count N = ceil(D / S) and per-segment durations.
@@ -396,7 +397,21 @@ func sanitizeHLSAttr(s string) string {
 
 // BuildMediaPlaylist generates a complete virtual VOD M3U8 playlist (#EXT-X-ENDLIST)
 // so clients can seek immediately to any timestamp without waiting for full transcoding.
+// When p.IsLive is true, it delegates to BuildLiveMediaPlaylist (EVENT playlist without VOD or ENDLIST).
 func BuildMediaPlaylist(p PlaylistParams) string {
+	if p.IsLive {
+		return BuildLiveMediaPlaylist(p)
+	}
+	return buildMediaPlaylist(p, false)
+}
+
+// BuildLiveMediaPlaylist generates an HLS EVENT media playlist without #EXT-X-PLAYLIST-TYPE:VOD
+// or #EXT-X-ENDLIST so live transcode sessions are not truncated by players.
+func BuildLiveMediaPlaylist(p PlaylistParams) string {
+	return buildMediaPlaylist(p, true)
+}
+
+func buildMediaPlaylist(p PlaylistParams, isLive bool) string {
 	segDur := p.SegmentDuration
 	if segDur <= 0 {
 		segDur = DefaultSegmentDuration
@@ -430,7 +445,11 @@ func BuildMediaPlaylist(p PlaylistParams) string {
 	}
 	b.WriteString(fmt.Sprintf("#EXT-X-TARGETDURATION:%d\n", segDur))
 	b.WriteString("#EXT-X-MEDIA-SEQUENCE:0\n")
-	b.WriteString("#EXT-X-PLAYLIST-TYPE:VOD\n")
+	if isLive {
+		b.WriteString("#EXT-X-PLAYLIST-TYPE:EVENT\n")
+	} else {
+		b.WriteString("#EXT-X-PLAYLIST-TYPE:VOD\n")
+	}
 	if isFMP4 {
 		initURL := fmt.Sprintf("hls1/%s/init.mp4", playlistID)
 		if queryStr != "" {
@@ -449,7 +468,9 @@ func BuildMediaPlaylist(p PlaylistParams) string {
 		b.WriteByte('\n')
 	}
 
-	b.WriteString("#EXT-X-ENDLIST\n")
+	if !isLive {
+		b.WriteString("#EXT-X-ENDLIST\n")
+	}
 	return b.String()
 }
 

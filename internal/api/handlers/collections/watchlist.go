@@ -98,18 +98,16 @@ func (h *Handler) resolveWatchlistUserID(w http.ResponseWriter, r *http.Request)
 	return userID, true
 }
 
-func (h *Handler) isItemAccessibleForUser(r *http.Request, userID string, rec *sqlite.ItemRecord) (bool, error) {
+func (h *Handler) isItemAccessibleWithPolicy(r *http.Request, rec *sqlite.ItemRecord, allowed []string, userPol dto.UserPolicy) (bool, error) {
 	if rec == nil {
 		return false, nil
 	}
 	if strings.EqualFold(rec.Type, "Playlist") && !h.canViewPlaylist(r, rec.ID, rec.ParentID) {
 		return false, nil
 	}
-	allowed := h.allowedLibrariesForRequest(r, userID)
 	if allowed != nil && rec.LibraryID != "" && rec.LibraryID != "collections" && !isLibraryAllowed(rec.LibraryID, allowed) {
 		return false, nil
 	}
-	userPol := h.userPolicyForRequest(r, userID)
 	if !userPol.IsAdministrator {
 		blocked, err := h.repo.IsItemBlockedByPolicy(r.Context(), rec, userPol)
 		if err != nil {
@@ -120,6 +118,15 @@ func (h *Handler) isItemAccessibleForUser(r *http.Request, userID string, rec *s
 		}
 	}
 	return true, nil
+}
+
+func (h *Handler) isItemAccessibleForUser(r *http.Request, userID string, rec *sqlite.ItemRecord) (bool, error) {
+	if rec == nil {
+		return false, nil
+	}
+	allowed := h.allowedLibrariesForRequest(r, userID)
+	userPol := h.userPolicyForRequest(r, userID)
+	return h.isItemAccessibleWithPolicy(r, rec, allowed, userPol)
 }
 
 func (h *Handler) handleGetWatchlist(w http.ResponseWriter, r *http.Request) {
@@ -134,43 +141,45 @@ func (h *Handler) handleGetWatchlist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	q := httpx.ParseQuery(r)
+	startIndex := max(0, q.Int("StartIndex", 0))
+	limit := clampCollectionsLimit(q.Int("Limit", 0), maxCollectionsQueryLimit, maxCollectionsQueryLimit)
+
+	// Hoist policy & allowed libraries lookup ONCE outside the per-item loop.
+	allowed := h.allowedLibrariesForRequest(r, userID)
+	userPol := h.userPolicyForRequest(r, userID)
 	isNonAdmin := h.isNonAdminCaller(r)
-	accessible := make([]dto.BaseItemDto, 0, len(ids))
+
+	page := make([]dto.BaseItemDto, 0, min(limit, len(ids)))
+	total := 0
 	for _, id := range ids {
 		rec, rErr := h.repo.GetItemRecordByID(r.Context(), id)
 		if rErr != nil || rec == nil {
 			continue
 		}
-		canView, aErr := h.isItemAccessibleForUser(r, userID, rec)
+		canView, aErr := h.isItemAccessibleWithPolicy(r, rec, allowed, userPol)
 		if aErr != nil || !canView {
+			continue
+		}
+		idx := total
+		total++
+		if idx < startIndex || len(page) >= limit {
 			continue
 		}
 		itemDTO, dErr := h.repo.GetItemByID(r.Context(), h.serverID(), userID, rec.ID)
 		if dErr != nil || itemDTO == nil {
+			total--
 			continue
 		}
 		h.hydratePlaylistVisibility(r.Context(), itemDTO)
 		if isNonAdmin {
 			dto.SanitizeItemPaths(itemDTO)
 		}
-		accessible = append(accessible, *itemDTO)
-	}
-
-	q := httpx.ParseQuery(r)
-	total := len(accessible)
-	startIndex := max(0, q.Int("StartIndex", 0))
-	limit := clampCollectionsLimit(q.Int("Limit", 0), maxCollectionsQueryLimit, maxCollectionsQueryLimit)
-	if startIndex >= total {
-		accessible = []dto.BaseItemDto{}
-	} else {
-		accessible = accessible[startIndex:]
-		if limit < len(accessible) {
-			accessible = accessible[:limit]
-		}
+		page = append(page, *itemDTO)
 	}
 
 	httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{
-		Items:            accessible,
+		Items:            page,
 		TotalRecordCount: total,
 	})
 }

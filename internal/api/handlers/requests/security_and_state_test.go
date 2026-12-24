@@ -560,3 +560,24 @@ func TestPerFieldValidationAndTitleYearMatching(t *testing.T) {
 		t.Fatalf("expected nil policy for administrator policy, got %+v", adminPol)
 	}
 }
+
+func TestBuildLibraryIndexForPolicyFailsClosedOnListLibrariesError(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	// Drop libraries table so items query succeeds while h.repo.ListLibraries fails.
+	if _, err := env.store.Writer.ExecContext(ctx, `DROP TABLE libraries`); err != nil {
+		t.Fatalf("drop libraries table: %v", err)
+	}
+
+	pol := &dto.UserPolicy{
+		IsAdministrator:    false,
+		EnableAllFolders:   true,
+		EnableLiveTvAccess: false,
+	}
+	idx, err := env.handler.buildLibraryIndexForPolicy(ctx, pol)
+	if err == nil || idx != nil {
+		t.Fatalf("expected buildLibraryIndexForPolicy to fail closed when ListLibraries fails, got idx=%v err=%v", idx, err)
+	}
+}
+

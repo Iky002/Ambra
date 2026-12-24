@@ -164,6 +164,115 @@ func (c *HWCapabilities) TonemapFilterForEncoder(encoder string) string {
 	return "zscale=t=linear:npl=100,tonemap=hable,zscale=p=bt709:t=bt709:m=bt709,format=yuv420p"
 }
 
+func normalizeHWModeBackend(rawMode string) (accel, suffix string, explicit bool) {
+	switch strings.ToLower(strings.TrimSpace(rawMode)) {
+	case "vaapi":
+		return "vaapi", "_vaapi", true
+	case "qsv":
+		return "qsv", "_qsv", true
+	case "nvenc", "cuda", "nvdec":
+		return "cuda", "_nvenc", true
+	case "videotoolbox", "vt":
+		return "videotoolbox", "_videotoolbox", true
+	case "amf", "d3d11va", "dxva2":
+		return "d3d11va", "_amf", true
+	case "rkmpp":
+		return "rkmpp", "_rkmpp", true
+	default:
+		return "", "", false
+	}
+}
+
+// WithPreferredMode returns a cloned HWCapabilities that prioritizes the explicitly requested
+// hardware acceleration backend (vaapi, qsv, nvenc, videotoolbox, amf, rkmpp) when available.
+// If mode is empty/auto or the requested backend is unavailable, it returns c unchanged.
+func (c *HWCapabilities) WithPreferredMode(mode string) *HWCapabilities {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "none", "off", "disabled":
+		return SoftwareOnlyCapabilities()
+	}
+	if c == nil {
+		return nil
+	}
+	targetAccel, suffix, explicit := normalizeHWModeBackend(mode)
+	if !explicit {
+		return c
+	}
+
+	var matchH264, matchHEVC, matchAV1 string
+	for _, ci := range c.Codecs {
+		if !ci.IsHardwareCodec {
+			continue
+		}
+		sn := strings.ToLower(strings.TrimSpace(ci.ShortName))
+		if !strings.HasSuffix(sn, suffix) {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(ci.VideoMediaType)) {
+		case "h264":
+			if matchH264 == "" {
+				matchH264 = ci.ShortName
+			}
+		case "hevc", "h265":
+			if matchHEVC == "" {
+				matchHEVC = ci.ShortName
+			}
+		case "av1", "av01":
+			if matchAV1 == "" {
+				matchAV1 = ci.ShortName
+			}
+		}
+	}
+	// Fallback to AvailableEncoders if Codecs was not populated (e.g., synthetic caps in tests).
+	if matchH264 == "" && c.AvailableEncoders["h264"+suffix] {
+		matchH264 = "h264" + suffix
+	}
+	if matchHEVC == "" && c.AvailableEncoders["hevc"+suffix] {
+		matchHEVC = "hevc" + suffix
+	}
+	if matchAV1 == "" && c.AvailableEncoders["av1"+suffix] {
+		matchAV1 = "av1" + suffix
+	}
+
+	if matchH264 == "" && matchHEVC == "" && matchAV1 == "" {
+		return c
+	}
+
+	clone := *c
+	clone.PreferredHWAccel = targetAccel
+	if matchH264 != "" {
+		clone.PreferredH264Encoder = matchH264
+	} else {
+		clone.PreferredH264Encoder = "libx264"
+	}
+	if matchHEVC != "" {
+		clone.PreferredHEVCEncoder = matchHEVC
+	} else {
+		clone.PreferredHEVCEncoder = "libx265"
+	}
+	if matchAV1 != "" {
+		clone.PreferredAV1Encoder = matchAV1
+	} else {
+		clone.PreferredAV1Encoder = "libsvtav1"
+	}
+
+	if len(c.Codecs) > 0 {
+		reordered := make([]CodecInfo, 0, len(c.Codecs))
+		for _, ci := range c.Codecs {
+			if ci.IsHardwareCodec && strings.HasSuffix(strings.ToLower(strings.TrimSpace(ci.ShortName)), suffix) {
+				reordered = append(reordered, ci)
+			}
+		}
+		for _, ci := range c.Codecs {
+			if !(ci.IsHardwareCodec && strings.HasSuffix(strings.ToLower(strings.TrimSpace(ci.ShortName)), suffix)) {
+				reordered = append(reordered, ci)
+			}
+		}
+		clone.Codecs = reordered
+	}
+	return &clone
+}
+
 // HardwareDetector probes and caches local FFmpeg hardware acceleration capabilities.
 type HardwareDetector struct {
 	ffmpegPath string

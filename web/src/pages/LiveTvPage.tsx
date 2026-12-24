@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import Hls from 'hls.js'
 import {
   AlertCircle,
@@ -187,16 +187,66 @@ export function LiveTvPage() {
 
   const channels = useMemo(() => channelsData?.Items || [], [channelsData])
 
+  const [epgAnchorMs] = useState(() => Date.now())
+  const [epgRangeOverride, setEpgRangeOverride] = useState<{
+    minEndMs: number | null
+    maxStartMs: number | null
+  }>({ minEndMs: null, maxStartMs: null })
+
+  const hasCatchupChannels = useMemo(
+    () => channels.some((ch) => Boolean(ch.Catchup && ch.Catchup.trim())),
+    [channels],
+  )
+
+  const defaultMinEndMs = epgAnchorMs - (hasCatchupChannels ? 24 * 3_600_000 : 5 * 60_000)
+  const defaultMaxStartMs = epgAnchorMs + 24 * 3_600_000
+
+  const fetchedMinEndMs =
+    epgRangeOverride.minEndMs !== null
+      ? Math.min(defaultMinEndMs, epgRangeOverride.minEndMs)
+      : defaultMinEndMs
+  const fetchedMaxStartMs =
+    epgRangeOverride.maxStartMs !== null
+      ? Math.max(defaultMaxStartMs, epgRangeOverride.maxStartMs)
+      : defaultMaxStartMs
+
+  const handleEpgWindowChange = useCallback(
+    (windowStartMs: number, windowEndMs: number) => {
+      setEpgRangeOverride((prev) => {
+        const curMin =
+          prev.minEndMs !== null ? Math.min(defaultMinEndMs, prev.minEndMs) : defaultMinEndMs
+        const curMax =
+          prev.maxStartMs !== null
+            ? Math.max(defaultMaxStartMs, prev.maxStartMs)
+            : defaultMaxStartMs
+        let nextMin = prev.minEndMs
+        let nextMax = prev.maxStartMs
+        if (windowStartMs < curMin) {
+          nextMin = windowStartMs - 6 * 3_600_000
+        }
+        if (windowEndMs > curMax) {
+          nextMax = windowEndMs + 12 * 3_600_000
+        }
+        if (nextMin === prev.minEndMs && nextMax === prev.maxStartMs) {
+          return prev
+        }
+        return { minEndMs: nextMin, maxStartMs: nextMax }
+      })
+    },
+    [defaultMinEndMs, defaultMaxStartMs],
+  )
+
   const { data: programsData } = useQuery({
-    queryKey: ['liveTv', 'programs', channels.length],
+    queryKey: ['liveTv', 'programs', channels.length, fetchedMinEndMs, fetchedMaxStartMs],
     queryFn: () => {
-      const baseNow = Date.now()
-      const minEndDate = new Date(baseNow - 5 * 60_000).toISOString()
-      const maxStartDate = new Date(baseNow + 24 * 3_600_000).toISOString()
-      const limit = Math.max(2000, channels.length * 16)
+      const minEndDate = new Date(fetchedMinEndMs).toISOString()
+      const maxStartDate = new Date(fetchedMaxStartMs).toISOString()
+      const spanHours = Math.max(24, Math.ceil((fetchedMaxStartMs - fetchedMinEndMs) / 3_600_000))
+      const limit = Math.max(2000, channels.length * Math.ceil((spanHours / 24) * 16))
       return api.getLiveTvPrograms(undefined, limit, { minEndDate, maxStartDate })
     },
     enabled: channels.length > 0,
+    placeholderData: keepPreviousData,
     staleTime: 60_000,
   })
 
@@ -1562,6 +1612,7 @@ export function LiveTvPage() {
           channels={channels}
           programs={programs}
           nowMs={nowMs}
+          onWindowChange={handleEpgWindowChange}
           onSelectChannel={(channelId) => {
             handleSelectChannel(channelId)
             setActiveSubTab('channels')

@@ -2480,6 +2480,8 @@
   "smartPlaylists.deleteFailed": "ลบไม่สำเร็จ",
   "smartPlaylists.deleteModalTitle": "ลบเพลย์ลิสต์อัจฉริยะ",
   "smartPlaylists.deletedSuccess": "ลบเพลย์ลิสต์อัจฉริยะ \"{{name}}\" แล้ว",
+  "smartPlaylists.descriptionLabel": "คำอธิบาย (ไม่บังคับ)",
+  "smartPlaylists.descriptionPlaceholder": "เช่น รวมผลงานไซไฟคะแนนสูงที่คัดสรรไว้",
   "smartPlaylists.emptyDesc": "สร้างเพลย์ลิสต์อัตโนมัติตามประเภท คะแนน ปี หรือรายการโปรด",
   "smartPlaylists.emptyTitle": "ยังไม่มีเพลย์ลิสต์อัจฉริยะ",
   "smartPlaylists.errNameRequired": "กรุณากรอกชื่อเพลย์ลิสต์",

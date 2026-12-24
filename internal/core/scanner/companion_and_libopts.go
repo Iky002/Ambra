@@ -357,11 +357,83 @@ func sameSubtitleStreams(a, b []sqlite.MediaStreamRecord) bool {
 	return true
 }
 
+func (s *Scanner) isCachedSubtitlePath(p string) bool {
+	clean := filepath.Clean(strings.TrimSpace(p))
+	if clean == "" {
+		return false
+	}
+	if s != nil && s.cfg != nil {
+		if cacheRoot := strings.TrimSpace(s.cfg.SubtitleCacheDir()); cacheRoot != "" {
+			cleanRoot := filepath.Clean(cacheRoot)
+			if clean == cleanRoot || strings.HasPrefix(clean, cleanRoot+string(filepath.Separator)) {
+				return true
+			}
+		}
+	}
+	tmpRoot := filepath.Clean(filepath.Join(os.TempDir(), "ambra-subtitles"))
+	return clean == tmpRoot || strings.HasPrefix(clean, tmpRoot+string(filepath.Separator))
+}
+
+func (s *Scanner) discoverDownloadedSubtitles(itemID, mediaSourceID string, startIndex int, seen map[string]struct{}) []sqlite.MediaStreamRecord {
+	if s == nil || s.cfg == nil || strings.TrimSpace(itemID) == "" {
+		return nil
+	}
+	cacheRoot := strings.TrimSpace(s.cfg.SubtitleCacheDir())
+	if cacheRoot == "" {
+		return nil
+	}
+	dlDir := filepath.Join(cacheRoot, "downloaded", itemID)
+	entries, err := os.ReadDir(dlDir)
+	if err != nil {
+		return nil
+	}
+	var out []sqlite.MediaStreamRecord
+	idx := startIndex
+	for _, entry := range entries {
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		name := entry.Name()
+		codec, ok := SubtitleCodecForExt(name)
+		if !ok {
+			continue
+		}
+		fullPath := filepath.Clean(filepath.Join(dlDir, name))
+		if seen != nil {
+			if _, exists := seen[fullPath]; exists {
+				continue
+			}
+			seen[fullPath] = struct{}{}
+		}
+		cls := ClassifySubtitle(name, codec)
+		out = append(out, sqlite.MediaStreamRecord{
+			MediaSourceID: mediaSourceID,
+			ItemID:        itemID,
+			StreamIndex:   idx,
+			StreamType:    "Subtitle",
+			Codec:         codec,
+			Language:      cls.Language,
+			SubVariant:    cls.SubVariant,
+			DisplayTitle:  cls.DisplayTitle,
+			Title:         name,
+			IsForced:      cls.IsForced,
+			IsDefault:     cls.IsDefault,
+			IsExternal:    true,
+			Path:          fullPath,
+		})
+		idx++
+	}
+	return out
+}
+
 func (s *Scanner) rescanItemExternalSubtitles(ctx context.Context, lib *sqlite.LibraryRecord, rec *sqlite.ItemRecord) (bool, error) {
 	if s.repo == nil || rec == nil {
 		return false, nil
 	}
-	if strings.EqualFold(rec.MediaType, "Audio") || strings.EqualFold(rec.Type, "Audio") || rec.IsFolder {
+	if strings.EqualFold(rec.MediaType, "Audio") || strings.EqualFold(rec.Type, "Audio") ||
+		strings.EqualFold(rec.MediaType, "Book") || strings.EqualFold(rec.Type, "Book") ||
+		strings.EqualFold(rec.MediaType, "Photo") || strings.EqualFold(rec.Type, "Photo") ||
+		rec.IsFolder {
 		return false, nil
 	}
 	sources, err := s.repo.GetMediaSourcesByItemID(ctx, rec.ID)
@@ -398,6 +470,43 @@ func (s *Scanner) rescanItemExternalSubtitles(ctx context.Context, lib *sqlite.L
 		}
 
 		newExternal := discoverExternalSubtitlesWithPolicy(libRoot, src.Path, src.ID, rec.ID, nextIdx, policy)
+		seen := make(map[string]struct{}, len(newExternal)+len(oldExternal))
+		for _, st := range newExternal {
+			if st.Path != "" {
+				seen[filepath.Clean(st.Path)] = struct{}{}
+			}
+			if st.StreamIndex >= nextIdx {
+				nextIdx = st.StreamIndex + 1
+			}
+		}
+		// Preserve existing auto-downloaded / cached external subtitles under SubtitleCacheDir.
+		for _, st := range oldExternal {
+			if !s.isCachedSubtitlePath(st.Path) {
+				continue
+			}
+			cleanPath := filepath.Clean(st.Path)
+			if _, exists := seen[cleanPath]; exists {
+				continue
+			}
+			info, statErr := os.Stat(cleanPath)
+			if statErr != nil || info.IsDir() {
+				continue
+			}
+			seen[cleanPath] = struct{}{}
+			preserved := st
+			preserved.MediaSourceID = src.ID
+			preserved.ItemID = rec.ID
+			preserved.StreamIndex = nextIdx
+			preserved.IsExternal = true
+			preserved.Path = cleanPath
+			newExternal = append(newExternal, preserved)
+			nextIdx++
+		}
+		// Also discover any downloaded subtitles in <SubtitleCacheDir>/downloaded/<itemID>/.
+		if dlSubs := s.discoverDownloadedSubtitles(rec.ID, src.ID, nextIdx, seen); len(dlSubs) > 0 {
+			newExternal = append(newExternal, dlSubs...)
+		}
+
 		if sameSubtitleStreams(oldExternal, newExternal) {
 			continue
 		}

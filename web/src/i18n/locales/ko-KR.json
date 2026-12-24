@@ -2480,6 +2480,8 @@
   "smartPlaylists.deleteFailed": "삭제 실패",
   "smartPlaylists.deleteModalTitle": "스마트 재생목록 삭제",
   "smartPlaylists.deletedSuccess": "스마트 재생목록 \"{{name}}\" 삭제됨",
+  "smartPlaylists.descriptionLabel": "설명 (선택 사항)",
+  "smartPlaylists.descriptionPlaceholder": "예: 최근 10년간 평점 높은 SF 작품 모음",
   "smartPlaylists.emptyDesc": "장르, 평점, 연도, 즐겨찾기 기준으로 동적 재생목록을 만들어 보세요.",
   "smartPlaylists.emptyTitle": "스마트 재생목록이 없습니다",
   "smartPlaylists.errNameRequired": "재생목록 이름을 입력하세요.",

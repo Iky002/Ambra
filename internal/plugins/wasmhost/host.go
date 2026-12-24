@@ -106,9 +106,26 @@ func (l *limitedBuffer) isTruncated() bool {
 // PluginManifest extends plugins.Manifest with WASM runtime fields loaded from manifest.json.
 type PluginManifest struct {
 	plugins.Manifest
+	Enabled      *bool    `json:"Enabled,omitempty"`
 	WasmFile     string   `json:"WasmFile"`
 	TimeoutMs    int      `json:"TimeoutMs,omitempty"`
 	AllowedHosts []string `json:"AllowedHosts,omitempty"`
+}
+
+// UnmarshalJSON decodes PluginManifest and defaults Enabled to true when omitted in JSON.
+func (pm *PluginManifest) UnmarshalJSON(data []byte) error {
+	type alias PluginManifest
+	var aux alias
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*pm = PluginManifest(aux)
+	if pm.Enabled != nil {
+		pm.Manifest.Enabled = *pm.Enabled
+	} else {
+		pm.Manifest.Enabled = true
+	}
+	return nil
 }
 
 // Request is the JSON envelope written to a WASM plugin's WASI stdin.
@@ -542,6 +559,129 @@ func isWithinRealDir(realBase, realTarget string) bool {
 	return true
 }
 
+// LoadPluginDir loads a single WASM plugin from <pluginDir>/manifest.json and registers it into reg.
+// Returns (nil, nil) when the directory has no manifest.json or does not define a WasmFile.
+func (h *Host) LoadPluginDir(ctx context.Context, pluginDir string, reg *plugins.Registry) (*WasmPlugin, error) {
+	return h.loadPluginDir(ctx, "", pluginDir, reg)
+}
+
+// Unload removes a loaded WASM plugin by ID from the host and closes its compiled module.
+func (h *Host) Unload(id string) {
+	loadKey := strings.ToLower(strings.TrimSpace(id))
+	if loadKey == "" {
+		return
+	}
+	h.mu.Lock()
+	wp := h.loaded[loadKey]
+	delete(h.loaded, loadKey)
+	h.mu.Unlock()
+	if wp != nil {
+		_ = wp.Close(context.Background())
+	}
+}
+
+func (h *Host) loadPluginDir(ctx context.Context, realRootDir, pluginDir string, reg *plugins.Registry) (*WasmPlugin, error) {
+	realPluginDir, err := filepath.EvalSymlinks(pluginDir)
+	if err != nil {
+		return nil, fmt.Errorf("wasmhost: resolve plugin dir %q: %w", pluginDir, err)
+	}
+	if realRootDir != "" && !isWithinRealDir(realRootDir, realPluginDir) {
+		return nil, fmt.Errorf("wasmhost: plugin dir symlink %q escapes plugins root", pluginDir)
+	}
+	manifestPath := filepath.Join(pluginDir, "manifest.json")
+	if _, err := os.Lstat(manifestPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("wasmhost: stat manifest %q: %w", manifestPath, err)
+	}
+	realManifestPath, err := filepath.EvalSymlinks(manifestPath)
+	if err != nil {
+		return nil, fmt.Errorf("wasmhost: resolve manifest path %q: %w", manifestPath, err)
+	}
+	if !isWithinRealDir(realPluginDir, realManifestPath) {
+		return nil, fmt.Errorf("wasmhost: manifest symlink %q escapes plugin dir", manifestPath)
+	}
+	raw, err := readFileWithLimit(realManifestPath, maxManifestBytes)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("wasmhost: read manifest %q: %w", manifestPath, err)
+	}
+
+	var pm PluginManifest
+	if err := json.Unmarshal(raw, &pm); err != nil {
+		return nil, fmt.Errorf("wasmhost: parse manifest %q: %w", manifestPath, err)
+	}
+	if strings.TrimSpace(pm.WasmFile) == "" {
+		return nil, nil
+	}
+
+	wasmPath := filepath.Clean(filepath.Join(pluginDir, pm.WasmFile))
+	if !isWithinRealDir(pluginDir, wasmPath) {
+		return nil, fmt.Errorf("wasmhost: invalid wasm path %q in %q", pm.WasmFile, manifestPath)
+	}
+	realWasmPath, err := filepath.EvalSymlinks(wasmPath)
+	if err != nil {
+		return nil, fmt.Errorf("wasmhost: resolve wasm path %q: %w", wasmPath, err)
+	}
+	if !isWithinRealDir(realPluginDir, realWasmPath) {
+		return nil, fmt.Errorf("wasmhost: symlink %q escapes plugin dir", wasmPath)
+	}
+
+	wasmBytes, err := readFileWithLimit(realWasmPath, maxWasmFileBytes)
+	if err != nil {
+		return nil, fmt.Errorf("wasmhost: read wasm file %q: %w", wasmPath, err)
+	}
+
+	if pm.ID == "" {
+		pm.ID = filepath.Base(filepath.Clean(pluginDir))
+	}
+	if pm.Name == "" {
+		pm.Name = pm.ID
+	}
+	pm.BuiltIn = false
+	if plugins.IsBuiltInID(pm.ID) {
+		return nil, fmt.Errorf("wasmhost: refusing plugin %q with reserved built-in prefix", pm.ID)
+	}
+	if reg != nil {
+		if existing, ok := reg.Get(pm.ID); ok && existing.Manifest().BuiltIn {
+			return nil, fmt.Errorf("wasmhost: refusing to overwrite built-in plugin %q", pm.ID)
+		}
+	}
+	var timeout time.Duration
+	if pm.TimeoutMs > 0 {
+		ms := pm.TimeoutMs
+		if ms > int(maxPluginTimeout/time.Millisecond) {
+			ms = int(maxPluginTimeout / time.Millisecond)
+		}
+		timeout = time.Duration(ms) * time.Millisecond
+	}
+
+	wp, err := h.LoadModuleWithAllowedHosts(ctx, pm.Manifest, pm.AllowedHosts, wasmBytes, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if reg != nil {
+		reg.Register(wp)
+	}
+	loadKey := strings.ToLower(strings.TrimSpace(pm.ID))
+	h.mu.Lock()
+	if h.loaded == nil {
+		h.loaded = make(map[string]*WasmPlugin)
+	}
+	replaced := h.loaded[loadKey]
+	h.loaded[loadKey] = wp
+	h.mu.Unlock()
+	if replaced != nil && replaced != wp {
+		if closeErr := replaced.Close(ctx); closeErr != nil {
+			slog.Warn("wasmhost: close replaced plugin failed", "plugin_id", pm.ID, "err", closeErr)
+		}
+	}
+	return wp, nil
+}
+
 // LoadFromDir scans <dir>/*/manifest.json and registers every plugin defining a "WasmFile" into reg.
 // Individual plugin load failures are logged and skipped so one bad plugin cannot block others.
 func (h *Host) LoadFromDir(ctx context.Context, dir string, reg *plugins.Registry) (int, error) {
@@ -563,119 +703,14 @@ func (h *Host) LoadFromDir(ctx context.Context, dir string, reg *plugins.Registr
 			continue
 		}
 		pluginDir := filepath.Join(dir, entry.Name())
-		realPluginDir, err := filepath.EvalSymlinks(pluginDir)
-		if err != nil {
-			slog.Warn("wasmhost: resolve plugin dir failed, skipping", "dir", pluginDir, "err", err)
+		wp, loadErr := h.loadPluginDir(ctx, realRootDir, pluginDir, reg)
+		if loadErr != nil {
+			slog.Warn("wasmhost: load plugin failed, skipping", "dir", pluginDir, "err", loadErr)
 			continue
 		}
-		if !isWithinRealDir(realRootDir, realPluginDir) {
-			slog.Warn("wasmhost: plugin dir symlink escapes plugins root, skipping", "dir", pluginDir)
-			continue
+		if wp != nil {
+			loaded++
 		}
-		manifestPath := filepath.Join(pluginDir, "manifest.json")
-		if _, err := os.Lstat(manifestPath); err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			slog.Warn("wasmhost: stat manifest failed, skipping", "manifest", manifestPath, "err", err)
-			continue
-		}
-		realManifestPath, err := filepath.EvalSymlinks(manifestPath)
-		if err != nil {
-			slog.Warn("wasmhost: resolve manifest path failed, skipping", "manifest", manifestPath, "err", err)
-			continue
-		}
-		if !isWithinRealDir(realPluginDir, realManifestPath) {
-			slog.Warn("wasmhost: manifest symlink escapes plugin dir, skipping", "manifest", manifestPath)
-			continue
-		}
-		raw, err := readFileWithLimit(realManifestPath, maxManifestBytes)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			slog.Warn("wasmhost: read manifest failed, skipping", "manifest", manifestPath, "err", err)
-			continue
-		}
-
-		var pm PluginManifest
-		if err := json.Unmarshal(raw, &pm); err != nil {
-			slog.Warn("wasmhost: parse manifest failed, skipping", "manifest", manifestPath, "err", err)
-			continue
-		}
-		if strings.TrimSpace(pm.WasmFile) == "" {
-			continue
-		}
-
-		wasmPath := filepath.Clean(filepath.Join(pluginDir, pm.WasmFile))
-		if !isWithinRealDir(pluginDir, wasmPath) {
-			slog.Warn("wasmhost: invalid wasm path, skipping", "wasm_file", pm.WasmFile, "manifest", manifestPath)
-			continue
-		}
-		realWasmPath, err := filepath.EvalSymlinks(wasmPath)
-		if err != nil {
-			slog.Warn("wasmhost: resolve wasm path failed, skipping", "wasm_path", wasmPath, "err", err)
-			continue
-		}
-		if !isWithinRealDir(realPluginDir, realWasmPath) {
-			slog.Warn("wasmhost: symlink escapes plugin dir, skipping", "wasm_path", wasmPath)
-			continue
-		}
-
-		wasmBytes, err := readFileWithLimit(realWasmPath, maxWasmFileBytes)
-		if err != nil {
-			slog.Warn("wasmhost: read wasm file failed, skipping", "wasm_path", wasmPath, "err", err)
-			continue
-		}
-
-		if pm.ID == "" {
-			pm.ID = entry.Name()
-		}
-		if pm.Name == "" {
-			pm.Name = pm.ID
-		}
-		pm.BuiltIn = false
-		if plugins.IsBuiltInID(pm.ID) {
-			slog.Warn("wasmhost: refusing plugin with reserved built-in prefix", "plugin_id", pm.ID, "manifest", manifestPath)
-			continue
-		}
-		if reg != nil {
-			if existing, ok := reg.Get(pm.ID); ok && existing.Manifest().BuiltIn {
-				slog.Warn("wasmhost: refusing to overwrite built-in plugin", "plugin_id", pm.ID, "manifest", manifestPath)
-				continue
-			}
-		}
-		var timeout time.Duration
-		if pm.TimeoutMs > 0 {
-			ms := pm.TimeoutMs
-			if ms > int(maxPluginTimeout/time.Millisecond) {
-				ms = int(maxPluginTimeout / time.Millisecond)
-			}
-			timeout = time.Duration(ms) * time.Millisecond
-		}
-
-		wp, err := h.LoadModuleWithAllowedHosts(ctx, pm.Manifest, pm.AllowedHosts, wasmBytes, timeout)
-		if err != nil {
-			slog.Warn("wasmhost: compile plugin failed, skipping", "plugin_id", pm.ID, "err", err)
-			continue
-		}
-		if reg != nil {
-			reg.Register(wp)
-		}
-		loadKey := strings.ToLower(strings.TrimSpace(pm.ID))
-		h.mu.Lock()
-		if h.loaded == nil {
-			h.loaded = make(map[string]*WasmPlugin)
-		}
-		replaced := h.loaded[loadKey]
-		h.loaded[loadKey] = wp
-		h.mu.Unlock()
-		if replaced != nil && replaced != wp {
-			if closeErr := replaced.Close(ctx); closeErr != nil {
-				slog.Warn("wasmhost: close replaced plugin failed", "plugin_id", pm.ID, "err", closeErr)
-			}
-		}
-		loaded++
 	}
 	return loaded, nil
 }

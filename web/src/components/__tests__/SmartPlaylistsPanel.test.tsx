@@ -120,6 +120,9 @@ describe('SmartPlaylistsPanel & HLS ABR URL builder', () => {
     fireEvent.change(document.getElementById('smart-pl-name') as HTMLInputElement, {
       target: { value: 'Chill Tracks' },
     })
+    fireEvent.change(document.getElementById('smart-pl-description') as HTMLInputElement, {
+      target: { value: 'Late night ambient picks' },
+    })
     fireEvent.change(document.getElementById('smart-pl-genres') as HTMLInputElement, {
       target: { value: 'Ambient' },
     })
@@ -133,6 +136,7 @@ describe('SmartPlaylistsPanel & HLS ABR URL builder', () => {
       expect(saveSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           Name: 'Chill Tracks',
+          Description: 'Late night ambient picks',
           Rule: expect.objectContaining({
             MediaTypes: ['Audio'],
             Genres: ['Ambient'],

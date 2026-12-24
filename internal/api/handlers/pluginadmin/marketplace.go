@@ -336,8 +336,23 @@ func (h *Handler) handleInstallMarketplacePlugin(w http.ResponseWriter, r *http.
 	h.lifecycleMu.Lock()
 	defer h.lifecycleMu.Unlock()
 
-	installedDir, err := client.Install(r.Context(), *selected, pluginsDir, h.registry, body.AcceptPermissions)
+	var verifyErr error
+	var verifyFn func(installedDir string) error
+	if onInstalled != nil {
+		verifyFn = func(installedDir string) error {
+			if err := onInstalled(installedDir); err != nil {
+				verifyErr = err
+				return err
+			}
+			return nil
+		}
+	}
+	_, err = client.InstallWithVerify(r.Context(), *selected, pluginsDir, h.registry, body.AcceptPermissions, verifyFn)
 	if err != nil {
+		if verifyErr != nil {
+			httpx.Error(w, http.StatusInternalServerError, verifyErr.Error())
+			return
+		}
 		switch {
 		case errors.Is(err, marketplace.ErrBuiltInPlugin):
 			httpx.Error(w, http.StatusForbidden, err.Error())
@@ -359,10 +374,6 @@ func (h *Handler) handleInstallMarketplacePlugin(w http.ResponseWriter, r *http.
 	}
 
 	if onInstalled != nil {
-		if err := onInstalled(installedDir); err != nil {
-			httpx.Error(w, http.StatusInternalServerError, err.Error())
-			return
-		}
 		h.syncFromRegistry()
 		if err := h.ApplySavedConfigs(r.Context()); err != nil {
 			slog.Warn("pluginadmin: reapply saved configs after marketplace install", "plugin_id", selected.ID, "err", err)

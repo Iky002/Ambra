@@ -511,7 +511,7 @@ function createInitialDemoMarketplaceCatalog(): MarketplaceCatalogPlugin[] {
       download_url: 'https://plugins.ambra.dev/wasm/anilist-1.2.0.wasm',
       sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
       homepage: 'https://github.com/ambra-plugins/anilist',
-      min_ambra_version: '0.19.7',
+      min_ambra_version: '0.19.8',
       repository_id: 'repo-ambra-official',
       repository_name: 'Ambra Official Repository',
       installed: false,
@@ -529,7 +529,7 @@ function createInitialDemoMarketplaceCatalog(): MarketplaceCatalogPlugin[] {
       download_url: 'https://community.ambra.dev/cn/danmaku-2.1.0.tar.gz',
       sha256: '8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4',
       homepage: 'https://github.com/ambra-plugins/danmaku',
-      min_ambra_version: '0.19.7',
+      min_ambra_version: '0.19.8',
       repository_id: 'repo-community-cn',
       repository_name: 'Ambra Community CN',
       installed: false,
@@ -546,7 +546,7 @@ function createInitialDemoMarketplaceCatalog(): MarketplaceCatalogPlugin[] {
       permissions: ['read:media-streams', 'write:chapters'],
       download_url: 'https://plugins.ambra.dev/wasm/intro-skipper-1.4.2.wasm',
       sha256: '2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae',
-      min_ambra_version: '0.19.7',
+      min_ambra_version: '0.19.8',
       repository_id: 'repo-ambra-official',
       repository_name: 'Ambra Official Repository',
       installed: false,
@@ -1441,7 +1441,7 @@ function createInitialDemoNotifications(): DemoNotificationRecord[] {
     {
       Id: 'notif-demo-01',
       Date: new Date(now - 15 * 60_000).toISOString(),
-      Name: '欢迎体验 Ambra v0.19.7',
+      Name: '欢迎体验 Ambra v0.19.8',
       Description: '已上线应用内通知中心、家长控制分级过滤与 Quick Connect 设备授权码登录。',
       Level: 'Normal',
       readByUsers: new Set(),
@@ -1574,14 +1574,14 @@ interface DemoOidcConfigState {
 
 function createInitialDemoUpdateInfo(): DemoUpdateInfoState {
   return {
-    CurrentVersion: 'v0.19.7',
-    LatestVersion: 'v0.19.7',
+    CurrentVersion: 'v0.19.8',
+    LatestVersion: 'v0.19.8',
     UpdateAvailable: true,
     IgnoredVersion: '',
     ReleaseNotes:
-      '### Ambra v0.19.7\n- Admin Update Checker & Playback Reports\n- TOTP 2FA, Invite Links & OIDC SSO\n- Mobile Player Gestures, Photo Lightbox & 2D EPG Guide',
-    ReleaseUrl: 'https://github.com/Iky002/Ambra/releases/tag/v0.19.7',
-    AssetUrl: 'https://github.com/Iky002/Ambra/releases/download/v0.19.7/ambra-linux-amd64.tar.gz',
+      '### Ambra v0.19.8\n- Admin Update Checker & Playback Reports\n- TOTP 2FA, Invite Links & OIDC SSO\n- Mobile Player Gestures, Photo Lightbox & 2D EPG Guide',
+    ReleaseUrl: 'https://github.com/Iky002/Ambra/releases/tag/v0.19.8',
+    AssetUrl: 'https://github.com/Iky002/Ambra/releases/download/v0.19.8/ambra-linux-amd64.tar.gz',
     DeploymentType: 'docker',
     PublishedAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
     CheckedAt: new Date().toISOString(),
@@ -4216,7 +4216,7 @@ export async function demoFetch<T>(
           UserId: sessionUserId,
           UserName: caller.user?.Name || sessionUserId,
           Client: 'Ambra Web',
-          ApplicationVersion: '0.19.7',
+          ApplicationVersion: '0.19.8',
           DeviceName: 'Web Browser (Demo)',
           DeviceId: `dev-web-${sessionUserId}`,
           LastActivityDate: new Date().toISOString(),
@@ -5557,12 +5557,24 @@ export async function demoFetch<T>(
         ? new Set(rawChannelIds.map((s) => s.trim()).filter(Boolean))
         : null
     const limit = Number(postBody?.Limit || qs.get('Limit') || 100)
+    const minEndDateRaw =
+      typeof postBody?.MinEndDate === 'string' ? postBody.MinEndDate : qs.get('MinEndDate')
+    const maxStartDateRaw =
+      typeof postBody?.MaxStartDate === 'string' ? postBody.MaxStartDate : qs.get('MaxStartDate')
+    const minEndMs = minEndDateRaw ? Date.parse(minEndDateRaw) : Number.NaN
+    const maxStartMs = maxStartDateRaw ? Date.parse(maxStartDateRaw) : Number.NaN
 
     const epgTemplates: Record<
       string,
       Array<{ name: string; overview: string; offsetStart: number; offsetEnd: number }>
     > = {
       'ch-demo-01': [
+        {
+          name: '早间要闻回顾',
+          overview: '早间重点新闻与时政专题回看。',
+          offsetStart: -2 * oneHour,
+          offsetEnd: -halfHour,
+        },
         {
           name: '新闻联播',
           overview: '每日晚间权威时政与国际要闻播报。',
@@ -5637,9 +5649,12 @@ export async function demoFetch<T>(
       }))
     })
 
-    const filtered = filterSet
-      ? allPrograms.filter((p) => filterSet.has(p.ChannelId))
-      : allPrograms
+    const filtered = allPrograms.filter((p) => {
+      if (filterSet && !filterSet.has(p.ChannelId)) return false
+      if (Number.isFinite(maxStartMs) && Date.parse(p.StartDate) > maxStartMs) return false
+      if (Number.isFinite(minEndMs) && Date.parse(p.EndDate) < minEndMs) return false
+      return true
+    })
     const sliced = filtered.slice(0, limit)
     return { Items: sliced, TotalRecordCount: filtered.length } as T
   }
@@ -7549,24 +7564,29 @@ export async function demoFetch<T>(
     return res as T
   }
 
+  const backupDownloadMatch = pathname.match(/^\/emby\/BackupRestore\/Backups\/([^/]+)\/Download$/)
+  if (backupDownloadMatch && method === 'GET') {
+    requireDemoAdmin(caller)
+    const name = decodeURIComponent(backupDownloadMatch[1])
+    const target = demoBackups.find((b) => b.Name === name)
+    if (!target) {
+      throw new ApiError(404, `备份文件「${name}」不存在`)
+    }
+    const content = `Ambra Demo Backup Archive: ${target.Name}\nCreated: ${target.DateCreated}\nSize: ${target.Size}\n`
+    return new Blob([content], { type: 'application/zip' }) as T
+  }
+
   const backupItemMatch = pathname.match(/^\/emby\/BackupRestore\/Backups\/([^/]+)$/)
-  if (backupItemMatch) {
+  if (backupItemMatch && method === 'DELETE') {
     requireDemoAdmin(caller)
     const name = decodeURIComponent(backupItemMatch[1])
     const idx = demoBackups.findIndex((b) => b.Name === name)
     if (idx < 0) {
       throw new ApiError(404, `备份文件「${name}」不存在`)
     }
-    if (method === 'GET') {
-      const target = demoBackups[idx]
-      const content = `Ambra Demo Backup Archive: ${target.Name}\nCreated: ${target.DateCreated}\nSize: ${target.Size}\n`
-      return new Blob([content], { type: 'application/zip' }) as T
-    }
-    if (method === 'DELETE') {
-      const [removed] = demoBackups.splice(idx, 1)
-      pushActivity(`已删除数据库备份「${removed.Name}」`, 'BackupDeleted', undefined, caller.userId)
-      return undefined as T
-    }
+    const [removed] = demoBackups.splice(idx, 1)
+    pushActivity(`已删除数据库备份「${removed.Name}」`, 'BackupDeleted', undefined, caller.userId)
+    return undefined as T
   }
 
   // ==================== 14.6 应用内通知中心 (Notifications) ====================
@@ -7724,7 +7744,7 @@ export async function demoFetch<T>(
       DeviceId: 'dev-demo-web-01',
       DeviceName: 'Ambra Web Demo',
       AppName: 'Ambra Web',
-      AppVersion: '0.19.7',
+      AppVersion: '0.19.8',
       DateAdded: new Date().toISOString(),
     }
     demoQuickConnectSessions.set(secret, session)
@@ -8621,7 +8641,7 @@ export async function demoFetch<T>(
     return undefined as T
   }
 
-  // ==================== v0.19.7: Media Requests, Discovery & Missing ====================
+  // ==================== v0.19.8: Media Requests, Discovery & Missing ====================
 
   if (pathname === '/emby/Requests' && method === 'GET') {
     const mine = qs.get('mine') === 'true'
@@ -9008,7 +9028,7 @@ export async function demoFetch<T>(
     return { Items: missingItems, TotalRecordCount: missingItems.length } as T
   }
 
-  // ==================== v0.19.7: Remote Plugin Marketplace ====================
+  // ==================== v0.19.8: Remote Plugin Marketplace ====================
 
   if (pathname === '/emby/Plugins/Marketplace/Repositories' && method === 'GET') {
     requireDemoAdmin(caller)
@@ -9112,7 +9132,7 @@ export async function demoFetch<T>(
     } as T
   }
 
-  // ==================== v0.19.7: DLNA PlayTo Casting ====================
+  // ==================== v0.19.8: DLNA PlayTo Casting ====================
 
   if (pathname === '/emby/Cast/Devices' && method === 'GET') {
     return { devices: demoCastDevices.map((d) => ({ ...d })) } as T
@@ -9206,7 +9226,7 @@ export async function demoFetch<T>(
     return { status: 'ok' } as T
   }
 
-  // ==================== v0.19.7: Books / Comics / PDF Reader ====================
+  // ==================== v0.19.8: Books / Comics / PDF Reader ====================
 
   const bookManifestMatch = pathname.match(/^\/emby\/Books\/([^/]+)\/Manifest$/)
   if (bookManifestMatch && method === 'GET') {

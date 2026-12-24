@@ -2480,6 +2480,8 @@
   "smartPlaylists.deleteFailed": "删除智能播放列表失败",
   "smartPlaylists.deleteModalTitle": "删除智能播放列表",
   "smartPlaylists.deletedSuccess": "已删除智能播放列表「{{name}}」",
+  "smartPlaylists.descriptionLabel": "描述（可选）",
+  "smartPlaylists.descriptionPlaceholder": "例如：自动汇总近十年高分科幻作品",
   "smartPlaylists.emptyDesc": "按类型、评分、年份、收藏或未播状态动态生成播放列表。",
   "smartPlaylists.emptyTitle": "暂无智能播放列表",
   "smartPlaylists.errNameRequired": "请输入播放列表名称。",

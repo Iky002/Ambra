@@ -2480,6 +2480,8 @@
   "smartPlaylists.deleteFailed": "Löschen fehlgeschlagen",
   "smartPlaylists.deleteModalTitle": "Smart-Playlist löschen",
   "smartPlaylists.deletedSuccess": "Smart-Playlist \"{{name}}\" gelöscht",
+  "smartPlaylists.descriptionLabel": "Beschreibung (optional)",
+  "smartPlaylists.descriptionPlaceholder": "z. B. Ausgewählte Sci-Fi-Favoriten der letzten Jahre",
   "smartPlaylists.emptyDesc": "Erstellen Sie regelbasierte Playlists nach Genre, Bewertung, Jahr oder Favoriten.",
   "smartPlaylists.emptyTitle": "Noch keine Smart-Playlists",
   "smartPlaylists.errNameRequired": "Bitte einen Namen eingeben.",

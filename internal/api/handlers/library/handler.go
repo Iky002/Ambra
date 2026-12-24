@@ -21,7 +21,9 @@ import (
 	"github.com/ambra-media/ambra/internal/config"
 	"github.com/ambra-media/ambra/internal/core/playback"
 	"github.com/ambra-media/ambra/internal/core/scanner"
+	"github.com/ambra-media/ambra/internal/core/session"
 	"github.com/ambra-media/ambra/internal/core/watcher"
+	"github.com/ambra-media/ambra/internal/pkg/eventbus"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 )
@@ -41,6 +43,7 @@ type Handler struct {
 	store    *sqlite.Store
 	scanner  *scanner.Scanner
 	watcher  *watcher.Watcher
+	bus      *eventbus.Bus
 	cfg      *config.Config
 	auth     AuthFuncs
 }
@@ -66,6 +69,39 @@ func (h *Handler) SetStore(s *sqlite.Store) {
 // SetWatcher attaches a filesystem Watcher so library creation/deletion dynamically updates watches.
 func (h *Handler) SetWatcher(w *watcher.Watcher) {
 	h.watcher = w
+}
+
+// SetEventBus attaches an EventBus so manual played/favorite mutations publish EventUserDataChanged.
+func (h *Handler) SetEventBus(bus *eventbus.Bus) {
+	h.bus = bus
+}
+
+func (h *Handler) publishUserDataChanged(ctx context.Context, userID, itemID string, ud *dto.UserItemDataDto, changeReason string) {
+	if h.bus == nil || ud == nil {
+		return
+	}
+	uid := guid.Normalize(userID)
+	iid := guid.Normalize(itemID)
+	if uid == "" || iid == "" {
+		return
+	}
+	h.bus.Publish(ctx, eventbus.Event{
+		Type: eventbus.EventUserDataChanged,
+		Payload: session.UserDataChangedPayload{
+			UserId:       uid,
+			ChangeReason: changeReason,
+			UserDataList: []session.UserDataChangedEntry{
+				{
+					ItemId:                iid,
+					PlaybackPositionTicks: ud.PlaybackPositionTicks,
+					PlayCount:             ud.PlayCount,
+					IsFavorite:            ud.IsFavorite,
+					Played:                ud.Played,
+					LastPlayedDate:        ud.LastPlayedDate,
+				},
+			},
+		},
+	})
 }
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, auth AuthFuncs) {
@@ -1741,6 +1777,7 @@ func (h *Handler) handleMarkPlayed(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
+	h.publishUserDataChanged(r.Context(), userID, itemID, ud, "TogglePlayed")
 	httpx.JSON(w, http.StatusOK, ud)
 }
 
@@ -1768,6 +1805,7 @@ func (h *Handler) handleMarkUnplayed(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
+	h.publishUserDataChanged(r.Context(), userID, itemID, ud, "TogglePlayed")
 	httpx.JSON(w, http.StatusOK, ud)
 }
 
@@ -1794,6 +1832,7 @@ func (h *Handler) handleMarkFavorite(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
+	h.publishUserDataChanged(r.Context(), userID, itemID, ud, "ToggleFavorite")
 	httpx.JSON(w, http.StatusOK, ud)
 }
 
@@ -1820,6 +1859,7 @@ func (h *Handler) handleUnmarkFavorite(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
+	h.publishUserDataChanged(r.Context(), userID, itemID, ud, "ToggleFavorite")
 	httpx.JSON(w, http.StatusOK, ud)
 }
 

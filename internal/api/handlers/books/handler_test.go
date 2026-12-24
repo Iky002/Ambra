@@ -789,3 +789,54 @@ func TestBookSecurityHardeningAndPurgeUser(t *testing.T) {
 		t.Fatalf("cached manifest status = %d", rr.Code)
 	}
 }
+
+func TestBooksFailClosedAndResourceExtPrecheck(t *testing.T) {
+	env := setupBookTestEnv(t)
+	ctx := context.Background()
+
+	// 1. Missing library must fail closed with 403 even for admin.
+	orphanPath := filepath.Join(env.lib.Paths[0], "orphan.pdf")
+	if err := os.WriteFile(orphanPath, []byte("%PDF-1.4\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	orphanItem := &sqlite.ItemRecord{
+		ID:        guid.New(),
+		LibraryID: "nonexistent-library-id",
+		ParentID:  "nonexistent-library-id",
+		Type:      "Book",
+		MediaType: "Book",
+		Name:      "Orphan Book",
+		Path:      orphanPath,
+		Container: "pdf",
+	}
+	if err := env.repo.UpsertItem(ctx, orphanItem); err != nil {
+		t.Fatal(err)
+	}
+	if rr := env.doReq(http.MethodGet, "/Books/"+orphanItem.ID+"/File", env.adminUser.ID, ""); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 fail-closed when book library is missing, got %d (%s)", rr.Code, rr.Body.String())
+	}
+
+	// 2. Disallowed extension in handleResource must be rejected with 403 BEFORE opening/decompressing the EPUB zip.
+	corruptEpubPath := filepath.Join(env.lib.Paths[0], "corrupt.epub")
+	if err := os.WriteFile(corruptEpubPath, []byte("not-a-valid-zip-file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	corruptItem := &sqlite.ItemRecord{
+		ID:        guid.New(),
+		LibraryID: env.lib.ID,
+		ParentID:  env.lib.ID,
+		Type:      "Book",
+		MediaType: "Book",
+		Name:      "Corrupt EPUB",
+		Path:      corruptEpubPath,
+		Container: "epub",
+	}
+	if err := env.repo.UpsertItem(ctx, corruptItem); err != nil {
+		t.Fatal(err)
+	}
+	// Because .js is disallowed, handleResource must return 403 before touching the zip (which would return 400).
+	if rr := env.doReq(http.MethodGet, "/Books/"+corruptItem.ID+"/Resource/OEBPS/payload.js", env.normalUser.ID, ""); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 pre-decompression rejection for .js resource on corrupt epub, got %d (%s)", rr.Code, rr.Body.String())
+	}
+}
+
