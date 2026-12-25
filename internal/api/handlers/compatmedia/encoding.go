@@ -549,7 +549,7 @@ func (h *Handler) handleRenameVirtualFolder(w http.ResponseWriter, r *http.Reque
 		h.repo.InvalidateCountCache()
 	}
 	if h.watcher != nil && targetLib != nil {
-		if len(targetLib.Paths) == 0 {
+		if len(targetLib.Paths) == 0 || !targetLib.RealtimeMonitorEnabled() {
 			_ = h.watcher.UnwatchLibrary(targetLib.ID)
 		} else {
 			_ = h.watcher.WatchLibrary(targetLib.ID, targetLib.Paths)
@@ -642,7 +642,11 @@ func (h *Handler) handleAddVirtualFolderPath(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if h.watcher != nil && updated != nil {
-		_ = h.watcher.WatchLibrary(updated.ID, updated.Paths)
+		if updated.RealtimeMonitorEnabled() {
+			_ = h.watcher.WatchLibrary(updated.ID, updated.Paths)
+		} else {
+			_ = h.watcher.UnwatchLibrary(updated.ID)
+		}
 	}
 	httpx.NoContent(w)
 }
@@ -758,7 +762,7 @@ func (h *Handler) handleUpdateVirtualFolderPath(w http.ResponseWriter, r *http.R
 		return
 	}
 	if h.watcher != nil {
-		if len(updatedPaths) == 0 {
+		if len(updatedPaths) == 0 || !lib.RealtimeMonitorEnabled() {
 			_ = h.watcher.UnwatchLibrary(lib.ID)
 		} else {
 			_ = h.watcher.WatchLibrary(lib.ID, updatedPaths)
@@ -806,7 +810,7 @@ func (h *Handler) handleDeleteVirtualFolderPath(w http.ResponseWriter, r *http.R
 		return
 	}
 	if h.watcher != nil {
-		if len(filtered) == 0 {
+		if len(filtered) == 0 || !lib.RealtimeMonitorEnabled() {
 			_ = h.watcher.UnwatchLibrary(lib.ID)
 		} else {
 			_ = h.watcher.WatchLibrary(lib.ID, filtered)
@@ -824,10 +828,20 @@ func (h *Handler) handleUpdateVirtualFolderOptions(w http.ResponseWriter, r *htt
 		_ = httpx.DecodeJSONLimit(r, &body, 0)
 	}
 	if body.Id != "" && body.LibraryOptions != nil && h.repo != nil {
-		if _, err := h.repo.UpdateLibraryOptions(r.Context(), body.Id, body.LibraryOptions); err != nil && !errors.Is(err, sqlite.ErrNotFound) {
+		updated, err := h.repo.UpdateLibraryOptions(r.Context(), body.Id, body.LibraryOptions)
+		if err != nil && !errors.Is(err, sqlite.ErrNotFound) {
 			slog.Error("failed to update library options", "library_id", body.Id, "error", err)
 			httpx.Error(w, http.StatusInternalServerError, "failed to update library options")
 			return
+		}
+		if h.watcher != nil && updated != nil {
+			if _, hasRealtime := body.LibraryOptions["EnableRealtimeMonitor"]; hasRealtime {
+				if updated.RealtimeMonitorEnabled() && len(updated.Paths) > 0 {
+					_ = h.watcher.WatchLibrary(updated.ID, updated.Paths)
+				} else {
+					_ = h.watcher.UnwatchLibrary(updated.ID)
+				}
+			}
 		}
 	}
 	httpx.NoContent(w)

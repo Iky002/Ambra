@@ -110,6 +110,8 @@
   "detail.resume": "Resume",
   "detail.favorite": "Favorite",
   "detail.favorited": "Favorited",
+  "detail.like": "Like",
+  "detail.liked": "Liked",
   "detail.markWatched": "Mark Watched",
   "detail.watched": "Watched",
   "detail.addToCollection": "Add to Collection / Playlist",

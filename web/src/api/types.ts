@@ -686,7 +686,8 @@ export interface ChannelMappingOptionsResponse {
 }
 
 export interface ItemFilters2Response {
-  Genres?: string[]
+  Genres?: Array<string | NameIdPair>
+  Studios?: Array<string | NameIdPair>
   Tags?: string[]
   OfficialRatings?: string[]
   Years?: number[]

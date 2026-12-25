@@ -307,6 +307,10 @@ func (h *Handler) buildCatchupTranscodeParams(r *http.Request, ch *ChannelInfo, 
 }
 
 func (h *Handler) prepareCatchupTranscodeSession(w http.ResponseWriter, r *http.Request, ch *ChannelInfo, catchupURL string, start, end, now time.Time, allowPrivateLAN bool) (*ChannelInfo, transcode.SessionParams, url.Values, func(), bool) {
+	if r != nil && r.Method == http.MethodHead {
+		params, childQ := h.buildCatchupTranscodeParams(r, ch, catchupURL, start, end, allowPrivateLAN)
+		return ch, params, childQ, func() {}, true
+	}
 	leaseTTL := h.leaseTTL
 	if leaseTTL <= 0 {
 		leaseTTL = defaultLiveStreamLeaseTTL

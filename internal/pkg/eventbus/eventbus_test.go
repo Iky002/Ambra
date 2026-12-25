@@ -138,3 +138,101 @@ func TestBusNilPanicRecoveryAndConcurrencyLimit(t *testing.T) {
 		t.Fatal("expected event to be dropped when semaphore is full")
 	}
 }
+
+func TestBusCloseCancelsInFlightDrainsAndDropsNewEvents(t *testing.T) {
+	// Nil bus Subscribe and Close are safe no-ops.
+	var nilBus *Bus
+	nilBus.Subscribe(EventLibraryChanged, func(context.Context, Event) {})
+	if err := nilBus.Close(context.Background()); err != nil {
+		t.Fatalf("nilBus.Close returned %v", err)
+	}
+
+	// Zero-value Bus Subscribe initializes map cleanly.
+	zeroBus := &Bus{sem: make(chan struct{}, 2)}
+	zeroDone := make(chan struct{}, 1)
+	zeroBus.Subscribe(EventTaskProgress, func(context.Context, Event) {
+		zeroDone <- struct{}{}
+	})
+	zeroBus.Publish(context.Background(), Event{Type: EventTaskProgress})
+	<-zeroDone
+	if err := zeroBus.Close(nil); err != nil {
+		t.Fatalf("zeroBus.Close(nil) returned %v", err)
+	}
+
+	// In-flight handler observes context cancellation and Close waits for it.
+	bus := New()
+	started := make(chan struct{})
+	exited := atomic.Bool{}
+	bus.Subscribe(EventLibraryChanged, func(ctx context.Context, _ Event) {
+		close(started)
+		<-ctx.Done()
+		exited.Store(true)
+	})
+	bus.Publish(context.Background(), Event{Type: EventLibraryChanged})
+	<-started
+
+	closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := bus.Close(closeCtx); err != nil {
+		t.Fatalf("bus.Close failed: %v", err)
+	}
+	if !exited.Load() {
+		t.Fatal("expected in-flight handler to exit before Close returned")
+	}
+
+	// Post-close Publish must not invoke handlers.
+	postCalled := atomic.Bool{}
+	bus.Subscribe(EventPlaybackStart, func(context.Context, Event) {
+		postCalled.Store(true)
+	})
+	bus.Publish(context.Background(), Event{Type: EventPlaybackStart})
+	time.Sleep(20 * time.Millisecond)
+	if postCalled.Load() {
+		t.Fatal("expected post-close Publish to be ignored")
+	}
+
+	// Close returns ctx.Err() when a handler ignores cancellation past deadline.
+	stuckBus := New()
+	release := make(chan struct{})
+	stuckStarted := make(chan struct{})
+	stuckBus.Subscribe(EventActivityLogCreated, func(context.Context, Event) {
+		close(stuckStarted)
+		<-release
+	})
+	stuckBus.Publish(context.Background(), Event{Type: EventActivityLogCreated})
+	<-stuckStarted
+
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer shortCancel()
+	if err := stuckBus.Close(shortCtx); err == nil {
+		t.Fatal("expected deadline exceeded error when handler does not exit")
+	}
+	close(release)
+	if err := stuckBus.Close(context.Background()); err != nil {
+		t.Fatalf("second Close after release failed: %v", err)
+	}
+
+	// Concurrent Publish + Close must be race-free.
+	raceBus := New()
+	raceBus.Subscribe(EventSessionUpdated, func(ctx context.Context, _ Event) {
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Millisecond):
+		}
+	})
+	var pubWG sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		pubWG.Add(1)
+		go func() {
+			defer pubWG.Done()
+			for j := 0; j < 25; j++ {
+				raceBus.Publish(context.Background(), Event{Type: EventSessionUpdated})
+			}
+		}()
+	}
+	time.Sleep(time.Millisecond)
+	if err := raceBus.Close(context.Background()); err != nil {
+		t.Fatalf("raceBus.Close: %v", err)
+	}
+	pubWG.Wait()
+}

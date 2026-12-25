@@ -27,6 +27,7 @@ type EncodingOptions struct {
 	EnableHardwareEncoding   bool
 	AllowHevcEncoding        bool
 	EnableAV1Encoding        bool
+	EnableSubtitleExtraction bool
 	EnableThrottling         bool
 	ThrottleBufferSize       int
 	ThrottleHysteresis       int
@@ -34,8 +35,11 @@ type EncodingOptions struct {
 	H264Preset               string
 	TranscodingTempPath      string
 	EnableToneMapping        bool
+	ToneMappingMode          string
 	ToneMappingAlgorithm     string
 	ToneMappingPeak          float64
+	ToneMappingDesat         float64
+	ToneMappingParam         float64
 }
 
 // DefaultEncodingOptions returns the baseline encoding options when no DB overrides are stored.
@@ -45,6 +49,7 @@ func DefaultEncodingOptions() EncodingOptions {
 		EnableHardwareEncoding:   true,
 		AllowHevcEncoding:        true,
 		EnableAV1Encoding:        false,
+		EnableSubtitleExtraction: true,
 		EnableThrottling:         true,
 		ThrottleBufferSize:       defaultThrottleBufferSec,
 		ThrottleHysteresis:       defaultThrottleHysteresisSec,
@@ -52,8 +57,11 @@ func DefaultEncodingOptions() EncodingOptions {
 		H264Preset:               "veryfast",
 		TranscodingTempPath:      "",
 		EnableToneMapping:        true,
+		ToneMappingMode:          "auto",
 		ToneMappingAlgorithm:     "hable",
 		ToneMappingPeak:          100,
+		ToneMappingDesat:         0,
+		ToneMappingParam:         0,
 	}
 }
 
@@ -88,8 +96,25 @@ func normalizeTonemapAlgorithm(raw string) string {
 	}
 }
 
+func normalizeTonemapMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "auto", "rgb", "max", "lum", "itp", "software", "hardware":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "auto"
+	}
+}
+
 func buildSoftwareTonemapFilter(algo string, peak float64, pixFmt string) string {
+	return buildSoftwareTonemapFilterWithParams(algo, peak, 0, 0, pixFmt)
+}
+
+func buildSoftwareTonemapFilterWithParams(algo string, peak, desat, param float64, pixFmt string) string {
 	a := normalizeTonemapAlgorithm(algo)
+	if a == "bt2390" {
+		// FFmpeg's CPU tonemap filter does not support bt2390 (only libplacebo / tonemap_vaapi do).
+		a = "hable"
+	}
 	p := peak
 	if p <= 0 || math.IsNaN(p) || math.IsInf(p, 0) {
 		p = 100
@@ -98,7 +123,14 @@ func buildSoftwareTonemapFilter(algo string, peak float64, pixFmt string) string
 		pixFmt = "yuv420p"
 	}
 	peakStr := strconv.FormatFloat(p, 'f', -1, 64)
-	return fmt.Sprintf("zscale=t=linear:npl=%s,tonemap=%s,zscale=p=bt709:t=bt709:m=bt709,format=%s", peakStr, a, pixFmt)
+	tm := "tonemap=" + a
+	if !math.IsNaN(desat) && !math.IsInf(desat, 0) && desat > 0 {
+		tm += ":desat=" + strconv.FormatFloat(desat, 'f', -1, 64)
+	}
+	if !math.IsNaN(param) && !math.IsInf(param, 0) && param > 0 {
+		tm += ":param=" + strconv.FormatFloat(param, 'f', -1, 64)
+	}
+	return fmt.Sprintf("zscale=t=linear:npl=%s,%s,zscale=p=bt709:t=bt709:m=bt709,format=%s", peakStr, tm, pixFmt)
 }
 
 // SetStore attaches the SQLite store to Manager and immediately loads persisted /Encoding/* options.
@@ -162,6 +194,9 @@ func (m *Manager) ReloadEncodingOptions(ctx context.Context) {
 		if v, exists := ffMap["EnableAV1Encoding"]; exists {
 			opts.EnableAV1Encoding = anyToBool(v, opts.EnableAV1Encoding)
 		}
+		if v, exists := ffMap["EnableSubtitleExtraction"]; exists {
+			opts.EnableSubtitleExtraction = anyToBool(v, opts.EnableSubtitleExtraction)
+		}
 		if v, exists := ffMap["EnableThrottling"]; exists && !overrideThrottle {
 			opts.EnableThrottling = anyToBool(v, opts.EnableThrottling)
 		}
@@ -203,12 +238,25 @@ func (m *Manager) ReloadEncodingOptions(ctx context.Context) {
 			if v, exists := tmMap["EnableToneMapping"]; exists {
 				opts.EnableToneMapping = anyToBool(v, opts.EnableToneMapping)
 			}
+			if v, exists := tmMap["ToneMappingMode"]; exists {
+				opts.ToneMappingMode = normalizeTonemapMode(anyToString(v, opts.ToneMappingMode))
+			}
 			if v, exists := tmMap["ToneMappingAlgorithm"]; exists {
 				opts.ToneMappingAlgorithm = normalizeTonemapAlgorithm(anyToString(v, opts.ToneMappingAlgorithm))
 			}
 			if v, exists := tmMap["ToneMappingPeak"]; exists {
-				if fv, ok := anyToFloat(v); ok && fv > 0 {
+				if fv, ok := anyToFloat(v); ok && !math.IsNaN(fv) && !math.IsInf(fv, 0) && fv > 0 {
 					opts.ToneMappingPeak = fv
+				}
+			}
+			if v, exists := tmMap["ToneMappingDesat"]; exists {
+				if fv, ok := anyToFloat(v); ok && !math.IsNaN(fv) && !math.IsInf(fv, 0) && fv >= 0 {
+					opts.ToneMappingDesat = fv
+				}
+			}
+			if v, exists := tmMap["ToneMappingParam"]; exists {
+				if fv, ok := anyToFloat(v); ok && !math.IsNaN(fv) && !math.IsInf(fv, 0) && fv >= 0 {
+					opts.ToneMappingParam = fv
 				}
 			}
 		}
@@ -374,11 +422,20 @@ func (m *Manager) applyEncodingOptionsToParams(p SessionParams) SessionParams {
 		if !opts.EnableToneMapping {
 			p.DisableToneMapping = true
 		}
+		if strings.TrimSpace(p.ToneMappingMode) == "" && opts.ToneMappingMode != "" {
+			p.ToneMappingMode = opts.ToneMappingMode
+		}
 		if strings.TrimSpace(p.ToneMappingAlgorithm) == "" && opts.ToneMappingAlgorithm != "" {
 			p.ToneMappingAlgorithm = opts.ToneMappingAlgorithm
 		}
 		if p.ToneMappingPeak <= 0 && opts.ToneMappingPeak > 0 {
 			p.ToneMappingPeak = opts.ToneMappingPeak
+		}
+		if p.ToneMappingDesat <= 0 && opts.ToneMappingDesat > 0 {
+			p.ToneMappingDesat = opts.ToneMappingDesat
+		}
+		if p.ToneMappingParam <= 0 && opts.ToneMappingParam > 0 {
+			p.ToneMappingParam = opts.ToneMappingParam
 		}
 	}
 	return p

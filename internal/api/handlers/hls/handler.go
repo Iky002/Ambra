@@ -81,12 +81,16 @@ type strmLoopbackHostLister interface {
 }
 
 type liveStreamEntry struct {
-	LiveStreamID  string
-	PlaySessionID string
-	UserID        string
-	ItemID        string
-	MediaSource   dto.MediaSourceInfo
-	CreatedAt     time.Time
+	LiveStreamID        string
+	PlaySessionID       string
+	UserID              string
+	ItemID              string
+	MaxStreamingBitrate int
+	StartTimeTicks      int64
+	AudioStreamIndex    *int
+	SubtitleStreamIndex *int
+	MediaSource         dto.MediaSourceInfo
+	CreatedAt           time.Time
 }
 
 // Handler serves dynamic HLS playlists/segments, encoding capabilities/defaults, and LiveStreams APIs.
@@ -401,7 +405,7 @@ func (h *Handler) authorizeAndAcquireHLS(w http.ResponseWriter, r *http.Request,
 			if callerID == "" {
 				callerID = params.UserID
 			}
-			release, ok := h.mgr.TryAcquireStreamSlotForUser(transcode.SessionKey(*params), callerID, globalLimit, userLimit)
+			release, ok := h.mgr.TryAcquireStreamSlotForUser(transcode.LogicalSessionKey(*params), callerID, globalLimit, userLimit)
 			if !ok {
 				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
 				return nil, false
@@ -586,6 +590,9 @@ func (h *Handler) handleMasterPlaylist(w http.ResponseWriter, r *http.Request) {
 		!strings.EqualFold(strings.TrimSpace(params.VideoCodec), "copy") &&
 		!params.AudioOnly &&
 		!strings.EqualFold(strings.TrimSpace(params.VideoCodec), "none") {
+		if strings.TrimSpace(preservedQuery.Get("PlaySessionId")) == "" {
+			preservedQuery.Set("PlaySessionId", guid.New())
+		}
 		variants := transcode.BuildABRVariants(width, height, params.VideoBitrate, params.AudioBitrate, params.VideoCodec, params.AudioCodec, preservedQuery)
 		m3u8 = transcode.BuildABRMasterPlaylistWithOptions(variants, params.SegmentContainer, subtitles)
 	} else {
@@ -1010,14 +1017,6 @@ func (h *Handler) handleDeleteActiveEncodings(w http.ResponseWriter, r *http.Req
 	playSessionID := scopePlaySessionID(rawPlaySessionID, callerUserID, isAdmin)
 	if h.mgr != nil {
 		h.mgr.StopSessionsScoped(callerUserID, playSessionID, deviceID, isAdmin)
-		if isAdmin && rawPlaySessionID != "" {
-			suffix := ":" + rawPlaySessionID
-			for _, snap := range h.mgr.ActiveSessions() {
-				if strings.HasSuffix(snap.PlaySessionID, suffix) {
-					h.mgr.StopSessionsScoped(callerUserID, snap.PlaySessionID, "", true)
-				}
-			}
-		}
 	}
 	httpx.NoContent(w)
 }
@@ -1214,6 +1213,9 @@ func (h *Handler) handleLiveStreamOpen(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil {
 		_ = httpx.DecodeJSONLimit(r, &req, 0)
 	}
+	if req.OpenToken == "" {
+		req.OpenToken = q.Get("OpenToken")
+	}
 	if req.ItemId == "" {
 		req.ItemId = q.Get("ItemId")
 	}
@@ -1226,6 +1228,37 @@ func (h *Handler) handleLiveStreamOpen(w http.ResponseWriter, r *http.Request) {
 	if req.PlaySessionId == "" {
 		req.PlaySessionId = guid.New()
 	}
+	if req.MaxStreamingBitrate <= 0 {
+		req.MaxStreamingBitrate = q.Int("MaxStreamingBitrate", 0)
+	}
+	if req.StartTimeTicks <= 0 {
+		req.StartTimeTicks = q.Int64("StartTimeTicks", 0)
+	}
+	if req.AudioStreamIndex == nil {
+		if raw := strings.TrimSpace(q.Get("AudioStreamIndex")); raw != "" {
+			if idx, err := strconv.Atoi(raw); err == nil {
+				req.AudioStreamIndex = &idx
+			}
+		}
+	}
+	if req.SubtitleStreamIndex == nil {
+		if raw := strings.TrimSpace(q.Get("SubtitleStreamIndex")); raw != "" {
+			if idx, err := strconv.Atoi(raw); err == nil {
+				req.SubtitleStreamIndex = &idx
+			}
+		}
+	}
+
+	req.ItemId = strings.TrimSpace(req.ItemId)
+	req.OpenToken = strings.TrimSpace(req.OpenToken)
+	if req.MaxStreamingBitrate < 0 {
+		req.MaxStreamingBitrate = 0
+	} else if req.MaxStreamingBitrate > maxHLSVideoBitrate {
+		req.MaxStreamingBitrate = maxHLSVideoBitrate
+	}
+	if req.StartTimeTicks < 0 {
+		req.StartTimeTicks = 0
+	}
 
 	liveID := guid.New()
 	var msDTO dto.MediaSourceInfo
@@ -1233,40 +1266,61 @@ func (h *Handler) handleLiveStreamOpen(w http.ResponseWriter, r *http.Request) {
 	callerUserID, isAdmin := h.callerIdentity(r)
 	scopedPlaySessionID := scopePlaySessionID(req.PlaySessionId, callerUserID, isAdmin)
 
-	if req.ItemId != "" && h.repo != nil {
-		item, src, err := h.resolveItemAndSource(r.Context(), guid.Normalize(req.ItemId), req.MediaSourceId)
-		if errors.Is(err, sqlite.ErrNotFound) {
-			httpx.Error(w, http.StatusNotFound, "media item not found")
-			return
-		}
-		if err != nil {
-			slog.Error("failed to resolve live stream item", "item_id", req.ItemId, "error", err)
-			httpx.Error(w, http.StatusInternalServerError, "failed to resolve media item")
-			return
-		}
-		if item != nil && !h.canAccessItem(r, item) {
-			httpx.Error(w, http.StatusForbidden, "access denied")
-			return
-		}
-		resolvedItem = item
-		if src != nil {
-			msDTO = sqlite.MediaSourceRecordsToDTO([]sqlite.MediaSourceRecord{*src})[0]
-			msDTO.Type = "Default"
-			if msDTO.Id == "" {
-				msDTO.Id = item.ID
+	lookupID := req.ItemId
+	fromOpenToken := false
+	if lookupID == "" && req.OpenToken != "" {
+		lookupID = req.OpenToken
+		fromOpenToken = true
+	}
+
+	if lookupID != "" {
+		if h.repo == nil {
+			if fromOpenToken {
+				httpx.Error(w, http.StatusBadRequest, "unsupported or unknown OpenToken")
+				return
 			}
-		} else if item != nil {
-			msDTO = dto.MediaSourceInfo{
-				Id:                   item.ID,
-				Name:                 item.Name,
-				Path:                 item.Path,
-				Protocol:             "File",
-				Type:                 "Default",
-				Container:            item.Container,
-				SupportsDirectPlay:   true,
-				SupportsDirectStream: true,
-				SupportsTranscoding:  true,
-				MediaStreams:         []dto.MediaStream{},
+		} else {
+			item, src, err := h.resolveItemAndSource(r.Context(), guid.Normalize(lookupID), req.MediaSourceId)
+			if errors.Is(err, sqlite.ErrNotFound) {
+				if fromOpenToken {
+					httpx.Error(w, http.StatusBadRequest, "unsupported or unknown OpenToken")
+					return
+				}
+				httpx.Error(w, http.StatusNotFound, "media item not found")
+				return
+			}
+			if err != nil {
+				slog.Error("failed to resolve live stream item", "item_id", lookupID, "error", err)
+				httpx.Error(w, http.StatusInternalServerError, "failed to resolve media item")
+				return
+			}
+			if item != nil && !h.canAccessItem(r, item) {
+				httpx.Error(w, http.StatusForbidden, "access denied")
+				return
+			}
+			resolvedItem = item
+			if item != nil {
+				req.ItemId = item.ID
+			}
+			if src != nil {
+				msDTO = sqlite.MediaSourceRecordsToDTO([]sqlite.MediaSourceRecord{*src})[0]
+				msDTO.Type = "Default"
+				if msDTO.Id == "" {
+					msDTO.Id = item.ID
+				}
+			} else if item != nil {
+				msDTO = dto.MediaSourceInfo{
+					Id:                   item.ID,
+					Name:                 item.Name,
+					Path:                 item.Path,
+					Protocol:             "File",
+					Type:                 "Default",
+					Container:            item.Container,
+					SupportsDirectPlay:   true,
+					SupportsDirectStream: true,
+					SupportsTranscoding:  true,
+					MediaStreams:         []dto.MediaStream{},
+				}
 			}
 		}
 	}
@@ -1287,11 +1341,13 @@ func (h *Handler) handleLiveStreamOpen(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var userRemoteLimit int
 	if pol, polAdmin := h.callerPolicy(r); !polAdmin && pol != nil {
 		if !pol.EnableMediaPlayback {
 			httpx.Error(w, http.StatusForbidden, "media playback is disabled for this user")
 			return
 		}
+		userRemoteLimit = pol.RemoteClientBitrateLimit
 		if !pol.EnablePlaybackRemuxing {
 			msDTO.SupportsDirectStream = false
 		}
@@ -1307,6 +1363,52 @@ func (h *Handler) handleLiveStreamOpen(w http.ResponseWriter, r *http.Request) {
 				msDTO.SupportsTranscoding = false
 			}
 		}
+	}
+
+	effectiveBitrate := req.MaxStreamingBitrate
+	if isRemoteClientRequest(r, h.cfg) {
+		var globalRemote int
+		if h.cfg != nil {
+			globalRemote = h.cfg.Snapshot().RemoteClientBitrateLimit
+		}
+		if remoteCap := effectiveRemoteBitrateLimit(globalRemote, userRemoteLimit); remoteCap > 0 {
+			if effectiveBitrate <= 0 || effectiveBitrate > remoteCap {
+				effectiveBitrate = remoteCap
+			}
+		}
+	}
+	if effectiveBitrate > 0 && (msDTO.Bitrate <= 0 || effectiveBitrate < msDTO.Bitrate) {
+		msDTO.Bitrate = effectiveBitrate
+	}
+	if req.AudioStreamIndex != nil && *req.AudioStreamIndex >= 0 {
+		idx := *req.AudioStreamIndex
+		msDTO.DefaultAudioStreamIndex = &idx
+	}
+	if req.SubtitleStreamIndex != nil && *req.SubtitleStreamIndex >= 0 {
+		idx := *req.SubtitleStreamIndex
+		msDTO.DefaultSubtitleStreamIndex = &idx
+	}
+	if resolvedItem != nil && msDTO.SupportsTranscoding && msDTO.TranscodingUrl == "" {
+		tcQuery := url.Values{}
+		if msDTO.Id != "" {
+			tcQuery.Set("MediaSourceId", msDTO.Id)
+		}
+		tcQuery.Set("PlaySessionId", req.PlaySessionId)
+		if effectiveBitrate > 0 {
+			tcQuery.Set("VideoBitrate", strconv.Itoa(effectiveBitrate))
+		}
+		if req.AudioStreamIndex != nil && *req.AudioStreamIndex >= 0 {
+			tcQuery.Set("AudioStreamIndex", strconv.Itoa(*req.AudioStreamIndex))
+		}
+		if req.SubtitleStreamIndex != nil && *req.SubtitleStreamIndex >= 0 {
+			tcQuery.Set("SubtitleStreamIndex", strconv.Itoa(*req.SubtitleStreamIndex))
+		}
+		if req.StartTimeTicks > 0 {
+			tcQuery.Set("StartTimeTicks", strconv.FormatInt(req.StartTimeTicks, 10))
+		}
+		msDTO.TranscodingUrl = fmt.Sprintf("/Videos/%s/master.m3u8?%s", resolvedItem.ID, tcQuery.Encode())
+		msDTO.TranscodingSubProtocol = "hls"
+		msDTO.TranscodingContainer = "ts"
 	}
 
 	now := time.Now().UTC()
@@ -1326,12 +1428,16 @@ func (h *Handler) handleLiveStreamOpen(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	h.liveStreams[liveID] = &liveStreamEntry{
-		LiveStreamID:  liveID,
-		PlaySessionID: scopedPlaySessionID,
-		UserID:        callerUserID,
-		ItemID:        guid.Normalize(req.ItemId),
-		MediaSource:   msDTO,
-		CreatedAt:     now,
+		LiveStreamID:        liveID,
+		PlaySessionID:       scopedPlaySessionID,
+		UserID:              callerUserID,
+		ItemID:              guid.Normalize(req.ItemId),
+		MaxStreamingBitrate: effectiveBitrate,
+		StartTimeTicks:      req.StartTimeTicks,
+		AudioStreamIndex:    req.AudioStreamIndex,
+		SubtitleStreamIndex: req.SubtitleStreamIndex,
+		MediaSource:         msDTO,
+		CreatedAt:           now,
 	}
 	h.liveMu.Unlock()
 

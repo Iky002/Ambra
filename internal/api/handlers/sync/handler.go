@@ -1187,7 +1187,8 @@ func (h *Handler) handleUpdateJob(w http.ResponseWriter, r *http.Request) {
 					effBitrate = maxSyncBitrate
 				}
 			}
-			if callerUser != nil && !callerUser.IsAdmin && !callerUser.Policy.IsAdministrator {
+			cancellingJob := strings.EqualFold(strings.TrimSpace(req.Status), "Cancelled")
+			if !cancellingJob && callerUser != nil && !callerUser.IsAdmin && !callerUser.Policy.IsAdministrator {
 				if wantTC, _ := needsSyncTranscode(effQuality, effBitrate); wantTC {
 					if !callerUser.Policy.EnableSyncTranscoding {
 						h.mu.Unlock()
@@ -1259,13 +1260,37 @@ func (h *Handler) handleUpdateJob(w http.ResponseWriter, r *http.Request) {
 				h.state.Jobs[i].ItemLimit = *req.ItemLimit
 			}
 			if req.Status != "" {
-				h.state.Jobs[i].Status = req.Status
+				if strings.EqualFold(req.Status, "Cancelled") {
+					h.state.Jobs[i].Status = "Cancelled"
+				} else {
+					h.state.Jobs[i].Status = req.Status
+				}
 			}
 
 			var cancelItemIDs []string
 			var staleCachePaths []string
 			wake := false
-			if qualityOrBitrateChanged {
+			if strings.EqualFold(req.Status, "Cancelled") {
+				for j := range h.state.JobItems {
+					ji := &h.state.JobItems[j]
+					if ji.JobId != id {
+						continue
+					}
+					if ji.Status == "Converting" {
+						cancelItemIDs = append(cancelItemIDs, ji.Id)
+					}
+					if ji.Status != "Synced" && ji.Status != "Failed" && ji.Status != "Cancelled" && ji.Status != "Removing" {
+						if ji.OutputPath != "" {
+							staleCachePaths = append(staleCachePaths, ji.OutputPath)
+						}
+						ji.Status = "Cancelled"
+						ji.OutputPath = ""
+						ji.Transcoded = false
+						ji.Progress = 0
+						ji.ErrorMessage = ""
+					}
+				}
+			} else if qualityOrBitrateChanged {
 				for j := range h.state.JobItems {
 					ji := &h.state.JobItems[j]
 					if ji.JobId != id {
@@ -2111,6 +2136,7 @@ func (h *Handler) recomputeJobLocked(jobID string) {
 	converting := 0
 	queued := 0
 	failed := 0
+	cancelled := 0
 	for _, ji := range h.state.JobItems {
 		if ji.JobId == jobID {
 			total++
@@ -2123,19 +2149,30 @@ func (h *Handler) recomputeJobLocked(jobID string) {
 				queued++
 			case "Failed":
 				failed++
+			case "Cancelled":
+				cancelled++
 			}
 		}
 	}
 	for i := range h.state.Jobs {
 		if h.state.Jobs[i].Id == jobID {
+			wasCancelled := strings.EqualFold(strings.TrimSpace(h.state.Jobs[i].Status), "Cancelled")
 			h.state.Jobs[i].ItemCount = total
 			h.state.Jobs[i].DateLastModified = time.Now().UTC()
 			if total == 0 {
-				h.state.Jobs[i].Progress = 100
-				h.state.Jobs[i].Status = "Completed"
+				if wasCancelled {
+					h.state.Jobs[i].Status = "Cancelled"
+				} else {
+					h.state.Jobs[i].Progress = 100
+					h.state.Jobs[i].Status = "Completed"
+				}
 			} else {
 				h.state.Jobs[i].Progress = float64(synced) * 100.0 / float64(total)
 				switch {
+				case wasCancelled && converting == 0 && queued == 0:
+					h.state.Jobs[i].Status = "Cancelled"
+				case cancelled == total:
+					h.state.Jobs[i].Status = "Cancelled"
 				case synced == total:
 					h.state.Jobs[i].Status = "Completed"
 				case converting > 0:

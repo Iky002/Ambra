@@ -370,9 +370,18 @@ func (h *Handler) Disable2FA(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	pwOK := false
+	if requireCurrentPw && strings.TrimSpace(u.PasswordHash) != "" && req.CurrentPw != "" {
+		ok, vErr := auth.VerifyPassword(req.CurrentPw, u.PasswordHash)
+		if errors.Is(vErr, auth.ErrAuthBusy) {
+			h.refundLoginAttempt(ip, rateKey, now)
+			httpx.Error(w, http.StatusServiceUnavailable, "Authentication service is temporarily busy")
+			return
+		}
+		pwOK = vErr == nil && ok
+	}
+
 	h.twoFAMu.Lock()
-	hasPassword := strings.TrimSpace(u.PasswordHash) != ""
-	pwOK := hasPassword && verifyUserPassword(u, req.CurrentPw, "")
 	if requireCurrentPw && !pwOK {
 		code := strings.TrimSpace(req.Code)
 		if code == "" {

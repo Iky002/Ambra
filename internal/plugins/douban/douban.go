@@ -209,6 +209,10 @@ func (p *Provider) FetchMetadata(ctx context.Context, q plugins.MediaQuery) (*pl
 	if !snap.enabled {
 		return nil, nil
 	}
+	switch strings.ToLower(strings.TrimSpace(q.ItemType)) {
+	case "season", "episode":
+		return nil, nil
+	}
 
 	subjectID, err := p.resolveSubjectID(ctx, snap, q)
 	if err != nil || subjectID == "" {
@@ -227,6 +231,10 @@ func (p *Provider) FetchMetadata(ctx context.Context, q plugins.MediaQuery) (*pl
 func (p *Provider) FetchImages(ctx context.Context, q plugins.MediaQuery) ([]plugins.RemoteImageHit, error) {
 	snap := p.snapshot()
 	if !snap.enabled {
+		return nil, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(q.ItemType)) {
+	case "season", "episode":
 		return nil, nil
 	}
 
@@ -784,12 +792,7 @@ func (p *Provider) doGet(ctx context.Context, snap providerSnapshot, rawURL stri
 }
 
 func isTVQuery(q plugins.MediaQuery) bool {
-	switch strings.ToLower(strings.TrimSpace(q.ItemType)) {
-	case "series", "season", "episode":
-		return true
-	default:
-		return false
-	}
+	return strings.EqualFold(strings.TrimSpace(q.ItemType), "series")
 }
 
 func extractPremiereDate(pubdates []string) string {

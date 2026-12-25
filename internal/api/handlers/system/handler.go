@@ -780,8 +780,12 @@ func (h *Handler) applyConfigurationUpdate(w http.ResponseWriter, r *http.Reques
 		switch k {
 		case "PreferredMetadataLanguage", "MetadataCountryCode", "UICulture":
 			if s, ok := v.(string); ok {
-				extra[k] = strings.TrimSpace(s)
+				trimmed := strings.TrimSpace(s)
+				extra[k] = trimmed
 				extraDirty = true
+				if k == "MetadataCountryCode" {
+					tmdbChanged = true
+				}
 			}
 		default:
 			extra[k] = v
@@ -807,10 +811,27 @@ func (h *Handler) applyConfigurationUpdate(w http.ResponseWriter, r *http.Reques
 	httpx.NoContent(w)
 }
 
+func isValidNamedConfigKey(key string) bool {
+	if key == "" || len(key) > 64 {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
 func (h *Handler) GetNamedConfiguration(w http.ResponseWriter, r *http.Request) {
 	key := strings.ToLower(strings.TrimSpace(chi.URLParam(r, "Key")))
 	if key == "" {
 		httpx.Error(w, http.StatusBadRequest, "missing configuration key")
+		return
+	}
+	if !isValidNamedConfigKey(key) {
+		httpx.Error(w, http.StatusBadRequest, "invalid configuration key")
 		return
 	}
 	if h.userRepo != nil {
@@ -833,6 +854,10 @@ func (h *Handler) UpdateNamedConfiguration(w http.ResponseWriter, r *http.Reques
 	key := strings.ToLower(strings.TrimSpace(chi.URLParam(r, "Key")))
 	if key == "" {
 		httpx.Error(w, http.StatusBadRequest, "missing configuration key")
+		return
+	}
+	if !isValidNamedConfigKey(key) {
+		httpx.Error(w, http.StatusBadRequest, "invalid configuration key")
 		return
 	}
 	if key == "partial" {

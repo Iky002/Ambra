@@ -667,10 +667,17 @@ func TestDueRecordingJobsAndDVRIntegration(t *testing.T) {
 		t.Fatalf("expected 0 jobs on second poll, got %+v err=%v", jobs2, err)
 	}
 
-	// Verify InProgress persisted in SQLite
-	reloaded := New(st, cfg)
+	// Verify InProgress persisted in SQLite, and that reloading on startup reconciles orphaned InProgress -> New
+	var rawState string
+	if err := st.Reader.QueryRowContext(context.Background(), `SELECT value_json FROM server_config WHERE key = ?`, stateConfigKey).Scan(&rawState); err != nil {
+		t.Fatalf("read persisted livetv state: %v", err)
+	}
+	var persisted liveTVState
+	if err := json.Unmarshal([]byte(rawState), &persisted); err != nil {
+		t.Fatalf("unmarshal persisted livetv state: %v", err)
+	}
 	foundInProgress := false
-	for _, tm := range reloaded.state.Timers {
+	for _, tm := range persisted.Timers {
 		if tm.Id == dueTimer.Id && tm.Status == "InProgress" {
 			foundInProgress = true
 		}
@@ -679,7 +686,18 @@ func TestDueRecordingJobsAndDVRIntegration(t *testing.T) {
 		}
 	}
 	if !foundInProgress {
-		t.Fatalf("expected dueTimer to be persisted as InProgress")
+		t.Fatalf("expected dueTimer to be persisted as InProgress in SQLite")
+	}
+
+	reloaded := New(st, cfg)
+	recoveredToNew := false
+	for _, tm := range reloaded.state.Timers {
+		if tm.Id == dueTimer.Id && tm.Status == "New" {
+			recoveredToNew = true
+		}
+	}
+	if !recoveredToNew {
+		t.Fatalf("expected startup reload to reconcile orphaned in-window InProgress timer back to New")
 	}
 
 	// Start active recording on recorder, then DELETE timer -> must cancel active recording

@@ -405,10 +405,16 @@ func (h *Handler) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 	if autoApprove {
 		h.dispatchIfEnabled(r.Context(), req)
 		if req.Status != sqlite.RequestStatusApproved || req.DispatchTarget != "" || req.DispatchError != "" {
-			if err := h.store.UpdateMediaRequest(r.Context(), req); err != nil {
+			updated, err := h.store.UpdateMediaRequestIfStatus(r.Context(), req, []string{sqlite.RequestStatusApproved})
+			if err != nil {
 				slog.Error("requests: post-dispatch update failed", "error", err)
 				httpx.Error(w, http.StatusInternalServerError, "failed to update request after dispatch")
 				return
+			}
+			if !updated {
+				if latest, gErr := h.store.GetMediaRequest(r.Context(), req.ID); gErr == nil && latest != nil {
+					req = latest
+				}
 			}
 		}
 	}
@@ -418,7 +424,7 @@ func (h *Handler) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 			r.Context(),
 			"New Media Request",
 			fmt.Sprintf("%s requested %s (%s)", nonEmpty(caller.username, caller.userID), req.Title, req.MediaType),
-			"/requests",
+			"/admin/requests",
 		)
 	}
 
@@ -522,21 +528,31 @@ func (h *Handler) handleApproveRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.dispatchIfEnabled(r.Context(), req)
+	postUpdated := true
 	if req.Status != sqlite.RequestStatusApproved || req.DispatchTarget != "" || req.DispatchError != "" {
-		if err := h.store.UpdateMediaRequest(r.Context(), req); err != nil {
-			slog.Error("requests: approve post-dispatch update failed", "error", err)
+		var uErr error
+		postUpdated, uErr = h.store.UpdateMediaRequestIfStatus(r.Context(), req, []string{sqlite.RequestStatusApproved})
+		if uErr != nil {
+			slog.Error("requests: approve post-dispatch update failed", "error", uErr)
 			httpx.Error(w, http.StatusInternalServerError, "failed to update request")
 			return
 		}
+		if !postUpdated {
+			if latest, gErr := h.store.GetMediaRequest(r.Context(), req.ID); gErr == nil && latest != nil {
+				req = latest
+			}
+		}
 	}
 
-	msg := fmt.Sprintf("Your request for %s has been approved.", req.Title)
-	if req.Status == sqlite.RequestStatusProcessing {
-		msg = fmt.Sprintf("Your request for %s has been approved and sent to %s.", req.Title, req.DispatchTarget)
-	} else if req.Status == sqlite.RequestStatusFailed {
-		msg = fmt.Sprintf("Your request for %s was approved but dispatch failed: %s", req.Title, req.DispatchError)
+	if postUpdated {
+		msg := fmt.Sprintf("Your request for %s has been approved.", req.Title)
+		if req.Status == sqlite.RequestStatusProcessing {
+			msg = fmt.Sprintf("Your request for %s has been approved and sent to %s.", req.Title, req.DispatchTarget)
+		} else if req.Status == sqlite.RequestStatusFailed {
+			msg = fmt.Sprintf("Your request for %s was approved but dispatch failed: %s", req.Title, req.DispatchError)
+		}
+		h.notifyUserSafe(r.Context(), req.UserID, "Media Request Approved", msg, "/requests")
 	}
-	h.notifyUserSafe(r.Context(), req.UserID, "Media Request Approved", msg, "/requests")
 
 	httpx.JSON(w, http.StatusOK, map[string]any{
 		"request": req,
@@ -848,6 +864,7 @@ type DiscoverEntry struct {
 	Rating        float64 `json:"rating,omitempty"`
 	MediaType     string  `json:"media_type"`
 	Overview      string  `json:"overview,omitempty"`
+	PosterURL     string  `json:"poster_url,omitempty"`
 	TMDBID        string  `json:"tmdb_id,omitempty"`
 	IMDbID        string  `json:"imdb_id,omitempty"`
 	DoubanID      string  `json:"douban_id,omitempty"`
@@ -900,6 +917,7 @@ func (h *Handler) handleDiscover(w http.ResponseWriter, r *http.Request) {
 					Rating:        e.Rating,
 					MediaType:     mt,
 					Overview:      e.Overview,
+					PosterURL:     e.PosterURL,
 					TMDBID:        e.TMDBID,
 					IMDbID:        e.IMDbID,
 					DoubanID:      e.DoubanID,
@@ -1062,64 +1080,40 @@ func (h *Handler) buildLibraryIndexForPolicy(ctx context.Context, policy *dto.Us
 	if h.store == nil || h.store.Reader == nil {
 		return idx, nil
 	}
-	rows, err := h.store.Reader.QueryContext(ctx, `
-		SELECT id, COALESCE(library_id, ''), COALESCE(parent_id, ''), type, name, COALESCE(original_title, ''),
-		       COALESCE(production_year, 0), COALESCE(official_rating, ''), COALESCE(extra_json, '')
-		FROM items
-		WHERE type IN ('Movie', 'Series') AND extra_type = ''`)
+
+	conds := []string{`i.type IN ('Movie', 'Series')`, `i.extra_type = ''`}
+	var args []any
+	if policy != nil && !policy.IsAdministrator && h.repo != nil {
+		if !policy.EnableLiveTvAccess {
+			if _, lErr := h.repo.ListLibraries(ctx); lErr != nil {
+				return nil, lErr
+			}
+		}
+		allowedLibs := h.repo.AllowedLibraryIDsForPolicy(ctx, *policy)
+		polConds, polArgs, noLibs := h.repo.BuildLibraryAndPolicyWhere(ctx, "i", allowedLibs, *policy)
+		if noLibs {
+			return idx, nil
+		}
+		conds = append(conds, polConds...)
+		args = append(args, polArgs...)
+	}
+
+	querySQL := `
+		SELECT i.id, COALESCE(i.library_id, ''), COALESCE(i.parent_id, ''), i.type, i.name, COALESCE(i.original_title, ''),
+		       COALESCE(i.production_year, 0), COALESCE(i.official_rating, ''), COALESCE(i.extra_json, '')
+		FROM items i
+		WHERE ` + strings.Join(conds, " AND ")
+	rows, err := h.store.Reader.QueryContext(ctx, querySQL, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-
-	enforcePolicy := policy != nil && !policy.IsAdministrator && h.repo != nil
-	var allowedLibSet map[string]bool
-	var liveTVLibSet map[string]bool
-	needsItemPolicy := false
-	if enforcePolicy {
-		if !policy.EnableAllFolders {
-			allowedLibs := h.repo.AllowedLibraryIDsForPolicy(ctx, *policy)
-			allowedLibSet = make(map[string]bool, len(allowedLibs))
-			for _, lid := range allowedLibs {
-				if norm := guid.Normalize(lid); norm != "" {
-					allowedLibSet[norm] = true
-				}
-			}
-		}
-		if !policy.EnableLiveTvAccess {
-			libs, lErr := h.repo.ListLibraries(ctx)
-			if lErr != nil {
-				return nil, lErr
-			}
-			for _, lib := range libs {
-				if strings.EqualFold(strings.TrimSpace(lib.CollectionType), "livetv") {
-					if liveTVLibSet == nil {
-						liveTVLibSet = make(map[string]bool)
-					}
-					liveTVLibSet[guid.Normalize(lib.ID)] = true
-				}
-			}
-		}
-		needsItemPolicy = policy.MaxParentalRating != nil ||
-			len(policy.BlockedTags) > 0 ||
-			len(policy.BlockUnratedItems) > 0 ||
-			len(policy.AllowedTags) > 0
-	}
 
 	for rows.Next() {
 		var id, libID, parentID, itemType, name, origTitle, officialRating, extraJSON string
 		var year int
 		if err := rows.Scan(&id, &libID, &parentID, &itemType, &name, &origTitle, &year, &officialRating, &extraJSON); err != nil {
 			return nil, err
-		}
-		if enforcePolicy && libID != "" {
-			normLibID := guid.Normalize(libID)
-			if allowedLibSet != nil && !allowedLibSet[normLibID] {
-				continue
-			}
-			if liveTVLibSet != nil && liveTVLibSet[normLibID] {
-				continue
-			}
 		}
 		var extra sqlite.ItemExtra
 		if extraJSON != "" {
@@ -1134,15 +1128,6 @@ func (h *Handler) buildLibraryIndexForPolicy(ctx context.Context, policy *dto.Us
 			OriginalTitle:  origTitle,
 			OfficialRating: officialRating,
 			Extra:          extra,
-		}
-		if enforcePolicy && needsItemPolicy {
-			blocked, bErr := h.repo.IsItemBlockedByPolicy(ctx, rec, *policy)
-			if bErr != nil {
-				return nil, bErr
-			}
-			if blocked {
-				continue
-			}
 		}
 		idx.itemsByID[id] = rec
 

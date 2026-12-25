@@ -275,6 +275,8 @@ type queryFilters2Response struct {
 	OfficialRatings []string         `json:"OfficialRatings"`
 	Years           []int            `json:"Years"`
 	Studios         []dto.NameIdPair `json:"Studios"`
+	Codecs          []string         `json:"Codecs"`
+	VideoTypes      []string         `json:"VideoTypes"`
 }
 
 func (h *Handler) playlistViewerForRequest(r *http.Request) (string, bool) {
@@ -345,6 +347,40 @@ func (h *Handler) handleItemsFilters(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *Handler) listFilterValueNames(
+	ctx context.Context,
+	dimension, parentID string,
+	includeTypes []string,
+	allowed []string,
+	userPol dto.UserPolicy,
+	viewerUID string,
+	viewerIsAdmin bool,
+) ([]string, error) {
+	items, _, err := h.repo.ListFilterValuesForUser(
+		ctx,
+		h.serverID(),
+		dimension,
+		parentID,
+		includeTypes,
+		0,
+		maxCatalogQueryLimit,
+		allowed,
+		userPol,
+		viewerUID,
+		viewerIsAdmin,
+	)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(items))
+	for _, item := range items {
+		if name := strings.TrimSpace(item.Name); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
+
 func (h *Handler) handleItemsFilters2(w http.ResponseWriter, r *http.Request) {
 	q := httpx.ParseQuery(r)
 	if targetUID := q.Get("UserId"); targetUID != "" && !h.canAccessUserData(r, targetUID) {
@@ -352,6 +388,11 @@ func (h *Handler) handleItemsFilters2(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	userID := h.resolveUserID(r, q)
+	parentID := q.Get("ParentId")
+	includeTypes := q.List("IncludeItemTypes")
+	allowed := h.allowedLibrariesForRequest(r, userID)
+	userPol := h.userPolicyForRequest(r, userID)
+	viewerUID, viewerIsAdmin := h.playlistViewerForRequest(r)
 
 	res, err := h.repo.GetQueryFilters(r.Context(), h.buildQueryFiltersFilter(r, q, userID))
 	if err != nil {
@@ -359,12 +400,28 @@ func (h *Handler) handleItemsFilters2(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
+
+	codecs, err := h.listFilterValueNames(r.Context(), "VideoCodec", parentID, includeTypes, allowed, userPol, viewerUID, viewerIsAdmin)
+	if err != nil {
+		slog.Error("internal error in catalog handler", "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	videoTypes, err := h.listFilterValueNames(r.Context(), "ExtendedVideoType", parentID, includeTypes, allowed, userPol, viewerUID, viewerIsAdmin)
+	if err != nil {
+		slog.Error("internal error in catalog handler", "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+
 	httpx.JSON(w, http.StatusOK, queryFilters2Response{
 		Genres:          res.Genres,
 		Tags:            res.Tags,
 		OfficialRatings: res.OfficialRatings,
 		Years:           res.Years,
 		Studios:         res.Studios,
+		Codecs:          codecs,
+		VideoTypes:      videoTypes,
 	})
 }
 

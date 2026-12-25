@@ -51,6 +51,7 @@ type Provider struct {
 	apiKey        string
 	defaultAPIKey string
 	language      string
+	countryCode   string
 	baseURL       string
 	imageBaseURL  string
 	enabled       bool
@@ -65,6 +66,7 @@ type Provider struct {
 type providerConfig struct {
 	apiKey       string
 	language     string
+	countryCode  string
 	baseURL      string
 	imageBaseURL string
 	enabled      bool
@@ -82,6 +84,7 @@ func (p *Provider) snapshot() providerConfig {
 	return providerConfig{
 		apiKey:       apiKey,
 		language:     p.language,
+		countryCode:  p.countryCode,
 		baseURL:      p.baseURL,
 		imageBaseURL: p.imageBaseURL,
 		enabled:      p.enabled,
@@ -150,10 +153,24 @@ func (p *Provider) DefaultConfig() map[string]any {
 		"base_url":       p.baseURL,
 		"image_base_url": p.imageBaseURL,
 	}
+	if p.countryCode != "" {
+		out["country_code"] = p.countryCode
+	}
 	if p.apiKey != "" {
 		out["api_key"] = p.apiKey
 	}
 	return out
+}
+
+func normalizeCountryCode(raw string) string {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	if len(s) != 2 {
+		return ""
+	}
+	if s[0] < 'A' || s[0] > 'Z' || s[1] < 'A' || s[1] > 'Z' {
+		return ""
+	}
+	return s
 }
 
 func validateHTTPBaseURL(raw, currentValidated string, allowTestLoopback bool) (string, error) {
@@ -217,6 +234,7 @@ func (p *Provider) Configure(cfg map[string]any) error {
 
 	nextAPIKey := p.apiKey
 	nextLanguage := p.language
+	nextCountryCode := p.countryCode
 	nextBaseURL := p.baseURL
 	nextImageBaseURL := p.imageBaseURL
 	nextEnabled := p.enabled
@@ -234,6 +252,12 @@ func (p *Provider) Configure(cfg map[string]any) error {
 		nextLanguage = v
 	} else if v, ok := cfg["Language"].(string); ok && v != "" {
 		nextLanguage = v
+	}
+	for _, k := range []string{"country_code", "CountryCode"} {
+		if v, ok := cfg[k].(string); ok {
+			nextCountryCode = normalizeCountryCode(v)
+			break
+		}
 	}
 	for _, k := range []string{"base_url", "BaseUrl", "BaseURL"} {
 		if v, ok := cfg[k].(string); ok {
@@ -289,6 +313,7 @@ func (p *Provider) Configure(cfg map[string]any) error {
 
 	p.apiKey = nextAPIKey
 	p.language = nextLanguage
+	p.countryCode = nextCountryCode
 	p.baseURL = nextBaseURL
 	p.imageBaseURL = nextImageBaseURL
 	p.enabled = nextEnabled
@@ -543,7 +568,7 @@ func (p *Provider) fetchMovie(ctx context.Context, q plugins.MediaQuery, lang st
 		Tagline:         detail.Tagline,
 		PremiereDate:    detail.ReleaseDate,
 		CommunityRating: detail.VoteAverage,
-		OfficialRating:  extractMovieCertification(detail.ReleaseDates.Results, lang),
+		OfficialRating:  extractMovieCertification(detail.ReleaseDates.Results, lang, snap.countryCode),
 		ProviderIDs:     map[string]string{"tmdb": strconv.Itoa(detail.ID)},
 	}
 	if logoPath := pickBestLogoPath(detail.Images.Logos, lang); logoPath != "" {
@@ -688,7 +713,7 @@ func (p *Provider) fetchSeries(ctx context.Context, q plugins.MediaQuery, lang s
 		Tagline:         detail.Tagline,
 		PremiereDate:    detail.FirstAirDate,
 		CommunityRating: detail.VoteAverage,
-		OfficialRating:  extractSeriesContentRating(detail.ContentRatings.Results, lang),
+		OfficialRating:  extractSeriesContentRating(detail.ContentRatings.Results, lang, snap.countryCode),
 		ProviderIDs:     map[string]string{"tmdb": strconv.Itoa(detail.ID)},
 	}
 	if logoPath := pickBestLogoPath(detail.Images.Logos, lang); logoPath != "" {
@@ -1176,7 +1201,34 @@ func pickBestLogoPath(logos []tmdbLogoEntry, lang string) string {
 	return bestPath
 }
 
-func extractMovieCertification(results []tmdbReleaseDateCountry, lang string) string {
+func buildCertificationRegionOrder(lang, preferredCountry string) []string {
+	var order []string
+	add := func(r string) {
+		r = strings.ToUpper(strings.TrimSpace(r))
+		if r == "" {
+			return
+		}
+		for _, existing := range order {
+			if existing == r {
+				return
+			}
+		}
+		order = append(order, r)
+	}
+	if preferredCountry != "" {
+		add(preferredCountry)
+		add("US")
+		add("CN")
+		add(preferredRegionCode(lang))
+	} else {
+		add(preferredRegionCode(lang))
+		add("US")
+		add("CN")
+	}
+	return order
+}
+
+func extractMovieCertification(results []tmdbReleaseDateCountry, lang, preferredCountry string) string {
 	if len(results) == 0 {
 		return ""
 	}
@@ -1196,13 +1248,10 @@ func extractMovieCertification(results []tmdbReleaseDateCountry, lang string) st
 		}
 		return ""
 	}
-	if reg := preferredRegionCode(lang); reg != "" {
+	for _, reg := range buildCertificationRegionOrder(lang, preferredCountry) {
 		if cert := findRegion(reg); cert != "" {
 			return cert
 		}
-	}
-	if cert := findRegion("US"); cert != "" {
-		return cert
 	}
 	for _, r := range results {
 		for _, rd := range r.ReleaseDates {
@@ -1214,7 +1263,7 @@ func extractMovieCertification(results []tmdbReleaseDateCountry, lang string) st
 	return ""
 }
 
-func extractSeriesContentRating(results []tmdbContentRating, lang string) string {
+func extractSeriesContentRating(results []tmdbContentRating, lang, preferredCountry string) string {
 	if len(results) == 0 {
 		return ""
 	}
@@ -1231,13 +1280,10 @@ func extractSeriesContentRating(results []tmdbContentRating, lang string) string
 		}
 		return ""
 	}
-	if reg := preferredRegionCode(lang); reg != "" {
+	for _, reg := range buildCertificationRegionOrder(lang, preferredCountry) {
 		if rating := findRegion(reg); rating != "" {
 			return rating
 		}
-	}
-	if rating := findRegion("US"); rating != "" {
-		return rating
 	}
 	for _, r := range results {
 		if rating := strings.TrimSpace(r.Rating); rating != "" {

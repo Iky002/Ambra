@@ -909,6 +909,23 @@ func (s *Service) Close() {
 	s.bgWG.Wait()
 }
 
+// SyncAsync triggers a single background SyncAndApply tracked by the service's
+// lifecycle context and WaitGroup so Close() cancels and waits for it cleanly.
+func (s *Service) SyncAsync(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	runCtx, releaseCtx, ok := s.deriveBackgroundCtx(ctx)
+	if !ok {
+		return
+	}
+	go func() {
+		defer s.bgWG.Done()
+		defer releaseCtx()
+		_, _ = s.SyncAndApply(runCtx)
+	}()
+}
+
 // SyncIfStaleAsync runs a single delayed startup sync in the background if any
 // cached ranking chart is missing or older than maxAge (defaulting to
 // SyncInterval / 24h). Unlike StartPeriodicSync, it does not start a recurring

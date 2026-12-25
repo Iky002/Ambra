@@ -235,9 +235,9 @@ func verifyOIDCIDTokenNonce(idToken, expectedNonce string) error {
 	return nil
 }
 
-func (h *Handler) createUniqueOIDCUser(ctx context.Context, candidates []string, randomPw string) (*sqlite.UserRecord, error) {
+func (h *Handler) createUniqueOIDCUserWithHash(ctx context.Context, candidates []string, passwordHash string) (*sqlite.UserRecord, error) {
 	for _, cand := range candidates {
-		u, err := h.authSvc.CreateUser(ctx, cand, randomPw, false)
+		u, err := h.authSvc.CreateUserWithPasswordHash(ctx, cand, passwordHash, false)
 		if err == nil {
 			return u, nil
 		}
@@ -254,7 +254,7 @@ func (h *Handler) createUniqueOIDCUser(ctx context.Context, candidates []string,
 		if len(suffix) > 6 {
 			suffix = suffix[:6]
 		}
-		u, err := h.authSvc.CreateUser(ctx, base+"_"+suffix, randomPw, false)
+		u, err := h.authSvc.CreateUserWithPasswordHash(ctx, base+"_"+suffix, passwordHash, false)
 		if err == nil {
 			return u, nil
 		}
@@ -633,43 +633,70 @@ func (h *Handler) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	h.oidcMu.Unlock()
 
 	if matchedUser == nil {
 		if !cfg.AutoCreateUser {
-			h.oidcMu.Unlock()
 			httpx.Error(w, http.StatusForbidden, "User account is not linked to OIDC and auto-creation is disabled")
 			return
 		}
 		candidates := auth.OIDCCandidateUsernames(userInfo)
 		if len(candidates) == 0 {
-			h.oidcMu.Unlock()
 			httpx.Error(w, http.StatusBadGateway, "OIDC userinfo missing usable username claim")
 			return
 		}
 		randomPw, pwErr := auth.GenerateToken()
 		if pwErr != nil {
-			h.oidcMu.Unlock()
 			httpx.Error(w, http.StatusInternalServerError, "failed to generate password for new OIDC user")
 			return
 		}
-		created, createErr := h.createUniqueOIDCUser(r.Context(), candidates, randomPw)
-		if createErr != nil {
-			h.oidcMu.Unlock()
+		pwHash, hashErr := auth.HashPassword(randomPw)
+		if hashErr != nil {
+			if errors.Is(hashErr, auth.ErrAuthBusy) {
+				httpx.Error(w, http.StatusServiceUnavailable, "Authentication service is temporarily busy")
+				return
+			}
 			httpx.Error(w, http.StatusInternalServerError, "failed to auto-create OIDC user")
 			return
 		}
-		bindings[bindingKey] = created.ID
-		if saveErr := h.saveOIDCBindingsLocked(r.Context(), bindings); saveErr != nil {
-			delCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = h.userRepo.DeleteUser(delCtx, created.ID)
-			cancel()
+
+		h.oidcMu.Lock()
+		bindings, bindErr = h.loadOIDCBindingsLocked(r.Context())
+		if bindErr != nil {
 			h.oidcMu.Unlock()
-			httpx.Error(w, http.StatusInternalServerError, "failed to persist OIDC user binding")
+			httpx.Error(w, http.StatusInternalServerError, "failed to load OIDC user bindings")
 			return
 		}
-		matchedUser = created
+		if boundUserID, exists := bindings[bindingKey]; exists && strings.TrimSpace(boundUserID) != "" {
+			u, lookupErr := h.userRepo.GetUserByID(r.Context(), boundUserID)
+			if lookupErr == nil && u != nil {
+				matchedUser = u
+			} else if !errors.Is(lookupErr, sqlite.ErrNotFound) {
+				h.oidcMu.Unlock()
+				httpx.Error(w, http.StatusInternalServerError, "failed to look up bound OIDC user")
+				return
+			}
+		}
+		if matchedUser == nil {
+			created, createErr := h.createUniqueOIDCUserWithHash(r.Context(), candidates, pwHash)
+			if createErr != nil {
+				h.oidcMu.Unlock()
+				httpx.Error(w, http.StatusInternalServerError, "failed to auto-create OIDC user")
+				return
+			}
+			bindings[bindingKey] = created.ID
+			if saveErr := h.saveOIDCBindingsLocked(r.Context(), bindings); saveErr != nil {
+				delCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = h.userRepo.DeleteUser(delCtx, created.ID)
+				cancel()
+				h.oidcMu.Unlock()
+				httpx.Error(w, http.StatusInternalServerError, "failed to persist OIDC user binding")
+				return
+			}
+			matchedUser = created
+		}
+		h.oidcMu.Unlock()
 	}
-	h.oidcMu.Unlock()
 
 	if matchedUser.IsDisabled || matchedUser.Policy.IsDisabled {
 		httpx.Error(w, http.StatusForbidden, "User account is disabled")

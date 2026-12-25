@@ -1193,6 +1193,10 @@ func (h *Handler) handleSubtitle(w http.ResponseWriter, r *http.Request) {
 			httpx.Error(w, http.StatusNotFound, "subtitle stream not found")
 			return
 		}
+		if h.transcodeMgr != nil && !h.transcodeMgr.EncodingOptionsSnapshot().EnableSubtitleExtraction {
+			httpx.Error(w, http.StatusNotFound, "on-the-fly subtitle extraction is disabled")
+			return
+		}
 		mediaPath := sourcePath
 		if mediaPath == "" {
 			mediaPath, _ = h.resolveMediaPath(r.Context(), itemID, sourceID)
@@ -1207,6 +1211,52 @@ func (h *Handler) handleSubtitle(w http.ResponseWriter, r *http.Request) {
 			slog.Error("failed to resolve strm for subtitle extraction", "item_id", itemID, "error", err)
 			httpx.Error(w, http.StatusBadGateway, "failed to resolve strm stream")
 			return
+		}
+		if !isHTTPURL(mediaPath) {
+			realPath, evalErr := filepath.EvalSymlinks(mediaPath)
+			if evalErr != nil {
+				if errors.Is(evalErr, os.ErrPermission) {
+					logAndWritePermissionDenied(w, mediaPath, evalErr)
+					return
+				}
+				if os.IsNotExist(evalErr) {
+					httpx.Error(w, http.StatusNotFound, "media file missing on disk")
+					return
+				}
+				httpx.Error(w, http.StatusForbidden, "media file path is not accessible")
+				return
+			}
+			realPath = filepath.Clean(realPath)
+			if strings.EqualFold(filepath.Ext(realPath), ".strm") {
+				httpx.Error(w, http.StatusForbidden, "invalid media file path")
+				return
+			}
+			if !h.isPathWithinRegisteredLibraries(r.Context(), realPath) {
+				httpx.Error(w, http.StatusForbidden, "media file path is outside registered libraries")
+				return
+			}
+			preStat, stErr := os.Stat(realPath)
+			if stErr != nil {
+				if errors.Is(stErr, os.ErrPermission) {
+					logAndWritePermissionDenied(w, mediaPath, stErr)
+					return
+				}
+				if os.IsNotExist(stErr) {
+					httpx.Error(w, http.StatusNotFound, "media file missing on disk")
+					return
+				}
+				httpx.Error(w, http.StatusInternalServerError, "failed to read media file")
+				return
+			}
+			if preStat.IsDir() {
+				httpx.Error(w, http.StatusNotFound, "media file missing on disk")
+				return
+			}
+			if !preStat.Mode().IsRegular() {
+				httpx.Error(w, http.StatusForbidden, "media file is not a regular file")
+				return
+			}
+			mediaPath = realPath
 		}
 		extractExt := targetFormat
 		if extractExt == "" {

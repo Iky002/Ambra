@@ -190,9 +190,7 @@ func (b *Broadcaster) BuildMSearchResponse(st string) []byte {
 	return buf.Bytes()
 }
 
-// ParseMSearch parses an incoming UDP packet and reports whether it is a valid
-// UPnP M-SEARCH request matching a DLNA MediaServer target.
-func ParseMSearch(data []byte) (*MSearchRequest, bool) {
+func parseRawMSearch(data []byte) (*MSearchRequest, bool) {
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	if !scanner.Scan() {
 		return nil, false
@@ -229,6 +227,19 @@ func ParseMSearch(data []byte) (*MSearchRequest, bool) {
 	}
 
 	if !strings.EqualFold(strings.Trim(req.Man, `"`), "ssdp:discover") {
+		return nil, false
+	}
+	if req.ST == "" {
+		return nil, false
+	}
+	return req, true
+}
+
+// ParseMSearch parses an incoming UDP packet and reports whether it is a valid
+// UPnP M-SEARCH request matching a DLNA MediaServer target.
+func ParseMSearch(data []byte) (*MSearchRequest, bool) {
+	req, ok := parseRawMSearch(data)
+	if !ok {
 		return nil, false
 	}
 	if !IsMatchingTarget(req.ST) {
@@ -385,8 +396,13 @@ func (b *Broadcaster) allowRemoteIP(remote *net.UDPAddr, now time.Time) bool {
 }
 
 func (b *Broadcaster) handlePacket(conn *net.UDPConn, remote *net.UDPAddr, data []byte) {
-	req, ok := ParseMSearch(data)
+	req, ok := parseRawMSearch(data)
 	if !ok {
+		return
+	}
+	uuidTarget := "uuid:" + b.cfg.ServerID
+	isUUIDTarget := strings.EqualFold(req.ST, uuidTarget)
+	if !IsMatchingTarget(req.ST) && !isUUIDTarget {
 		return
 	}
 	if !b.allowRemoteIP(remote, time.Now()) {
@@ -396,6 +412,10 @@ func (b *Broadcaster) handlePacket(conn *net.UDPConn, remote *net.UDPAddr, data 
 		for _, target := range b.NotificationTargets() {
 			_, _ = conn.WriteToUDP(b.BuildMSearchResponse(target), remote)
 		}
+		return
+	}
+	if isUUIDTarget {
+		_, _ = conn.WriteToUDP(b.BuildMSearchResponse(uuidTarget), remote)
 		return
 	}
 	_, _ = conn.WriteToUDP(b.BuildMSearchResponse(req.ST), remote)

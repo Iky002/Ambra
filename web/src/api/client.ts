@@ -161,7 +161,7 @@ export function buildEmbyAuthHeader(token?: string): string {
     'Client="Ambra Web"',
     'Device="Web Browser"',
     `DeviceId="${deviceId}"`,
-    'Version="0.19.9"',
+    'Version="0.19.10"',
   ]
   if (token) {
     parts.push(`Token="${token}"`)
@@ -506,8 +506,8 @@ export const api = {
     if (params.isHD !== undefined) q.set('IsHD', String(params.isHD))
     if (params.isHDR !== undefined) q.set('IsHDR', String(params.isHDR))
     if (params.videoTypes) q.set('VideoTypes', params.videoTypes)
-    if (params.videoCodecs) q.set('VideoCodecs', params.videoCodecs)
-    if (params.codecs) q.set('Codecs', params.codecs)
+    const videoCodecs = [params.videoCodecs, params.codecs].filter(Boolean).join(',')
+    if (videoCodecs) q.set('VideoCodecs', videoCodecs)
     if (params.officialRatings) q.set('OfficialRatings', params.officialRatings)
     if (params.hasSubtitles !== undefined) q.set('HasSubtitles', String(params.hasSubtitles))
     if (params.isLiked !== undefined) q.set('IsLiked', String(params.isLiked))
@@ -781,6 +781,22 @@ export const api = {
       `/emby/Users/${encodeURIComponent(userId)}/PlayedItems/${encodeURIComponent(itemId)}`,
       { method: isPlayed ? 'DELETE' : 'POST' },
     ),
+
+  updateUserItemRating: (itemId: string, likes: boolean | null, userId?: string) => {
+    const resolvedUserId = userId || getStoredAuth()?.userId
+    if (!resolvedUserId) {
+      return Promise.reject(
+        new ApiError(401, translateForLocale(getActiveLocale(), 'api.error.notAuthenticated')),
+      )
+    }
+    const basePath = `/emby/Users/${encodeURIComponent(resolvedUserId)}/Items/${encodeURIComponent(itemId)}/Rating`
+    if (likes === null) {
+      return embyFetch<UserItemDataDto>(basePath, { method: 'DELETE' })
+    }
+    return embyFetch<UserItemDataDto>(`${basePath}?Likes=${likes ? 'true' : 'false'}`, {
+      method: 'POST',
+    })
+  },
 
   /**
    * 请求播放信息。
@@ -2654,10 +2670,81 @@ function stripApiKeyFromPath(rawUrl: string): string {
   }
 }
 
+function inferDemoDownloadFilename(rawUrl: string, fallbackFilename?: string): string {
+  if (fallbackFilename && fallbackFilename.trim()) {
+    return fallbackFilename.trim()
+  }
+  try {
+    const parsed = new URL(rawUrl, 'http://localhost')
+    const segments = parsed.pathname.split('/').filter(Boolean)
+    const last = segments[segments.length - 1]
+    if (last && last !== 'Download' && last !== 'File') {
+      return decodeURIComponent(last)
+    }
+    const itemSegment = segments.length >= 2 ? segments[segments.length - 2] : 'ambra-demo'
+    return `${decodeURIComponent(itemSegment)}.txt`
+  } catch {
+    return 'ambra-demo-file.txt'
+  }
+}
+
+function createDemoSyntheticBlob(rawUrl: string, filename: string): Blob {
+  const cleanPath = stripApiKeyFromPath(rawUrl)
+  const lower = filename.toLowerCase()
+  if (lower.endsWith('.json')) {
+    return new Blob([JSON.stringify({ demo: true, filename, source: cleanPath }, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    })
+  }
+  if (lower.endsWith('.m3u') || lower.endsWith('.m3u8')) {
+    return new Blob(
+      ['#EXTM3U\n#EXTINF:-1,Ambra Demo Stream\nhttps://example.invalid/demo.m3u8\n'],
+      { type: 'application/x-mpegurl;charset=utf-8' },
+    )
+  }
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) {
+    const safeName = filename
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;')
+    return new Blob(
+      [
+        `<!doctype html><html><head><meta charset="utf-8"><title>${safeName}</title></head><body><h1>Ambra Demo Preview</h1><p>${safeName}</p></body></html>`,
+      ],
+      { type: 'text/html;charset=utf-8' },
+    )
+  }
+  return new Blob(
+    [`Ambra Demo Mode synthetic file\nFilename: ${filename}\nSource: ${cleanPath}\n`],
+    { type: 'text/plain;charset=utf-8' },
+  )
+}
+
 export async function downloadAuthenticatedFile(
   rawUrl: string,
   fallbackFilename?: string,
 ): Promise<void> {
+  if (isDemoMode()) {
+    const filename = inferDemoDownloadFilename(rawUrl, fallbackFilename)
+    const blob = createDemoSyntheticBlob(rawUrl, filename)
+    const objectUrl = URL.createObjectURL(blob)
+    try {
+      const anchor = document.createElement('a')
+      anchor.href = objectUrl
+      anchor.download = filename
+      document.body.appendChild(anchor)
+      anchor.click()
+      document.body.removeChild(anchor)
+    } finally {
+      window.setTimeout(() => {
+        URL.revokeObjectURL(objectUrl)
+      }, 1000)
+    }
+    return
+  }
+
   const cleanUrl = stripApiKeyFromPath(rawUrl)
   const auth = getStoredAuth()
   const headers = new Headers()
@@ -2689,6 +2776,24 @@ export async function downloadAuthenticatedFile(
 }
 
 export function triggerNativeDownload(rawUrl: string, filename?: string): void {
+  if (isDemoMode()) {
+    const demoFilename = inferDemoDownloadFilename(rawUrl, filename)
+    const blob = createDemoSyntheticBlob(rawUrl, demoFilename)
+    const objectUrl = URL.createObjectURL(blob)
+    try {
+      const anchor = document.createElement('a')
+      anchor.href = objectUrl
+      anchor.download = demoFilename
+      anchor.rel = 'noopener noreferrer'
+      anchor.click()
+    } finally {
+      window.setTimeout(() => {
+        URL.revokeObjectURL(objectUrl)
+      }, 1000)
+    }
+    return
+  }
+
   const authenticatedUrl = resolveApiUrl(stripApiKeyFromPath(rawUrl))
   const anchor = document.createElement('a')
   anchor.href = authenticatedUrl
@@ -2713,6 +2818,19 @@ export async function openAuthenticatedFileInNewTab(
 
   let objectUrl: string | null = null
   try {
+    if (isDemoMode()) {
+      const demoFilename = inferDemoDownloadFilename(rawUrl)
+      const blob = createDemoSyntheticBlob(rawUrl, demoFilename)
+      objectUrl = URL.createObjectURL(blob)
+      const targetUrl = hashFragment ? `${objectUrl}${hashFragment}` : objectUrl
+      popup.location.replace(targetUrl)
+      const urlToRevoke = objectUrl
+      window.setTimeout(() => {
+        URL.revokeObjectURL(urlToRevoke)
+      }, 60_000)
+      return
+    }
+
     const cleanUrl = stripApiKeyFromPath(rawUrl)
     const auth = getStoredAuth()
     const headers = new Headers()

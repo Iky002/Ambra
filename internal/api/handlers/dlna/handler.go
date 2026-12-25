@@ -1981,9 +1981,13 @@ func (h *Handler) handleEventSubscribe(service string) http.HandlerFunc {
 		subscriberAddr, hasSubscriberAddr := normalizeDLNAClientAddr(rawClientIP)
 		now := time.Now().UTC()
 
-		h.mu.Lock()
-		defer h.mu.Unlock()
+		var (
+			initNotifySub    *eventSubscription
+			initNotifyUID    uint32
+			initNotifyClient *http.Client
+		)
 
+		h.mu.Lock()
 		// Prune expired subscriptions before checking maxDLNASubscriptions or processing renewal.
 		for k, sub := range h.subscriptions {
 			if now.After(sub.ExpiresAt) || sub.ExpiresAt.Equal(now) {
@@ -1995,10 +1999,12 @@ func (h *Handler) handleEventSubscribe(service string) http.HandlerFunc {
 			// Renewal request
 			sub, ok := h.subscriptions[sid]
 			if !ok || sub.Service != service || !(sub.ClientIP == "" || clientIP == "" || sub.ClientIP == clientIP) {
+				h.mu.Unlock()
 				http.Error(w, "subscription not found", http.StatusPreconditionFailed)
 				return
 			}
 			if sub.SubscriberIP != "" && hasSubscriberAddr && sub.SubscriberIP != subscriberAddr.String() {
+				h.mu.Unlock()
 				http.Error(w, "subscription not found", http.StatusPreconditionFailed)
 				return
 			}
@@ -2008,14 +2014,17 @@ func (h *Handler) handleEventSubscribe(service string) http.HandlerFunc {
 			// Initial subscription
 			callback := strings.TrimSpace(r.Header.Get("CALLBACK"))
 			if !hasSubscriberAddr {
+				h.mu.Unlock()
 				http.Error(w, "invalid subscriber client ip", http.StatusPreconditionFailed)
 				return
 			}
 			if _, ok := h.parseCallbackURLsForSubscriber(callback, subscriberAddr); !ok {
+				h.mu.Unlock()
 				http.Error(w, "invalid or missing CALLBACK header", http.StatusPreconditionFailed)
 				return
 			}
 			if len(h.subscriptions) >= maxDLNASubscriptions {
+				h.mu.Unlock()
 				http.Error(w, "too many active subscriptions", http.StatusServiceUnavailable)
 				return
 			}
@@ -2027,12 +2036,13 @@ func (h *Handler) handleEventSubscribe(service string) http.HandlerFunc {
 					}
 				}
 				if ipCount >= maxDLNASubscriptionsPerIP {
+					h.mu.Unlock()
 					http.Error(w, "too many active subscriptions for this ip", http.StatusTooManyRequests)
 					return
 				}
 			}
 			sid = "uuid:" + guid.New()
-			h.subscriptions[sid] = eventSubscription{
+			newSub := eventSubscription{
 				SID:          sid,
 				Service:      service,
 				UUID:         uuid,
@@ -2041,13 +2051,27 @@ func (h *Handler) handleEventSubscribe(service string) http.HandlerFunc {
 				SubscriberIP: subscriberAddr.String(),
 				ExpiresAt:    now.Add(time.Duration(timeoutSec) * time.Second),
 			}
+			if service == "contentdirectory" {
+				initialCopy := newSub
+				initialCopy.Seq = 0
+				newSub.Seq = 1
+				initNotifySub = &initialCopy
+				initNotifyUID = h.systemUpdate
+				initNotifyClient = h.notifyClient
+			}
+			h.subscriptions[sid] = newSub
 		}
+		h.mu.Unlock()
 
 		w.Header().Set("SID", sid)
 		w.Header().Set("TIMEOUT", fmt.Sprintf("Second-%d", timeoutSec))
 		w.Header().Set("SERVER", defaultServerHeader)
 		w.Header().Set("DATE", now.Format(http.TimeFormat))
 		w.WriteHeader(http.StatusOK)
+
+		if initNotifySub != nil {
+			h.dispatchContentDirectoryNotify(initNotifyClient, initNotifyUID, []eventSubscription{*initNotifySub})
+		}
 	}
 }
 
@@ -2107,57 +2131,64 @@ func (h *Handler) BumpSystemUpdate() uint32 {
 	h.mu.Unlock()
 
 	if len(targets) > 0 {
-		if client == nil {
-			client = h.newCallbackClient(3 * time.Second)
-		}
-		payload := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>`+"\n"+
-			`<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0">`+"\n"+
-			`  <e:property><SystemUpdateID>%d</SystemUpdateID></e:property>`+"\n"+
-			`</e:propertyset>`, newID)
-		for _, sub := range targets {
-			var (
-				cbURLs []string
-				ok     bool
-			)
-			if subAddr, hasAddr := normalizeDLNAClientAddr(sub.SubscriberIP); hasAddr {
-				cbURLs, ok = h.parseCallbackURLsForSubscriber(sub.Callback, subAddr)
-			} else {
-				cbURLs, ok = h.parseCallbackURLsForHandler(sub.Callback)
-			}
-			if !ok || len(cbURLs) == 0 {
-				continue
-			}
-			targetURL := cbURLs[0]
-			subCopy := sub
-			go func() {
-				if h.notifySem != nil {
-					select {
-					case h.notifySem <- struct{}{}:
-						defer func() { <-h.notifySem }()
-					default:
-						return
-					}
-				}
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				defer cancel()
-				req, err := http.NewRequestWithContext(ctx, "NOTIFY", targetURL, strings.NewReader(payload))
-				if err != nil {
-					return
-				}
-				req.Header.Set("CONTENT-TYPE", `text/xml; charset="utf-8"`)
-				req.Header.Set("NT", "upnp:event")
-				req.Header.Set("NTS", "upnp:propchange")
-				req.Header.Set("SID", subCopy.SID)
-				req.Header.Set("SEQ", strconv.FormatUint(uint64(subCopy.Seq), 10))
-				resp, err := client.Do(req)
-				if err == nil && resp != nil {
-					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-					_ = resp.Body.Close()
-				}
-			}()
-		}
+		h.dispatchContentDirectoryNotify(client, newID, targets)
 	}
 	return newID
+}
+
+func (h *Handler) dispatchContentDirectoryNotify(client *http.Client, systemUpdateID uint32, targets []eventSubscription) {
+	if len(targets) == 0 {
+		return
+	}
+	if client == nil {
+		client = h.newCallbackClient(3 * time.Second)
+	}
+	payload := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>`+"\n"+
+		`<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0">`+"\n"+
+		`  <e:property><SystemUpdateID>%d</SystemUpdateID></e:property>`+"\n"+
+		`</e:propertyset>`, systemUpdateID)
+	for _, sub := range targets {
+		var (
+			cbURLs []string
+			ok     bool
+		)
+		if subAddr, hasAddr := normalizeDLNAClientAddr(sub.SubscriberIP); hasAddr {
+			cbURLs, ok = h.parseCallbackURLsForSubscriber(sub.Callback, subAddr)
+		} else {
+			cbURLs, ok = h.parseCallbackURLsForHandler(sub.Callback)
+		}
+		if !ok || len(cbURLs) == 0 {
+			continue
+		}
+		targetURL := cbURLs[0]
+		subCopy := sub
+		go func() {
+			if h.notifySem != nil {
+				select {
+				case h.notifySem <- struct{}{}:
+					defer func() { <-h.notifySem }()
+				default:
+					return
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, "NOTIFY", targetURL, strings.NewReader(payload))
+			if err != nil {
+				return
+			}
+			req.Header.Set("CONTENT-TYPE", `text/xml; charset="utf-8"`)
+			req.Header.Set("NT", "upnp:event")
+			req.Header.Set("NTS", "upnp:propchange")
+			req.Header.Set("SID", subCopy.SID)
+			req.Header.Set("SEQ", strconv.FormatUint(uint64(subCopy.Seq), 10))
+			resp, err := client.Do(req)
+			if err == nil && resp != nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+			}
+		}()
+	}
 }
 
 func parseTimeoutHeader(raw string) int {

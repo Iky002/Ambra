@@ -221,6 +221,25 @@ func (h *Handler) effectiveTMDBBaseURL() string {
 	return "https://api.themoviedb.org/3"
 }
 
+func (h *Handler) effectiveMetadataCountryCode() string {
+	if h.userRepo == nil {
+		return ""
+	}
+	h.extraConfigMu.Lock()
+	extra := h.loadExtraConfigLocked(context.Background())
+	h.extraConfigMu.Unlock()
+	if v, ok := extra["MetadataCountryCode"].(string); ok {
+		return strings.ToUpper(strings.TrimSpace(v))
+	}
+	return ""
+}
+
+// SyncTMDBPlugin synchronizes the live built-in TMDB plugin and persisted plugin
+// configuration from current server config and extended metadata settings.
+func (h *Handler) SyncTMDBPlugin() {
+	h.syncTMDBPlugin()
+}
+
 func (h *Handler) syncTMDBPlugin() {
 	if h.cfg == nil {
 		return
@@ -228,12 +247,14 @@ func (h *Handler) syncTMDBPlugin() {
 	snap := h.cfg.Snapshot()
 	apiKey := snap.TMDBApiKey
 	lang := snap.TMDBLanguage
+	countryCode := h.effectiveMetadataCountryCode()
 	envOverridden := h.cfg.IsTMDBKeyEnvOverridden()
 	effBaseURL := h.effectiveTMDBBaseURL()
 	if h.registry != nil {
 		if p, ok := h.registry.Get(tmdbPluginID); ok {
 			cfgMap := map[string]any{
-				"language": lang,
+				"language":     lang,
+				"country_code": countryCode,
 			}
 			if !envOverridden || isDefaultTMDBBaseURL(effBaseURL) {
 				cfgMap["api_key"] = apiKey
@@ -242,7 +263,8 @@ func (h *Handler) syncTMDBPlugin() {
 		}
 	}
 	updates := map[string]any{
-		"language": lang,
+		"language":     lang,
+		"country_code": countryCode,
 	}
 	if !envOverridden {
 		updates["api_key"] = apiKey
@@ -368,14 +390,16 @@ func (h *Handler) SetupAdmin(w http.ResponseWriter, r *http.Request) {
 			httpx.Error(w, http.StatusInternalServerError, "failed to save configuration")
 			return
 		}
+		countryChanged := false
 		if country := strings.TrimSpace(req.Country); country != "" && h.userRepo != nil {
 			h.extraConfigMu.Lock()
 			extra := h.loadExtraConfigLocked(r.Context())
 			extra["MetadataCountryCode"] = strings.ToUpper(country)
 			_ = h.saveExtraConfigLocked(r.Context(), extra)
 			h.extraConfigMu.Unlock()
+			countryChanged = true
 		}
-		if tmdbLangChanged {
+		if tmdbLangChanged || countryChanged {
 			h.syncTMDBPlugin()
 		}
 		h.syncSTRMPlugin()

@@ -1205,7 +1205,20 @@ func (h *Handler) handleSyncOfflineActions(w http.ResponseWriter, r *http.Reques
 							pos = act.PositionTicks
 						}
 						if pos > 0 && !markedPlayed && userRepo != nil {
-							_, _ = userRepo.UpsertPlaybackProgress(r.Context(), uid, itemID, pos, false, nil, nil)
+							if udRec, err := userRepo.UpsertPlaybackProgress(r.Context(), uid, itemID, pos, false, nil, nil); err == nil && udRec != nil {
+								ud := &dto.UserItemDataDto{
+									PlaybackPositionTicks: udRec.PlaybackPositionTicks,
+									PlayCount:             udRec.PlayCount,
+									IsFavorite:            udRec.IsFavorite,
+									Likes:                 udRec.Likes,
+									Played:                udRec.Played,
+								}
+								if udRec.LastPlayedDate != nil {
+									t := time.Unix(*udRec.LastPlayedDate, 0).UTC()
+									ud.LastPlayedDate = &t
+								}
+								latestUD = ud
+							}
 						}
 
 						if act.IsFavorite != nil {

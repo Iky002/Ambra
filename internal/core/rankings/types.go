@@ -74,6 +74,7 @@ type ChartEntry struct {
 	DoubanID      string  `json:"douban_id,omitempty"`
 	IMDbID        string  `json:"imdb_id,omitempty"`
 	TMDBID        string  `json:"tmdb_id,omitempty"`
+	PosterURL     string  `json:"poster_url,omitempty"`
 }
 
 // ChartSnapshot represents a cached snapshot of a ranking chart.

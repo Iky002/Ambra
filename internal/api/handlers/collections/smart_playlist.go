@@ -200,6 +200,20 @@ func (h *Handler) saveSmartPlaylists(ctx context.Context, userID string, playlis
 	return err
 }
 
+func smartPlaylistRequiresLeafOnly(vals []string) bool {
+	if len(vals) == 0 {
+		return true
+	}
+	for _, v := range vals {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "movie", "episode", "audio", "video", "photo", "book":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (h *Handler) buildSmartPlaylistItemFilter(userID string, rule SmartPlaylistRule, allowed []string, userPol dto.UserPolicy, fields []string) sqlite.ItemFilter {
 	var maxRating *int
 	var blockUnrated, blockedTags, allowedTags []string
@@ -210,7 +224,6 @@ func (h *Handler) buildSmartPlaylistItemFilter(userID string, rule SmartPlaylist
 		allowedTags = userPol.AllowedTags
 	}
 
-	isFolder := false
 	filter := sqlite.ItemFilter{
 		ServerID:          h.serverID(),
 		UserID:            userID,
@@ -220,7 +233,6 @@ func (h *Handler) buildSmartPlaylistItemFilter(userID string, rule SmartPlaylist
 		BlockedTags:       blockedTags,
 		AllowedTags:       allowedTags,
 		Recursive:         true,
-		IsFolder:          &isFolder,
 		ExcludeItemTypes:  []string{"Playlist", "BoxSet", "Folder", "CollectionFolder"},
 		Genres:            rule.Genres,
 		MinYear:           rule.YearFrom,
@@ -228,6 +240,10 @@ func (h *Handler) buildSmartPlaylistItemFilter(userID string, rule SmartPlaylist
 		SortBy:            []string{rule.SortBy},
 		SortOrder:         rule.SortOrder,
 		Fields:            fields,
+	}
+	if smartPlaylistRequiresLeafOnly(rule.MediaTypes) {
+		isFolder := false
+		filter.IsFolder = &isFolder
 	}
 
 	mediaTypes, itemTypes, mixedMedia := classifySmartPlaylistMediaTypes(rule.MediaTypes)

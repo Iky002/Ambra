@@ -145,20 +145,66 @@ func (h *Handler) handleGetWatchlist(w http.ResponseWriter, r *http.Request) {
 	startIndex := max(0, q.Int("StartIndex", 0))
 	limit := clampCollectionsLimit(q.Int("Limit", 0), maxCollectionsQueryLimit, maxCollectionsQueryLimit)
 
-	// Hoist policy & allowed libraries lookup ONCE outside the per-item loop.
+	if len(ids) == 0 || h.repo == nil {
+		httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{
+			Items:            []dto.BaseItemDto{},
+			TotalRecordCount: 0,
+		})
+		return
+	}
+
 	allowed := h.allowedLibrariesForRequest(r, userID)
 	userPol := h.userPolicyForRequest(r, userID)
+	viewerUID, viewerIsAdmin := h.playlistViewerForRequest(r, userID)
 	isNonAdmin := h.isNonAdminCaller(r)
 
-	page := make([]dto.BaseItemDto, 0, min(limit, len(ids)))
+	var maxRating *int
+	var blockUnrated, blockedTags, allowedTags []string
+	if !userPol.IsAdministrator {
+		maxRating = userPol.MaxParentalRating
+		blockUnrated = userPol.BlockUnratedItems
+		blockedTags = userPol.BlockedTags
+		allowedTags = userPol.AllowedTags
+	}
+
+	const watchlistBatchSize = 500
+	disableTotal := false
+	byID := make(map[string]dto.BaseItemDto, len(ids))
+	for off := 0; off < len(ids); off += watchlistBatchSize {
+		end := min(off+watchlistBatchSize, len(ids))
+		chunk := ids[off:end]
+		batch, _, qErr := h.repo.QueryItems(r.Context(), sqlite.ItemFilter{
+			ServerID:               h.serverID(),
+			UserID:                 userID,
+			IDs:                    chunk,
+			AllowedLibraryIDs:      allowed,
+			MaxParentalRating:      maxRating,
+			BlockUnratedItems:      blockUnrated,
+			BlockedTags:            blockedTags,
+			AllowedTags:            allowedTags,
+			PlaylistViewerUserID:   viewerUID,
+			PlaylistViewerIsAdmin:  viewerIsAdmin,
+			PlaylistPublicOnly:     !viewerIsAdmin && viewerUID == "",
+			Recursive:              true,
+			Limit:                  len(chunk),
+			Fields:                 []string{"Overview", "Genres", "Studios", "Tags", "ProviderIds", "DateCreated", "Path"},
+			EnableTotalRecordCount: &disableTotal,
+		})
+		if qErr != nil {
+			slog.Error("failed to query watchlist items", "user_id", userID, "error", qErr)
+			httpx.Error(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+		for _, it := range batch {
+			byID[guid.Normalize(it.Id)] = it
+		}
+	}
+
+	page := make([]dto.BaseItemDto, 0, min(limit, len(byID)))
 	total := 0
 	for _, id := range ids {
-		rec, rErr := h.repo.GetItemRecordByID(r.Context(), id)
-		if rErr != nil || rec == nil {
-			continue
-		}
-		canView, aErr := h.isItemAccessibleWithPolicy(r, rec, allowed, userPol)
-		if aErr != nil || !canView {
+		itemDTO, exists := byID[id]
+		if !exists {
 			continue
 		}
 		idx := total
@@ -166,16 +212,11 @@ func (h *Handler) handleGetWatchlist(w http.ResponseWriter, r *http.Request) {
 		if idx < startIndex || len(page) >= limit {
 			continue
 		}
-		itemDTO, dErr := h.repo.GetItemByID(r.Context(), h.serverID(), userID, rec.ID)
-		if dErr != nil || itemDTO == nil {
-			total--
-			continue
-		}
-		h.hydratePlaylistVisibility(r.Context(), itemDTO)
+		h.hydratePlaylistVisibility(r.Context(), &itemDTO)
 		if isNonAdmin {
-			dto.SanitizeItemPaths(itemDTO)
+			dto.SanitizeItemPaths(&itemDTO)
 		}
-		page = append(page, *itemDTO)
+		page = append(page, itemDTO)
 	}
 
 	httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{

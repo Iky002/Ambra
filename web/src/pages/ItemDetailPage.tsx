@@ -34,6 +34,7 @@ import {
   Split,
   Star,
   Subtitles,
+  ThumbsUp,
   Trash2,
   Upload,
   User,
@@ -491,6 +492,29 @@ export function ItemDetailPage() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['item', userId, id] })
       queryClient.invalidateQueries({ queryKey: ['favorites', userId] })
+    },
+  })
+
+  const likeMutation = useMutation({
+    mutationFn: () =>
+      api.updateUserItemRating(item!.Id, item!.UserData?.Likes ? null : true, userId),
+    onSuccess: (updatedUserData) => {
+      if (updatedUserData) {
+        queryClient.setQueryData<BaseItemDto | undefined>(['item', userId, id], (prev) =>
+          prev
+            ? {
+                ...prev,
+                UserData: {
+                  ...prev.UserData,
+                  ...updatedUserData,
+                  Likes: updatedUserData.Likes,
+                },
+              }
+            : prev,
+        )
+      }
+      queryClient.invalidateQueries({ queryKey: ['item', userId, id] })
+      queryClient.invalidateQueries({ queryKey: ['libraryItems'] })
     },
   })
 
@@ -1423,6 +1447,26 @@ export function ItemDetailPage() {
                   />
                   <span>{item.UserData?.IsFavorite ? t('detail.favorited') : t('detail.favorite')}</span>
                 </button>
+
+                {userId && (
+                  <button
+                    type="button"
+                    data-testid="detail-like-button"
+                    onClick={() => likeMutation.mutate()}
+                    disabled={likeMutation.isPending}
+                    aria-pressed={Boolean(item.UserData?.Likes)}
+                    className={`inline-flex items-center gap-2 rounded-xl border px-4 py-3 text-sm font-medium transition-all duration-200 hover:-translate-y-0.5 active:scale-[0.97] disabled:opacity-60 ${
+                      item.UserData?.Likes
+                        ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
+                        : 'border-white/12 bg-white/[0.05] text-zinc-200 hover:bg-white/10'
+                    }`}
+                  >
+                    <ThumbsUp
+                      className={`h-4 w-4 ${item.UserData?.Likes ? 'fill-current' : ''}`}
+                    />
+                    <span>{item.UserData?.Likes ? t('detail.liked') : t('detail.like')}</span>
+                  </button>
+                )}
 
                 <button
                   type="button"

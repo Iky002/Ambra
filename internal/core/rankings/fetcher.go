@@ -32,6 +32,7 @@ var (
 	reDoubanRank    = regexp.MustCompile(`<em[^>]*>\s*(\d+)\s*</em>`)
 	reDoubanTitle   = regexp.MustCompile(`<span\s+class=["']title["'][^>]*>([^<]+)</span>`)
 	reDoubanRating  = regexp.MustCompile(`<span\s+class=["']rating_num["'][^>]*>\s*([0-9.]+)\s*</span>`)
+	reDoubanPoster  = regexp.MustCompile(`(?i)<img[^>]+src=["'](https?://[^"']+)["']`)
 	reYear4         = regexp.MustCompile(`\b(19\d{2}|20\d{2})\b`)
 	reLDJSONScript  = regexp.MustCompile(`(?is)<script[^>]+type=["']application/ld\+json["'][^>]*>(.*?)</script>`)
 	reIMDbID        = regexp.MustCompile(`(?i)\b(tt\d{5,10})\b`)
@@ -418,6 +419,7 @@ type tmdbTrendingPayload struct {
 		Overview      string  `json:"overview"`
 		VoteAverage   float64 `json:"vote_average"`
 		MediaType     string  `json:"media_type"`
+		PosterPath    string  `json:"poster_path"`
 	} `json:"results"`
 }
 
@@ -515,6 +517,7 @@ func (f *Fetcher) fetchTMDBTrendingPage(ctx context.Context, baseURL, endpoint, 
 			MediaType:     mediaType,
 			Overview:      strings.TrimSpace(r.Overview),
 			TMDBID:        tmdbID,
+			PosterURL:     tmdbPosterURL(r.PosterPath),
 		})
 	}
 	return entries, nil
@@ -590,6 +593,11 @@ type doubanTrendingPayload struct {
 		Title string `json:"title"`
 		Rate  string `json:"rate"`
 		URL   string `json:"url"`
+		Cover string `json:"cover"`
+		Pic   *struct {
+			Normal string `json:"normal"`
+			Large  string `json:"large"`
+		} `json:"pic"`
 	} `json:"subjects"`
 }
 
@@ -702,11 +710,19 @@ func (f *Fetcher) fetchDoubanTrending(
 			continue
 		}
 		rating, _ := strconv.ParseFloat(strings.TrimSpace(subj.Rate), 64)
+		posterURL := sanitizePosterURL(subj.Cover)
+		if posterURL == "" && subj.Pic != nil {
+			posterURL = sanitizePosterURL(subj.Pic.Normal)
+			if posterURL == "" {
+				posterURL = sanitizePosterURL(subj.Pic.Large)
+			}
+		}
 		entry := ChartEntry{
 			Title:     title,
 			Rating:    rating,
 			MediaType: mediaType,
 			DoubanID:  doubanID,
+			PosterURL: posterURL,
 		}
 		key := entryDedupKey(entry)
 		if key == "" {
@@ -896,6 +912,7 @@ func parseJSONEntries(body []byte, limit int) ([]ChartEntry, error) {
 		e.DoubanID = strings.TrimSpace(e.DoubanID)
 		e.IMDbID = normalizeIMDbID(e.IMDbID)
 		e.TMDBID = strings.TrimSpace(e.TMDBID)
+		e.PosterURL = sanitizePosterURL(e.PosterURL)
 		if e.Title == "" && e.OriginalTitle == "" && e.IMDbID == "" && e.DoubanID == "" && e.TMDBID == "" {
 			continue
 		}
@@ -941,6 +958,9 @@ func parseDoubanTop250HTML(body []byte) []ChartEntry {
 		if m := reDoubanRating.FindStringSubmatch(block); len(m) > 1 {
 			entry.Rating, _ = strconv.ParseFloat(m[1], 64)
 		}
+		if m := reDoubanPoster.FindStringSubmatch(block); len(m) > 1 {
+			entry.PosterURL = sanitizePosterURL(html.UnescapeString(m[1]))
+		}
 		// Extract 4-digit year from the metadata block (<div class="bd">...</div>).
 		searchRegion := block
 		if idx := strings.Index(block, `class="bd"`); idx >= 0 {
@@ -968,14 +988,16 @@ func cleanDoubanTitle(raw string) string {
 type imdbLDItemList struct {
 	Type            string `json:"@type"`
 	ItemListElement []struct {
-		Position int `json:"position"`
+		Position int    `json:"position"`
 		URL      string `json:"url"`
 		Name     string `json:"name"`
+		Image    any    `json:"image"`
 		Item     *struct {
 			URL             string `json:"url"`
 			Name            string `json:"name"`
 			AlternateName   string `json:"alternateName"`
 			DatePublished   string `json:"datePublished"`
+			Image           any    `json:"image"`
 			AggregateRating *struct {
 				RatingValue any `json:"ratingValue"`
 			} `json:"aggregateRating"`
@@ -1015,6 +1037,7 @@ func parseIMDbTop250HTML(body []byte) ([]ChartEntry, error) {
 			name := elem.Name
 			altName := elem.AlternateName
 			datePublished := elem.DatePublished
+			posterURL := extractPosterURLAny(elem.Image)
 			var ratingVal any
 			if elem.AggregateRating != nil {
 				ratingVal = elem.AggregateRating.RatingValue
@@ -1032,6 +1055,9 @@ func parseIMDbTop250HTML(body []byte) ([]ChartEntry, error) {
 				if elem.Item.DatePublished != "" {
 					datePublished = elem.Item.DatePublished
 				}
+				if img := extractPosterURLAny(elem.Item.Image); img != "" {
+					posterURL = img
+				}
 				if elem.Item.AggregateRating != nil {
 					ratingVal = elem.Item.AggregateRating.RatingValue
 				}
@@ -1043,6 +1069,7 @@ func parseIMDbTop250HTML(body []byte) ([]ChartEntry, error) {
 				OriginalTitle: strings.TrimSpace(html.UnescapeString(altName)),
 				IMDbID:        extractIMDbID(urlStr),
 				Rating:        parseAnyFloat(ratingVal),
+				PosterURL:     posterURL,
 			}
 			if entry.Rank <= 0 {
 				entry.Rank = idx + 1
@@ -1089,6 +1116,10 @@ type imdbMirrorItem struct {
 	OriginalTitle string `json:"original_title"`
 	Year          int    `json:"year"`
 	Rating        any    `json:"rating"`
+	Image         any    `json:"image"`
+	Poster        string `json:"poster"`
+	PosterURL     string `json:"poster_url"`
+	PosterPath    string `json:"poster_path"`
 }
 
 func parseIMDbMirrorJSON(body []byte) ([]ChartEntry, error) {
@@ -1161,6 +1192,17 @@ func parseIMDbMirrorJSON(body []byte) ([]ChartEntry, error) {
 			rating = parseAnyFloat(item.Rating)
 		}
 
+		posterURL := sanitizePosterURL(item.PosterURL)
+		if posterURL == "" {
+			posterURL = sanitizePosterURL(item.Poster)
+		}
+		if posterURL == "" {
+			posterURL = extractPosterURLAny(item.Image)
+		}
+		if posterURL == "" {
+			posterURL = tmdbPosterURL(item.PosterPath)
+		}
+
 		seen[imdbID] = struct{}{}
 		entries = append(entries, ChartEntry{
 			Rank:          len(entries) + 1,
@@ -1170,6 +1212,7 @@ func parseIMDbMirrorJSON(body []byte) ([]ChartEntry, error) {
 			Rating:        rating,
 			IMDbID:        imdbID,
 			TMDBID:        strings.TrimSpace(item.TMDBID),
+			PosterURL:     posterURL,
 		})
 		if len(entries) >= maxChartEntries {
 			break
@@ -1180,6 +1223,74 @@ func parseIMDbMirrorJSON(body []byte) ([]ChartEntry, error) {
 		return nil, errors.New("imdb mirror json returned 0 valid entries")
 	}
 	return entries, nil
+}
+
+func sanitizePosterURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 2048 {
+		return ""
+	}
+	for _, r := range s {
+		if r <= 0x1f || r == 0x7f || r == ' ' || r == '\t' {
+			return ""
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil || u == nil {
+		return ""
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	if strings.TrimSpace(u.Host) == "" || u.User != nil {
+		return ""
+	}
+	return s
+}
+
+func tmdbPosterURL(posterPath string) string {
+	p := strings.TrimSpace(posterPath)
+	if p == "" {
+		return ""
+	}
+	if u := sanitizePosterURL(p); u != "" {
+		return u
+	}
+	if strings.Contains(p, ":") || strings.HasPrefix(p, "//") || strings.Contains(p, "..") || strings.Contains(p, "\\") {
+		return ""
+	}
+	for _, r := range p {
+		if r <= 0x1f || r == 0x7f || r == ' ' || r == '\t' {
+			return ""
+		}
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return sanitizePosterURL("https://image.tmdb.org/t/p/w500" + p)
+}
+
+func extractPosterURLAny(v any) string {
+	switch val := v.(type) {
+	case string:
+		return sanitizePosterURL(val)
+	case map[string]any:
+		for _, k := range []string{"url", "URL", "contentUrl"} {
+			if s, ok := val[k].(string); ok {
+				if u := sanitizePosterURL(s); u != "" {
+					return u
+				}
+			}
+		}
+	case []any:
+		for _, elem := range val {
+			if u := extractPosterURLAny(elem); u != "" {
+				return u
+			}
+		}
+	}
+	return ""
 }
 
 func extractIMDbID(raw string) string {

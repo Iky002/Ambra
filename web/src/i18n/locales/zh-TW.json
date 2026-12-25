@@ -110,6 +110,8 @@
   "detail.resume": "繼續播放",
   "detail.favorite": "最愛",
   "detail.favorited": "已加入最愛",
+  "detail.like": "讚",
+  "detail.liked": "已讚",
   "detail.markWatched": "標記已看",
   "detail.watched": "已觀看",
   "detail.addToCollection": "加入精選集 / 播放清單",
