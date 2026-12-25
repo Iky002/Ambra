@@ -20,6 +20,7 @@ import (
 
 	"github.com/ambra-media/ambra/internal/api/dto"
 	"github.com/ambra-media/ambra/internal/api/middleware"
+	"github.com/ambra-media/ambra/internal/config"
 	"github.com/ambra-media/ambra/internal/core/auth"
 	"github.com/ambra-media/ambra/internal/core/transcode"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
@@ -633,7 +634,9 @@ func TestV0110_SOAPContainersTranscodeStreamAndGENANotify(t *testing.T) {
 	}
 
 	// SimultaneousStreamLimit 429 on DLNA transcode & STRM transcode branch
-	h.cfg.SimultaneousStreamLimit = 1
+	h.cfg.Update(func(c *config.Config) {
+		c.SimultaneousStreamLimit = 1
+	})
 	relHold, ok := mgr.TryAcquireStreamSlot(1, "")
 	if !ok {
 		t.Fatal("failed to acquire hold slot")
@@ -646,7 +649,9 @@ func TestV0110_SOAPContainersTranscodeStreamAndGENANotify(t *testing.T) {
 		t.Fatalf("expected 429 when SimultaneousStreamLimit reached, got %d", wLim.Code)
 	}
 	relHold()
-	h.cfg.SimultaneousStreamLimit = 0
+	h.cfg.Update(func(c *config.Config) {
+		c.SimultaneousStreamLimit = 0
+	})
 
 	// STRM with transcode=1 exercises loopback proxy + HTTP ffmpeg args in streamDLNATranscode
 	h.SetStreamResolverWithHeaders(func(ctx context.Context, rawPath string) (*plugins.StreamResolveResult, error) {
@@ -786,7 +791,9 @@ func TestV0110_SOAPContainersTranscodeStreamAndGENANotify(t *testing.T) {
 	_ = (&Handler{}).cfgSnapshot()
 
 	_ = New(nil, nil, nil)
-	h.cfg.EnableDLNA = false
+	h.cfg.Update(func(c *config.Config) {
+		c.EnableDLNA = false
+	})
 	rDis := httptest.NewRequest(http.MethodGet, "/Dlna/srv-1/description.xml", nil)
 	rDis.RemoteAddr = "192.168.1.88:50000"
 	wDis := httptest.NewRecorder()

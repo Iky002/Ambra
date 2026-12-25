@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ambra-media/ambra/internal/config"
 	"github.com/ambra-media/ambra/internal/pkg/guid"
 	"github.com/ambra-media/ambra/internal/pkg/netutil"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
@@ -239,10 +240,14 @@ func TestDLNAGENACallbackHardeningSIDScopingAndTranscodeRegularFile(t *testing.T
 
 	// 3. [H-10] LocalNetworkSubnets restricts GENA callback IPs via netutil.IsLANIP + subnet check.
 	netutil.SetLocalNetworkSubnets([]string{"192.168.50.0/24"})
-	h.cfg.LocalNetworkSubnets = []string{"192.168.50.0/24"}
+	h.cfg.Update(func(c *config.Config) {
+		c.LocalNetworkSubnets = []string{"192.168.50.0/24"}
+	})
 	defer func() {
 		netutil.SetLocalNetworkSubnets(nil)
-		h.cfg.LocalNetworkSubnets = nil
+		h.cfg.Update(func(c *config.Config) {
+			c.LocalNetworkSubnets = nil
+		})
 	}()
 
 	reqOutSubnet := httptest.NewRequest("SUBSCRIBE", "/Dlna/srv-1/contentdirectory/events", nil)
@@ -317,7 +322,9 @@ func TestDLNAGENACallbackHardeningSIDScopingAndTranscodeRegularFile(t *testing.T
 
 	// 5. [L-02] DLNA transcode rejects FIFO local media and uses narrowed -protocol_whitelist file,pipe for regular files.
 	netutil.SetLocalNetworkSubnets(nil)
-	h.cfg.LocalNetworkSubnets = nil
+	h.cfg.Update(func(c *config.Config) {
+		c.LocalNetworkSubnets = nil
+	})
 
 	libDir := t.TempDir()
 	lib, _ := libRepo.CreateLibrary(ctx, "Movies", "movies", []string{libDir})
@@ -327,7 +334,9 @@ func TestDLNAGENACallbackHardeningSIDScopingAndTranscodeRegularFile(t *testing.T
 	if err := os.WriteFile(fakeFF, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	h.cfg.FFmpegPath = fakeFF
+	h.cfg.Update(func(c *config.Config) {
+		c.FFmpegPath = fakeFF
+	})
 
 	regPath := filepath.Join(libDir, "regular.avi")
 	_ = os.WriteFile(regPath, []byte("AVI-DATA"), 0o644)

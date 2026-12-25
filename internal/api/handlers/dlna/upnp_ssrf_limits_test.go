@@ -449,7 +449,9 @@ func TestDLNAGENAHostPortSubscriberMatchAndLoopbackSSRF(t *testing.T) {
 	}
 
 	// Configured LocalNetworkSubnets restricts GENA callbacks and BumpSystemUpdate re-validates active subscriptions.
-	cfg.LocalNetworkSubnets = []string{"192.168.50.0/24", "192.168.60.5"}
+	cfg.Update(func(c *config.Config) {
+		c.LocalNetworkSubnets = []string{"192.168.50.0/24", "192.168.60.5"}
+	})
 	if code := trySubscribe("192.168.1.50:55000", "<http://192.168.1.50:8080/upnp/cb>"); code != http.StatusPreconditionFailed {
 		t.Fatalf("M-04: expected 412 when subscriber/callback is outside configured LocalNetworkSubnets, got %d", code)
 	}
