@@ -255,6 +255,80 @@ func queryGetFold(q url.Values, lowerKey string) string {
 	return ""
 }
 
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// StripABRPlaySessionSuffix removes a trailing "-abr-<height>p-<bitrate>" variant suffix
+// appended by BuildABRVariants, preserving the base play session ID (or session key prefix).
+func StripABRPlaySessionSuffix(psID string) string {
+	s := strings.TrimSpace(psID)
+	idx := strings.LastIndex(s, "-abr-")
+	if idx <= 0 {
+		return s
+	}
+	rest := s[idx+len("-abr-"):]
+	pIdx := strings.Index(rest, "p-")
+	if pIdx <= 0 || pIdx+2 >= len(rest) {
+		return s
+	}
+	if !isAllASCIIDigits(rest[:pIdx]) || !isAllASCIIDigits(rest[pIdx+2:]) {
+		return s
+	}
+	if s[idx-1] == ':' {
+		return s
+	}
+	return s[:idx]
+}
+
+func splitPlaySessionUserPrefix(psID string) (prefix, tail string) {
+	if idx := strings.IndexByte(psID, ':'); idx > 0 && idx+1 < len(psID) {
+		return psID[:idx], psID[idx+1:]
+	}
+	return "", psID
+}
+
+// LogicalPlaySessionID returns the canonical logical PlaySessionId by stripping any
+// leading "<userID>:" scope prefix and any trailing "-abr-<height>p-<bitrate>" suffix.
+func LogicalPlaySessionID(psID string) string {
+	s := StripABRPlaySessionSuffix(strings.TrimSpace(psID))
+	_, tail := splitPlaySessionUserPrefix(s)
+	return StripABRPlaySessionSuffix(tail)
+}
+
+// matchesPlaySessionID reports whether sessionPS and queryPS refer to the same logical play session.
+// It matches exact strings, ABR rung variants of the same logical session, and user-scoped vs raw
+// PlaySessionIDs, while never matching two differently-prefixed user-scoped IDs.
+func matchesPlaySessionID(sessionPS, queryPS string) bool {
+	s := strings.TrimSpace(sessionPS)
+	q := strings.TrimSpace(queryPS)
+	if s == "" || q == "" {
+		return false
+	}
+	if s == q {
+		return true
+	}
+	sBase := StripABRPlaySessionSuffix(s)
+	qBase := StripABRPlaySessionSuffix(q)
+	if sBase == qBase {
+		return true
+	}
+	sPref, sTail := splitPlaySessionUserPrefix(sBase)
+	qPref, qTail := splitPlaySessionUserPrefix(qBase)
+	if sPref != "" && qPref != "" && sPref != qPref {
+		return false
+	}
+	return sTail != "" && sTail == qTail
+}
+
 func computeRungDimensions(sourceWidth, sourceHeight, boxWidth, boxHeight int) (int, int) {
 	if sourceWidth > 0 && sourceHeight > 0 && boxWidth > 0 && boxHeight > 0 {
 		scaleW := float64(boxWidth) / float64(sourceWidth)

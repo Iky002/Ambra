@@ -387,6 +387,10 @@ esac
 	h.RegisterRoutes(mux, AuthFuncs{})
 
 	ctx := context.Background()
+	lib, err := repo.CreateLibrary(ctx, "Movies", "movies", []string{tmp})
+	if err != nil {
+		t.Fatal(err)
+	}
 	mkvPath := filepath.Join(tmp, "movie.mkv")
 	_ = os.WriteFile(mkvPath, []byte("fake-mkv"), 0o644)
 
@@ -394,7 +398,7 @@ esac
 	msID := guid.New()
 	_ = repo.UpsertItem(ctx, &sqlite.ItemRecord{
 		ID:        itemID,
-		LibraryID: "lib1",
+		LibraryID: lib.ID,
 		Type:      "Movie",
 		Name:      "Embedded Sub Movie",
 		Container: "mkv",

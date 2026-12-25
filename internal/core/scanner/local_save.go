@@ -350,12 +350,55 @@ func (s *Scanner) SaveItemLocalImage(ctx context.Context, itemID, imgType, ext s
 	return localPath, true, nil
 }
 
+func shouldSaveLocalNFOForLibrary(lib *sqlite.LibraryRecord, itemType string) bool {
+	if lib == nil || strings.TrimSpace(lib.OptionsJSON) == "" {
+		return true
+	}
+	opts := sqlite.ParseLibraryOptions(lib.OptionsJSON)
+	var (
+		explicitEnabled []string
+		hasExplicit     bool
+		disabledList    []string
+	)
+	if en, dis, _, ok := extractFetcherListFromAny(opts["MetadataSavers"]); ok {
+		explicitEnabled = en
+		hasExplicit = true
+		disabledList = append(disabledList, dis...)
+	}
+	disabledList = append(disabledList, extractStringSliceAny(opts["DisabledMetadataSavers"])...)
+	disabledList = append(disabledList, extractStringSliceAny(opts["DisabledLocalMetadataSavers"])...)
+
+	if typeMap := findTypeOptionMap(opts, itemType); typeMap != nil {
+		if en, dis, _, ok := extractFetcherListFromAny(typeMap["MetadataSavers"]); ok {
+			explicitEnabled = en
+			hasExplicit = true
+			disabledList = append([]string(nil), dis...)
+		}
+		disabledList = append(disabledList, extractStringSliceAny(typeMap["DisabledMetadataSavers"])...)
+	}
+
+	for _, d := range disabledList {
+		if normalizeFetcherAlias(d) == "nfo" {
+			return false
+		}
+	}
+	if hasExplicit {
+		for _, e := range explicitEnabled {
+			if normalizeFetcherAlias(e) == "nfo" {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
 func (s *Scanner) writeLocalNFO(ctx context.Context, rec *sqlite.ItemRecord, meta *plugins.MetadataResult, forceReplace bool) {
 	if rec == nil {
 		return
 	}
-	_, enabled := s.shouldSaveLocalMetadata(ctx, rec.LibraryID)
-	if !enabled {
+	lib, enabled := s.shouldSaveLocalMetadata(ctx, rec.LibraryID)
+	if !enabled || !shouldSaveLocalNFOForLibrary(lib, rec.Type) {
 		return
 	}
 

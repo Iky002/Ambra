@@ -165,8 +165,11 @@ type SessionParams struct {
 	SoftwareCRF           int               // optional x264/x265 CRF override (1..51)
 	SoftwarePreset        string            // optional x264/x265 preset override
 	DisableToneMapping    bool              // disables HDR tonemapping when true
+	ToneMappingMode       string            // optional tonemap mode override (auto/software/hardware/...)
 	ToneMappingAlgorithm  string            // optional tonemap algorithm override
 	ToneMappingPeak       float64           // optional tonemap peak npl override
+	ToneMappingDesat      float64           // optional tonemap desaturation override
+	ToneMappingParam      float64           // optional tonemap algorithm parameter override
 	FMP4InitFilename      string            // optional custom fMP4 init filename inside outDir
 	AudioOnly             bool              // true for audio-only HLS (-vn)
 	DisallowPrivateLAN    bool              // when true, remote HTTP(S) inputs/subtitles disallow private/LAN IPs
@@ -424,22 +427,23 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 	var hwTonemap bool
 	if needsTonemap {
 		tmAlgo := normalizeTonemapAlgorithm(params.ToneMappingAlgorithm)
+		forceSoftwareTM := strings.EqualFold(strings.TrimSpace(params.ToneMappingMode), "software")
 		isDVProfile5 := strings.EqualFold(strings.TrimSpace(params.VideoRangeType), "DOVI")
 		switch {
 		case isDVProfile5 && caps.HasFilter("libplacebo"):
 			tonemapFilter = fmt.Sprintf("libplacebo=tonemapping=%s:peak_detect=true:colorspace=bt709:color_primaries=bt709:color_trc=bt709:format=yuv420p", tmAlgo)
 			hwTonemap = false
-		case !burnIn && hwAccel == "vaapi" && caps.HasFilter("tonemap_vaapi"):
+		case !forceSoftwareTM && !burnIn && hwAccel == "vaapi" && caps.HasFilter("tonemap_vaapi"):
 			vaTM := "tonemap_vaapi=format=nv12:matrix=bt709:primaries=bt709:transfer=bt709"
 			if vaAlg := normalizeVAAPITonemapAlgorithm(params.ToneMappingAlgorithm); vaAlg != "" {
 				vaTM += ":tonemap=" + vaAlg
 			}
 			tonemapFilter = vaTM
 			hwTonemap = true
-		case !burnIn && hwAccel == "qsv" && caps.HasFilter("vpp_qsv"):
+		case !forceSoftwareTM && !burnIn && hwAccel == "qsv" && caps.HasFilter("vpp_qsv"):
 			tonemapFilter = "vpp_qsv=tonemap=1:format=nv12"
 			hwTonemap = true
-		case !burnIn && hwAccel == "cuda" && caps.HasFilter("tonemap_cuda"):
+		case !forceSoftwareTM && !burnIn && hwAccel == "cuda" && caps.HasFilter("tonemap_cuda"):
 			tonemapFilter = fmt.Sprintf("tonemap_cuda=format=nv12:tonemap=%s", tmAlgo)
 			hwTonemap = true
 		default:
@@ -447,7 +451,7 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 			if hwAccel == "qsv" || hwAccel == "rkmpp" {
 				pixFmt = "nv12"
 			}
-			tonemapFilter = buildSoftwareTonemapFilter(params.ToneMappingAlgorithm, params.ToneMappingPeak, pixFmt)
+			tonemapFilter = buildSoftwareTonemapFilterWithParams(params.ToneMappingAlgorithm, params.ToneMappingPeak, params.ToneMappingDesat, params.ToneMappingParam, pixFmt)
 			hwTonemap = false
 		}
 	}
@@ -472,7 +476,7 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 		if hwAccel == "qsv" {
 			pixFmt = "nv12"
 		}
-		tonemapFilter = buildSoftwareTonemapFilter(params.ToneMappingAlgorithm, params.ToneMappingPeak, pixFmt)
+		tonemapFilter = buildSoftwareTonemapFilterWithParams(params.ToneMappingAlgorithm, params.ToneMappingPeak, params.ToneMappingDesat, params.ToneMappingParam, pixFmt)
 		hwTonemap = false
 	}
 	hwSurfacePipeline := !isAudioOnly && !isVideoCopy && hwAccel != "" && hwAccel != "videotoolbox" && !needsCPUFilter
@@ -949,10 +953,16 @@ func (m *Manager) ActiveSessionCount() int {
 
 func (m *Manager) activeCountsLocked(userID string) (totalCount, userCount int) {
 	uid := strings.TrimSpace(userID)
-	for _, s := range m.sessions {
+	seenLogical := make(map[string]struct{}, len(m.sessions)+len(m.reservedSlots))
+	for k, s := range m.sessions {
 		if s == nil || s.isDestroyed() {
 			continue
 		}
+		logicalKey := StripABRPlaySessionSuffix(k)
+		if _, dup := seenLogical[logicalKey]; dup {
+			continue
+		}
+		seenLogical[logicalKey] = struct{}{}
 		totalCount++
 		if uid != "" && strings.TrimSpace(s.params.UserID) == uid {
 			userCount++
@@ -962,9 +972,14 @@ func (m *Manager) activeCountsLocked(userID string) (totalCount, userCount int) 
 		if entry == nil || entry.refs <= 0 {
 			continue
 		}
+		logicalKey := StripABRPlaySessionSuffix(k)
+		if _, dup := seenLogical[logicalKey]; dup {
+			continue
+		}
 		if sess, ok := m.sessions[k]; ok && sess != nil && !sess.isDestroyed() {
 			continue
 		}
+		seenLogical[logicalKey] = struct{}{}
 		totalCount++
 		if uid != "" && entry.userID == uid {
 			userCount++
@@ -1050,7 +1065,8 @@ func (m *Manager) RegisterExternalStreamForUser(userID string) (release func()) 
 // across HLS sessions, in-flight session reservations, and external stream deliveries.
 // globalLimit is enforced against TOTAL cross-user active streams, while userLimit is enforced
 // ONLY against userID's own active streams (when userID is non-empty).
-// When sessionKey is non-empty, existing or already-reserved sessions pass without consuming an extra slot.
+// When sessionKey is non-empty, existing or already-reserved sessions (including ABR rung variants
+// belonging to the same logical PlaySessionId) pass without consuming an extra slot.
 // When sessionKey is empty, an external slot attributed to userID is reserved until release() is called.
 func (m *Manager) TryAcquireStreamSlotForUser(sessionKey, userID string, globalLimit, userLimit int) (release func(), ok bool) {
 	noop := func() {}
@@ -1062,13 +1078,19 @@ func (m *Manager) TryAcquireStreamSlotForUser(sessionKey, userID string, globalL
 	defer m.mu.Unlock()
 
 	if sessionKey != "" {
+		slotKey := StripABRPlaySessionSuffix(sessionKey)
 		if sess, exists := m.sessions[sessionKey]; exists && sess != nil && !sess.isDestroyed() {
 			return noop, true
+		}
+		for k, sess := range m.sessions {
+			if sess != nil && !sess.isDestroyed() && StripABRPlaySessionSuffix(k) == slotKey {
+				return noop, true
+			}
 		}
 		if m.reservedSlots == nil {
 			m.reservedSlots = make(map[string]*reservedSlotEntry)
 		}
-		if entry := m.reservedSlots[sessionKey]; entry != nil && entry.refs > 0 {
+		if entry := m.reservedSlots[slotKey]; entry != nil && entry.refs > 0 {
 			entry.refs++
 			if entry.userID == "" && uid != "" {
 				entry.userID = uid
@@ -1077,9 +1099,9 @@ func (m *Manager) TryAcquireStreamSlotForUser(sessionKey, userID string, globalL
 			return func() {
 				once.Do(func() {
 					m.mu.Lock()
-					if e := m.reservedSlots[sessionKey]; e != nil {
+					if e := m.reservedSlots[slotKey]; e != nil {
 						if e.refs <= 1 {
-							delete(m.reservedSlots, sessionKey)
+							delete(m.reservedSlots, slotKey)
 						} else {
 							e.refs--
 						}
@@ -1101,14 +1123,14 @@ func (m *Manager) TryAcquireStreamSlotForUser(sessionKey, userID string, globalL
 				return nil, false
 			}
 		}
-		m.reservedSlots[sessionKey] = &reservedSlotEntry{refs: 1, userID: uid}
+		m.reservedSlots[slotKey] = &reservedSlotEntry{refs: 1, userID: uid}
 		var once sync.Once
 		return func() {
 			once.Do(func() {
 				m.mu.Lock()
-				if e := m.reservedSlots[sessionKey]; e != nil {
+				if e := m.reservedSlots[slotKey]; e != nil {
 					if e.refs <= 1 {
-						delete(m.reservedSlots, sessionKey)
+						delete(m.reservedSlots, slotKey)
 					} else {
 						e.refs--
 					}
@@ -1182,6 +1204,13 @@ func SessionKey(p SessionParams) string {
 		return user + ":" + dev + ":" + item + ":" + ms
 	}
 	return user + ":" + item + ":" + ms
+}
+
+// LogicalSessionKey derives a stream-slot key for p that strips any ABR rung suffix
+// ("-abr-<height>p-<bitrate>") so switching quality rungs within the same playback
+// shares a single SimultaneousStreamLimit slot.
+func LogicalSessionKey(p SessionParams) string {
+	return StripABRPlaySessionSuffix(SessionKey(p))
 }
 
 func validateSessionPaths(params SessionParams, requireInput bool) error {
@@ -1365,8 +1394,11 @@ func sessionParamsDiffer(a, b SessionParams) bool {
 		a.SoftwareCRF != b.SoftwareCRF ||
 		a.SoftwarePreset != b.SoftwarePreset ||
 		a.DisableToneMapping != b.DisableToneMapping ||
+		a.ToneMappingMode != b.ToneMappingMode ||
 		a.ToneMappingAlgorithm != b.ToneMappingAlgorithm ||
 		a.ToneMappingPeak != b.ToneMappingPeak ||
+		a.ToneMappingDesat != b.ToneMappingDesat ||
+		a.ToneMappingParam != b.ToneMappingParam ||
 		a.AudioOnly != b.AudioOnly ||
 		a.DisallowPrivateLAN != b.DisallowPrivateLAN ||
 		a.AllowLoopback != b.AllowLoopback ||
@@ -1575,7 +1607,7 @@ func (m *Manager) StopSessionsScoped(userID, playSessionID, deviceID string, isA
 			}
 		}
 		match := false
-		if playSessionID != "" && (sess.params.PlaySessionID == playSessionID || key == playSessionID) {
+		if playSessionID != "" && (sess.params.PlaySessionID == playSessionID || key == playSessionID || matchesPlaySessionID(sess.params.PlaySessionID, playSessionID)) {
 			match = true
 		} else if deviceID != "" && sess.params.DeviceID == deviceID {
 			match = true
@@ -1633,11 +1665,21 @@ func (m *Manager) ActiveTranscodingInfo(deviceID, playSessionID string) *dto.Tra
 	m.mu.Lock()
 	var matched *transcodeSession
 	var bestAccess int64 = -1
+	var matchedExact bool
 	for _, s := range m.sessions {
 		if psID != "" {
-			if s.params.PlaySessionID == psID && (dev == "" || s.params.DeviceID == "" || s.params.DeviceID == dev) {
+			if dev != "" && s.params.DeviceID != "" && s.params.DeviceID != dev {
+				continue
+			}
+			isExact := s.params.PlaySessionID == psID
+			if !isExact && !matchesPlaySessionID(s.params.PlaySessionID, psID) {
+				continue
+			}
+			la := s.lastAccess.Load()
+			if matched == nil || (isExact && !matchedExact) || (isExact == matchedExact && la > bestAccess) {
 				matched = s
-				break
+				bestAccess = la
+				matchedExact = isExact
 			}
 			continue
 		}

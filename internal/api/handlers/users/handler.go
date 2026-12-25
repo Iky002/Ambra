@@ -831,8 +831,10 @@ func (h *Handler) AuthenticateByName(w http.ResponseWriter, r *http.Request) {
 		if lookupErr == nil && u != nil && !u.Policy.EnableRemoteAccess {
 			if u.PasswordHash == "" {
 				auth.DummyPasswordWork(req.Pw)
-			} else {
-				_, _ = auth.VerifyPassword(req.Pw, u.PasswordHash)
+			} else if _, vErr := auth.VerifyPassword(req.Pw, u.PasswordHash); errors.Is(vErr, auth.ErrAuthBusy) {
+				h.refundLoginAttempt(ip, req.Username, now)
+				httpx.Error(w, http.StatusServiceUnavailable, "Authentication service is temporarily busy")
+				return
 			}
 			if h.shouldLogAuthFailure(ip, req.Username, now) {
 				_ = h.userRepo.CreateActivityLog(r.Context(), &sqlite.ActivityLogRecord{
@@ -882,6 +884,9 @@ func (h *Handler) AuthenticateByName(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 			httpx.Error(w, http.StatusForbidden, "User account is disabled")
+		case errors.Is(err, auth.ErrAuthBusy):
+			h.refundLoginAttempt(ip, req.Username, now)
+			httpx.Error(w, http.StatusServiceUnavailable, "Authentication service is temporarily busy")
 		default:
 			h.refundLoginAttempt(ip, req.Username, now)
 			httpx.Error(w, http.StatusInternalServerError, "Authentication failed")
@@ -1026,6 +1031,10 @@ func (h *Handler) CreateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, auth.ErrUserExists) {
 			httpx.Error(w, http.StatusConflict, "User already exists")
+			return
+		}
+		if errors.Is(err, auth.ErrAuthBusy) {
+			httpx.Error(w, http.StatusServiceUnavailable, "Authentication service is temporarily busy")
 			return
 		}
 		slog.Error("failed to create user", "username", sanitizeActivityUsername(req.Name), "error", err)
@@ -1184,6 +1193,8 @@ func (h *Handler) UpdateUserPassword(w http.ResponseWriter, r *http.Request) {
 			httpx.Error(w, http.StatusUnauthorized, "Current password is incorrect")
 		case errors.Is(err, auth.ErrPasswordTooLong), errors.Is(err, auth.ErrWeakPassword):
 			httpx.Error(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, auth.ErrAuthBusy):
+			httpx.Error(w, http.StatusServiceUnavailable, "Authentication service is temporarily busy")
 		default:
 			httpx.Error(w, http.StatusInternalServerError, "failed to update password")
 		}

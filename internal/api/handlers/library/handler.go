@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"math/rand"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -567,6 +566,21 @@ func (h *Handler) sanitizeItemsPathsForCaller(r *http.Request, items []dto.BaseI
 	}
 }
 
+func (h *Handler) userConfigForRequest(r *http.Request, userID string) dto.UserConfiguration {
+	normUID := guid.Normalize(userID)
+	if h.userRepo != nil && normUID != "" {
+		if u, err := h.userRepo.GetUserByID(r.Context(), normUID); err == nil && u != nil {
+			return u.Config
+		}
+	}
+	if ac, ok := middleware.AuthFromContext(r.Context()); ok && ac != nil && ac.User != nil {
+		if normUID == "" || guid.Normalize(ac.User.ID) == normUID {
+			return ac.User.Config
+		}
+	}
+	return dto.UserConfiguration{}
+}
+
 func (h *Handler) handleUserViews(w http.ResponseWriter, r *http.Request) {
 	if !h.canAccessUserData(r, r.PathValue("UserId")) {
 		httpx.Error(w, http.StatusForbidden, "forbidden")
@@ -577,6 +591,21 @@ func (h *Handler) handleUserViews(w http.ResponseWriter, r *http.Request) {
 	allowed := h.allowedLibrariesForRequest(r, userID)
 	userPol := h.userPolicyForRequest(r, userID)
 	pol := h.userExtendedPolicyForRequest(r, userID)
+	userCfg := h.userConfigForRequest(r, userID)
+
+	includeHidden := false
+	if b := q.Bool("IncludeHidden"); b != nil {
+		includeHidden = *b
+	}
+	var excludedViews map[string]bool
+	if !includeHidden && len(userCfg.MyMediaExcludes) > 0 {
+		excludedViews = make(map[string]bool, len(userCfg.MyMediaExcludes))
+		for _, id := range userCfg.MyMediaExcludes {
+			if norm := guid.Normalize(id); norm != "" {
+				excludedViews[norm] = true
+			}
+		}
+	}
 
 	libs, err := h.repo.ListLibraries(r.Context())
 	if err != nil {
@@ -592,7 +621,30 @@ func (h *Handler) handleUserViews(w http.ResponseWriter, r *http.Request) {
 		if !userPol.IsAdministrator && strings.EqualFold(strings.TrimSpace(lib.CollectionType), "livetv") && !userPol.EnableLiveTvAccess {
 			continue
 		}
+		if excludedViews != nil && excludedViews[guid.Normalize(lib.ID)] {
+			continue
+		}
 		items = append(items, h.libraryToViewDto(r.Context(), lib, pol))
+	}
+	if len(userCfg.OrderedViews) > 0 && len(items) > 1 {
+		orderRank := make(map[string]int, len(userCfg.OrderedViews))
+		for idx, id := range userCfg.OrderedViews {
+			if norm := guid.Normalize(id); norm != "" {
+				if _, exists := orderRank[norm]; !exists {
+					orderRank[norm] = idx
+				}
+			}
+		}
+		if len(orderRank) > 0 {
+			sort.SliceStable(items, func(i, j int) bool {
+				ri, oki := orderRank[guid.Normalize(items[i].Id)]
+				rj, okj := orderRank[guid.Normalize(items[j].Id)]
+				if oki && okj {
+					return ri < rj
+				}
+				return oki && !okj
+			})
+		}
 	}
 	httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{
 		Items:            items,
@@ -840,17 +892,62 @@ func (h *Handler) handleLatestItems(w http.ResponseWriter, r *http.Request) {
 	userID := h.resolveUserID(r, q)
 	allowed := h.allowedLibrariesForRequest(r, userID)
 	userPol := h.userPolicyForRequest(r, userID)
+	userCfg := h.userConfigForRequest(r, userID)
+	parentID := strings.TrimSpace(q.Get("ParentId"))
+
+	if parentID == "" && len(userCfg.LatestItemsExcludes) > 0 {
+		excludeSet := make(map[string]bool, len(userCfg.LatestItemsExcludes))
+		for _, id := range userCfg.LatestItemsExcludes {
+			if norm := guid.Normalize(id); norm != "" {
+				excludeSet[norm] = true
+			}
+		}
+		if len(excludeSet) > 0 {
+			if allowed == nil {
+				libs, lErr := h.repo.ListLibraries(r.Context())
+				if lErr != nil {
+					slog.Error("internal error in library handler", "error", lErr)
+					httpx.Error(w, http.StatusInternalServerError, "internal server error")
+					return
+				}
+				filtered := make([]string, 0, len(libs))
+				for _, lib := range libs {
+					norm := guid.Normalize(lib.ID)
+					if norm != "" && !excludeSet[norm] {
+						filtered = append(filtered, norm)
+					}
+				}
+				allowed = filtered
+			} else {
+				filtered := make([]string, 0, len(allowed))
+				for _, id := range allowed {
+					norm := guid.Normalize(id)
+					if norm != "" && !excludeSet[norm] {
+						filtered = append(filtered, norm)
+					}
+				}
+				allowed = filtered
+			}
+		}
+	}
+
+	hidePlayed := userCfg.HidePlayedInLatest
+	if isPlayedParam := q.Bool("IsPlayed"); isPlayedParam != nil {
+		hidePlayed = !*isPlayedParam
+	}
+
 	reqLimit := clampQueryLimit(q.Int("Limit", 16), 16, maxQueryItemsLimit)
-	items, err := h.repo.GetLatestItemsWithUserPolicy(
+	items, err := h.repo.GetLatestItemsWithOptions(
 		r.Context(),
 		h.serverID(),
 		userID,
-		q.Get("ParentId"),
+		parentID,
 		q.List("IncludeItemTypes"),
 		reqLimit,
 		q.List("Fields"),
 		allowed,
 		userPol,
+		hidePlayed,
 	)
 	if err != nil {
 		slog.Error("internal error in library handler", "error", err)
@@ -1569,80 +1666,28 @@ func (h *Handler) handleTaxonomies(kind string) http.HandlerFunc {
 		allowed := h.allowedLibrariesForRequest(r, userID)
 		userPol := h.userPolicyForRequest(r, userID)
 		viewerUID, viewerIsAdmin := h.playlistViewerForRequest(r)
-		searchTerm := strings.TrimSpace(q.Get("SearchTerm"))
-		nameStartsWith := strings.TrimSpace(q.Get("NameStartsWith"))
-		sortBy := q.List("SortBy")
-		sortOrder := strings.TrimSpace(q.Get("SortOrder"))
-		startIndex := q.Int("StartIndex", 0)
+		startIndex := max(0, q.Int("StartIndex", 0))
 		limit := clampQueryLimit(q.Int("Limit", 200), 200, maxQueryItemsLimit)
-		needPostProcess := searchTerm != "" || nameStartsWith != "" || len(sortBy) > 0 || sortOrder != ""
 
-		fetchStart, fetchLimit := startIndex, limit
-		if needPostProcess {
-			fetchStart, fetchLimit = 0, maxQueryItemsLimit
-		}
-
-		items, total, err := h.repo.ListTaxonomiesForUser(
-			r.Context(),
-			h.serverID(),
-			kind,
-			q.Get("ParentId"),
-			fetchStart,
-			fetchLimit,
-			allowed,
-			userPol,
-			viewerUID,
-			viewerIsAdmin,
-		)
+		items, total, err := h.repo.QueryTaxonomiesForUser(r.Context(), sqlite.TaxonomyQuery{
+			ServerID:          h.serverID(),
+			Kind:              kind,
+			ParentID:          q.Get("ParentId"),
+			SearchTerm:        strings.TrimSpace(q.Get("SearchTerm")),
+			NameStartsWith:    strings.TrimSpace(q.Get("NameStartsWith")),
+			SortBy:            q.List("SortBy"),
+			SortOrder:         strings.TrimSpace(q.Get("SortOrder")),
+			StartIndex:        startIndex,
+			Limit:             limit,
+			AllowedLibraryIDs: allowed,
+			Policy:            userPol,
+			ViewerUserID:      viewerUID,
+			ViewerIsAdmin:     viewerIsAdmin,
+		})
 		if err != nil {
 			slog.Error("internal error in library handler", "error", err)
 			httpx.Error(w, http.StatusInternalServerError, "internal server error")
 			return
-		}
-		if needPostProcess {
-			lowerSearch := strings.ToLower(searchTerm)
-			lowerPrefix := strings.ToLower(nameStartsWith)
-			filtered := make([]dto.BaseItemDto, 0, len(items))
-			for _, it := range items {
-				lowerName := strings.ToLower(it.Name)
-				if lowerSearch != "" && !strings.Contains(lowerName, lowerSearch) {
-					continue
-				}
-				if lowerPrefix != "" && !strings.HasPrefix(lowerName, lowerPrefix) {
-					continue
-				}
-				filtered = append(filtered, it)
-			}
-			desc := strings.EqualFold(sortOrder, "Descending")
-			primarySort := ""
-			if len(sortBy) > 0 {
-				primarySort = strings.ToLower(strings.TrimSpace(sortBy[0]))
-			}
-			switch primarySort {
-			case "random":
-				rand.Shuffle(len(filtered), func(i, j int) {
-					filtered[i], filtered[j] = filtered[j], filtered[i]
-				})
-			default:
-				sort.Slice(filtered, func(i, j int) bool {
-					a := strings.ToLower(filtered[i].Name)
-					b := strings.ToLower(filtered[j].Name)
-					if desc {
-						return a > b
-					}
-					return a < b
-				})
-			}
-			total = len(filtered)
-			if startIndex > len(filtered) {
-				filtered = []dto.BaseItemDto{}
-			} else if startIndex > 0 {
-				filtered = filtered[startIndex:]
-			}
-			if limit > 0 && len(filtered) > limit {
-				filtered = filtered[:limit]
-			}
-			items = filtered
 		}
 		httpx.JSON(w, http.StatusOK, dto.QueryResult[dto.BaseItemDto]{
 			Items:            items,
@@ -1773,6 +1818,10 @@ func (h *Handler) handleMarkPlayed(w http.ResponseWriter, r *http.Request) {
 		ud, err = h.repo.MarkPlayedWithPolicy(r.Context(), userID, itemID, userPol)
 	}
 	if err != nil {
+		if errors.Is(err, sqlite.ErrNotFound) {
+			httpx.Error(w, http.StatusNotFound, "item not found")
+			return
+		}
 		slog.Error("internal error in library handler", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal server error")
 		return
@@ -1801,6 +1850,10 @@ func (h *Handler) handleMarkUnplayed(w http.ResponseWriter, r *http.Request) {
 	userPol := h.userPolicyForRequest(r, userID)
 	ud, err := h.repo.MarkUnplayedWithPolicy(r.Context(), userID, itemID, userPol)
 	if err != nil {
+		if errors.Is(err, sqlite.ErrNotFound) {
+			httpx.Error(w, http.StatusNotFound, "item not found")
+			return
+		}
 		slog.Error("internal error in library handler", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal server error")
 		return
@@ -1828,6 +1881,10 @@ func (h *Handler) handleMarkFavorite(w http.ResponseWriter, r *http.Request) {
 	}
 	ud, err := h.repo.MarkFavorite(r.Context(), userID, itemID)
 	if err != nil {
+		if errors.Is(err, sqlite.ErrNotFound) {
+			httpx.Error(w, http.StatusNotFound, "item not found")
+			return
+		}
 		slog.Error("internal error in library handler", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal server error")
 		return
@@ -1855,6 +1912,10 @@ func (h *Handler) handleUnmarkFavorite(w http.ResponseWriter, r *http.Request) {
 	}
 	ud, err := h.repo.UnmarkFavorite(r.Context(), userID, itemID)
 	if err != nil {
+		if errors.Is(err, sqlite.ErrNotFound) {
+			httpx.Error(w, http.StatusNotFound, "item not found")
+			return
+		}
 		slog.Error("internal error in library handler", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal server error")
 		return
@@ -1984,7 +2045,7 @@ func (h *Handler) handleCreateVirtualFolder(w http.ResponseWriter, r *http.Reque
 			}
 		}
 	}
-	if h.watcher != nil {
+	if h.watcher != nil && lib.RealtimeMonitorEnabled() {
 		_ = h.watcher.WatchLibrary(lib.ID, lib.Paths)
 	}
 	if h.scanner != nil && q.Bool("refreshLibrary") != nil && *q.Bool("refreshLibrary") {

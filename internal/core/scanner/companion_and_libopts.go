@@ -79,11 +79,19 @@ func (s *Scanner) upsertLocalImagesWithOption(ctx context.Context, itemID string
 func normalizeFetcherAlias(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	switch s {
-	case "themoviedb", "tmdb", "the movie db", "ambra.builtin.tmdb":
+	case "themoviedb", "tmdb", "the movie db", "tmdb metadata provider", "ambra.builtin.tmdb":
 		return "tmdb"
 	case "thetvdb", "tvdb", "the tvdb", "thetvdb scraper", "ambra.builtin.tvdb":
 		return "tvdb"
-	case "nfo", "local nfo", "kodi nfo", "ambra.builtin.nfo":
+	case "douban", "豆瓣", "douban 豆瓣刮削器", "ambra.builtin.douban":
+		return "douban"
+	case "bangumi", "bgm", "番组计划", "bangumi 番组计划", "ambra.builtin.bangumi":
+		return "bangumi"
+	case "fanart", "fanart.tv", "ambra.builtin.fanart":
+		return "fanart"
+	case "omdb", "ambra.builtin.omdb":
+		return "omdb"
+	case "nfo", "local nfo", "localnfo", "kodi nfo", "ambra.builtin.nfo":
 		return "nfo"
 	default:
 		return s
@@ -197,6 +205,191 @@ func findTypeOptionMap(opts map[string]any, itemType string) map[string]any {
 	return nil
 }
 
+type libraryImageFetcherPolicy struct {
+	hasExplicit bool
+	enabled     map[string]bool
+	disabled    map[string]bool
+	order       []string
+}
+
+func (p libraryImageFetcherPolicy) configured() bool {
+	return p.hasExplicit || len(p.disabled) > 0 || len(p.order) > 0
+}
+
+func (p libraryImageFetcherPolicy) allDisabled() bool {
+	return p.hasExplicit && len(p.enabled) == 0
+}
+
+func manifestMatchesAliasSet(mf plugins.Manifest, set map[string]bool) bool {
+	if len(set) == 0 {
+		return false
+	}
+	for _, key := range []string{
+		normalizeFetcherAlias(mf.ID),
+		normalizeFetcherAlias(mf.Name),
+		strings.ToLower(strings.TrimSpace(mf.ID)),
+		strings.ToLower(strings.TrimSpace(mf.Name)),
+	} {
+		if key != "" && set[key] {
+			return true
+		}
+	}
+	return false
+}
+
+func (p libraryImageFetcherPolicy) allows(mf plugins.Manifest) bool {
+	if !p.configured() {
+		return true
+	}
+	if manifestMatchesAliasSet(mf, p.disabled) {
+		return false
+	}
+	if p.hasExplicit {
+		return manifestMatchesAliasSet(mf, p.enabled)
+	}
+	return true
+}
+
+func parseLibraryImageFetcherPolicy(lib *sqlite.LibraryRecord, itemType string) libraryImageFetcherPolicy {
+	if lib == nil || strings.TrimSpace(lib.OptionsJSON) == "" {
+		return libraryImageFetcherPolicy{}
+	}
+	opts := sqlite.ParseLibraryOptions(lib.OptionsJSON)
+	var (
+		explicitEnabled []string
+		hasExplicit     bool
+		disabledList    []string
+		orderList       []string
+	)
+	if en, dis, ord, ok := extractFetcherListFromAny(opts["ImageFetchers"]); ok {
+		explicitEnabled = en
+		hasExplicit = true
+		disabledList = append(disabledList, dis...)
+		if len(ord) > 0 {
+			orderList = ord
+		} else if len(en) > 0 {
+			orderList = en
+		}
+	}
+	disabledList = append(disabledList, extractStringSliceAny(opts["DisabledImageFetchers"])...)
+	if topOrder := extractStringSliceAny(opts["ImageFetcherOrder"]); len(topOrder) > 0 {
+		orderList = topOrder
+	}
+
+	if typeMap := findTypeOptionMap(opts, itemType); typeMap != nil {
+		if en, dis, ord, ok := extractFetcherListFromAny(typeMap["ImageFetchers"]); ok {
+			explicitEnabled = en
+			hasExplicit = true
+			// Type-level explicit ImageFetchers override top-level disabled entries.
+			disabledList = append([]string(nil), dis...)
+			if len(ord) > 0 {
+				orderList = ord
+			} else if len(en) > 0 {
+				orderList = en
+			}
+		}
+		disabledList = append(disabledList, extractStringSliceAny(typeMap["DisabledImageFetchers"])...)
+		if typeOrder := extractStringSliceAny(typeMap["ImageFetcherOrder"]); len(typeOrder) > 0 {
+			orderList = typeOrder
+		}
+	}
+
+	pol := libraryImageFetcherPolicy{
+		hasExplicit: hasExplicit,
+		order:       orderList,
+	}
+	if len(disabledList) > 0 {
+		pol.disabled = make(map[string]bool, len(disabledList)*2)
+		for _, d := range disabledList {
+			if alias := normalizeFetcherAlias(d); alias != "" {
+				pol.disabled[alias] = true
+			}
+			if low := strings.ToLower(strings.TrimSpace(d)); low != "" {
+				pol.disabled[low] = true
+			}
+		}
+	}
+	if hasExplicit {
+		pol.enabled = make(map[string]bool, len(explicitEnabled)*2)
+		for _, e := range explicitEnabled {
+			alias := normalizeFetcherAlias(e)
+			low := strings.ToLower(strings.TrimSpace(e))
+			if pol.disabled[alias] || pol.disabled[low] {
+				continue
+			}
+			if alias != "" {
+				pol.enabled[alias] = true
+			}
+			if low != "" {
+				pol.enabled[low] = true
+			}
+		}
+	}
+	return pol
+}
+
+func (s *Scanner) imageProvidersForLibrary(lib *sqlite.LibraryRecord, itemType string) []plugins.ImageProvider {
+	if s.registry == nil {
+		return nil
+	}
+	all := s.registry.ImageProviders()
+	pol := parseLibraryImageFetcherPolicy(lib, itemType)
+	if !pol.configured() {
+		return all
+	}
+	out := make([]plugins.ImageProvider, 0, len(all))
+	for _, p := range all {
+		if pol.allows(p.Manifest()) {
+			out = append(out, p)
+		}
+	}
+	if len(pol.order) > 0 && len(out) > 1 {
+		ranks := make(map[string]int, len(pol.order)*2)
+		for idx, item := range pol.order {
+			if alias := normalizeFetcherAlias(item); alias != "" {
+				if _, exists := ranks[alias]; !exists {
+					ranks[alias] = idx
+				}
+			}
+			if low := strings.ToLower(strings.TrimSpace(item)); low != "" {
+				if _, exists := ranks[low]; !exists {
+					ranks[low] = idx
+				}
+			}
+		}
+		lookupRank := func(mf plugins.Manifest) (int, bool) {
+			for _, k := range []string{
+				normalizeFetcherAlias(mf.ID),
+				normalizeFetcherAlias(mf.Name),
+				strings.ToLower(strings.TrimSpace(mf.ID)),
+				strings.ToLower(strings.TrimSpace(mf.Name)),
+			} {
+				if r, ok := ranks[k]; ok {
+					return r, true
+				}
+			}
+			return 0, false
+		}
+		for i := 1; i < len(out); i++ {
+			for j := i; j > 0; j-- {
+				ri, oki := lookupRank(out[j].Manifest())
+				rj, okj := lookupRank(out[j-1].Manifest())
+				less := false
+				if oki && okj {
+					less = ri < rj
+				} else if oki != okj {
+					less = oki
+				}
+				if !less {
+					break
+				}
+				out[j], out[j-1] = out[j-1], out[j]
+			}
+		}
+	}
+	return out
+}
+
 func (s *Scanner) metadataProvidersForLibrary(lib *sqlite.LibraryRecord, itemType string) []plugins.MetadataProvider {
 	if s.registry == nil {
 		return nil
@@ -307,6 +500,10 @@ func (s *Scanner) fetchLibraryMetadataFiltered(ctx context.Context, lib *sqlite.
 	if len(providers) == 0 {
 		return nil
 	}
+	var imgPol libraryImageFetcherPolicy
+	if !localOnly {
+		imgPol = parseLibraryImageFetcherPolicy(lib, q.ItemType)
+	}
 	q.ProviderIDs = cloneStringMap(q.ProviderIDs)
 	var merged *plugins.MetadataResult
 	for _, p := range providers {
@@ -316,6 +513,13 @@ func (s *Scanner) fetchLibraryMetadataFiltered(ctx context.Context, lib *sqlite.
 		res, err := p.FetchMetadata(ctx, q)
 		if err != nil || res == nil {
 			continue
+		}
+		if !localOnly && imgPol.configured() && !imgPol.allows(p.Manifest()) {
+			cpRes := *res
+			cpRes.PosterURL = ""
+			cpRes.BackdropURL = ""
+			cpRes.LogoURL = ""
+			res = &cpRes
 		}
 		if merged == nil {
 			cp := *res
@@ -335,6 +539,38 @@ func (s *Scanner) fetchLibraryMetadataFiltered(ctx context.Context, lib *sqlite.
 			continue
 		}
 		mergeMetadata(merged, res)
+	}
+	if !localOnly && merged != nil && imgPol.configured() && !imgPol.allDisabled() &&
+		(merged.PosterURL == "" || merged.BackdropURL == "" || merged.LogoURL == "") {
+		for _, ip := range s.imageProvidersForLibrary(lib, q.ItemType) {
+			hits, err := ip.FetchImages(ctx, q)
+			if err != nil || len(hits) == 0 {
+				continue
+			}
+			for _, hit := range hits {
+				u := strings.TrimSpace(hit.URL)
+				if u == "" {
+					continue
+				}
+				switch strings.ToLower(strings.TrimSpace(hit.Type)) {
+				case "primary":
+					if merged.PosterURL == "" {
+						merged.PosterURL = u
+					}
+				case "backdrop":
+					if merged.BackdropURL == "" {
+						merged.BackdropURL = u
+					}
+				case "logo":
+					if merged.LogoURL == "" {
+						merged.LogoURL = u
+					}
+				}
+			}
+			if merged.PosterURL != "" && merged.BackdropURL != "" && merged.LogoURL != "" {
+				break
+			}
+		}
 	}
 	return merged
 }

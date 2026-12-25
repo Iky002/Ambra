@@ -95,14 +95,15 @@ type Handler struct {
 	webhookWG     sync.WaitGroup
 	webhookCh     chan webhookDispatchJob
 
-	mu                 sync.RWMutex
-	nowFn              func() time.Time
-	state              opsState
-	partyJoinFails     map[string]*partyFailWindow
-	partyMsgRates      map[string][]time.Time
-	partyStateRates    map[string][]time.Time
-	partyLastPersisted map[string]time.Time
-	partyStateDirty    bool
+	mu                  sync.RWMutex
+	nowFn               func() time.Time
+	onTMDBConfigChanged func()
+	state               opsState
+	partyJoinFails      map[string]*partyFailWindow
+	partyMsgRates       map[string][]time.Time
+	partyStateRates     map[string][]time.Time
+	partyLastPersisted  map[string]time.Time
+	partyStateDirty     bool
 }
 
 func New(store *sqlite.Store, cfg *config.Config, userRepo *sqlite.UserRepo, bus *eventbus.Bus) *Handler {
@@ -195,6 +196,14 @@ func (h *Handler) SetAuthDeps(authSvc *auth.Service, sm *session.Manager) {
 	h.mu.Lock()
 	h.authSvc = authSvc
 	h.sessionMgr = sm
+	h.mu.Unlock()
+}
+
+// SetOnTMDBConfigChanged registers a callback invoked after POST /Startup/Configuration
+// updates TMDB-relevant metadata settings (language or country code).
+func (h *Handler) SetOnTMDBConfigChanged(fn func()) {
+	h.mu.Lock()
+	h.onTMDBConfigChanged = fn
 	h.mu.Unlock()
 }
 

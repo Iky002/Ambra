@@ -364,6 +364,10 @@ func (h *Handler) RegisterWithInvite(w http.ResponseWriter, r *http.Request) {
 			httpx.Error(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if errors.Is(err, auth.ErrAuthBusy) {
+			httpx.Error(w, http.StatusServiceUnavailable, "Authentication service is temporarily busy")
+			return
+		}
 		httpx.Error(w, http.StatusInternalServerError, "failed to hash password")
 		return
 	}

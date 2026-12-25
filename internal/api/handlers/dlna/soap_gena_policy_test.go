@@ -519,6 +519,14 @@ func TestV0110_SOAPContainersTranscodeStreamAndGENANotify(t *testing.T) {
 		t.Fatalf("SUBSCRIBE failed: %d timeout=%s", wSub.Code, wSub.Header().Get("TIMEOUT"))
 	}
 	sid := wSub.Header().Get("SID")
+	select {
+	case initMsg := <-notifyDone:
+		if !strings.Contains(initMsg, "NOTIFY:upnp:event:") || !strings.Contains(initMsg, "<SystemUpdateID>") {
+			t.Fatalf("unexpected initial GENA NOTIFY message: %s", initMsg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for initial GENA NOTIFY")
+	}
 
 	// Renewal with clamp to minSubTimeout (Second-5 -> Second-60)
 	rRenew := httptest.NewRequest("SUBSCRIBE", "/Dlna/srv-1/contentdirectory/events", nil)

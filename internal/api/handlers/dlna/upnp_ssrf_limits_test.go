@@ -52,6 +52,15 @@ func TestDLNAV0109AuditM21M22M28(t *testing.T) {
 		}
 	}
 
+	// Avoid real network dial timeouts to fake LAN callback IPs during subscription-cap test.
+	h.SetNotifyClient(&http.Client{
+		Transport: roundTripFuncDLNA(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.WriteHeader(http.StatusOK)
+			return rec.Result(), nil
+		}),
+	})
+
 	// Valid per-IP subscriptions up to maxDLNASubscriptionsPerIP succeed, next from same IP gets 429
 	for i := 0; i < maxDLNASubscriptionsPerIP; i++ {
 		req := httptest.NewRequest("SUBSCRIBE", "/Dlna/srv-1/contentdirectory/events", nil)
@@ -268,6 +277,14 @@ func TestDLNAV0109AuditM21M22M28(t *testing.T) {
 	mux.ServeHTTP(recNotifySub, reqNotifySub)
 	if recNotifySub.Code != http.StatusOK {
 		t.Fatalf("SUBSCRIBE for notify test got %d", recNotifySub.Code)
+	}
+	select {
+	case initBody := <-notifyCh:
+		if !strings.Contains(initBody, "<SystemUpdateID>") {
+			t.Fatalf("unexpected initial GENA NOTIFY XML body: %s", initBody)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial GENA NOTIFY callback")
 	}
 	newUID := h.BumpSystemUpdate()
 	select {

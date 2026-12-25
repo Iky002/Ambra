@@ -2147,14 +2147,15 @@ func (h *Handler) handleStreamChannel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	releaseTuner := func() {}
+	var promoteTunerLease func() bool
 	if r.Method != http.MethodHead {
 		isSignedSubTarget := strings.TrimSpace(r.URL.Query().Get("target")) != ""
 		isHLS := isSignedSubTarget || isHLSStreamURLForHub(strings.TrimSpace(streamURL))
+		leaseTTL := h.leaseTTL
+		if leaseTTL <= 0 {
+			leaseTTL = defaultLiveStreamLeaseTTL
+		}
 		if isHLS {
-			leaseTTL := h.leaseTTL
-			if leaseTTL <= 0 {
-				leaseTTL = defaultLiveStreamLeaseTTL
-			}
 			if isSignedSubTarget {
 				leaseKey := "hls:" + ch.Id + ":" + streamUID + ":" + strconv.FormatInt(sessionIAT, 10)
 				if _, acquired := h.tryAcquireTunerLease(ch.TunerHostId, leaseKey, leaseTTL, false); !acquired {
@@ -2182,12 +2183,13 @@ func (h *Handler) handleStreamChannel(w http.ResponseWriter, r *http.Request) {
 			if !shared {
 				uniqueSuffix = ":" + guid.New()
 			}
-			resolvedCh, rel, acquired := h.acquireChannelTunerLease(ch, func(c *ChannelInfo) string {
+			leaseKeyForCh := func(c *ChannelInfo) string {
 				if shared {
 					return "hub:" + c.Id
 				}
 				return "stream:" + c.Id + uniqueSuffix
-			}, 0, shared)
+			}
+			resolvedCh, rel, acquired := h.acquireChannelTunerLease(ch, leaseKeyForCh, 0, shared)
 			if !acquired {
 				httpx.Error(w, http.StatusTooManyRequests, "all tuner slots are currently in use")
 				return
@@ -2199,11 +2201,22 @@ func (h *Handler) handleStreamChannel(w http.ResponseWriter, r *http.Request) {
 				streamURL = resolvedCh.StreamUrl
 				allowPrivateLAN = h.channelAllowsPrivateLANForChannel(resolvedCh)
 			}
+			tunerHostID := ch.TunerHostId
+			syncLeaseKey := leaseKeyForCh(ch)
+			chIDForPromote := id
+			promoteTunerLease = func() bool {
+				hlsKey := "hls:" + chIDForPromote + ":" + streamUID + ":" + strconv.FormatInt(sessionIAT, 10)
+				if !h.promoteTunerLeaseToTTL(tunerHostID, syncLeaseKey, hlsKey, leaseTTL) {
+					return false
+				}
+				releaseTuner = func() {}
+				return true
+			}
 		}
 	}
-	defer releaseTuner()
+	defer func() { releaseTuner() }()
 
-	h.proxyChannelStreamWithSessionUserAndTH(w, r, id, streamURL, allowPrivateLAN, sessionIAT, maxExp, streamUID, streamTH)
+	h.proxyChannelStreamWithSessionUserTHAndPromote(w, r, id, streamURL, allowPrivateLAN, sessionIAT, maxExp, streamUID, streamTH, promoteTunerLease)
 }
 
 func isTranscodeRequested(r *http.Request) bool {
@@ -2351,6 +2364,11 @@ func (h *Handler) prepareChannelTranscodeRequest(w http.ResponseWriter, r *http.
 		return nil, transcode.SessionParams{}, nil, nil, false
 	}
 
+	if r != nil && r.Method == http.MethodHead {
+		params, childQ := h.buildChannelTranscodeParams(r, ch)
+		return ch, params, childQ, func() {}, true
+	}
+
 	cands := []*ChannelInfo{ch}
 	for _, alt := range h.findAlternateTunerChannels(ch) {
 		altCopy := alt
@@ -2390,20 +2408,26 @@ func (h *Handler) prepareChannelTranscodeRequest(w http.ResponseWriter, r *http.
 
 func (h *Handler) buildChannelTranscodeParams(r *http.Request, ch *ChannelInfo) (transcode.SessionParams, url.Values) {
 	q := r.URL.Query()
-	playSessionID := strings.TrimSpace(q.Get("PlaySessionId"))
-	if playSessionID == "" {
-		playSessionID = strings.TrimSpace(q.Get("playSessionId"))
+	rawPlaySessionID := strings.TrimSpace(q.Get("PlaySessionId"))
+	if rawPlaySessionID == "" {
+		rawPlaySessionID = strings.TrimSpace(q.Get("playSessionId"))
 	}
-	if playSessionID == "" {
-		playSessionID = guid.New()
+	if rawPlaySessionID == "" {
+		rawPlaySessionID = guid.New()
 	}
 	deviceID := strings.TrimSpace(q.Get("DeviceId"))
 	if deviceID == "" {
 		deviceID = "web"
 	}
 	var userID string
-	if callerID, _, hasAuth := h.callerAuthInfo(r); hasAuth && callerID != "" {
+	var isAdmin bool
+	if callerID, admin, hasAuth := h.callerAuthInfo(r); hasAuth && callerID != "" {
 		userID = guid.Normalize(callerID)
+		isAdmin = admin
+	}
+	playSessionID := rawPlaySessionID
+	if !isAdmin && userID != "" && !strings.HasPrefix(playSessionID, userID+":") {
+		playSessionID = userID + ":" + playSessionID
 	}
 	audioOnly := isAudioOnlyLiveRequest(r)
 	vBitrate := 4_000_000
@@ -2485,7 +2509,7 @@ func (h *Handler) buildChannelTranscodeParams(r *http.Request, ch *ChannelInfo) 
 
 	childQ := url.Values{}
 	childQ.Set("transcode", "true")
-	childQ.Set("PlaySessionId", playSessionID)
+	childQ.Set("PlaySessionId", rawPlaySessionID)
 	childQ.Set("DeviceId", deviceID)
 	if audioOnly {
 		if raw := strings.TrimSpace(q.Get("AudioOnly")); raw != "" {
@@ -2521,13 +2545,15 @@ func (h *Handler) serveTranscodedChannelHLSMaster(w http.ResponseWriter, r *http
 }
 
 func (h *Handler) serveTranscodedChannelHLSMasterWithParams(w http.ResponseWriter, r *http.Request, ch *ChannelInfo, params transcode.SessionParams, childQ url.Values, fromStreamEndpoint bool) {
-	if _, err := h.transcodeMgr.RegisterSession(params); err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "limit") {
-			httpx.Error(w, http.StatusTooManyRequests, err.Error())
+	if r == nil || r.Method != http.MethodHead {
+		if _, err := h.transcodeMgr.RegisterSession(params); err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "limit") {
+				httpx.Error(w, http.StatusTooManyRequests, err.Error())
+				return
+			}
+			httpx.Error(w, http.StatusBadGateway, fmt.Sprintf("failed to initialize live transcode session: %v", err))
 			return
 		}
-		httpx.Error(w, http.StatusBadGateway, fmt.Sprintf("failed to initialize live transcode session: %v", err))
-		return
 	}
 
 	master := transcode.BuildMasterPlaylist(transcode.PlaylistParams{
@@ -2554,32 +2580,40 @@ func (h *Handler) serveTranscodedChannelHLSMasterWithParams(w http.ResponseWrite
 	} else if fromStreamEndpoint {
 		master = strings.Replace(master, "\nmain.m3u8", "\nhls/main.m3u8", 1)
 	}
-	writeLiveTVHLSResponse(w, master)
+	writeLiveTVHLSResponse(w, r, master)
 }
 
-func writeLiveTVHLSResponse(w http.ResponseWriter, playlist string) {
+func writeLiveTVHLSResponse(w http.ResponseWriter, r *http.Request, playlist string) {
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("Cache-Control", "no-cache, no-store")
 	w.Header().Set("Content-Length", strconv.Itoa(len(playlist)))
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, playlist)
+	if r == nil || r.Method != http.MethodHead {
+		_, _ = io.WriteString(w, playlist)
+	}
 }
 
 func (h *Handler) handleChannelHLSMedia(w http.ResponseWriter, r *http.Request) {
-	_, params, childQ, releaseSlot, ok := h.prepareChannelTranscodeRequest(w, r)
+	resolvedCh, params, childQ, releaseSlot, ok := h.prepareChannelTranscodeRequest(w, r)
 	if !ok {
 		return
 	}
 	defer releaseSlot()
+	reqID := strings.TrimSpace(r.PathValue("Id"))
+	segBaseURL := "hls1/main/"
+	failover := resolvedCh != nil && reqID != "" && resolvedCh.Id != "" && resolvedCh.Id != reqID
+	if failover {
+		segBaseURL = "../../" + url.PathEscape(resolvedCh.Id) + "/hls/hls1/main/"
+	}
 	if params.IsLive && r.Method != http.MethodHead {
-		media, err := h.transcodeMgr.GetLiveMediaPlaylistWithQuery(r.Context(), params, "hls1/main/", childQ)
+		media, err := h.transcodeMgr.GetLiveMediaPlaylistWithQuery(r.Context(), params, segBaseURL, childQ)
 		if err != nil {
 			httpx.Error(w, http.StatusBadGateway, fmt.Sprintf("failed to build live media playlist: %v", err))
 			return
 		}
-		writeLiveTVHLSResponse(w, media)
+		writeLiveTVHLSResponse(w, r, media)
 		return
 	}
 	media := transcode.BuildMediaPlaylist(transcode.PlaylistParams{
@@ -2593,7 +2627,10 @@ func (h *Handler) handleChannelHLSMedia(w http.ResponseWriter, r *http.Request) 
 		IsLive:           params.IsLive,
 		Query:            childQ,
 	})
-	writeLiveTVHLSResponse(w, media)
+	if failover {
+		media = strings.ReplaceAll(media, "hls1/main/", segBaseURL)
+	}
+	writeLiveTVHLSResponse(w, r, media)
 }
 
 func (h *Handler) handleChannelHLSSegment(w http.ResponseWriter, r *http.Request) {
@@ -2613,6 +2650,12 @@ func (h *Handler) handleChannelHLSSegment(w http.ResponseWriter, r *http.Request
 		return
 	}
 	defer releaseSlot()
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "video/mp2t")
+		w.Header().Set("Cache-Control", "no-cache, no-store")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	segPath, err := h.transcodeMgr.GetSegment(r.Context(), params, segIdx)
 	if err != nil {
 		httpx.Error(w, http.StatusBadGateway, fmt.Sprintf("failed to transcode live segment: %v", err))
@@ -2737,6 +2780,10 @@ func (h *Handler) proxyChannelStreamWithSessionAndUser(w http.ResponseWriter, r 
 }
 
 func (h *Handler) proxyChannelStreamWithSessionUserAndTH(w http.ResponseWriter, r *http.Request, channelID, streamURL string, allowPrivateLAN bool, sessionIAT, maxExp int64, verifiedUID, verifiedTH string) {
+	h.proxyChannelStreamWithSessionUserTHAndPromote(w, r, channelID, streamURL, allowPrivateLAN, sessionIAT, maxExp, verifiedUID, verifiedTH, nil)
+}
+
+func (h *Handler) proxyChannelStreamWithSessionUserTHAndPromote(w http.ResponseWriter, r *http.Request, channelID, streamURL string, allowPrivateLAN bool, sessionIAT, maxExp int64, verifiedUID, verifiedTH string, promoteTunerLease func() bool) {
 	var streamUID string
 	if v := strings.TrimSpace(verifiedUID); v != "" {
 		streamUID = guid.Normalize(v)
@@ -2768,6 +2815,7 @@ func (h *Handler) proxyChannelStreamWithSessionUserAndTH(w http.ResponseWriter, 
 	}
 
 	isHLSStream := isSignedSubTarget || isHLSStreamURLForHub(trimmed)
+	releaseStreamSlot := func() {}
 	if r == nil || r.Method != http.MethodHead {
 		if isHLSStream {
 			if !h.touchOrAcquireLiveStreamLease(r, channelID, sessionIAT, streamUID) {
@@ -2775,13 +2823,33 @@ func (h *Handler) proxyChannelStreamWithSessionUserAndTH(w http.ResponseWriter, 
 				return
 			}
 		} else {
-			releaseSlot, allowed := h.tryAcquireLiveStreamSlot(r, channelID)
+			rel, allowed := h.tryAcquireLiveStreamSlot(r, channelID)
 			if !allowed {
 				httpx.Error(w, http.StatusTooManyRequests, "simultaneous stream limit reached")
 				return
 			}
-			defer releaseSlot()
+			releaseStreamSlot = rel
+			defer func() { releaseStreamSlot() }()
 		}
+	}
+
+	promoteToHLSLeases := func() (int, string) {
+		if r != nil && r.Method == http.MethodHead {
+			return 0, ""
+		}
+		if !isHLSStream {
+			releaseStreamSlot()
+			releaseStreamSlot = func() {}
+			if !h.touchOrAcquireLiveStreamLease(r, channelID, sessionIAT, streamUID) {
+				return http.StatusTooManyRequests, "simultaneous stream limit reached"
+			}
+		}
+		if promoteTunerLease != nil {
+			if !promoteTunerLease() {
+				return http.StatusTooManyRequests, "all tuner slots are currently in use"
+			}
+		}
+		return 0, ""
 	}
 
 	ua := h.channelUserAgent(channelID)
@@ -2795,7 +2863,7 @@ func (h *Handler) proxyChannelStreamWithSessionUserAndTH(w http.ResponseWriter, 
 
 	// Multiplex continuous named channel streams across concurrent viewers via LiveStreamHub.
 	if h.streamHub != nil && strings.TrimSpace(channelID) != "" && !isSignedSubTarget && !isHLSStreamURLForHub(trimmed) {
-		h.serveMultiplexedStream(w, r, channelID, trimmed, backupURLs, ua, allowPrivateLAN, sessionIAT, maxExp, streamUID, streamTH, client)
+		h.serveMultiplexedStream(w, r, channelID, trimmed, backupURLs, ua, allowPrivateLAN, sessionIAT, maxExp, streamUID, streamTH, client, promoteToHLSLeases)
 		return
 	}
 
@@ -2919,6 +2987,10 @@ func (h *Handler) proxyChannelStreamWithSessionUserAndTH(w http.ResponseWriter, 
 				httpx.Error(w, http.StatusBadGateway, "upstream HLS playlist exceeds 2 MiB limit")
 				return
 			}
+			if code, msg := promoteToHLSLeases(); code != 0 {
+				httpx.Error(w, code, msg)
+				return
+			}
 
 			proxyBase := computeHLSProxyBase(r, channelID)
 			rewritten := h.rewriteHLSPlaylistWithSessionUserAndTH(string(raw), originURL, baseURL, channelID, proxyBase, "", allowPrivateLAN, sessionIAT, maxExp, streamUID, streamTH)
@@ -3004,6 +3076,7 @@ func (h *Handler) serveMultiplexedStream(
 	sessionIAT, maxExp int64,
 	streamUID, streamTH string,
 	client *http.Client,
+	promoteToHLSLeases func() (int, string),
 ) {
 	key := streamKeyForChannel(channelID, streamURL, allowPrivateLAN)
 	b, sub, err := h.streamHub.acquireOrCreateWithBackups(key, streamURL, backupURLs, userAgent, client)
@@ -3035,6 +3108,12 @@ func (h *Handler) serveMultiplexedStream(
 			return
 		}
 		if channelID != "" {
+			if promoteToHLSLeases != nil {
+				if code, msg := promoteToHLSLeases(); code != 0 {
+					httpx.Error(w, code, msg)
+					return
+				}
+			}
 			effectiveOrigin := strings.TrimSpace(b.activeURL)
 			if effectiveOrigin == "" {
 				effectiveOrigin = strings.TrimSpace(streamURL)
@@ -3952,11 +4031,69 @@ func (h *Handler) channelExistsLocked(channelID string) bool {
 	return false
 }
 
+const (
+	defaultPrePaddingSeconds  = 120
+	defaultPostPaddingSeconds = 300
+	namedLiveTVConfigKey      = "named:livetv"
+)
+
+func (h *Handler) defaultPaddingSeconds(ctx context.Context) (int, int) {
+	pre := defaultPrePaddingSeconds
+	post := defaultPostPaddingSeconds
+	if h == nil || h.store == nil || h.store.Reader == nil {
+		return pre, post
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var raw string
+	if err := h.store.Reader.QueryRowContext(ctx,
+		`SELECT value_json FROM server_config WHERE key = ?`, namedLiveTVConfigKey,
+	).Scan(&raw); err != nil || strings.TrimSpace(raw) == "" {
+		return pre, post
+	}
+	var cfg struct {
+		PrePaddingSeconds  *int `json:"PrePaddingSeconds"`
+		PostPaddingSeconds *int `json:"PostPaddingSeconds"`
+	}
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return pre, post
+	}
+	if cfg.PrePaddingSeconds != nil && *cfg.PrePaddingSeconds >= 0 && *cfg.PrePaddingSeconds <= maxPaddingSeconds {
+		pre = *cfg.PrePaddingSeconds
+	}
+	if cfg.PostPaddingSeconds != nil && *cfg.PostPaddingSeconds >= 0 && *cfg.PostPaddingSeconds <= maxPaddingSeconds {
+		post = *cfg.PostPaddingSeconds
+	}
+	return pre, post
+}
+
 func (h *Handler) handleCreateTimer(w http.ResponseWriter, r *http.Request) {
-	var t TimerInfo
-	if err := httpx.DecodeJSONLimit(r, &t, 0); err != nil {
+	var payload struct {
+		TimerInfo
+		PrePaddingSeconds  *int `json:"PrePaddingSeconds"`
+		PostPaddingSeconds *int `json:"PostPaddingSeconds"`
+	}
+	if err := httpx.DecodeJSONLimit(r, &payload, 0); err != nil {
 		httpx.Error(w, http.StatusBadRequest, "invalid timer payload")
 		return
+	}
+	t := payload.TimerInfo
+	if payload.PrePaddingSeconds == nil || payload.PostPaddingSeconds == nil {
+		defPre, defPost := h.defaultPaddingSeconds(r.Context())
+		if payload.PrePaddingSeconds == nil {
+			t.PrePaddingSeconds = defPre
+		} else {
+			t.PrePaddingSeconds = *payload.PrePaddingSeconds
+		}
+		if payload.PostPaddingSeconds == nil {
+			t.PostPaddingSeconds = defPost
+		} else {
+			t.PostPaddingSeconds = *payload.PostPaddingSeconds
+		}
+	} else {
+		t.PrePaddingSeconds = *payload.PrePaddingSeconds
+		t.PostPaddingSeconds = *payload.PostPaddingSeconds
 	}
 	t.Id = strings.TrimSpace(t.Id)
 	if t.Id == "" {
@@ -4141,13 +4278,14 @@ func (h *Handler) handleTimerDefaults(w http.ResponseWriter, r *http.Request) {
 	q := httpx.ParseQuery(r)
 	programID := q.Get("programId")
 	now := time.Now().UTC()
+	defPre, defPost := h.defaultPaddingSeconds(r.Context())
 	def := TimerInfo{
 		ServerId:           h.serverID(),
 		Status:             "New",
 		StartDate:          now,
 		EndDate:            now.Add(time.Hour),
-		PrePaddingSeconds:  120,
-		PostPaddingSeconds: 300,
+		PrePaddingSeconds:  defPre,
+		PostPaddingSeconds: defPost,
 	}
 	if programID != "" {
 		h.mu.RLock()
@@ -4182,10 +4320,31 @@ func (h *Handler) handleListSeriesTimers(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *Handler) handleCreateSeriesTimer(w http.ResponseWriter, r *http.Request) {
-	var st SeriesTimerInfo
-	if err := httpx.DecodeJSONLimit(r, &st, 0); err != nil {
+	var payload struct {
+		SeriesTimerInfo
+		PrePaddingSeconds  *int `json:"PrePaddingSeconds"`
+		PostPaddingSeconds *int `json:"PostPaddingSeconds"`
+	}
+	if err := httpx.DecodeJSONLimit(r, &payload, 0); err != nil {
 		httpx.Error(w, http.StatusBadRequest, "invalid series timer payload")
 		return
+	}
+	st := payload.SeriesTimerInfo
+	if payload.PrePaddingSeconds == nil || payload.PostPaddingSeconds == nil {
+		defPre, defPost := h.defaultPaddingSeconds(r.Context())
+		if payload.PrePaddingSeconds == nil {
+			st.PrePaddingSeconds = defPre
+		} else {
+			st.PrePaddingSeconds = *payload.PrePaddingSeconds
+		}
+		if payload.PostPaddingSeconds == nil {
+			st.PostPaddingSeconds = defPost
+		} else {
+			st.PostPaddingSeconds = *payload.PostPaddingSeconds
+		}
+	} else {
+		st.PrePaddingSeconds = *payload.PrePaddingSeconds
+		st.PostPaddingSeconds = *payload.PostPaddingSeconds
 	}
 	if st.PrePaddingSeconds < 0 || st.PrePaddingSeconds > maxPaddingSeconds || st.PostPaddingSeconds < 0 || st.PostPaddingSeconds > maxPaddingSeconds {
 		httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("padding seconds must be between 0 and %d", maxPaddingSeconds))
@@ -5189,8 +5348,13 @@ func (h *Handler) handleSaveListingProvider(w http.ResponseWriter, r *http.Reque
 	if lp.Id == "" {
 		lp.Id = guid.New()
 	}
+	lp.Type = strings.ToLower(strings.TrimSpace(lp.Type))
 	if lp.Type == "" {
 		lp.Type = "xmltv"
+	}
+	if lp.Type != "xmltv" {
+		httpx.Error(w, http.StatusBadRequest, "unsupported listing provider type; only xmltv is supported")
+		return
 	}
 
 	rawPath := strings.TrimSpace(lp.Path)
@@ -6463,8 +6627,58 @@ func (h *Handler) loadState(ctx context.Context) {
 	if err := json.Unmarshal([]byte(raw), &st); err == nil {
 		h.mu.Lock()
 		h.state = st
+		if h.reconcileOrphanedTimersLocked(h.nowUTC()) {
+			_ = h.saveStateLocked(ctx)
+		}
 		h.mu.Unlock()
 	}
+}
+
+func (h *Handler) reconcileOrphanedTimersLocked(now time.Time) bool {
+	changed := false
+	for i := range h.state.Timers {
+		t := &h.state.Timers[i]
+		if !strings.EqualFold(strings.TrimSpace(t.Status), "InProgress") {
+			continue
+		}
+		if h.recorder != nil {
+			if st, ok := h.recorder.GetRecording(t.Id); ok && st.Status == dvr.StatusRecording {
+				continue
+			}
+		}
+		windowEnd := t.EndDate.Add(time.Duration(t.PostPaddingSeconds) * time.Second)
+		if now.Before(windowEnd) {
+			t.Status = "New"
+		} else if h.hasCompletedRecordingForTimerLocked(*t) {
+			t.Status = "Completed"
+		} else {
+			t.Status = "Error"
+		}
+		changed = true
+	}
+	return changed
+}
+
+func (h *Handler) hasCompletedRecordingForTimerLocked(t TimerInfo) bool {
+	windowStart := t.StartDate.Add(-time.Duration(t.PrePaddingSeconds)*time.Second - time.Minute)
+	windowEnd := t.EndDate.Add(time.Duration(t.PostPaddingSeconds)*time.Second + time.Minute)
+	for _, rec := range h.state.Recordings {
+		if !strings.EqualFold(strings.TrimSpace(rec.Status), "Completed") {
+			continue
+		}
+		if rec.Id == t.Id {
+			return true
+		}
+		if t.ProgramId != "" && rec.ProgramId == t.ProgramId {
+			return true
+		}
+		if t.ChannelId != "" && rec.ChannelId == t.ChannelId &&
+			t.Name != "" && rec.Name == t.Name &&
+			!rec.StartDate.IsZero() && !rec.StartDate.Before(windowStart) && !rec.StartDate.After(windowEnd) {
+			return true
+		}
+	}
+	return false
 }
 
 func cloneLiveTVState(st liveTVState) liveTVState {

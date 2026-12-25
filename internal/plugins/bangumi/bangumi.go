@@ -188,13 +188,20 @@ func (p *Provider) FetchMetadata(ctx context.Context, q plugins.MediaQuery) (*pl
 	if !snap.enabled {
 		return nil, nil
 	}
+	itemType := strings.ToLower(strings.TrimSpace(q.ItemType))
+	if itemType == "season" {
+		return nil, nil
+	}
+	if itemType == "episode" && q.EpisodeNumber <= 0 {
+		return nil, nil
+	}
 
 	subjectID, err := p.resolveSubjectID(ctx, snap, q)
 	if err != nil || subjectID == "" {
 		return nil, err
 	}
 
-	if strings.EqualFold(strings.TrimSpace(q.ItemType), "Episode") && q.EpisodeNumber > 0 {
+	if itemType == "episode" {
 		return p.fetchEpisode(ctx, snap, subjectID, q.SeasonNumber, q.EpisodeNumber)
 	}
 
@@ -209,6 +216,10 @@ func (p *Provider) FetchMetadata(ctx context.Context, q plugins.MediaQuery) (*pl
 func (p *Provider) FetchImages(ctx context.Context, q plugins.MediaQuery) ([]plugins.RemoteImageHit, error) {
 	snap := p.snapshot()
 	if !snap.enabled {
+		return nil, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(q.ItemType)) {
+	case "season", "episode":
 		return nil, nil
 	}
 

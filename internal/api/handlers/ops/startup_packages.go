@@ -199,6 +199,7 @@ func (h *Handler) handleUpdateStartupConfig(w http.ResponseWriter, r *http.Reque
 		httpx.Error(w, http.StatusBadRequest, "locale or country code exceeds maximum length")
 		return
 	}
+	tmdbChanged := req.PreferredMetadataLanguage != "" || req.MetadataCountryCode != ""
 	h.mu.Lock()
 	if req.ServerName != "" {
 		h.state.Startup.ServerName = req.ServerName
@@ -237,7 +238,11 @@ func (h *Handler) handleUpdateStartupConfig(w http.ResponseWriter, r *http.Reque
 	if h.cfg != nil {
 		_ = h.cfg.Save()
 	}
+	onTMDBChanged := h.onTMDBConfigChanged
 	h.mu.Unlock()
+	if tmdbChanged && onTMDBChanged != nil {
+		onTMDBChanged()
+	}
 	httpx.NoContent(w)
 }
 

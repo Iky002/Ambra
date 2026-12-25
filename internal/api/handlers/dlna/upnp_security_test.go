@@ -256,6 +256,13 @@ func TestDLNAGENACallbackHardeningSIDScopingAndTranscodeRegularFile(t *testing.T
 	}
 
 	// 4. [H-10] ClientIP SID scoping on SUBSCRIBE renewal and UNSUBSCRIBE.
+	h.SetNotifyClient(&http.Client{
+		Transport: roundTripFuncDLNA(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.WriteHeader(http.StatusOK)
+			return rec.Result(), nil
+		}),
+	})
 	reqSubOK := httptest.NewRequest("SUBSCRIBE", "/Dlna/srv-1/contentdirectory/events", nil)
 	reqSubOK.RemoteAddr = "192.168.50.10:54001"
 	reqSubOK.Header.Set("CALLBACK", "<http://192.168.50.10:9000/notify>")

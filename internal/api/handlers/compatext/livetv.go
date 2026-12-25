@@ -1592,8 +1592,6 @@ func (h *Handler) handleListingProviderDefault(w http.ResponseWriter, r *http.Re
 func (h *Handler) handleAvailableListingProviders(w http.ResponseWriter, r *http.Request) {
 	httpx.JSON(w, http.StatusOK, []NameIdPair{
 		{Name: "XMLTV", Id: "xmltv"},
-		{Name: "Schedules Direct", Id: "schedulesdirect"},
-		{Name: "Emby Guide Data", Id: "emby"},
 	})
 }
 

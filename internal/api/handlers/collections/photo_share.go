@@ -945,7 +945,9 @@ func (h *Handler) handleGetPublicPhotoShareImage(w http.ResponseWriter, r *http.
 	}
 
 	var imgPath string
+	var customImgPath string
 	if imgRec, err := h.repo.GetImageByItemAndType(r.Context(), rec.ID, "Primary", 0); err == nil && imgRec != nil && imgRec.Path != "" {
+		customImgPath = imgRec.Path
 		imgPath = imgRec.Path
 	} else if strings.EqualFold(rec.Type, "Photo") && rec.Path != "" {
 		imgPath = rec.Path
@@ -961,7 +963,20 @@ func (h *Handler) handleGetPublicPhotoShareImage(w http.ResponseWriter, r *http.
 		return
 	}
 
-	openPath, err := resolveSafeSharedImagePath(imgPath, lib.Paths)
+	allowedRoots := make([]string, 0, len(lib.Paths)+1)
+	allowedRoots = append(allowedRoots, lib.Paths...)
+	if h.cfg != nil {
+		if dataDir := strings.TrimSpace(h.cfg.Snapshot().DataDir); dataDir != "" {
+			allowedRoots = append(allowedRoots, filepath.Join(dataDir, "metadata", "images", rec.ID))
+		}
+	}
+
+	openPath, err := resolveSafeSharedImagePath(imgPath, allowedRoots)
+	if err != nil && customImgPath != "" && strings.EqualFold(rec.Type, "Photo") && rec.Path != "" && filepath.Clean(rec.Path) != filepath.Clean(customImgPath) {
+		if fallbackPath, fbErr := resolveSafeSharedImagePath(rec.Path, lib.Paths); fbErr == nil {
+			openPath, err = fallbackPath, nil
+		}
+	}
 	if err != nil {
 		if os.IsNotExist(err) {
 			httpx.Error(w, http.StatusNotFound, "image not found")

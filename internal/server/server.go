@@ -210,6 +210,9 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		if wHost != nil {
 			_ = wHost.Close(context.Background())
 		}
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = bus.Close(drainCtx)
+		drainCancel()
 		_ = store.Close()
 		return nil, fmt.Errorf("ensure default admin: %w", err)
 	}
@@ -235,7 +238,9 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	if libWatcher != nil {
 		if libs, err := libRepo.ListLibraries(ctx); err == nil {
 			for _, l := range libs {
-				_ = libWatcher.WatchLibrary(l.ID, l.Paths)
+				if isLibraryRealtimeMonitorEnabled(l.OptionsJSON) {
+					_ = libWatcher.WatchLibrary(l.ID, l.Paths)
+				}
 			}
 		}
 	}
@@ -427,6 +432,19 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 				}
 			})
 			_ = cfg.Save()
+			if rawCC, ok := normSaved["countrycode"].(string); ok {
+				cc := strings.ToUpper(strings.TrimSpace(rawCC))
+				extra := make(map[string]any)
+				if rawExtra, gErr := userRepo.GetServerConfig(context.Background(), "system:config_extra"); gErr == nil && strings.TrimSpace(rawExtra) != "" {
+					_ = json.Unmarshal([]byte(rawExtra), &extra)
+				}
+				if extra["MetadataCountryCode"] != cc {
+					extra["MetadataCountryCode"] = cc
+					if encoded, mErr := json.Marshal(extra); mErr == nil {
+						_ = userRepo.SetServerConfig(context.Background(), "system:config_extra", string(encoded))
+					}
+				}
+			}
 			if preserveEnvKey {
 				if p, ok := registry.Get("ambra.builtin.tmdb"); ok {
 					effBaseURL, savedKey := loadSavedTMDBBaseURLAndKey(context.Background(), userRepo, p, saved)
@@ -472,13 +490,28 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		}
 	}
 
+	if p, ok := registry.Get("ambra.builtin.tmdb"); ok {
+		if cc := loadStartupMetadataCountryCode(ctx, userRepo); cc != "" && loadSavedTMDBCountryCode(ctx, userRepo) == "" {
+			_ = p.Configure(map[string]any{
+				"country_code": cc,
+			})
+		}
+	}
+
+	dvrCtx, dvrCancel := context.WithCancel(ctx)
 	systemHandler := system.NewHandler(cfg, userRepo, registry).WithSetupDeps(system.SetupDeps{
 		Auth: authSvc,
-		TriggerScan: func(c context.Context) {
-			_, _ = sc.ScanAll(c)
+		TriggerScan: func(_ context.Context) {
+			if dvrCtx.Err() != nil {
+				return
+			}
+			sc.ScanLibraryAsync("")
 		},
-		SyncRankings: func(c context.Context) {
-			_, _ = rankingsSvc.SyncAndApply(c)
+		SyncRankings: func(_ context.Context) {
+			if dvrCtx.Err() != nil {
+				return
+			}
+			rankingsSvc.SyncAsync(dvrCtx)
 		},
 	})
 	systemHandler.SetWSHub(wsHub)
@@ -673,6 +706,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	opsH.SetWSHub(wsHub)
 	opsH.SetItemAccessChecker(buildSessionItemAccessChecker(libRepo, userRepo))
 	opsH.SetAuthDeps(authSvc, sessionMgr)
+	opsH.SetOnTMDBConfigChanged(systemHandler.SyncTMDBPlugin)
 	opsH.RegisterRoutes(mediaMux, ops.AuthFuncs{
 		RequireAuth:   authMW.RequireAuth,
 		RequireAdmin:  authMW.RequireAdmin,
@@ -897,6 +931,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		BudgetPool:  bgBudget,
 	})
 	if err != nil {
+		dvrCancel()
 		reqSyncCancel()
 		<-reqSyncDone
 		wsHub.Close()
@@ -912,10 +947,14 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		if libWatcher != nil {
 			_ = libWatcher.Close()
 		}
+		rankingsSvc.Close()
 		if wHost != nil {
 			_ = wHost.Close(context.Background())
 		}
 		authSvc.Close()
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = bus.Close(drainCtx)
+		drainCancel()
 		_ = store.Close()
 		return nil, fmt.Errorf("init governance service: %w", err)
 	}
@@ -1075,7 +1114,6 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	if err := taskMgr.LoadPersistedTriggers(ctx); err != nil {
 		slog.Warn("failed to load persisted scheduler triggers", "error", err)
 	}
-	dvrCtx, dvrCancel := context.WithCancel(ctx)
 	dvrDone := make(chan struct{})
 	taskMgr.Start(dvrCtx)
 	for _, evType := range []eventbus.EventType{
@@ -1379,6 +1417,11 @@ func (s *Server) Close() error {
 	}
 	if s.Auth != nil {
 		s.Auth.Close()
+	}
+	if s.Bus != nil {
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = s.Bus.Close(drainCtx)
+		drainCancel()
 	}
 	if s.Store != nil {
 		return s.Store.Close()
@@ -1724,4 +1767,45 @@ func (a *requestNotifierAdapter) NotifyAdmins(ctx context.Context, title, body, 
 		return nil
 	}
 	return a.h.NotifyAdmin(ctx, title, body, urlStr, "MediaRequest")
+}
+
+func isLibraryRealtimeMonitorEnabled(optionsJSON string) bool {
+	opts := sqlite.ParseLibraryOptions(optionsJSON)
+	if v, ok := opts["EnableRealtimeMonitor"].(bool); ok {
+		return v
+	}
+	return true
+}
+
+func loadStartupMetadataCountryCode(ctx context.Context, userRepo *sqlite.UserRepo) string {
+	if userRepo == nil {
+		return ""
+	}
+	raw, err := userRepo.GetServerConfig(ctx, "system:config_extra")
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	var extra map[string]any
+	if json.Unmarshal([]byte(raw), &extra) != nil {
+		return ""
+	}
+	if v, ok := extra["MetadataCountryCode"].(string); ok {
+		return strings.ToUpper(strings.TrimSpace(v))
+	}
+	return ""
+}
+
+func loadSavedTMDBCountryCode(ctx context.Context, userRepo *sqlite.UserRepo) string {
+	if userRepo == nil {
+		return ""
+	}
+	raw, err := userRepo.GetServerConfig(ctx, "plugin:ambra.builtin.tmdb")
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	var dbCfg map[string]any
+	if json.Unmarshal([]byte(raw), &dbCfg) != nil {
+		return ""
+	}
+	return extractTMDBField(dbCfg, "countrycode")
 }

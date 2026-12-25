@@ -181,16 +181,31 @@ func (h *Handler) promoteTunerLeaseToTTL(tunerHostID, oldKey, newKey string, ttl
 		leases = make(map[string]*tunerLeaseEntry)
 		h.tunerLeases[hostID] = leases
 	}
-	if oldKey != "" && oldKey != newKey {
-		delete(leases, oldKey)
+	releaseOld := func() {
+		if oldKey != "" && oldKey != newKey {
+			if oldEntry, ok := leases[oldKey]; ok {
+				oldEntry.refCount--
+				if oldEntry.refCount <= 0 {
+					delete(leases, oldKey)
+				}
+			}
+		}
 	}
 	if existing, exists := leases[newKey]; exists {
+		releaseOld()
 		existing.expiresAt = now.Add(ttl)
 		return true
 	}
-	if len(leases) >= limit {
+	projectedLen := len(leases)
+	if oldKey != "" && oldKey != newKey {
+		if oldEntry, ok := leases[oldKey]; ok && oldEntry.refCount <= 1 {
+			projectedLen--
+		}
+	}
+	if projectedLen >= limit {
 		return false
 	}
+	releaseOld()
 	leases[newKey] = &tunerLeaseEntry{
 		refCount:  1,
 		expiresAt: now.Add(ttl),

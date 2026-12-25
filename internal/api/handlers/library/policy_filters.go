@@ -283,6 +283,7 @@ func parseVideoRangeAndHDRQuery(q httpx.Query, splitMulti func([]string) []strin
 	}
 	videoCodecs = append(videoCodecs, splitMulti(q.List("VideoCodecs"))...)
 	videoCodecs = append(videoCodecs, splitMulti(q.List("VideoCodec"))...)
+	videoCodecs = append(videoCodecs, splitMulti(q.List("Codecs"))...)
 	videoCodecs = append(videoCodecs, splitMulti(q.List("Codec"))...)
 	return isHDR, videoRanges, videoCodecs
 }

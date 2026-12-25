@@ -134,30 +134,45 @@ func selectAudioTrack(
 		}
 	}
 
-	// 2. AudioLanguagePreference
+	playDefaultAudio := cfg == nil || cfg.PlayDefaultAudioTrack
+	rawPref := ""
 	if cfg != nil {
-		rawPref := strings.ToLower(strings.TrimSpace(cfg.AudioLanguagePreference))
-		if rawPref != "" && rawPref != "media" {
-			var targetLang string
-			if rawPref == "auto" {
-				targetLang = LocaleToTrackLang(serverDefaultLang)
-			} else {
-				targetLang = LocaleToTrackLang(rawPref)
-			}
-			if targetLang != "" {
-				if picked := pickBestAudioByLang(streams, targetLang); picked != nil {
-					idx := picked.Index
-					return &idx, picked
+		rawPref = strings.ToLower(strings.TrimSpace(cfg.AudioLanguagePreference))
+	}
+
+	// 2. AudioLanguagePreference
+	// When AudioLanguagePreference is "auto" and PlayDefaultAudioTrack is true, prefer the media's
+	// IsDefault audio track over ServerDefaultLang; explicit language preferences still take precedence.
+	if cfg != nil && rawPref != "" && rawPref != "media" {
+		if rawPref == "auto" && playDefaultAudio {
+			for i := range streams {
+				if streams[i].IsDefault {
+					idx := streams[i].Index
+					return &idx, &streams[i]
 				}
+			}
+		}
+		var targetLang string
+		if rawPref == "auto" {
+			targetLang = LocaleToTrackLang(serverDefaultLang)
+		} else {
+			targetLang = LocaleToTrackLang(rawPref)
+		}
+		if targetLang != "" {
+			if picked := pickBestAudioByLang(streams, targetLang, playDefaultAudio); picked != nil {
+				idx := picked.Index
+				return &idx, picked
 			}
 		}
 	}
 
-	// 3. First IsDefault audio stream
-	for i := range streams {
-		if streams[i].IsDefault {
-			idx := streams[i].Index
-			return &idx, &streams[i]
+	// 3. First IsDefault audio stream (honored when PlayDefaultAudioTrack is enabled or explicitly following media defaults)
+	if playDefaultAudio || rawPref == "media" {
+		for i := range streams {
+			if streams[i].IsDefault {
+				idx := streams[i].Index
+				return &idx, &streams[i]
+			}
 		}
 	}
 
@@ -272,7 +287,7 @@ func pickForcedSubtitle(streams []dto.MediaStream, targetLang string) *int {
 	return &idx
 }
 
-func pickBestAudioByLang(streams []dto.MediaStream, targetLang string) *dto.MediaStream {
+func pickBestAudioByLang(streams []dto.MediaStream, targetLang string, preferDefault bool) *dto.MediaStream {
 	var best *dto.MediaStream
 	bestScore := -1
 	for i := range streams {
@@ -290,7 +305,7 @@ func pickBestAudioByLang(streams []dto.MediaStream, targetLang string) *dto.Medi
 				score -= 5
 			}
 		}
-		if st.IsDefault {
+		if preferDefault && st.IsDefault {
 			score += 5
 		}
 		if score > bestScore {

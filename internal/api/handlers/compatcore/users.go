@@ -913,8 +913,10 @@ func (h *Handler) authenticateUserByID(w http.ResponseWriter, r *http.Request) {
 	if !isLocal && !u.Policy.EnableRemoteAccess {
 		if u.PasswordHash == "" {
 			auth.DummyPasswordWork(pw)
-		} else {
-			_, _ = auth.VerifyPassword(pw, u.PasswordHash)
+		} else if _, vErr := auth.VerifyPassword(pw, u.PasswordHash); errors.Is(vErr, auth.ErrAuthBusy) {
+			h.refundAuthByIDAttempt(ip, uid, now)
+			httpx.Error(w, http.StatusServiceUnavailable, "authentication service is temporarily busy")
+			return
 		}
 		if h.shouldLogAuthFailure(ip, uid, now) {
 			_ = h.userRepo.CreateActivityLog(r.Context(), &sqlite.ActivityLogRecord{
@@ -968,6 +970,9 @@ func (h *Handler) authenticateUserByID(w http.ResponseWriter, r *http.Request) {
 					})
 				}
 				writeJSONError(w, r, http.StatusForbidden, "user is disabled")
+			case errors.Is(authErr, auth.ErrAuthBusy):
+				h.refundAuthByIDAttempt(ip, uid, now)
+				httpx.Error(w, http.StatusServiceUnavailable, "authentication service is temporarily busy")
 			default:
 				h.refundAuthByIDAttempt(ip, uid, now)
 				httpx.Error(w, http.StatusInternalServerError, "authentication failed")
@@ -1014,9 +1019,22 @@ func (h *Handler) authenticateUserByID(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, r, http.StatusForbidden, "user is disabled")
 		return
 	}
-	if !verifyUserPassword(u, pw, legacySHA1) {
-		writeJSONError(w, r, http.StatusUnauthorized, "invalid username or password")
-		return
+	if u.PasswordHash == "" {
+		if !verifyUserPassword(u, pw, legacySHA1) {
+			writeJSONError(w, r, http.StatusUnauthorized, "invalid username or password")
+			return
+		}
+	} else {
+		ok, vErr := auth.VerifyPassword(pw, u.PasswordHash)
+		if errors.Is(vErr, auth.ErrAuthBusy) {
+			h.refundAuthByIDAttempt(ip, uid, now)
+			httpx.Error(w, http.StatusServiceUnavailable, "authentication service is temporarily busy")
+			return
+		}
+		if vErr != nil || !ok {
+			writeJSONError(w, r, http.StatusUnauthorized, "invalid username or password")
+			return
+		}
 	}
 	if !h.check2FAForAuthenticateByID(w, r, u, body.TotpCode, ip, uid, now) {
 		return

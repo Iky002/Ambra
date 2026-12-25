@@ -66,6 +66,19 @@ func (l *LibraryRecord) SaveLocalMetadataEnabled() bool {
 	return true
 }
 
+// RealtimeMonitorEnabled reports whether filesystem realtime monitoring is
+// enabled for this library (defaults to true when omitted).
+func (l *LibraryRecord) RealtimeMonitorEnabled() bool {
+	if l == nil {
+		return true
+	}
+	opts := ParseLibraryOptions(l.OptionsJSON)
+	if v, ok := opts["EnableRealtimeMonitor"].(bool); ok {
+		return v
+	}
+	return true
+}
+
 // ChapterRecord represents a video chapter persisted inside ItemExtra.
 type ChapterRecord struct {
 	StartPositionTicks int64  `json:"start_position_ticks"`
@@ -2865,6 +2878,14 @@ func queryItemsCountCacheKey(f ItemFilter) (string, bool) {
 }
 
 func hasCollectionGroupingNarrowingFilter(f ItemFilter) bool {
+	if f.IsFolder != nil && !*f.IsFolder {
+		return true
+	}
+	for _, exc := range f.ExcludeItemTypes {
+		if strings.EqualFold(strings.TrimSpace(exc), "BoxSet") {
+			return true
+		}
+	}
 	return strings.TrimSpace(f.SearchTerm) != "" ||
 		f.IsFavorite != nil ||
 		f.IsPlayed != nil ||
@@ -3706,6 +3727,10 @@ func (r *LibraryRepo) GetLatestItemsWithPolicy(ctx context.Context, serverID, us
 }
 
 func (r *LibraryRepo) GetLatestItemsWithUserPolicy(ctx context.Context, serverID, userID, parentID string, includeTypes []string, limit int, fields []string, allowedLibraryIDs []string, policy dto.UserPolicy) ([]dto.BaseItemDto, error) {
+	return r.GetLatestItemsWithOptions(ctx, serverID, userID, parentID, includeTypes, limit, fields, allowedLibraryIDs, policy, false)
+}
+
+func (r *LibraryRepo) GetLatestItemsWithOptions(ctx context.Context, serverID, userID, parentID string, includeTypes []string, limit int, fields []string, allowedLibraryIDs []string, policy dto.UserPolicy, hidePlayed bool) ([]dto.BaseItemDto, error) {
 	allowedLibraryIDs = r.excludeLiveTvFromAllowedLibraries(ctx, allowedLibraryIDs, policy)
 	if allowedLibraryIDs != nil && len(allowedLibraryIDs) == 0 {
 		return []dto.BaseItemDto{}, nil
@@ -3744,6 +3769,10 @@ func (r *LibraryRepo) GetLatestItemsWithUserPolicy(ctx context.Context, serverID
 		Limit:                  limit,
 		Fields:                 fields,
 		EnableTotalRecordCount: &disableCount,
+	}
+	if hidePlayed {
+		unplayed := true
+		filter.IsUnplayed = &unplayed
 	}
 	if pid := guid.Normalize(parentID); pid != "" {
 		var isLib int
@@ -4074,21 +4103,80 @@ func (r *LibraryRepo) ListTaxonomiesWithUserPolicy(ctx context.Context, serverID
 	return r.ListTaxonomiesForUser(ctx, serverID, kind, parentID, startIndex, limit, allowedLibraryIDs, policy, "", policy.IsAdministrator)
 }
 
+// TaxonomyQuery configures SQL-side filtering, sorting, and pagination for Genres, Studios, Persons, Tags, and Years.
+type TaxonomyQuery struct {
+	ServerID          string
+	Kind              string
+	ParentID          string
+	SearchTerm        string
+	NameStartsWith    string
+	SortBy            []string
+	SortOrder         string
+	StartIndex        int
+	Limit             int
+	AllowedLibraryIDs []string
+	Policy            dto.UserPolicy
+	ViewerUserID      string
+	ViewerIsAdmin     bool
+}
+
+func escapeTaxonomyLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+func taxonomyOrderBySQL(col string, defaultOrder string, sortBy []string, sortOrder string) string {
+	primarySort := ""
+	if len(sortBy) > 0 {
+		primarySort = strings.ToLower(strings.TrimSpace(sortBy[0]))
+	}
+	if primarySort == "random" {
+		return "RANDOM()"
+	}
+	trimmedOrder := strings.TrimSpace(sortOrder)
+	if primarySort == "" && trimmedOrder == "" {
+		return defaultOrder
+	}
+	if strings.EqualFold(trimmedOrder, "Descending") {
+		return col + " DESC"
+	}
+	return col + " ASC"
+}
+
 // ListTaxonomiesForUser lists Genres, Studios, Persons, or Years scoped to allowedLibraryIDs,
 // the full user policy, and playlist visibility for non-admin callers.
 func (r *LibraryRepo) ListTaxonomiesForUser(ctx context.Context, serverID, kind, parentID string, startIndex, limit int, allowedLibraryIDs []string, policy dto.UserPolicy, viewerUserID string, viewerIsAdmin bool) ([]dto.BaseItemDto, int, error) {
-	allowedLibraryIDs = r.excludeLiveTvFromAllowedLibraries(ctx, allowedLibraryIDs, policy)
+	return r.QueryTaxonomiesForUser(ctx, TaxonomyQuery{
+		ServerID:          serverID,
+		Kind:              kind,
+		ParentID:          parentID,
+		StartIndex:        startIndex,
+		Limit:             limit,
+		AllowedLibraryIDs: allowedLibraryIDs,
+		Policy:            policy,
+		ViewerUserID:      viewerUserID,
+		ViewerIsAdmin:     viewerIsAdmin,
+	})
+}
+
+// QueryTaxonomiesForUser lists Genres, Studios, Persons, or Years with SQL-level SearchTerm,
+// NameStartsWith, SortBy, SortOrder, pagination, and exact TotalRecordCount.
+func (r *LibraryRepo) QueryTaxonomiesForUser(ctx context.Context, q TaxonomyQuery) ([]dto.BaseItemDto, int, error) {
+	allowedLibraryIDs := r.excludeLiveTvFromAllowedLibraries(ctx, q.AllowedLibraryIDs, q.Policy)
+	limit := q.Limit
 	if limit <= 0 {
 		limit = 200
 	}
+	startIndex := max(0, q.StartIndex)
 	if allowedLibraryIDs != nil && len(allowedLibraryIDs) == 0 {
 		return []dto.BaseItemDto{}, 0, nil
 	}
-	parentID = guid.Normalize(parentID)
-	pPolicy := policyFromUserPolicy(policy)
+	parentID := guid.Normalize(q.ParentID)
+	pPolicy := policyFromUserPolicy(q.Policy)
 	hasParental := pPolicy.hasRestriction()
-	publicOnly := !viewerIsAdmin && guid.Normalize(viewerUserID) == ""
-	plClause, plArgs := appendPlaylistVisibilitySQL("i", viewerUserID, viewerIsAdmin, publicOnly)
+	publicOnly := !q.ViewerIsAdmin && guid.Normalize(q.ViewerUserID) == ""
+	plClause, plArgs := appendPlaylistVisibilitySQL("i", q.ViewerUserID, q.ViewerIsAdmin, publicOnly)
+	searchTerm := strings.ToLower(strings.TrimSpace(q.SearchTerm))
+	nameStartsWith := strings.ToLower(strings.TrimSpace(q.NameStartsWith))
 
 	libInClause := func(col string) (string, []any) {
 		if len(allowedLibraryIDs) == 0 {
@@ -4103,7 +4191,7 @@ func (r *LibraryRepo) ListTaxonomiesForUser(ctx context.Context, serverID, kind,
 		return "(" + col + " IN (" + strings.Join(ph, ",") + ") OR " + col + " = 'playlists')", vals
 	}
 
-	switch strings.ToLower(kind) {
+	switch strings.ToLower(q.Kind) {
 	case "year", "years":
 		var (
 			args       []any
@@ -4128,24 +4216,39 @@ func (r *LibraryRepo) ListTaxonomiesForUser(ctx context.Context, serverID, kind,
 			}
 			args = append(args, pArgs...)
 		}
+		if searchTerm != "" {
+			extraWhere.WriteString(` AND LOWER(CAST(i.production_year AS TEXT)) LIKE ? ESCAPE '\'`)
+			args = append(args, "%"+escapeTaxonomyLike(searchTerm)+"%")
+		}
+		if nameStartsWith != "" {
+			extraWhere.WriteString(` AND LOWER(CAST(i.production_year AS TEXT)) LIKE ? ESCAPE '\'`)
+			args = append(args, escapeTaxonomyLike(nameStartsWith)+"%")
+		}
+
+		baseFrom := `FROM items i ` + parentJoin + ` WHERE i.production_year IS NOT NULL AND i.extra_type = ''` + extraWhere.String()
+		var total int
+		if err := r.store.Reader.QueryRowContext(ctx, `SELECT COUNT(DISTINCT i.production_year) `+baseFrom, args...).Scan(&total); err != nil {
+			return nil, 0, err
+		}
+		orderBy := taxonomyOrderBySQL("i.production_year", "i.production_year DESC", q.SortBy, q.SortOrder)
+		pageArgs := append(append([]any(nil), args...), limit, startIndex)
 		rows, err := r.store.Reader.QueryContext(ctx,
-			`SELECT DISTINCT i.production_year FROM items i `+parentJoin+`
-			 WHERE i.production_year IS NOT NULL AND i.extra_type = ''`+extraWhere.String()+` ORDER BY i.production_year DESC`, args...)
+			`SELECT DISTINCT i.production_year `+baseFrom+` ORDER BY `+orderBy+` LIMIT ? OFFSET ?`, pageArgs...)
 		if err != nil {
 			return nil, 0, err
 		}
 		defer rows.Close()
-		var all []dto.BaseItemDto
+		out := make([]dto.BaseItemDto, 0)
 		for rows.Next() {
 			var y int
 			if err := rows.Scan(&y); err != nil {
 				return nil, 0, err
 			}
 			yStr := fmt.Sprintf("%d", y)
-			all = append(all, dto.BaseItemDto{
+			out = append(out, dto.BaseItemDto{
 				Id:                yStr,
 				Name:              yStr,
-				ServerId:          serverID,
+				ServerId:          q.ServerID,
 				Type:              "Year",
 				ImageTags:         map[string]string{},
 				BackdropImageTags: []string{},
@@ -4154,15 +4257,23 @@ func (r *LibraryRepo) ListTaxonomiesForUser(ctx context.Context, serverID, kind,
 		if err := rows.Err(); err != nil {
 			return nil, 0, err
 		}
-		total := len(all)
-		return paginateSlice(all, startIndex, limit), total, nil
+		return out, total, nil
 
 	case "person", "persons":
 		var (
-			args  []any
-			joins = []string{"JOIN items i ON i.id = ip.item_id"}
-			conds = []string{"ip.person_id = p.id", "i.extra_type = ''"}
+			outerConds []string
+			args       []any
+			joins      = []string{"JOIN items i ON i.id = ip.item_id"}
+			conds      = []string{"ip.person_id = p.id", "i.extra_type = ''"}
 		)
+		if searchTerm != "" {
+			outerConds = append(outerConds, `LOWER(p.name) LIKE ? ESCAPE '\'`)
+			args = append(args, "%"+escapeTaxonomyLike(searchTerm)+"%")
+		}
+		if nameStartsWith != "" {
+			outerConds = append(outerConds, `LOWER(p.name) LIKE ? ESCAPE '\'`)
+			args = append(args, escapeTaxonomyLike(nameStartsWith)+"%")
+		}
 		if parentID != "" {
 			joins = append(joins, "JOIN item_ancestors anc ON anc.descendant_id = ip.item_id")
 			conds = append(conds, "anc.ancestor_id = ? AND anc.depth > 0")
@@ -4182,17 +4293,19 @@ func (r *LibraryRepo) ListTaxonomiesForUser(ctx context.Context, serverID, kind,
 				args = append(args, pArgs...)
 			}
 		}
-		where := `WHERE EXISTS (SELECT 1 FROM item_people ip ` + strings.Join(joins, " ") + ` WHERE ` + strings.Join(conds, " AND ") + `)`
+		outerConds = append(outerConds, `EXISTS (SELECT 1 FROM item_people ip `+strings.Join(joins, " ")+` WHERE `+strings.Join(conds, " AND ")+`)`)
+		where := `WHERE ` + strings.Join(outerConds, " AND ")
 		var total int
 		if err := r.store.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM people p `+where, args...).Scan(&total); err != nil {
 			return nil, 0, err
 		}
-		args = append(args, limit, max(0, startIndex))
+		orderBy := taxonomyOrderBySQL("LOWER(p.name)", "p.sort_name ASC", q.SortBy, q.SortOrder)
+		pageArgs := append(append([]any(nil), args...), limit, startIndex)
 		rows, err := r.store.Reader.QueryContext(ctx,
 			`SELECT p.id, p.name, p.sort_name, COALESCE(img.tag, '')
 			 FROM people p
 			 LEFT JOIN item_images img ON img.item_id = p.id AND LOWER(img.image_type) = 'primary' AND img.image_index = 0
-			 `+where+` ORDER BY p.sort_name ASC LIMIT ? OFFSET ?`, args...)
+			 `+where+` ORDER BY `+orderBy+` LIMIT ? OFFSET ?`, pageArgs...)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -4211,7 +4324,7 @@ func (r *LibraryRepo) ListTaxonomiesForUser(ctx context.Context, serverID, kind,
 				Id:                id,
 				Name:              name,
 				SortName:          sortName,
-				ServerId:          serverID,
+				ServerId:          q.ServerID,
 				Type:              "Person",
 				ImageTags:         imageTags,
 				BackdropImageTags: []string{},
@@ -4224,7 +4337,7 @@ func (r *LibraryRepo) ListTaxonomiesForUser(ctx context.Context, serverID, kind,
 
 	default:
 		// genre / studio / tag
-		taxKind := strings.ToLower(strings.TrimSuffix(kind, "s"))
+		taxKind := strings.ToLower(strings.TrimSuffix(q.Kind, "s"))
 		dtoType := "Genre"
 		switch taxKind {
 		case "studio":
@@ -4233,10 +4346,19 @@ func (r *LibraryRepo) ListTaxonomiesForUser(ctx context.Context, serverID, kind,
 			dtoType = "Tag"
 		}
 		var (
-			args  = []any{taxKind}
-			joins = []string{"JOIN items i ON i.id = it.item_id"}
-			conds = []string{"it.taxonomy_id = t.id", "i.extra_type = ''"}
+			outerConds = []string{"t.kind = ?"}
+			args       = []any{taxKind}
+			joins      = []string{"JOIN items i ON i.id = it.item_id"}
+			conds      = []string{"it.taxonomy_id = t.id", "i.extra_type = ''"}
 		)
+		if searchTerm != "" {
+			outerConds = append(outerConds, `LOWER(t.name) LIKE ? ESCAPE '\'`)
+			args = append(args, "%"+escapeTaxonomyLike(searchTerm)+"%")
+		}
+		if nameStartsWith != "" {
+			outerConds = append(outerConds, `LOWER(t.name) LIKE ? ESCAPE '\'`)
+			args = append(args, escapeTaxonomyLike(nameStartsWith)+"%")
+		}
 		if parentID != "" {
 			joins = append(joins, "JOIN item_ancestors anc ON anc.descendant_id = it.item_id")
 			conds = append(conds, "anc.ancestor_id = ? AND anc.depth > 0")
@@ -4256,14 +4378,16 @@ func (r *LibraryRepo) ListTaxonomiesForUser(ctx context.Context, serverID, kind,
 				args = append(args, pArgs...)
 			}
 		}
-		extra := ` AND EXISTS (SELECT 1 FROM item_taxonomies it ` + strings.Join(joins, " ") + ` WHERE ` + strings.Join(conds, " AND ") + `)`
+		outerConds = append(outerConds, `EXISTS (SELECT 1 FROM item_taxonomies it `+strings.Join(joins, " ")+` WHERE `+strings.Join(conds, " AND ")+`)`)
+		where := `WHERE ` + strings.Join(outerConds, " AND ")
 		var total int
-		if err := r.store.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM taxonomies t WHERE t.kind = ?`+extra, args...).Scan(&total); err != nil {
+		if err := r.store.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM taxonomies t `+where, args...).Scan(&total); err != nil {
 			return nil, 0, err
 		}
-		args = append(args, limit, max(0, startIndex))
+		orderBy := taxonomyOrderBySQL("LOWER(t.name)", "t.sort_name ASC", q.SortBy, q.SortOrder)
+		pageArgs := append(append([]any(nil), args...), limit, startIndex)
 		rows, err := r.store.Reader.QueryContext(ctx,
-			`SELECT t.id, t.name, t.sort_name FROM taxonomies t WHERE t.kind = ?`+extra+` ORDER BY t.sort_name ASC LIMIT ? OFFSET ?`, args...)
+			`SELECT t.id, t.name, t.sort_name FROM taxonomies t `+where+` ORDER BY `+orderBy+` LIMIT ? OFFSET ?`, pageArgs...)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -4278,7 +4402,7 @@ func (r *LibraryRepo) ListTaxonomiesForUser(ctx context.Context, serverID, kind,
 				Id:                id,
 				Name:              name,
 				SortName:          sortName,
-				ServerId:          serverID,
+				ServerId:          q.ServerID,
 				Type:              dtoType,
 				ImageTags:         map[string]string{},
 				BackdropImageTags: []string{},

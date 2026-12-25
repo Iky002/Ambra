@@ -204,10 +204,30 @@ func (s *Service) CreateUser(ctx context.Context, name, password string, isAdmin
 		return nil, err
 	}
 
+	return s.CreateUserWithPasswordHash(ctx, name, hash, isAdmin)
+}
+
+// CreateUserWithPasswordHash creates a user with a pre-computed Argon2id password hash so callers
+// holding a synchronization lock can hash passwords outside the lock.
+func (s *Service) CreateUserWithPasswordHash(ctx context.Context, name, passwordHash string, isAdmin bool) (*sqlite.UserRecord, error) {
+	if ContainsControlChar(name) {
+		return nil, ErrInvalidUsername
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, ErrInvalidUsername
+	}
+	if isAdmin && strings.TrimSpace(passwordHash) == "" {
+		return nil, ErrWeakPassword
+	}
+	if existing, err := s.repo.GetUserByName(ctx, name); err == nil && existing != nil {
+		return nil, ErrUserExists
+	}
+
 	u := &sqlite.UserRecord{
 		ID:           guid.New(),
 		Name:         name,
-		PasswordHash: hash,
+		PasswordHash: passwordHash,
 		IsAdmin:      isAdmin,
 		IsDisabled:   false,
 		Policy:       sqlite.DefaultUserPolicy(isAdmin),
@@ -250,6 +270,9 @@ func (s *Service) VerifyCredentials(ctx context.Context, username, password, leg
 	} else {
 		ok, err = VerifyPassword(password, u.PasswordHash)
 		if err != nil {
+			if errors.Is(err, ErrAuthBusy) {
+				return nil, ErrAuthBusy
+			}
 			dummyPasswordWork(password)
 			return nil, ErrInvalidCredentials
 		}
@@ -558,7 +581,13 @@ func (s *Service) ChangePasswordKeepToken(ctx context.Context, userID, currentPw
 			}
 		} else {
 			ok, err := VerifyPassword(currentPw, u.PasswordHash)
-			if err != nil || !ok {
+			if err != nil {
+				if errors.Is(err, ErrAuthBusy) {
+					return ErrAuthBusy
+				}
+				return ErrInvalidCredentials
+			}
+			if !ok {
 				return ErrInvalidCredentials
 			}
 		}

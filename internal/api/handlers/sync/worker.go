@@ -559,14 +559,16 @@ func (h *Handler) processQueuedSyncItem(ctx context.Context, work *queuedSyncWor
 		}
 		// Smooth fallback when FFmpeg becomes unavailable at runtime.
 		h.mu.Lock()
-		for i := range h.state.JobItems {
-			if h.state.JobItems[i].Id == work.jobItem.Id && h.state.JobItems[i].Status == "Queued" {
-				h.state.JobItems[i].OutputPath = work.srcPath
-				h.state.JobItems[i].Status = "ReadyToTransfer"
-				h.state.JobItems[i].Progress = 100
-				h.recomputeJobLocked(work.job.Id)
-				_ = h.saveStateLocked(ctx)
-				break
+		if !h.isJobCancelledLocked(work.job.Id) {
+			for i := range h.state.JobItems {
+				if h.state.JobItems[i].Id == work.jobItem.Id && h.state.JobItems[i].Status == "Queued" {
+					h.state.JobItems[i].OutputPath = work.srcPath
+					h.state.JobItems[i].Status = "ReadyToTransfer"
+					h.state.JobItems[i].Progress = 100
+					h.recomputeJobLocked(work.job.Id)
+					_ = h.saveStateLocked(ctx)
+					break
+				}
 			}
 		}
 		h.mu.Unlock()
@@ -583,14 +585,16 @@ func (h *Handler) processQueuedSyncItem(ctx context.Context, work *queuedSyncWor
 	// Transition Queued -> Converting
 	stillActive := false
 	h.mu.Lock()
-	for i := range h.state.JobItems {
-		if h.state.JobItems[i].Id == work.jobItem.Id && h.state.JobItems[i].Status == "Queued" {
-			h.state.JobItems[i].Status = "Converting"
-			h.state.JobItems[i].Progress = 10
-			h.recomputeJobLocked(work.job.Id)
-			_ = h.saveStateLocked(itemCtx)
-			stillActive = true
-			break
+	if !h.isJobCancelledLocked(work.job.Id) {
+		for i := range h.state.JobItems {
+			if h.state.JobItems[i].Id == work.jobItem.Id && h.state.JobItems[i].Status == "Queued" {
+				h.state.JobItems[i].Status = "Converting"
+				h.state.JobItems[i].Progress = 10
+				h.recomputeJobLocked(work.job.Id)
+				_ = h.saveStateLocked(itemCtx)
+				stillActive = true
+				break
+			}
 		}
 	}
 	h.mu.Unlock()
@@ -737,27 +741,34 @@ func (h *Handler) processQueuedSyncItem(ctx context.Context, work *queuedSyncWor
 	// Transition Converting -> ReadyToTransfer with OutputPath pointing to <DataDir>/cache/sync/<jobId>/<jobItemId>.mp4
 	updated := false
 	h.mu.Lock()
-	for i := range h.state.JobItems {
-		if h.state.JobItems[i].Id == work.jobItem.Id {
-			if h.state.JobItems[i].Status == "Removing" || h.state.JobItems[i].Status == "Cancelled" {
+	if !h.isJobCancelledLocked(work.job.Id) {
+		for i := range h.state.JobItems {
+			if h.state.JobItems[i].Id == work.jobItem.Id {
+				if h.state.JobItems[i].Status == "Removing" || h.state.JobItems[i].Status == "Cancelled" {
+					break
+				}
+				h.state.JobItems[i].OutputPath = finalOut
+				h.state.JobItems[i].Transcoded = true
+				h.state.JobItems[i].Status = "ReadyToTransfer"
+				h.state.JobItems[i].Progress = 100
+				h.state.JobItems[i].ErrorMessage = ""
+				h.recomputeJobLocked(work.job.Id)
+				_ = h.saveStateLocked(ctx)
+				updated = true
 				break
 			}
-			h.state.JobItems[i].OutputPath = finalOut
-			h.state.JobItems[i].Transcoded = true
-			h.state.JobItems[i].Status = "ReadyToTransfer"
-			h.state.JobItems[i].Progress = 100
-			h.state.JobItems[i].ErrorMessage = ""
-			h.recomputeJobLocked(work.job.Id)
-			_ = h.saveStateLocked(ctx)
-			updated = true
-			break
 		}
 	}
 	h.mu.Unlock()
 	if !updated {
-		// Job or item was deleted while transcoding finished; remove orphan file immediately.
+		// Job or item was deleted or cancelled while transcoding finished; remove orphan file immediately.
 		_ = os.Remove(finalOut)
 	}
+}
+
+func (h *Handler) isJobCancelledLocked(jobID string) bool {
+	j, ok := h.findJobLocked(jobID)
+	return !ok || strings.EqualFold(j.Status, "Cancelled")
 }
 
 func (h *Handler) markSyncItemFailed(ctx context.Context, jobID, jobItemID, reason string) {
@@ -768,15 +779,20 @@ func (h *Handler) markSyncItemFailed(ctx context.Context, jobID, jobItemID, reas
 		"reason", reason,
 	)
 	h.mu.Lock()
-	for i := range h.state.JobItems {
-		if h.state.JobItems[i].Id == jobItemID {
-			h.state.JobItems[i].Status = "Failed"
-			h.state.JobItems[i].OutputPath = ""
-			h.state.JobItems[i].Progress = 0
-			h.state.JobItems[i].ErrorMessage = reason
-			h.recomputeJobLocked(jobID)
-			_ = h.saveStateLocked(ctx)
-			break
+	if !h.isJobCancelledLocked(jobID) {
+		for i := range h.state.JobItems {
+			if h.state.JobItems[i].Id == jobItemID {
+				if h.state.JobItems[i].Status == "Cancelled" || h.state.JobItems[i].Status == "Removing" {
+					break
+				}
+				h.state.JobItems[i].Status = "Failed"
+				h.state.JobItems[i].OutputPath = ""
+				h.state.JobItems[i].Progress = 0
+				h.state.JobItems[i].ErrorMessage = reason
+				h.recomputeJobLocked(jobID)
+				_ = h.saveStateLocked(ctx)
+				break
+			}
 		}
 	}
 	h.mu.Unlock()

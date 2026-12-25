@@ -68,6 +68,9 @@ func (s *Scanner) downloadAndSaveRemoteImagesForce(ctx context.Context, rec *sql
 	}
 
 	lib, saveLocal := s.shouldSaveLocalMetadata(ctx, rec.LibraryID)
+	if parseLibraryImageFetcherPolicy(lib, rec.Type).allDisabled() {
+		return false
+	}
 
 	artworks := []struct {
 		imgType string

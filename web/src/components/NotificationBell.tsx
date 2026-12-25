@@ -20,7 +20,7 @@ import { formatRelativeTime } from '../pages/admin/adminUtils'
 
 type NotificationLevel = 'Normal' | 'Warning' | 'Error'
 
-function resolveSafeInternalUrl(raw?: string): string | null {
+export function resolveSafeInternalUrl(raw?: string): string | null {
   if (!raw) return null
   const trimmed = raw.trim()
   if (!trimmed) return null
@@ -30,6 +30,23 @@ function resolveSafeInternalUrl(raw?: string): string | null {
   }
   if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
     return trimmed
+  }
+  return null
+}
+
+export function resolveSafeExternalUrl(raw?: string): string | null {
+  if (!raw) return null
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.startsWith('//') || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    return null
+  }
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href
+    }
+  } catch {
+    return null
   }
   return null
 }
@@ -156,6 +173,12 @@ export function NotificationBell() {
     if (targetPath) {
       setOpen(false)
       navigate(targetPath)
+      return
+    }
+    const externalUrl = resolveSafeExternalUrl(item.Url)
+    if (externalUrl) {
+      setOpen(false)
+      window.open(externalUrl, '_blank', 'noopener,noreferrer')
     }
   }
 

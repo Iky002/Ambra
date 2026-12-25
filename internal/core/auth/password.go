@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/argon2"
@@ -38,9 +39,47 @@ var (
 	ErrPasswordTooLong = errors.New("password exceeds maximum length")
 	ErrAuthBusy        = errors.New("authentication service busy")
 
-	argonSem     = make(chan struct{}, max(4, runtime.NumCPU()))
-	argonSemWait = 15 * time.Second
+	argonSem       = make(chan struct{}, max(4, runtime.NumCPU()))
+	argonSemWaitMu sync.RWMutex
+	argonSemWait   = 15 * time.Second
 )
+
+func getArgonSemWait() time.Duration {
+	argonSemWaitMu.RLock()
+	d := argonSemWait
+	argonSemWaitMu.RUnlock()
+	return d
+}
+
+// SaturateArgonSlotsForTest fills all Argon2id concurrency semaphore slots and sets a short
+// acquisition wait so tests can exercise ErrAuthBusy paths deterministically. Callers must
+// invoke the returned cleanup function to restore the semaphore and wait duration.
+func SaturateArgonSlotsForTest(wait time.Duration) func() {
+	argonSemWaitMu.Lock()
+	origWait := argonSemWait
+	argonSemWait = wait
+	argonSemWaitMu.Unlock()
+
+	occupied := 0
+	for {
+		select {
+		case argonSem <- struct{}{}:
+			occupied++
+		default:
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					for i := 0; i < occupied; i++ {
+						<-argonSem
+					}
+					argonSemWaitMu.Lock()
+					argonSemWait = origWait
+					argonSemWaitMu.Unlock()
+				})
+			}
+		}
+	}
+}
 
 func acquireArgonSlot() bool {
 	select {
@@ -48,7 +87,7 @@ func acquireArgonSlot() bool {
 		return true
 	default:
 	}
-	timer := time.NewTimer(argonSemWait)
+	timer := time.NewTimer(getArgonSemWait())
 	defer timer.Stop()
 	select {
 	case argonSem <- struct{}{}:
@@ -137,7 +176,7 @@ func VerifyPassword(password, encodedHash string) (bool, error) {
 	}
 
 	if !acquireArgonSlot() {
-		return false, nil
+		return false, ErrAuthBusy
 	}
 	defer releaseArgonSlot()
 
