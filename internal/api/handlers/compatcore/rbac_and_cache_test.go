@@ -118,6 +118,28 @@ func TestCompatCoreAuthCacheInvalidationAndSelfDelete(t *testing.T) {
 	if rec := doAuthReq(adminAuth.AccessToken, http.MethodPost, "/Users/"+env.user2.ID+"/Configuration/Partial", `{"SubtitleMode":"Always"}`); rec.Code != http.StatusNoContent {
 		t.Fatalf("Configuration/Partial expected 204, got %d", rec.Code)
 	}
+	if rec := doAuthReq(adminAuth.AccessToken, http.MethodPost, "/Users/"+env.user2.ID+"/Configuration/Partial", `{"UITheme":"invalid theme!"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("Configuration/Partial invalid UITheme expected 400, got %d", rec.Code)
+	}
+	if rec := doAuthReq(adminAuth.AccessToken, http.MethodPost, "/Users/"+env.user2.ID+"/Configuration/Partial", `{"UITheme":"  Aurora-Violet "}`); rec.Code != http.StatusNoContent {
+		t.Fatalf("Configuration/Partial valid UITheme expected 204, got %d", rec.Code)
+	}
+	if refreshed, err := env.userRepo.GetUserByID(ctx, env.user2.ID); err != nil || refreshed.Config.UITheme != "aurora-violet" || refreshed.Config.SubtitleMode != "Always" {
+		t.Fatalf("expected UITheme=aurora-violet while preserving SubtitleMode=Always, got %+v err=%v", refreshed, err)
+	}
+	// POST /Users/{Id} must also reject invalid UITheme atomically (before mutating username) and normalize valid UITheme.
+	if rec := doAuthReq(adminAuth.AccessToken, http.MethodPost, "/Users/"+env.user2.ID, `{"Name":"should-not-rename","Configuration":{"UITheme":"<script>bad</script>"}}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /Users/{Id} invalid UITheme expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if unchanged, err := env.userRepo.GetUserByID(ctx, env.user2.ID); err != nil || unchanged.Name == "should-not-rename" || unchanged.Config.UITheme != "aurora-violet" {
+		t.Fatalf("expected invalid POST /Users/{Id} to be atomic without renaming or mutating UITheme, got %+v err=%v", unchanged, err)
+	}
+	if rec := doAuthReq(adminAuth.AccessToken, http.MethodPost, "/Users/"+env.user2.ID, `{"Configuration":{"UITheme":"  Emerald-Forest ","SubtitleMode":"Always"}}`); rec.Code != http.StatusNoContent {
+		t.Fatalf("POST /Users/{Id} valid UITheme expected 204, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if updated, err := env.userRepo.GetUserByID(ctx, env.user2.ID); err != nil || updated.Config.UITheme != "emerald-forest" {
+		t.Fatalf("expected POST /Users/{Id} normalized UITheme=emerald-forest, got %+v err=%v", updated, err)
+	}
 
 	// 4. POST /Users/{admin.ID}/Delete prevents deleting currently authenticated admin -> 400
 	if rec := doAuthReq(adminAuth.AccessToken, http.MethodPost, "/Users/"+env.admin.ID+"/Delete", ""); rec.Code != http.StatusBadRequest {

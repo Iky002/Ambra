@@ -24,7 +24,7 @@ const (
 )
 
 // AmbraVersion is the Ambra application release version (overridden at build time via -ldflags).
-var AmbraVersion = "v0.19.10"
+var AmbraVersion = "v0.19.11"
 
 type envOverrideFlags struct {
 	httpAddr            bool

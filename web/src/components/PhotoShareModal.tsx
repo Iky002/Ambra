@@ -162,7 +162,7 @@ export function PhotoShareModal({
               type="text"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+              className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
             />
           </div>
 
@@ -181,7 +181,7 @@ export function PhotoShareModal({
                 value={expiresInHours}
                 onChange={(e) => setExpiresInHours(e.target.value)}
                 placeholder="168"
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
               />
             </div>
 
@@ -199,7 +199,7 @@ export function PhotoShareModal({
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder={t('photoShare.passwordPlaceholder')}
                 autoComplete="new-password"
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
               />
             </div>
           </div>

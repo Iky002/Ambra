@@ -170,7 +170,7 @@ export function ScanProgressBar({
         role="status"
         aria-live="polite"
         data-testid="scan-progress-banner"
-        className={`border-b border-amber-500/20 bg-gradient-to-r from-amber-500/12 via-[#12121a] to-amber-500/10 px-4 py-2 text-xs text-zinc-100 lg:px-8 ${className}`}
+        className={`border-b border-amber-500/20 bg-gradient-to-r from-amber-500/12 via-[var(--ambra-bg-panel)] to-amber-500/10 px-4 py-2 text-xs text-zinc-100 lg:px-8 ${className}`}
       >
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
           <div className="flex min-w-0 flex-1 items-center gap-2">

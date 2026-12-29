@@ -376,7 +376,7 @@ export function SetupWizardPage() {
   const browserError = browsePath === '' ? drivesError : dirError
 
   return (
-    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-[#07070b] px-4 py-10">
+    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-[var(--ambra-bg-deep)] px-4 py-10">
       {/* 右上角语言切换 */}
       <div className="absolute right-4 top-4 z-20 sm:right-6 sm:top-6">
         <LanguageSwitcher />
@@ -540,7 +540,7 @@ export function SetupWizardPage() {
                           setLanguage(e.target.value)
                           setLanguageTouched(true)
                         }}
-                        className="w-full rounded-xl border border-white/10 bg-[#14141d] py-2.5 pl-10 pr-4 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
+                        className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-card)] py-2.5 pl-10 pr-4 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
                       >
                         {LANGUAGE_OPTIONS.map((opt) => (
                           <option key={opt.value} value={opt.value}>
@@ -562,7 +562,7 @@ export function SetupWizardPage() {
                       id="setup-country"
                       value={country}
                       onChange={(e) => setCountry(e.target.value)}
-                      className="w-full rounded-xl border border-white/10 bg-[#14141d] px-3.5 py-2.5 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
+                      className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-card)] px-3.5 py-2.5 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
                     >
                       {COUNTRY_OPTIONS.map((opt) => (
                         <option key={opt.value} value={opt.value}>
@@ -835,7 +835,7 @@ export function SetupWizardPage() {
                       id="setup-lib-type"
                       value={libType}
                       onChange={(e) => setLibType(e.target.value)}
-                      className="w-full rounded-xl border border-white/10 bg-[#14141d] px-3.5 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                      className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-card)] px-3.5 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
                     >
                       {COLLECTION_TYPES.map((ct) => (
                         <option key={ct.value} value={ct.value}>
@@ -967,7 +967,7 @@ export function SetupWizardPage() {
                       setTmdbLanguage(e.target.value)
                       setTmdbLangCustomized(true)
                     }}
-                    className="w-full rounded-xl border border-white/10 bg-[#14141d] px-3.5 py-2.5 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
+                    className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-card)] px-3.5 py-2.5 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
                   >
                     {LANGUAGE_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>

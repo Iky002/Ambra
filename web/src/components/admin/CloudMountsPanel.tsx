@@ -286,7 +286,7 @@ export function CloudMountsPanel() {
   return (
     <section
       data-testid="cloud-mounts-panel"
-      className="mt-8 space-y-4 rounded-2xl border border-white/8 bg-[#101018]/90 p-5"
+      className="mt-8 space-y-4 rounded-2xl border border-white/8 bg-[var(--ambra-bg-surface)]/90 p-5"
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-start gap-3">
@@ -479,7 +479,7 @@ export function CloudMountsPanel() {
                 value={form.Name}
                 onChange={(e) => setForm((f) => ({ ...f, Name: e.target.value }))}
                 placeholder={t('cloudMounts.namePlaceholder')}
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
               />
             </div>
 
@@ -496,7 +496,7 @@ export function CloudMountsPanel() {
                 onChange={(e) =>
                   setForm((f) => ({ ...f, Provider: normalizeProvider(e.target.value) }))
                 }
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
               >
                 {PROVIDER_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -520,7 +520,7 @@ export function CloudMountsPanel() {
               value={form.BaseURL}
               onChange={(e) => setForm((f) => ({ ...f, BaseURL: e.target.value }))}
               placeholder="https://alist.example.com"
-              className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+              className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
             />
           </div>
 
@@ -538,7 +538,7 @@ export function CloudMountsPanel() {
                 value={form.Username}
                 onChange={(e) => setForm((f) => ({ ...f, Username: e.target.value }))}
                 autoComplete="off"
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
               />
             </div>
 
@@ -565,7 +565,7 @@ export function CloudMountsPanel() {
                   form.HasPassword ? t('cloudMounts.secretConfiguredPlaceholder') : '••••••••'
                 }
                 autoComplete="new-password"
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60 disabled:opacity-50"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60 disabled:opacity-50"
               />
               {form.Id && form.HasPassword && (
                 <label className="mt-1.5 inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-400">
@@ -613,7 +613,7 @@ export function CloudMountsPanel() {
                   form.HasToken ? t('cloudMounts.secretConfiguredPlaceholder') : '••••••••'
                 }
                 autoComplete="new-password"
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60 disabled:opacity-50"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60 disabled:opacity-50"
               />
               {form.Id && form.HasToken && (
                 <label className="mt-1.5 inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-400">
@@ -652,7 +652,7 @@ export function CloudMountsPanel() {
                   value={form.RemotePath}
                   onChange={(e) => setForm((f) => ({ ...f, RemotePath: e.target.value }))}
                   placeholder="/Movies"
-                  className="min-w-0 flex-1 rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                  className="min-w-0 flex-1 rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
                 />
                 <button
                   type="button"
@@ -679,7 +679,7 @@ export function CloudMountsPanel() {
                 value={form.LocalStrmDir}
                 onChange={(e) => setForm((f) => ({ ...f, LocalStrmDir: e.target.value }))}
                 placeholder="/media/strm/movies"
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
               />
             </div>
           </div>
@@ -698,7 +698,7 @@ export function CloudMountsPanel() {
                 value={form.StreamURLPrefix}
                 onChange={(e) => setForm((f) => ({ ...f, StreamURLPrefix: e.target.value }))}
                 placeholder={t('cloudMounts.streamUrlPrefixPlaceholder')}
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
               />
             </div>
 
@@ -715,7 +715,7 @@ export function CloudMountsPanel() {
                 value={form.ExtensionsText}
                 onChange={(e) => setForm((f) => ({ ...f, ExtensionsText: e.target.value }))}
                 placeholder=".mkv, .mp4, .ts"
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
               />
             </div>
           </div>
@@ -764,7 +764,7 @@ export function CloudMountsPanel() {
                   {t('cloudMounts.emptyRemoteDir')}
                 </p>
               ) : (
-                <div className="max-h-44 divide-y divide-white/5 overflow-y-auto rounded-lg border border-white/8 bg-[#12121a]">
+                <div className="max-h-44 divide-y divide-white/5 overflow-y-auto rounded-lg border border-white/8 bg-[var(--ambra-bg-panel)]">
                   {browseEntries.map((entry) => (
                     <button
                       key={entry.path}

@@ -879,7 +879,7 @@ export function TasksLogsTab() {
           </div>
 
           {/* 右侧日志内容查看器 */}
-          <div className="flex flex-col overflow-hidden rounded-2xl border border-white/8 bg-[#0b0b11] lg:col-span-8">
+          <div className="flex flex-col overflow-hidden rounded-2xl border border-white/8 bg-[var(--ambra-bg-canvas)] lg:col-span-8">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 bg-white/[0.02] px-4 py-2.5">
               <span className="truncate font-mono text-xs font-medium text-zinc-300">
                 {selectedLog || t('admin.tasks.selectLogPrompt')}
@@ -1014,7 +1014,7 @@ export function TasksLogsTab() {
                         | 'StartupTrigger',
                     )
                   }
-                  className="w-full rounded-lg border border-white/10 bg-[#181822] px-2.5 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400/60"
+                  className="w-full rounded-lg border border-white/10 bg-[var(--ambra-bg-elevated)] px-2.5 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400/60"
                 >
                   <option value="DailyTrigger">{t('admin.tasks.typeDaily')}</option>
                   <option value="WeeklyTrigger">{t('admin.tasks.typeWeekly')}</option>
@@ -1038,7 +1038,7 @@ export function TasksLogsTab() {
                       aria-label={t('admin.tasks.weeklyDayAria')}
                       value={newWeeklyDay}
                       onChange={(e) => setNewWeeklyDay(e.target.value)}
-                      className="w-full rounded-lg border border-white/10 bg-[#181822] px-2.5 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400/60"
+                      className="w-full rounded-lg border border-white/10 bg-[var(--ambra-bg-elevated)] px-2.5 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400/60"
                     >
                       {DAY_ORDER.map((dayVal) => (
                         <option key={dayVal} value={dayVal}>

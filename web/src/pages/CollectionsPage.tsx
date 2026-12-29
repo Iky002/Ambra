@@ -454,7 +454,7 @@ export function CollectionsPage() {
                 <div key={memberKey} className="group/member relative">
                   <MediaCard item={member} />
                   {isSelectedPlaylist && canEditSelectedContainer && members.length > 1 && (
-                    <div className="absolute left-2 top-2 z-20 flex items-center gap-1 opacity-100 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/member:opacity-100 [@media(hover:hover)]:focus-within:opacity-100">
+                    <div className="ambra-media-surface absolute left-2 top-2 z-20 flex items-center gap-1 opacity-100 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/member:opacity-100 [@media(hover:hover)]:focus-within:opacity-100">
                       <button
                         type="button"
                         disabled={idx === 0 || moveMemberMutation.isPending}
@@ -496,7 +496,7 @@ export function CollectionsPage() {
                       }}
                       title={t('collectionsUi.removeFromList')}
                       aria-label={t('collectionsUi.removeItemAria', { name: member.Name })}
-                      className="absolute right-2 top-2 z-20 flex h-7 w-7 items-center justify-center rounded-full bg-black/75 text-zinc-200 opacity-100 ring-1 ring-white/20 backdrop-blur-md transition-all hover:bg-red-500 hover:text-white [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/member:opacity-100 [@media(hover:hover)]:focus:opacity-100"
+                      className="ambra-media-surface absolute right-2 top-2 z-20 flex h-7 w-7 items-center justify-center rounded-full bg-black/75 text-zinc-200 opacity-100 ring-1 ring-white/20 backdrop-blur-md transition-all hover:bg-red-500 hover:text-white [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/member:opacity-100 [@media(hover:hover)]:focus:opacity-100"
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>
@@ -715,7 +715,7 @@ export function CollectionsPage() {
               <div key={col.Id} className="group/col relative">
                 <MediaCard item={col} linkTo={`/collections/${col.Id}`} />
                 {typeof col.ChildCount === 'number' && col.ChildCount > 0 && (
-                  <div className="pointer-events-none absolute left-2 top-2 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-semibold text-amber-300 ring-1 ring-amber-400/40 backdrop-blur-md">
+                  <div className="ambra-media-surface pointer-events-none absolute left-2 top-2 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-semibold text-amber-300 ring-1 ring-amber-400/40 backdrop-blur-md">
                     {t('collectionsUi.itemsCountBadge', { count: col.ChildCount })}
                   </div>
                 )}
@@ -729,7 +729,7 @@ export function CollectionsPage() {
                     }}
                     title={t('collectionsUi.deleteItemAria', { name: col.Name })}
                     aria-label={t('collectionsUi.deleteItemAria', { name: col.Name })}
-                    className="absolute right-2 top-2 z-20 flex h-7 w-7 items-center justify-center rounded-full bg-black/75 text-zinc-300 opacity-100 ring-1 ring-white/20 backdrop-blur-md transition-all hover:bg-red-500 hover:text-white [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/col:opacity-100 [@media(hover:hover)]:focus:opacity-100"
+                    className="ambra-media-surface absolute right-2 top-2 z-20 flex h-7 w-7 items-center justify-center rounded-full bg-black/75 text-zinc-300 opacity-100 ring-1 ring-white/20 backdrop-blur-md transition-all hover:bg-red-500 hover:text-white [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/col:opacity-100 [@media(hover:hover)]:focus:opacity-100"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>

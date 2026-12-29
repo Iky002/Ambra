@@ -346,7 +346,7 @@ export function ImageManagerModal({
                       className="overflow-hidden rounded-2xl border border-white/10 bg-zinc-950/70"
                     >
                       <div
-                        className={`relative w-full overflow-hidden bg-zinc-900 ${
+                        className={`ambra-media-surface relative w-full overflow-hidden bg-zinc-900 ${
                           isWide ? 'aspect-video' : 'aspect-[2/3] max-h-80'
                         }`}
                       >
@@ -445,7 +445,7 @@ export function ImageManagerModal({
                     className="group overflow-hidden rounded-2xl border border-white/10 bg-zinc-950/80 transition-all hover:border-amber-400/50"
                   >
                     <div
-                      className={`relative overflow-hidden bg-zinc-900 ${
+                      className={`ambra-media-surface relative overflow-hidden bg-zinc-900 ${
                         remoteType === 'Primary'
                           ? 'aspect-[2/3]'
                           : remoteType === 'Disc'

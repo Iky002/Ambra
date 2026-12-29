@@ -64,7 +64,7 @@ export function InviteRegisterPage() {
   const isInvalid = !code || isError || (preview && preview.Valid === false)
 
   return (
-    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-[#07070b] px-4 py-10">
+    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-[var(--ambra-bg-deep)] px-4 py-10">
       <div className="absolute right-4 top-4 z-20 sm:right-6 sm:top-6">
         <LanguageSwitcher />
       </div>

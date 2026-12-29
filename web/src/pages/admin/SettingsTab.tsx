@@ -654,7 +654,7 @@ export function SettingsTab() {
                     id="settings-tmdb-lang"
                     value={tmdbLanguage}
                     onChange={(e) => setTmdbLanguage(e.target.value)}
-                    className="w-full rounded-xl border border-white/10 bg-[#181822] px-3.5 py-2.5 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
+                    className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3.5 py-2.5 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
                   >
                     {TMDB_LANGUAGE_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
@@ -779,7 +779,7 @@ export function SettingsTab() {
                     disabled={!enableDlna}
                     value={dlnaDefaultUserId}
                     onChange={(e) => setDlnaDefaultUserId(e.target.value)}
-                    className="w-full rounded-xl border border-white/10 bg-[#181822] px-3.5 py-2.5 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3.5 py-2.5 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <option value="">{t('admin.settings.dlnaLeastPrivilege')}</option>
                     {users.map((u) => (
@@ -975,7 +975,7 @@ export function SettingsTab() {
                   id="encoding-hw-mode"
                   value={hwAccelMode}
                   onChange={(e) => setHwAccelMode(Number(e.target.value))}
-                  className="w-full rounded-xl border border-white/10 bg-[#181822] px-3.5 py-2.5 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                  className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3.5 py-2.5 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
                 >
                   {hwModeOptions.map((opt) => (
                     <option key={opt.value} value={opt.value}>
@@ -1014,7 +1014,7 @@ export function SettingsTab() {
                   id="encoding-h264-preset"
                   value={h264Preset}
                   onChange={(e) => setH264Preset(e.target.value)}
-                  className="w-full rounded-xl border border-white/10 bg-[#181822] px-3.5 py-2.5 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                  className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3.5 py-2.5 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
                 >
                   {H264_PRESETS.map((preset) => (
                     <option key={preset} value={preset}>
@@ -1065,7 +1065,7 @@ export function SettingsTab() {
                   disabled={!enableToneMapping}
                   value={toneMappingAlgorithm}
                   onChange={(e) => setToneMappingAlgorithm(e.target.value)}
-                  className="w-full rounded-xl border border-white/10 bg-[#181822] px-3.5 py-2.5 text-sm text-zinc-100 outline-none focus:border-amber-400/60 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3.5 py-2.5 text-sm text-zinc-100 outline-none focus:border-amber-400/60 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {TONE_MAP_ALGORITHMS.map((algo) => (
                     <option key={algo.value} value={algo.value}>

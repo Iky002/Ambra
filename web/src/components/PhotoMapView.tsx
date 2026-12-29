@@ -150,7 +150,7 @@ export function PhotoMapView({ photos, onSelectPhoto }: PhotoMapViewProps) {
   return (
     <div data-testid="photo-map-view" className="space-y-5">
       {/* Interactive Equirectangular World Map SVG */}
-      <div className="relative overflow-hidden rounded-2xl border border-white/10 bg-[#0b0e17] p-3 shadow-xl">
+      <div className="ambra-media-surface relative overflow-hidden rounded-2xl border border-white/10 bg-[#0b0e17] p-3 shadow-xl">
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-zinc-400">
           <span className="inline-flex items-center gap-1.5 font-medium text-zinc-200">
             <Globe className="h-4 w-4 text-amber-400" />

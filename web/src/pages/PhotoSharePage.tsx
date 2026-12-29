@@ -47,8 +47,8 @@ export function PhotoSharePage() {
   }
 
   return (
-    <div className="min-h-screen bg-[#09090b] text-zinc-100">
-      <header className="sticky top-0 z-20 border-b border-white/10 bg-[#09090b]/90 backdrop-blur-xl">
+    <div className="min-h-screen bg-[var(--ambra-bg-canvas)] text-zinc-100">
+      <header className="sticky top-0 z-20 border-b border-white/10 bg-[var(--ambra-bg-canvas)]/90 backdrop-blur-xl">
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 py-3.5 lg:px-8">
           <div className="flex min-w-0 items-center gap-3">
             <AmbraLogo className="h-7 w-7 shrink-0" />
@@ -83,7 +83,7 @@ export function PhotoSharePage() {
             <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
           </div>
         ) : requiresPassword ? (
-          <div className="mx-auto max-w-sm rounded-2xl border border-white/10 bg-[#11111a] p-6 shadow-2xl">
+          <div className="mx-auto max-w-sm rounded-2xl border border-white/10 bg-[var(--ambra-bg-panel)] p-6 shadow-2xl">
             <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-500/15 text-amber-400 ring-1 ring-amber-500/30">
               <Lock className="h-6 w-6" />
             </div>
@@ -105,7 +105,7 @@ export function PhotoSharePage() {
                 value={passwordInput}
                 onChange={(e) => setPasswordInput(e.target.value)}
                 placeholder={t('photoShare.passwordPlaceholder')}
-                className="w-full rounded-xl border border-white/12 bg-[#181822] px-3.5 py-2.5 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                className="w-full rounded-xl border border-white/12 bg-[var(--ambra-bg-elevated)] px-3.5 py-2.5 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
               />
               {submittedPassword && error && (
                 <p className="text-xs text-red-400">{t('photoShare.invalidPassword')}</p>
@@ -149,7 +149,7 @@ export function PhotoSharePage() {
                   type="button"
                   data-testid={`shared-photo-${photo.Id}`}
                   onClick={() => setLightboxIndex(idx)}
-                  className="group relative aspect-square overflow-hidden rounded-xl border border-white/8 bg-zinc-900 text-left transition-all hover:border-amber-400/50"
+                  className="ambra-media-surface group relative aspect-square overflow-hidden rounded-xl border border-white/8 bg-zinc-900 text-left transition-all hover:border-amber-400/50"
                 >
                   <img
                     src={src}

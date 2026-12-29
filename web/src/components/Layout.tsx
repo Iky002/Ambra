@@ -38,6 +38,7 @@ import { LanguageSwitcher } from './LanguageSwitcher'
 import { NotificationBell } from './NotificationBell'
 import { ScanProgressBar } from './ScanProgressBar'
 import { SearchModal } from './SearchModal'
+import { ThemeSwitcher } from './ThemeSwitcher'
 
 function libraryIcon(view: BaseItemDto) {
   const ct = (view.CollectionType || '').toLowerCase()
@@ -337,10 +338,10 @@ export function Layout() {
   )
 
   return (
-    <div className="flex min-h-screen bg-[#09090d] text-zinc-100">
+    <div className="flex min-h-screen bg-[var(--ambra-bg-canvas)] text-zinc-100">
       {/* 桌面端固定侧边栏 */}
       <aside
-        className={`hidden shrink-0 border-r border-white/8 bg-[#0c0c12]/95 transition-all duration-300 lg:block ${
+        className={`hidden shrink-0 border-r border-white/8 bg-[var(--ambra-bg-sidebar)]/95 transition-all duration-300 lg:block ${
           collapsed ? 'w-[74px]' : 'w-60'
         }`}
       >
@@ -351,7 +352,7 @@ export function Layout() {
       {mobileOpen && (
         <div className="fixed inset-0 z-40 flex lg:hidden">
           <div className="fixed inset-0 bg-black/70 backdrop-blur-sm" onClick={() => setMobileOpen(false)} />
-          <aside className="relative z-10 w-64 border-r border-white/10 bg-[#0c0c12]">
+          <aside className="relative z-10 w-64 border-r border-white/10 bg-[var(--ambra-bg-sidebar)]">
             {sidebarContent}
           </aside>
         </div>
@@ -394,7 +395,7 @@ export function Layout() {
         {isAdmin && <ScanProgressBar variant="banner" />}
 
         {/* 顶部毛玻璃导航条 */}
-        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-4 border-b border-white/6 bg-[#09090d]/75 px-4 backdrop-blur-xl lg:px-8">
+        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-4 border-b border-white/6 bg-[var(--ambra-bg-header)] px-4 backdrop-blur-xl lg:px-8">
           <div className="flex items-center gap-3">
             <button
               type="button"
@@ -421,6 +422,7 @@ export function Layout() {
           </div>
 
           <div className="flex items-center gap-2">
+            <ThemeSwitcher compact />
             <LanguageSwitcher compact />
             <NotificationBell />
             <Link

@@ -7,6 +7,7 @@ import { QueryErrorState } from './components/QueryErrorState'
 import { ScrollToTop } from './components/ScrollToTop'
 import { AudioPlayerProvider } from './context/AudioPlayerContext'
 import { AuthProvider, useAuth } from './context/AuthContext'
+import { ThemeProvider } from './context/ThemeContext'
 import { WebSocketProvider } from './context/WebSocketContext'
 import { isDemoMode } from './demo/demoMode'
 import { I18nProvider, useI18n } from './i18n/I18nContext'
@@ -40,7 +41,7 @@ export const queryClient = new QueryClient({
 
 function SetupLoadingScreen() {
   return (
-    <div className="flex min-h-screen items-center justify-center bg-[#09090b] text-zinc-400">
+    <div className="flex min-h-screen items-center justify-center bg-[var(--ambra-bg-canvas)] text-zinc-400">
       <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
     </div>
   )
@@ -200,14 +201,16 @@ export default function App() {
     <I18nProvider>
       <QueryClientProvider client={queryClient}>
         <AuthProvider>
-          <WebSocketProvider>
-            <AudioPlayerProvider>
-              <HashRouter>
-                <ScrollToTop />
-                <AppRoutes />
-              </HashRouter>
-            </AudioPlayerProvider>
-          </WebSocketProvider>
+          <ThemeProvider>
+            <WebSocketProvider>
+              <AudioPlayerProvider>
+                <HashRouter>
+                  <ScrollToTop />
+                  <AppRoutes />
+                </HashRouter>
+              </AudioPlayerProvider>
+            </WebSocketProvider>
+          </ThemeProvider>
         </AuthProvider>
       </QueryClientProvider>
     </I18nProvider>

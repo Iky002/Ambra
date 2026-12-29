@@ -137,11 +137,11 @@ const THEME_STYLES: Record<
     muted: 'text-[#6e5b4b]',
   },
   light: {
-    page: 'bg-zinc-100 text-zinc-900',
-    surface: 'bg-white text-zinc-900',
-    prose: 'text-zinc-800 [&_a]:text-amber-700 [&_h1]:text-zinc-950 [&_h2]:text-zinc-900',
-    border: 'border-zinc-200',
-    muted: 'text-zinc-500',
+    page: 'bg-[#f4f4f5] text-[#18181b]',
+    surface: 'bg-[#ffffff] text-[#18181b]',
+    prose: 'text-[#27272a] [&_a]:text-[#b45309] [&_h1]:text-[#09090b] [&_h2]:text-[#18181b]',
+    border: 'border-[#e4e4e7]',
+    muted: 'text-[#71717a]',
   },
 }
 
@@ -336,7 +336,7 @@ export function BookReaderPage() {
     return (
       <div
         data-testid="book-reader-loading"
-        className="flex min-h-screen items-center justify-center bg-[#09090d] text-zinc-300"
+        className="ambra-media-surface flex min-h-screen items-center justify-center bg-[#09090d] text-zinc-300"
       >
         <div className="flex items-center gap-3 text-sm">
           <Loader2 className="h-5 w-5 animate-spin text-amber-400" />
@@ -350,7 +350,7 @@ export function BookReaderPage() {
     return (
       <div
         data-testid="book-reader-error"
-        className="flex min-h-screen flex-col items-center justify-center gap-4 bg-[#09090d] px-4 text-center text-zinc-200"
+        className="ambra-media-surface flex min-h-screen flex-col items-center justify-center gap-4 bg-[#09090d] px-4 text-center text-zinc-200"
       >
         <AlertCircle className="h-10 w-10 text-red-400" />
         <p className="text-sm text-zinc-300">
@@ -370,6 +370,7 @@ export function BookReaderPage() {
     )
   }
 
+  const isDarkReader = manifest.format !== 'epub' || theme === 'dark'
   const activeTheme = manifest.format === 'epub' ? THEME_STYLES[theme] : THEME_STYLES.dark
   const pdfUrl = getBookFileUrl(id)
   const pdfPageHash = pdfPageInput > 1 ? `#page=${pdfPageInput}` : ''
@@ -382,7 +383,7 @@ export function BookReaderPage() {
       data-testid="book-reader-page"
       data-format={manifest.format}
       data-theme={manifest.format === 'epub' ? theme : 'dark'}
-      className={`flex min-h-screen flex-col ${activeTheme.page}`}
+      className={`${isDarkReader ? 'ambra-media-surface ' : ''}flex min-h-screen flex-col ${activeTheme.page}`}
     >
       {/* Top Toolbar */}
       <header

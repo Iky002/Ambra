@@ -699,7 +699,7 @@ export function LiveTvTab() {
               id="livetv-tuner-type"
               value={tunerType}
               onChange={(e) => setTunerType(e.target.value as 'm3u' | 'hdhomerun')}
-              className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400/60"
+              className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400/60"
             >
               <option value="m3u">
                 {adminLabel(
@@ -1099,7 +1099,7 @@ export function LiveTvTab() {
                         setDraftMappings({})
                         setMappingPage(1)
                       }}
-                      className="rounded-lg border border-white/10 bg-[#181822] px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400/60"
+                      className="rounded-lg border border-white/10 bg-[var(--ambra-bg-elevated)] px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400/60"
                     >
                       {listingProviders.map((prov, idx) => (
                         <option key={prov.Id || idx} value={prov.Id || ''}>
@@ -1171,7 +1171,7 @@ export function LiveTvTab() {
                         setMappingPage(1)
                       }}
                       placeholder={t('liveTvMapping.searchPlaceholder')}
-                      className="w-full rounded-lg border border-white/10 bg-[#181822] py-1.5 pl-8 pr-7 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                      className="w-full rounded-lg border border-white/10 bg-[var(--ambra-bg-elevated)] py-1.5 pl-8 pr-7 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
                     />
                     {mappingSearchQuery && (
                       <button
@@ -1189,7 +1189,7 @@ export function LiveTvTab() {
 
                   <div
                     role="group"
-                    className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#181822] p-0.5"
+                    className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[var(--ambra-bg-elevated)] p-0.5"
                   >
                     {(
                       [

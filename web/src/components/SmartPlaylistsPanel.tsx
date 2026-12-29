@@ -263,7 +263,7 @@ export function SmartPlaylistsPanel({
 
       {selectedPlaylist ? (
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/10 bg-[#101018]/90 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/10 bg-[var(--ambra-bg-surface)]/90 p-4">
             <div className="flex items-center gap-3">
               <button
                 type="button"
@@ -345,7 +345,7 @@ export function SmartPlaylistsPanel({
             <div
               key={sp.Id}
               data-testid={`smart-playlist-card-${sp.Id}`}
-              className="flex flex-col justify-between gap-3 rounded-2xl border border-white/10 bg-[#101018]/90 p-4 transition-colors hover:border-amber-400/35"
+              className="flex flex-col justify-between gap-3 rounded-2xl border border-white/10 bg-[var(--ambra-bg-surface)]/90 p-4 transition-colors hover:border-amber-400/35"
             >
               <div className="space-y-2">
                 <div className="flex items-start justify-between gap-2">
@@ -481,7 +481,7 @@ export function SmartPlaylistsPanel({
                 value={form.Name}
                 onChange={(e) => setForm((f) => ({ ...f, Name: e.target.value }))}
                 placeholder={t('smartPlaylists.namePlaceholder')}
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
               />
             </div>
 
@@ -498,7 +498,7 @@ export function SmartPlaylistsPanel({
                 value={form.GenresText}
                 onChange={(e) => setForm((f) => ({ ...f, GenresText: e.target.value }))}
                 placeholder="Sci-Fi, Ambient"
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
               />
             </div>
           </div>
@@ -516,7 +516,7 @@ export function SmartPlaylistsPanel({
               value={form.Description}
               onChange={(e) => setForm((f) => ({ ...f, Description: e.target.value }))}
               placeholder={t('smartPlaylists.descriptionPlaceholder')}
-              className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+              className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
             />
           </div>
 
@@ -566,7 +566,7 @@ export function SmartPlaylistsPanel({
                 value={form.MinRating}
                 onChange={(e) => setForm((f) => ({ ...f, MinRating: e.target.value }))}
                 placeholder="7.5"
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
               />
             </div>
 
@@ -583,7 +583,7 @@ export function SmartPlaylistsPanel({
                 value={form.YearFrom}
                 onChange={(e) => setForm((f) => ({ ...f, YearFrom: e.target.value }))}
                 placeholder="2000"
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
               />
             </div>
 
@@ -600,7 +600,7 @@ export function SmartPlaylistsPanel({
                 value={form.YearTo}
                 onChange={(e) => setForm((f) => ({ ...f, YearTo: e.target.value }))}
                 placeholder="2026"
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
               />
             </div>
 
@@ -618,7 +618,7 @@ export function SmartPlaylistsPanel({
                 value={form.AddedWithinDays}
                 onChange={(e) => setForm((f) => ({ ...f, AddedWithinDays: e.target.value }))}
                 placeholder="30"
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
               />
             </div>
           </div>
@@ -635,7 +635,7 @@ export function SmartPlaylistsPanel({
                 id="smart-pl-sort"
                 value={form.SortBy}
                 onChange={(e) => setForm((f) => ({ ...f, SortBy: e.target.value }))}
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
               >
                 {SORT_BY_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -661,7 +661,7 @@ export function SmartPlaylistsPanel({
                     SortOrder: e.target.value === 'Ascending' ? 'Ascending' : 'Descending',
                   }))
                 }
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
               >
                 {SORT_ORDER_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -685,7 +685,7 @@ export function SmartPlaylistsPanel({
                 max={500}
                 value={form.Limit}
                 onChange={(e) => setForm((f) => ({ ...f, Limit: e.target.value }))}
-                className="w-full rounded-xl border border-white/10 bg-[#181822] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
               />
             </div>
           </div>

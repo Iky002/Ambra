@@ -294,13 +294,13 @@ export function AudioPlayerBar() {
   return (
     <div
       data-testid="audio-player-bar"
-      className="fixed inset-x-0 bottom-0 z-40 border-t border-white/10 bg-[#0d0d14]/95 shadow-[0_-8px_32px_rgba(0,0,0,0.65)] backdrop-blur-2xl"
+      className="fixed inset-x-0 bottom-0 z-40 border-t border-white/10 bg-[var(--ambra-bg-surface)]/95 shadow-[0_-8px_32px_rgba(0,0,0,0.65)] backdrop-blur-2xl"
     >
       {/* LRC 歌词同步滚动抽屉 */}
       {lyricsOpen && (
         <div
           data-testid="lyrics-drawer"
-          className="border-b border-white/10 bg-[#0b0b12]/98 px-4 py-4 shadow-2xl backdrop-blur-2xl lg:px-8"
+          className="border-b border-white/10 bg-[var(--ambra-bg-canvas)]/98 px-4 py-4 shadow-2xl backdrop-blur-2xl lg:px-8"
         >
           <div className="mx-auto max-w-3xl">
             <div className="mb-3 flex items-center justify-between border-b border-white/8 pb-2.5">
@@ -370,7 +370,7 @@ export function AudioPlayerBar() {
       {queueOpen && (
         <div
           data-testid="queue-popover"
-          className="fixed bottom-24 right-4 z-50 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-white/12 bg-[#11111a]/98 shadow-2xl backdrop-blur-2xl sm:w-96"
+          className="fixed bottom-24 right-4 z-50 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-white/12 bg-[var(--ambra-bg-panel)]/98 shadow-2xl backdrop-blur-2xl sm:w-96"
         >
           <div className="flex items-center justify-between border-b border-white/8 px-4 py-3">
             <div className="flex items-center gap-2">
@@ -459,7 +459,7 @@ export function AudioPlayerBar() {
       {settingsOpen && (
         <div
           data-testid="audio-settings-popover"
-          className="fixed bottom-24 right-4 z-50 w-72 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-white/12 bg-[#11111a]/98 p-4 shadow-2xl backdrop-blur-2xl"
+          className="fixed bottom-24 right-4 z-50 w-72 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-white/12 bg-[var(--ambra-bg-panel)]/98 p-4 shadow-2xl backdrop-blur-2xl"
         >
           <div className="mb-3 flex items-center justify-between border-b border-white/8 pb-2">
             <div className="flex items-center gap-2">
@@ -539,7 +539,7 @@ export function AudioPlayerBar() {
       {speedOpen && (
         <div
           data-testid="audio-speed-popover"
-          className="fixed bottom-24 right-4 z-50 w-56 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-white/12 bg-[#11111a]/98 p-3 shadow-2xl backdrop-blur-2xl"
+          className="fixed bottom-24 right-4 z-50 w-56 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-white/12 bg-[var(--ambra-bg-panel)]/98 p-3 shadow-2xl backdrop-blur-2xl"
         >
           <div className="mb-2.5 flex items-center justify-between border-b border-white/8 pb-2">
             <div className="flex items-center gap-2">
@@ -588,7 +588,7 @@ export function AudioPlayerBar() {
       {sleepOpen && (
         <div
           data-testid="audio-sleep-timer-popover"
-          className="fixed bottom-24 right-4 z-50 w-64 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-white/12 bg-[#11111a]/98 p-3 shadow-2xl backdrop-blur-2xl"
+          className="fixed bottom-24 right-4 z-50 w-64 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-white/12 bg-[var(--ambra-bg-panel)]/98 p-3 shadow-2xl backdrop-blur-2xl"
         >
           <div className="mb-2.5 flex items-center justify-between border-b border-white/8 pb-2">
             <div className="flex items-center gap-2">
@@ -656,7 +656,7 @@ export function AudioPlayerBar() {
       {chaptersOpen && (
         <div
           data-testid="audio-chapters-popover"
-          className="fixed bottom-24 right-4 z-50 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-white/12 bg-[#11111a]/98 shadow-2xl backdrop-blur-2xl sm:w-96"
+          className="fixed bottom-24 right-4 z-50 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-white/12 bg-[var(--ambra-bg-panel)]/98 shadow-2xl backdrop-blur-2xl sm:w-96"
         >
           <div className="flex items-center justify-between border-b border-white/8 px-4 py-3">
             <div className="flex items-center gap-2">

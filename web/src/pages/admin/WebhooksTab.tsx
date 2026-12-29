@@ -571,7 +571,7 @@ export function WebhooksTab() {
               id="webhook-format-select"
               value={format}
               onChange={(e) => setFormat(e.target.value)}
-              className="w-full rounded-xl border border-white/10 bg-[#14141c] px-3.5 py-2.5 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
+              className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-card)] px-3.5 py-2.5 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
             >
               {WEBHOOK_FORMAT_OPTIONS.map((opt) => (
                 <option key={opt.id} value={opt.id}>

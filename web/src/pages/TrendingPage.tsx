@@ -766,7 +766,7 @@ export function TrendingPage() {
                   key={`${entry.source || 'src'}-${entry.tmdb_id || entry.douban_id || entry.title}-${idx}`}
                   className="flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/75 transition-all hover:border-violet-400/40"
                 >
-                  <div className="relative aspect-[2/3] w-full overflow-hidden bg-zinc-950">
+                  <div className="ambra-media-surface relative aspect-[2/3] w-full overflow-hidden bg-zinc-950">
                     {entry.poster_url ? (
                       <img
                         src={entry.poster_url}

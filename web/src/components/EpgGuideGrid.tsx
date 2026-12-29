@@ -180,7 +180,7 @@ export function EpgGuideGrid({
         <div className="min-w-[800px]">
           {/* Timeline Header */}
           <div className="flex border-b border-white/10 bg-white/[0.03]">
-            <div className="sticky left-0 z-20 flex w-44 shrink-0 items-center gap-2 border-r border-white/10 bg-[#101018] px-3 py-2.5 text-xs font-semibold text-zinc-300">
+            <div className="sticky left-0 z-20 flex w-44 shrink-0 items-center gap-2 border-r border-white/10 bg-[var(--ambra-bg-surface)] px-3 py-2.5 text-xs font-semibold text-zinc-300">
               <Tv className="h-3.5 w-3.5 text-amber-400" />
               <span>{t('liveTvUi.tabChannels')}</span>
             </div>
@@ -217,7 +217,7 @@ export function EpgGuideGrid({
                   <button
                     type="button"
                     onClick={() => onSelectChannel(ch.Id)}
-                    className="sticky left-0 z-10 flex w-44 shrink-0 items-center gap-2 border-r border-white/10 bg-[#0d0d15] px-3 py-3 text-left transition-colors hover:bg-amber-500/10"
+                    className="sticky left-0 z-10 flex w-44 shrink-0 items-center gap-2 border-r border-white/10 bg-[var(--ambra-bg-surface)] px-3 py-3 text-left transition-colors hover:bg-amber-500/10"
                   >
                     {ch.Number && (
                       <span className="w-7 shrink-0 font-mono text-[11px] text-zinc-500">

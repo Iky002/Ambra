@@ -956,7 +956,7 @@ export function HealthAndAuditTab() {
             <select
               value={reviewStatus}
               onChange={(e) => setReviewStatus(e.target.value as ReviewStatusFilter)}
-              className="rounded-lg border border-white/10 bg-[#12121a] px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-amber-400/50"
+              className="rounded-lg border border-white/10 bg-[var(--ambra-bg-panel)] px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-amber-400/50"
             >
               <option value="pending">{t('admin.health.statusPending')}</option>
               <option value="approved">{t('admin.health.statusApproved')}</option>

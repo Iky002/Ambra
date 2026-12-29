@@ -418,7 +418,7 @@ export function CastButton({
       {open && (
         <div
           data-testid="cast-popover"
-          className="absolute bottom-12 right-0 z-50 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-white/15 bg-[#11111a]/98 text-zinc-100 shadow-2xl backdrop-blur-2xl"
+          className="absolute bottom-12 right-0 z-50 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-white/15 bg-[var(--ambra-bg-panel)]/98 text-zinc-100 shadow-2xl backdrop-blur-2xl"
         >
           {/* Header */}
           <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">

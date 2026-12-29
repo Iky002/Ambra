@@ -408,7 +408,7 @@ export function DevicesKeysTab() {
                 <div className="mt-2.5 flex flex-wrap items-center gap-2">
                   <code
                     data-testid="created-api-key-value"
-                    className="select-all break-all rounded-lg border border-amber-400/30 bg-black/50 px-3 py-1.5 font-mono text-xs font-semibold text-amber-200"
+                    className="select-all break-all rounded-lg border border-amber-400/30 bg-[var(--ambra-bg-elevated)] px-3 py-1.5 font-mono text-xs font-semibold text-amber-200"
                   >
                     {newlyCreatedKey.token}
                   </code>

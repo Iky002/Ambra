@@ -4,7 +4,6 @@ import { api, getStoredAuth } from '../api/client'
 import { useOptionalAuth } from '../context/AuthContext'
 import { useI18n } from '../i18n/I18nContext'
 import { SUPPORTED_LOCALES, type LocaleCode } from '../i18n/types'
-import { loadPlaybackPrefs, playbackPrefsToUserConfig } from '../player/playbackPrefs'
 
 interface LanguageSwitcherProps {
   compact?: boolean
@@ -42,22 +41,10 @@ export function LanguageSwitcher({ compact = false, align = 'right' }: LanguageS
     const activeSession = authCtx?.auth ?? getStoredAuth()
     if (activeSession?.userId && activeSession.accessToken) {
       const targetUserId = activeSession.userId
-      const existingCfg = authCtx?.user?.Configuration
-      const syncCulture = async () => {
-        const baseCfg =
-          existingCfg ??
-          (await api
-            .getUser(targetUserId)
-            .then((u) => u.Configuration)
-            .catch(() => undefined))
-        const mergedCfg = {
-          ...playbackPrefsToUserConfig(loadPlaybackPrefs(targetUserId), baseCfg),
-          UICulture: code,
-        }
-        await api.updateUserConfiguration(targetUserId, mergedCfg)
-        await authCtx?.refreshUser()
-      }
-      void syncCulture().catch(() => undefined)
+      void api
+        .updateUserConfigurationPartial(targetUserId, { UICulture: code })
+        .then(() => authCtx?.refreshUser())
+        .catch(() => undefined)
     }
   }
 
@@ -80,7 +67,7 @@ export function LanguageSwitcher({ compact = false, align = 'right' }: LanguageS
         <div
           role="listbox"
           aria-label={t('common.language')}
-          className={`absolute top-full z-50 mt-2 w-48 overflow-hidden rounded-2xl border border-white/12 bg-[#111118]/98 py-1.5 shadow-2xl shadow-black/60 backdrop-blur-xl ${
+          className={`absolute top-full z-50 mt-2 w-48 overflow-hidden rounded-2xl border border-white/12 bg-[var(--ambra-bg-panel)]/98 py-1.5 shadow-2xl shadow-black/60 backdrop-blur-xl ${
             align === 'left' ? 'left-0' : 'right-0'
           }`}
         >
