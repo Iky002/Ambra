@@ -336,7 +336,7 @@ export function HomePage() {
           <section
             key="hero"
             data-testid="home-section-hero"
-            className="ambra-media-surface relative h-[54vh] min-h-[380px] max-h-[560px] w-full overflow-hidden"
+            className="ambra-media-surface ambra-home-hero relative h-[54vh] min-h-[380px] max-h-[560px] w-full overflow-hidden"
           >
             {heroBackdrop && !heroImgFailed ? (
               <img

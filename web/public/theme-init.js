@@ -7,7 +7,7 @@
       'emerald-forest': { mode: 'dark', color: '#060e0b' },
       'crimson-cinema': { mode: 'dark', color: '#0c0709' },
       'oled-pure': { mode: 'dark', color: '#000000' },
-      'daylight-ivory': { mode: 'light', color: '#f5f4ef' }
+      'daylight-ivory': { mode: 'light', color: '#f6f7f9' }
     };
 
     function isDemoQuery() {

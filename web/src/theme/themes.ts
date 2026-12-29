@@ -125,16 +125,16 @@ export const SUPPORTED_THEMES: readonly ThemeDefinition[] = [
   {
     id: 'daylight-ivory',
     mode: 'light',
-    themeColor: '#f5f4ef',
+    themeColor: '#f6f7f9',
     nameKey: 'theme.daylightIvory.name',
     descKey: 'theme.daylightIvory.desc',
     preview: {
-      canvas: '#f5f4ef',
+      canvas: '#f6f7f9',
       sidebar: '#ffffff',
-      surface: '#ebe9e1',
+      surface: '#e5e7eb',
       accent: '#d97706',
       accentSecondary: '#b45309',
-      text: '#181714',
+      text: '#111827',
     },
   },
 ] as const
