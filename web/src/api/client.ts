@@ -161,7 +161,7 @@ export function buildEmbyAuthHeader(token?: string): string {
     'Client="Ambra Web"',
     'Device="Web Browser"',
     `DeviceId="${deviceId}"`,
-    'Version="0.19.10"',
+    'Version="0.19.11"',
   ]
   if (token) {
     parts.push(`Token="${token}"`)
@@ -1028,6 +1028,12 @@ export const api = {
     embyFetch<void>(`/emby/Users/${encodeURIComponent(userId)}/Configuration`, {
       method: 'POST',
       body: JSON.stringify(config),
+    }),
+
+  updateUserConfigurationPartial: (userId: string, patch: Partial<UserConfiguration>) =>
+    embyFetch<void>(`/emby/Users/${encodeURIComponent(userId)}/Configuration/Partial`, {
+      method: 'POST',
+      body: JSON.stringify(patch),
     }),
 
   getSessions: () => embyFetch<SessionInfo[]>('/emby/Sessions'),

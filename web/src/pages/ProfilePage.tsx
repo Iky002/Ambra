@@ -3,22 +3,28 @@ import { useMutation } from '@tanstack/react-query'
 import {
   AlertCircle,
   Camera,
+  Check,
   CheckCircle2,
   Globe,
   KeyRound,
   Loader2,
   LogOut,
+  Moon,
+  Palette,
   QrCode,
   ShieldCheck,
   Sliders,
+  Sun,
   Trash2,
   User as UserIcon,
 } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { api, ApiError, getUserImageUrl } from '../api/client'
 import { useAuth } from '../context/AuthContext'
+import { useTheme } from '../context/ThemeContext'
 import { useI18n } from '../i18n/I18nContext'
 import { SUPPORTED_LOCALES } from '../i18n/types'
+import { DEFAULT_THEME_ID, type ThemeId } from '../theme/themes'
 import {
   loadPlaybackPrefs,
   playbackPrefsToUserConfig,
@@ -75,6 +81,7 @@ const SUBTITLE_MODE_OPTIONS: { value: SubtitleModeOption; labelKey: string }[] =
 
 export function ProfilePage() {
   const { auth, user, isAdmin, refreshUser, logout } = useAuth()
+  const { themeId, themes, setTheme } = useTheme()
   const { locale, setLocale, t, formatDateTime } = useI18n()
   const navigate = useNavigate()
   const userId = auth?.userId || ''
@@ -85,6 +92,10 @@ export function ProfilePage() {
   const prefsDrainingRef = useRef(false)
   const userConfigRef = useRef(user?.Configuration)
   userConfigRef.current = user?.Configuration
+  const themeIdRef = useRef(themeId)
+  themeIdRef.current = themeId
+  const localeRef = useRef(locale)
+  localeRef.current = locale
 
   const [avatarError, setAvatarError] = useState(false)
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
@@ -254,7 +265,11 @@ export function ProfilePage() {
         prefsInFlightRef.current += 1
         try {
           if (userId) {
-            const nextCfg = playbackPrefsToUserConfig(currentTask.nextPrefs, userConfigRef.current)
+            const nextCfg = {
+              ...playbackPrefsToUserConfig(currentTask.nextPrefs, userConfigRef.current),
+              UITheme: themeIdRef.current,
+              UICulture: localeRef.current,
+            }
             await api.updateUserConfiguration(userId, nextCfg)
             userConfigRef.current = nextCfg
           }
@@ -293,16 +308,27 @@ export function ProfilePage() {
 
   const handleSelectLocale = (code: typeof locale) => {
     setLocale(code)
+    localeRef.current = code
     if (!userId) return
-    const nextCfg = {
-      ...playbackPrefsToUserConfig(prefs, userConfigRef.current),
-      UICulture: code,
-    }
-    userConfigRef.current = nextCfg
     void api
-      .updateUserConfiguration(userId, nextCfg)
+      .updateUserConfigurationPartial(userId, { UICulture: code })
       .then(() => refreshUser())
       .catch(() => undefined)
+  }
+
+  const handleSelectTheme = async (nextId: ThemeId) => {
+    themeIdRef.current = nextId
+    const res = await setTheme(nextId)
+    if (res.ok) {
+      setFeedback({ type: 'success', message: t('profile.themeSavedSuccess') })
+    } else {
+      setFeedback({
+        type: 'error',
+        message: res.error
+          ? t('profile.themeSyncFailedMsg', { message: res.error })
+          : t('profile.themeSyncFailed'),
+      })
+    }
   }
 
   if (!auth) return null
@@ -447,6 +473,138 @@ export function ProfilePage() {
               >
                 <span>{item.nativeName}</span>
                 <span className="text-[10px] text-zinc-500">{item.code}</span>
+              </button>
+            )
+          })}
+        </div>
+      </section>
+
+      {/* 外观与配色主题 */}
+      <section className="rounded-2xl border border-white/10 bg-zinc-950/70 p-6 backdrop-blur-md">
+        <div className="mb-1.5 flex items-center gap-2">
+          <Palette className="h-4 w-4 text-amber-400" />
+          <h2 className="text-base font-semibold text-white">{t('profile.uiTheme')}</h2>
+        </div>
+        <p className="mb-4 text-xs text-zinc-400">{t('profile.uiThemeDesc')}</p>
+        <div
+          className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3"
+          role="radiogroup"
+          aria-label={t('profile.uiTheme')}
+        >
+          {themes.map((item) => {
+            const active = item.id === themeId
+            const isDefault = item.id === DEFAULT_THEME_ID
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                data-testid={`profile-theme-card-${item.id}`}
+                onClick={() => void handleSelectTheme(item.id)}
+                className={`group flex flex-col gap-3 rounded-xl border p-3 text-left transition-all ${
+                  active
+                    ? 'border-amber-400/70 bg-amber-500/12 ring-1 ring-amber-400/35'
+                    : 'border-white/10 bg-white/[0.03] hover:border-white/20 hover:bg-white/[0.06]'
+                }`}
+              >
+                {/* 迷你界面配色预览 */}
+                <div
+                  className="relative flex h-16 w-full overflow-hidden rounded-lg border border-black/15 shadow-inner"
+                  style={{ backgroundColor: item.preview.canvas }}
+                  aria-hidden="true"
+                >
+                  {/* 迷你侧边栏 */}
+                  <div
+                    className="flex w-8 shrink-0 flex-col gap-1.5 border-r border-black/10 p-1.5"
+                    style={{ backgroundColor: item.preview.sidebar }}
+                  >
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ backgroundColor: item.preview.accent }}
+                    />
+                    <span
+                      className="h-1 w-4 rounded-full opacity-50"
+                      style={{ backgroundColor: item.preview.text }}
+                    />
+                    <span
+                      className="h-1 w-3 rounded-full opacity-30"
+                      style={{ backgroundColor: item.preview.text }}
+                    />
+                  </div>
+                  {/* 迷你内容区 */}
+                  <div className="flex flex-1 flex-col justify-between p-2">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span
+                        className="h-1.5 w-10 rounded-full opacity-80"
+                        style={{ backgroundColor: item.preview.text }}
+                      />
+                      <span
+                        className="h-2.5 w-6 rounded-full"
+                        style={{
+                          background: `linear-gradient(90deg, ${item.preview.accent}, ${item.preview.accentSecondary})`,
+                        }}
+                      />
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <span
+                        className="h-6 rounded-sm"
+                        style={{ backgroundColor: item.preview.surface }}
+                      />
+                      <span
+                        className="h-6 rounded-sm"
+                        style={{ backgroundColor: item.preview.surface }}
+                      />
+                      <span
+                        className="h-6 rounded-sm border"
+                        style={{
+                          backgroundColor: item.preview.surface,
+                          borderColor: item.preview.accent,
+                        }}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* 主题标题、标签与说明 */}
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="truncate text-xs font-semibold text-zinc-100">
+                        {t(item.nameKey)}
+                      </span>
+                      {isDefault && (
+                        <span className="rounded-md bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400">
+                          {t('theme.defaultBadge')}
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 line-clamp-2 text-[11px] leading-relaxed text-zinc-400">
+                      {t(item.descKey)}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 flex-col items-end gap-1">
+                    <span className="inline-flex items-center gap-1 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-zinc-400">
+                      {item.mode === 'light' ? (
+                        <>
+                          <Sun className="h-2.5 w-2.5" aria-hidden="true" />
+                          <span>{t('theme.modeLight')}</span>
+                        </>
+                      ) : (
+                        <>
+                          <Moon className="h-2.5 w-2.5" aria-hidden="true" />
+                          <span>{t('theme.modeDark')}</span>
+                        </>
+                      )}
+                    </span>
+                    {active && (
+                      <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-amber-400">
+                        <Check className="h-3 w-3" aria-hidden="true" />
+                        <span>{t('theme.activeBadge')}</span>
+                      </span>
+                    )}
+                  </div>
+                </div>
               </button>
             )
           })}

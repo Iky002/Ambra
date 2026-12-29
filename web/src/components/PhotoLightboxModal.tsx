@@ -82,7 +82,7 @@ export function PhotoLightboxModal({
       aria-modal="true"
       aria-label={photo.Name}
       data-testid="photo-lightbox-modal"
-      className="fixed inset-0 z-50 flex flex-col bg-black/95 backdrop-blur-md"
+      className="ambra-media-surface fixed inset-0 z-50 flex flex-col bg-black/95 backdrop-blur-md"
     >
       {/* Top Toolbar */}
       <div className="flex items-center justify-between gap-3 border-b border-white/10 bg-zinc-950/75 px-4 py-3">

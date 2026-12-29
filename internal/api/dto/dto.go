@@ -1,6 +1,9 @@
 package dto
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // QueryResult is the standard Emby paginated response wrapper.
 type QueryResult[T any] struct {
@@ -75,6 +78,7 @@ type UserConfiguration struct {
 	SubtitleLanguagePreference string   `json:"SubtitleLanguagePreference,omitempty"`
 	AudioLanguagePreference    string   `json:"AudioLanguagePreference,omitempty"`
 	UICulture                  string   `json:"UICulture,omitempty"`
+	UITheme                    string   `json:"UITheme,omitempty"`
 	DisplayMissingEpisodes     bool     `json:"DisplayMissingEpisodes"`
 	SubtitleMode               string   `json:"SubtitleMode"`
 	EnableLocalPassword        bool     `json:"EnableLocalPassword"`
@@ -85,6 +89,25 @@ type UserConfiguration struct {
 	RememberAudioSelections    bool     `json:"RememberAudioSelections"`
 	RememberSubtitleSelections bool     `json:"RememberSubtitleSelections"`
 	EnableNextEpisodeAutoPlay  bool     `json:"EnableNextEpisodeAutoPlay"`
+}
+
+// NormalizeUITheme trims/lowercases a UI theme identifier and validates that it is either
+// empty (reset to default) or a safe slug ([a-z0-9-], max 40 chars).
+func NormalizeUITheme(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return "", true
+	}
+	if len(s) > 40 {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return "", false
+		}
+	}
+	return s, true
 }
 
 // UserDto matches Emby UserDto.

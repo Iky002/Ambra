@@ -123,7 +123,7 @@ export function MediaCard({
   return (
     <div className={`group relative flex flex-col ${className}`}>
       <div
-        className={`relative overflow-hidden rounded-xl border bg-zinc-900/90 transition-all duration-300 ease-out ${
+        className={`ambra-media-surface relative overflow-hidden rounded-xl border bg-zinc-900/90 transition-all duration-300 ease-out ${
           selected
             ? 'border-amber-400 ring-2 ring-amber-400/90 shadow-[0_0_24px_rgba(245,158,11,0.32)]'
             : 'border-white/10 group-hover:-translate-y-1 group-hover:border-amber-400/75 group-hover:shadow-[0_14px_34px_rgba(0,0,0,0.65),0_0_20px_rgba(245,158,11,0.16)]'

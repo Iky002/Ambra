@@ -1475,6 +1475,14 @@ func (h *Handler) updateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, r, http.StatusForbidden, "admin privileges required to update user policy")
 		return
 	}
+	if body.Configuration != nil {
+		normTheme, ok := dto.NormalizeUITheme(body.Configuration.UITheme)
+		if !ok {
+			httpx.Error(w, http.StatusBadRequest, "invalid UITheme value")
+			return
+		}
+		body.Configuration.UITheme = normTheme
+	}
 	if body.Name != "" {
 		if auth.ContainsControlChar(body.Name) {
 			httpx.Error(w, http.StatusBadRequest, "username must not contain control characters")
@@ -1618,6 +1626,12 @@ func (h *Handler) updateUserConfigurationPartial(w http.ResponseWriter, r *http.
 			httpx.Error(w, http.StatusBadRequest, "invalid configuration field type")
 			return
 		}
+		normTheme, validTheme := dto.NormalizeUITheme(nextCfg.UITheme)
+		if !validTheme {
+			httpx.Error(w, http.StatusBadRequest, "invalid UITheme value")
+			return
+		}
+		nextCfg.UITheme = normTheme
 		if err := h.userRepo.UpdateUserConfig(r.Context(), u.ID, nextCfg); err != nil {
 			httpx.Error(w, http.StatusInternalServerError, "failed to update user configuration")
 			return

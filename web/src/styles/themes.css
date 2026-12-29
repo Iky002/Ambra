@@ -1,0 +1,570 @@
+/* Ambra Multi-Theme Token System (Tailwind v4 native variable + semantic surfaces) */
+
+:root,
+html[data-theme="amber-obsidian"] {
+  color-scheme: dark;
+
+  /* Semantic surface & chrome tokens (100% identical to default Amber Obsidian) */
+  --ambra-bg-canvas: #09090d;
+  --ambra-bg-deep: #07070b;
+  --ambra-bg-sidebar: #0c0c12;
+  --ambra-bg-surface: #0d0d14;
+  --ambra-bg-panel: #11111a;
+  --ambra-bg-card: #14141d;
+  --ambra-bg-elevated: #181822;
+  --ambra-bg-header: rgba(9, 9, 13, 0.78);
+  --ambra-text-primary: #f4f4f5;
+  --ambra-accent: #f59e0b;
+  --ambra-accent-glow: rgba(245, 158, 11, 0.65);
+  --ambra-scrollbar: rgba(255, 255, 255, 0.14);
+  --ambra-scrollbar-hover: rgba(255, 255, 255, 0.28);
+
+  /* Brand logo gradient tokens */
+  --ambra-logo-left-1: #fef3c7;
+  --ambra-logo-left-2: #fbbf24;
+  --ambra-logo-left-3: #ea580c;
+  --ambra-logo-left-4: #9a3412;
+  --ambra-logo-right-1: #fde68a;
+  --ambra-logo-right-2: #f59e0b;
+  --ambra-logo-right-3: #c2410c;
+  --ambra-logo-right-4: #7c2d12;
+  --ambra-logo-beam-1: #fffbeb;
+  --ambra-logo-beam-2: #fcd34d;
+  --ambra-logo-beam-3: #ea580c;
+  --ambra-logo-apex: #fde68a;
+  --ambra-logo-shadow: rgba(245, 158, 11, 0.30);
+}
+
+/* ==================== 2. Midnight Ocean (深海午夜蓝) ==================== */
+html[data-theme="midnight-ocean"] {
+  color-scheme: dark;
+
+  --ambra-bg-canvas: #060c18;
+  --ambra-bg-deep: #040811;
+  --ambra-bg-sidebar: #0a1324;
+  --ambra-bg-surface: #0c172b;
+  --ambra-bg-panel: #0f1d35;
+  --ambra-bg-card: #12213b;
+  --ambra-bg-elevated: #162847;
+  --ambra-bg-header: rgba(6, 12, 24, 0.80);
+  --ambra-text-primary: #f1f5f9;
+  --ambra-accent: #0ea5e9;
+  --ambra-accent-glow: rgba(14, 165, 233, 0.65);
+  --ambra-scrollbar: rgba(148, 163, 184, 0.22);
+  --ambra-scrollbar-hover: rgba(148, 163, 184, 0.40);
+
+  --ambra-logo-left-1: #e0f2fe;
+  --ambra-logo-left-2: #38bdf8;
+  --ambra-logo-left-3: #2563eb;
+  --ambra-logo-left-4: #1e3a8a;
+  --ambra-logo-right-1: #bae6fd;
+  --ambra-logo-right-2: #0ea5e9;
+  --ambra-logo-right-3: #1d4ed8;
+  --ambra-logo-right-4: #172554;
+  --ambra-logo-beam-1: #f0f9ff;
+  --ambra-logo-beam-2: #7dd3fc;
+  --ambra-logo-beam-3: #2563eb;
+  --ambra-logo-apex: #bae6fd;
+  --ambra-logo-shadow: rgba(14, 165, 233, 0.34);
+
+  /* Accent remap: amber -> sky, orange -> blue */
+  --color-amber-50: #f0f9ff;
+  --color-amber-100: #e0f2fe;
+  --color-amber-200: #bae6fd;
+  --color-amber-300: #7dd3fc;
+  --color-amber-400: #38bdf8;
+  --color-amber-500: #0ea5e9;
+  --color-amber-600: #0284c7;
+  --color-amber-700: #0369a1;
+  --color-amber-800: #075985;
+  --color-amber-900: #0c4a6e;
+  --color-amber-950: #082f49;
+
+  --color-orange-300: #93c5fd;
+  --color-orange-400: #60a5fa;
+  --color-orange-500: #3b82f6;
+  --color-orange-600: #2563eb;
+
+  /* Neutral remap: zinc -> cool slate */
+  --color-zinc-50: #f8fafc;
+  --color-zinc-100: #f1f5f9;
+  --color-zinc-200: #e2e8f0;
+  --color-zinc-300: #cbd5e1;
+  --color-zinc-400: #94a3b8;
+  --color-zinc-500: #64748b;
+  --color-zinc-600: #475569;
+  --color-zinc-700: #334155;
+  --color-zinc-800: #1e293b;
+  --color-zinc-900: #0f172a;
+  --color-zinc-950: #070e1c;
+}
+
+/* ==================== 3. Aurora Violet (极光紫曜) ==================== */
+html[data-theme="aurora-violet"] {
+  color-scheme: dark;
+
+  --ambra-bg-canvas: #090714;
+  --ambra-bg-deep: #06040e;
+  --ambra-bg-sidebar: #0f0c1f;
+  --ambra-bg-surface: #120f26;
+  --ambra-bg-panel: #16122f;
+  --ambra-bg-card: #1a1536;
+  --ambra-bg-elevated: #211b42;
+  --ambra-bg-header: rgba(9, 7, 20, 0.80);
+  --ambra-text-primary: #f5f3ff;
+  --ambra-accent: #a855f7;
+  --ambra-accent-glow: rgba(168, 85, 247, 0.65);
+  --ambra-scrollbar: rgba(196, 181, 253, 0.22);
+  --ambra-scrollbar-hover: rgba(196, 181, 253, 0.40);
+
+  --ambra-logo-left-1: #f3e8ff;
+  --ambra-logo-left-2: #c084fc;
+  --ambra-logo-left-3: #c026d3;
+  --ambra-logo-left-4: #6b21a8;
+  --ambra-logo-right-1: #e9d5ff;
+  --ambra-logo-right-2: #a855f7;
+  --ambra-logo-right-3: #9333ea;
+  --ambra-logo-right-4: #4c1d95;
+  --ambra-logo-beam-1: #faf5ff;
+  --ambra-logo-beam-2: #d8b4fe;
+  --ambra-logo-beam-3: #d946ef;
+  --ambra-logo-apex: #e9d5ff;
+  --ambra-logo-shadow: rgba(168, 85, 247, 0.35);
+
+  --color-amber-50: #faf5ff;
+  --color-amber-100: #f3e8ff;
+  --color-amber-200: #e9d5ff;
+  --color-amber-300: #d8b4fe;
+  --color-amber-400: #c084fc;
+  --color-amber-500: #a855f7;
+  --color-amber-600: #9333ea;
+  --color-amber-700: #7e22ce;
+  --color-amber-800: #6b21a8;
+  --color-amber-900: #581c87;
+  --color-amber-950: #3b0764;
+
+  --color-orange-300: #f0abfc;
+  --color-orange-400: #e879f9;
+  --color-orange-500: #d946ef;
+  --color-orange-600: #c026d3;
+
+  --color-zinc-50: #faf8ff;
+  --color-zinc-100: #f3f0ff;
+  --color-zinc-200: #e4defa;
+  --color-zinc-300: #ccc3ec;
+  --color-zinc-400: #9f94c4;
+  --color-zinc-500: #736899;
+  --color-zinc-600: #524873;
+  --color-zinc-700: #383054;
+  --color-zinc-800: #251f3d;
+  --color-zinc-900: #161129;
+  --color-zinc-950: #0c091a;
+}
+
+/* ==================== 4. Emerald Forest (翡翠森墨) ==================== */
+html[data-theme="emerald-forest"] {
+  color-scheme: dark;
+
+  --ambra-bg-canvas: #060e0b;
+  --ambra-bg-deep: #040907;
+  --ambra-bg-sidebar: #0a1712;
+  --ambra-bg-surface: #0c1c16;
+  --ambra-bg-panel: #0f221b;
+  --ambra-bg-card: #122720;
+  --ambra-bg-elevated: #163027;
+  --ambra-bg-header: rgba(6, 14, 11, 0.80);
+  --ambra-text-primary: #ecfdf5;
+  --ambra-accent: #10b981;
+  --ambra-accent-glow: rgba(16, 185, 129, 0.65);
+  --ambra-scrollbar: rgba(167, 243, 208, 0.20);
+  --ambra-scrollbar-hover: rgba(167, 243, 208, 0.36);
+
+  --ambra-logo-left-1: #d1fae5;
+  --ambra-logo-left-2: #34d399;
+  --ambra-logo-left-3: #0d9488;
+  --ambra-logo-left-4: #065f46;
+  --ambra-logo-right-1: #a7f3d0;
+  --ambra-logo-right-2: #10b981;
+  --ambra-logo-right-3: #059669;
+  --ambra-logo-right-4: #064e3b;
+  --ambra-logo-beam-1: #ecfdf5;
+  --ambra-logo-beam-2: #6ee7b7;
+  --ambra-logo-beam-3: #14b8a6;
+  --ambra-logo-apex: #a7f3d0;
+  --ambra-logo-shadow: rgba(16, 185, 129, 0.34);
+
+  --color-amber-50: #ecfdf5;
+  --color-amber-100: #d1fae5;
+  --color-amber-200: #a7f3d0;
+  --color-amber-300: #6ee7b7;
+  --color-amber-400: #34d399;
+  --color-amber-500: #10b981;
+  --color-amber-600: #059669;
+  --color-amber-700: #047857;
+  --color-amber-800: #065f46;
+  --color-amber-900: #064e3b;
+  --color-amber-950: #022c22;
+
+  --color-orange-300: #5eead4;
+  --color-orange-400: #2dd4bf;
+  --color-orange-500: #14b8a6;
+  --color-orange-600: #0d9488;
+
+  --color-zinc-50: #f4fbf8;
+  --color-zinc-100: #e8f5ef;
+  --color-zinc-200: #d1e6dc;
+  --color-zinc-300: #b2cfc2;
+  --color-zinc-400: #87ab9b;
+  --color-zinc-500: #5f8273;
+  --color-zinc-600: #426154;
+  --color-zinc-700: #2c453a;
+  --color-zinc-800: #1c3028;
+  --color-zinc-900: #101f19;
+  --color-zinc-950: #08120e;
+}
+
+/* ==================== 5. Crimson Cinema (绯红影院) ==================== */
+html[data-theme="crimson-cinema"] {
+  color-scheme: dark;
+
+  --ambra-bg-canvas: #0c0709;
+  --ambra-bg-deep: #070405;
+  --ambra-bg-sidebar: #140c10;
+  --ambra-bg-surface: #180f14;
+  --ambra-bg-panel: #1d1218;
+  --ambra-bg-card: #22151c;
+  --ambra-bg-elevated: #2a1922;
+  --ambra-bg-header: rgba(12, 7, 9, 0.80);
+  --ambra-text-primary: #faf5f6;
+  --ambra-accent: #f43f5e;
+  --ambra-accent-glow: rgba(244, 63, 94, 0.65);
+  --ambra-scrollbar: rgba(254, 205, 211, 0.18);
+  --ambra-scrollbar-hover: rgba(254, 205, 211, 0.34);
+
+  --ambra-logo-left-1: #ffe4e6;
+  --ambra-logo-left-2: #fb7185;
+  --ambra-logo-left-3: #e11d48;
+  --ambra-logo-left-4: #881337;
+  --ambra-logo-right-1: #fecdd3;
+  --ambra-logo-right-2: #f43f5e;
+  --ambra-logo-right-3: #be123c;
+  --ambra-logo-right-4: #4c0519;
+  --ambra-logo-beam-1: #fff1f2;
+  --ambra-logo-beam-2: #fda4af;
+  --ambra-logo-beam-3: #e11d48;
+  --ambra-logo-apex: #fecdd3;
+  --ambra-logo-shadow: rgba(244, 63, 94, 0.36);
+
+  --color-amber-50: #fff1f2;
+  --color-amber-100: #ffe4e6;
+  --color-amber-200: #fecdd3;
+  --color-amber-300: #fda4af;
+  --color-amber-400: #fb7185;
+  --color-amber-500: #f43f5e;
+  --color-amber-600: #e11d48;
+  --color-amber-700: #be123c;
+  --color-amber-800: #9f1239;
+  --color-amber-900: #881337;
+  --color-amber-950: #4c0519;
+
+  --color-orange-300: #fca5a5;
+  --color-orange-400: #f87171;
+  --color-orange-500: #ef4444;
+  --color-orange-600: #dc2626;
+
+  --color-zinc-50: #fdf8f9;
+  --color-zinc-100: #f7eff1;
+  --color-zinc-200: #e9dce0;
+  --color-zinc-300: #d1bfc5;
+  --color-zinc-400: #a69097;
+  --color-zinc-500: #7c676e;
+  --color-zinc-600: #5c4950;
+  --color-zinc-700: #423339;
+  --color-zinc-800: #2d2126;
+  --color-zinc-900: #1c1317;
+  --color-zinc-950: #10090c;
+}
+
+/* ==================== 6. Pure OLED (OLED 纯黑) ==================== */
+html[data-theme="oled-pure"] {
+  color-scheme: dark;
+
+  --ambra-bg-canvas: #000000;
+  --ambra-bg-deep: #000000;
+  --ambra-bg-sidebar: #050507;
+  --ambra-bg-surface: #070709;
+  --ambra-bg-panel: #0a0a0d;
+  --ambra-bg-card: #0d0d11;
+  --ambra-bg-elevated: #121217;
+  --ambra-bg-header: rgba(0, 0, 0, 0.84);
+  --ambra-text-primary: #fafafa;
+  --ambra-accent: #fbbf24;
+  --ambra-accent-glow: rgba(251, 191, 36, 0.65);
+  --ambra-scrollbar: rgba(255, 255, 255, 0.16);
+  --ambra-scrollbar-hover: rgba(255, 255, 255, 0.30);
+
+  --color-amber-400: #fcd34d;
+  --color-amber-500: #f59e0b;
+
+  --color-zinc-800: #1b1b1f;
+  --color-zinc-900: #0c0c0f;
+  --color-zinc-950: #000000;
+}
+
+/* ==================== 7. Daylight Ivory (日光象牙 — 浅色主题) ==================== */
+html[data-theme="daylight-ivory"] {
+  color-scheme: light;
+
+  --ambra-bg-canvas: #f5f4ef;
+  --ambra-bg-deep: #eae8e0;
+  --ambra-bg-sidebar: #ffffff;
+  --ambra-bg-surface: #faf9f5;
+  --ambra-bg-panel: #ffffff;
+  --ambra-bg-card: #ffffff;
+  --ambra-bg-elevated: #ffffff;
+  --ambra-bg-header: rgba(255, 255, 255, 0.86);
+  --ambra-text-primary: #181714;
+  --ambra-accent: #d97706;
+  --ambra-accent-glow: rgba(217, 119, 6, 0.45);
+  --ambra-scrollbar: rgba(24, 23, 20, 0.20);
+  --ambra-scrollbar-hover: rgba(24, 23, 20, 0.38);
+
+  --ambra-logo-left-1: #fcd34d;
+  --ambra-logo-left-2: #d97706;
+  --ambra-logo-left-3: #b45309;
+  --ambra-logo-left-4: #78350f;
+  --ambra-logo-right-1: #fbbf24;
+  --ambra-logo-right-2: #b45309;
+  --ambra-logo-right-3: #92400e;
+  --ambra-logo-right-4: #451a03;
+  --ambra-logo-beam-1: #fef3c7;
+  --ambra-logo-beam-2: #f59e0b;
+  --ambra-logo-beam-3: #b45309;
+  --ambra-logo-apex: #fde68a;
+  --ambra-logo-shadow: rgba(180, 83, 9, 0.24);
+
+  /* High-contrast warm amber for light canvas (WCAG AA readable text & rich primary buttons) */
+  --color-amber-50: #78350f;
+  --color-amber-100: #78350f;
+  --color-amber-200: #92400e;
+  --color-amber-300: #b45309;
+  --color-amber-400: #b45309;
+  --color-amber-500: #d97706;
+  --color-amber-600: #b45309;
+  --color-amber-700: #92400e;
+  --color-amber-800: #78350f;
+  --color-amber-900: #451a03;
+  --color-amber-950: #fffbeb;
+
+  --color-orange-300: #c2410c;
+  --color-orange-400: #ea580c;
+  --color-orange-500: #ea580c;
+  --color-orange-600: #c2410c;
+
+  /* Inverted warm-ivory zinc ramp: dark text on crisp light surfaces; bg-amber-500 text-zinc-950 stays white-on-amber */
+  --color-zinc-50: #09090b;
+  --color-zinc-100: #181714;
+  --color-zinc-200: #272520;
+  --color-zinc-300: #3c3932;
+  --color-zinc-400: #5c584e;
+  --color-zinc-500: #6f6a5f;
+  --color-zinc-600: #989284;
+  --color-zinc-700: #d6d2c7;
+  --color-zinc-800: #e6e3da;
+  --color-zinc-900: #f1efe7;
+  --color-zinc-950: #ffffff;
+
+  /* Darken status pastel text tones so red/emerald/sky badges remain sharp on ivory backgrounds */
+  --color-red-200: #b91c1c;
+  --color-red-300: #dc2626;
+  --color-red-400: #dc2626;
+  --color-emerald-200: #047857;
+  --color-emerald-300: #059669;
+  --color-emerald-400: #059669;
+  --color-sky-200: #0369a1;
+  --color-sky-300: #0284c7;
+  --color-sky-400: #0284c7;
+}
+
+@layer utilities {
+  /* Light-mode surface/border/text adaptation for Tailwind white-alpha utilities.
+   * Wrapped in @layer utilities with :where() so base overrides stay at specificity (0,1,0)
+   * and NEVER clobber focus:border-*, hover:border-*, group-hover:border-*, or hover:bg-*. */
+  :where(html[data-theme-mode="light"]) .border-white\/5,
+  :where(html[data-theme-mode="light"]) .border-white\/6,
+  :where(html[data-theme-mode="light"]) .border-white\/8,
+  :where(html[data-theme-mode="light"]) .border-white\/10,
+  :where(html[data-theme-mode="light"]) .border-white\/12,
+  :where(html[data-theme-mode="light"]) .border-white\/15,
+  :where(html[data-theme-mode="light"]) .border-white\/20,
+  :where(html[data-theme-mode="light"]) .border-white\/25,
+  :where(html[data-theme-mode="light"]) .border-white\/30 {
+    border-color: rgba(24, 23, 20, 0.12);
+  }
+
+  :where(html[data-theme-mode="light"]) .hover\:border-white\/12:hover,
+  :where(html[data-theme-mode="light"]) .hover\:border-white\/15:hover,
+  :where(html[data-theme-mode="light"]) .hover\:border-white\/20:hover,
+  :where(html[data-theme-mode="light"]) .hover\:border-white\/25:hover {
+    border-color: rgba(24, 23, 20, 0.24);
+  }
+
+  :where(html[data-theme-mode="light"]) .bg-white\/\[0\.015\],
+  :where(html[data-theme-mode="light"]) .bg-white\/\[0\.02\],
+  :where(html[data-theme-mode="light"]) .bg-white\/\[0\.025\],
+  :where(html[data-theme-mode="light"]) .bg-white\/\[0\.03\],
+  :where(html[data-theme-mode="light"]) .bg-white\/\[0\.04\],
+  :where(html[data-theme-mode="light"]) .bg-white\/\[0\.05\],
+  :where(html[data-theme-mode="light"]) .bg-white\/\[0\.06\],
+  :where(html[data-theme-mode="light"]) .bg-white\/5,
+  :where(html[data-theme-mode="light"]) .bg-white\/6,
+  :where(html[data-theme-mode="light"]) .bg-white\/8,
+  :where(html[data-theme-mode="light"]) .bg-white\/10,
+  :where(html[data-theme-mode="light"]) .bg-white\/15,
+  :where(html[data-theme-mode="light"]) .bg-white\/20,
+  :where(html[data-theme-mode="light"]) .bg-white\/25,
+  :where(html[data-theme-mode="light"]) .bg-white\/30 {
+    background-color: rgba(24, 23, 20, 0.045);
+  }
+
+  :where(html[data-theme-mode="light"]) .hover\:bg-white\/\[0\.015\]:hover,
+  :where(html[data-theme-mode="light"]) .hover\:bg-white\/\[0\.02\]:hover,
+  :where(html[data-theme-mode="light"]) .hover\:bg-white\/\[0\.03\]:hover,
+  :where(html[data-theme-mode="light"]) .hover\:bg-white\/\[0\.04\]:hover,
+  :where(html[data-theme-mode="light"]) .hover\:bg-white\/\[0\.05\]:hover,
+  :where(html[data-theme-mode="light"]) .hover\:bg-white\/\[0\.06\]:hover,
+  :where(html[data-theme-mode="light"]) .hover\:bg-white\/\[0\.07\]:hover,
+  :where(html[data-theme-mode="light"]) .hover\:bg-white\/\[0\.08\]:hover,
+  :where(html[data-theme-mode="light"]) .hover\:bg-white\/\[0\.1\]:hover,
+  :where(html[data-theme-mode="light"]) .hover\:bg-white\/5:hover,
+  :where(html[data-theme-mode="light"]) .hover\:bg-white\/6:hover,
+  :where(html[data-theme-mode="light"]) .hover\:bg-white\/8:hover,
+  :where(html[data-theme-mode="light"]) .hover\:bg-white\/10:hover,
+  :where(html[data-theme-mode="light"]) .hover\:bg-white\/12:hover,
+  :where(html[data-theme-mode="light"]) .hover\:bg-white\/15:hover,
+  :where(html[data-theme-mode="light"]) .hover\:bg-white\/20:hover,
+  :where(html[data-theme-mode="light"]) .focus\:bg-white\/\[0\.06\]:focus,
+  :where(html[data-theme-mode="light"]) .focus\:bg-white\/\[0\.08\]:focus {
+    background-color: rgba(24, 23, 20, 0.085);
+  }
+
+  :where(html[data-theme-mode="light"]) .bg-black\/40,
+  :where(html[data-theme-mode="light"]) .bg-black\/30,
+  :where(html[data-theme-mode="light"]) .bg-black\/20 {
+    background-color: rgba(24, 23, 20, 0.06);
+  }
+
+  :where(html[data-theme-mode="light"]) .text-white:where(
+      :not(.bg-red-500):not(.bg-red-600):not(.bg-rose-500):not(.bg-rose-600):not(.bg-violet-500):not(.bg-violet-600):not(.bg-emerald-500):not(.bg-emerald-600):not(.bg-sky-500):not(.bg-sky-600):not(.bg-amber-500):not(.bg-amber-600):not(.bg-black):not([class*="bg-black/"])
+    ) {
+    color: #181714;
+  }
+
+  :where(html[data-theme-mode="light"]) .hover\:text-white:hover:where(
+      :not(.bg-red-500):not(.bg-rose-500):not(.bg-violet-500):not(.bg-emerald-500):not(.bg-sky-500):not(.bg-amber-500):not(.hover\:bg-red-500):not(.hover\:bg-rose-500):not(.hover\:bg-violet-500):not(.hover\:bg-emerald-500):not(.hover\:bg-sky-500):not(.hover\:bg-amber-500)
+    ) {
+    color: #09090b;
+  }
+}
+
+/* ==================== Media Surface Dark Protection ==================== */
+/* Video player, photo lightbox, hero artwork banners, and poster overlays always stay cinema-dark */
+html[data-theme-mode="light"] .ambra-media-surface {
+  color-scheme: dark;
+  --ambra-bg-canvas: #09090d;
+  --ambra-bg-deep: #07070b;
+  --ambra-bg-sidebar: #0c0c12;
+  --ambra-bg-surface: #0d0d14;
+  --ambra-bg-panel: #11111a;
+  --ambra-bg-card: #14141d;
+  --ambra-bg-elevated: #181822;
+  --color-zinc-50: #fafafa;
+  --color-zinc-100: #f4f4f5;
+  --color-zinc-200: #e4e4e7;
+  --color-zinc-300: #d4d4d8;
+  --color-zinc-400: #a1a1aa;
+  --color-zinc-500: #71717a;
+  --color-zinc-600: #52525b;
+  --color-zinc-700: #3f3f46;
+  --color-zinc-800: #27272a;
+  --color-zinc-900: #18181b;
+  --color-zinc-950: #09090b;
+  --color-amber-100: #fef3c7;
+  --color-amber-200: #fde68a;
+  --color-amber-300: #fcd34d;
+  --color-amber-400: #fbbf24;
+  --color-amber-500: #f59e0b;
+  --color-red-300: #fca5a5;
+  --color-red-400: #f87171;
+  --color-emerald-300: #6ee7b7;
+  --color-emerald-400: #34d399;
+  --color-sky-300: #7dd3fc;
+  --color-sky-400: #38bdf8;
+}
+
+@layer utilities {
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .text-white,
+  :where(html[data-theme-mode="light"]) .ambra-media-surface.text-white {
+    color: #ffffff;
+  }
+
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .hover\:text-white:hover {
+    color: #ffffff;
+  }
+
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .border-white\/5,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .border-white\/6,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .border-white\/8,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .border-white\/10,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .border-white\/12,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .border-white\/15,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .border-white\/20,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .border-white\/25,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .border-white\/30 {
+    border-color: rgba(255, 255, 255, 0.16);
+  }
+
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .hover\:border-white\/12:hover,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .hover\:border-white\/15:hover,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .hover\:border-white\/20:hover,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .hover\:border-white\/25:hover {
+    border-color: rgba(255, 255, 255, 0.28);
+  }
+
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .bg-white\/\[0\.02\],
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .bg-white\/\[0\.03\],
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .bg-white\/\[0\.04\],
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .bg-white\/\[0\.05\],
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .bg-white\/\[0\.06\],
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .bg-white\/5,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .bg-white\/6,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .bg-white\/8,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .bg-white\/10,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .bg-white\/15,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .bg-white\/20 {
+    background-color: rgba(255, 255, 255, 0.12);
+  }
+
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .hover\:bg-white\/\[0\.06\]:hover,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .hover\:bg-white\/\[0\.08\]:hover,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .hover\:bg-white\/\[0\.1\]:hover,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .hover\:bg-white\/8:hover,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .hover\:bg-white\/10:hover,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .hover\:bg-white\/12:hover,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .hover\:bg-white\/15:hover,
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .hover\:bg-white\/20:hover {
+    background-color: rgba(255, 255, 255, 0.20);
+  }
+
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .bg-black\/40 {
+    background-color: rgba(0, 0, 0, 0.45);
+  }
+
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .bg-black\/30 {
+    background-color: rgba(0, 0, 0, 0.35);
+  }
+
+  :where(html[data-theme-mode="light"] .ambra-media-surface) .bg-black\/20 {
+    background-color: rgba(0, 0, 0, 0.24);
+  }
+}

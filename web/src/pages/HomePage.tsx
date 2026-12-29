@@ -336,7 +336,7 @@ export function HomePage() {
           <section
             key="hero"
             data-testid="home-section-hero"
-            className="relative h-[54vh] min-h-[380px] max-h-[560px] w-full overflow-hidden"
+            className="ambra-media-surface relative h-[54vh] min-h-[380px] max-h-[560px] w-full overflow-hidden"
           >
             {heroBackdrop && !heroImgFailed ? (
               <img
@@ -363,8 +363,8 @@ export function HomePage() {
             )}
 
             {/* 电影感多层次暗色渐变遮罩 */}
-            <div className="absolute inset-0 bg-gradient-to-r from-[#09090d] via-[#09090d]/70 to-transparent" />
-            <div className="absolute inset-0 bg-gradient-to-t from-[#09090d] via-transparent to-black/30" />
+            <div className="absolute inset-0 bg-gradient-to-r from-[var(--ambra-bg-canvas)] via-[var(--ambra-bg-canvas)]/70 to-transparent" />
+            <div className="absolute inset-0 bg-gradient-to-t from-[var(--ambra-bg-canvas)] via-transparent to-black/30" />
 
             <div className="absolute inset-0 flex flex-col justify-end px-5 pb-10 lg:px-10 lg:pb-12">
               <div key={activeHero.Id} className="animate-page-enter max-w-2xl space-y-4">
@@ -504,7 +504,7 @@ export function HomePage() {
                   <Link
                     key={view.Id}
                     to={`/library/${view.Id}`}
-                    className="group relative flex aspect-[16/9] items-end overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/80 p-4 transition-all duration-300 ease-out hover:-translate-y-1 hover:border-amber-400/65 hover:shadow-[0_14px_34px_rgba(0,0,0,0.55),0_0_24px_rgba(245,158,11,0.16)]"
+                    className="ambra-media-surface group relative flex aspect-[16/9] items-end overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/80 p-4 transition-all duration-300 ease-out hover:-translate-y-1 hover:border-amber-400/65 hover:shadow-[0_14px_34px_rgba(0,0,0,0.55),0_0_24px_rgba(245,158,11,0.16)]"
                   >
                     {thumb ? (
                       <img
@@ -674,7 +674,7 @@ export function HomePage() {
             if (e.target === e.currentTarget) setCustomizeOpen(false)
           }}
         >
-          <div className="w-full max-w-md rounded-2xl border border-white/12 bg-[#11111a] p-5 shadow-2xl">
+          <div className="w-full max-w-md rounded-2xl border border-white/12 bg-[var(--ambra-bg-panel)] p-5 shadow-2xl">
             <div className="flex items-center justify-between border-b border-white/8 pb-3">
               <div>
                 <h3 className="text-sm font-semibold text-zinc-100">

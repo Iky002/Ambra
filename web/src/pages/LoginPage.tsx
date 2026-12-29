@@ -21,6 +21,7 @@ import { ApiError, api, embyFetch, getUserImageUrl } from '../api/client'
 import type { QuickConnectResult } from '../api/types'
 import { AmbraLogo } from '../components/AmbraLogo'
 import { LanguageSwitcher } from '../components/LanguageSwitcher'
+import { ThemeSwitcher } from '../components/ThemeSwitcher'
 import { useAuth } from '../context/AuthContext'
 import { isDemoMode } from '../demo/demoMode'
 import { useI18n } from '../i18n/I18nContext'
@@ -459,9 +460,10 @@ export function LoginPage() {
   }
 
   return (
-    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-[#07070b] px-4 py-10">
-      {/* 右上角语言切换 */}
-      <div className="absolute right-4 top-4 z-20 sm:right-6 sm:top-6">
+    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-[var(--ambra-bg-deep)] px-4 py-10">
+      {/* 右上角主题与语言切换 */}
+      <div className="absolute right-4 top-4 z-20 flex items-center gap-2 sm:right-6 sm:top-6">
+        <ThemeSwitcher compact />
         <LanguageSwitcher />
       </div>
 
@@ -482,7 +484,7 @@ export function LoginPage() {
             <Server className="h-3.5 w-3.5 text-amber-400/80" />
             <span>
               {sysInfo?.ProductName || 'Ambra'}{' '}
-              {sysInfo?.AmbraVersion || (sysInfo?.Version ? `v${sysInfo.Version}` : 'v0.19.10')}
+              {sysInfo?.AmbraVersion || (sysInfo?.Version ? `v${sysInfo.Version}` : 'v0.19.11')}
             </span>
           </p>
         </div>

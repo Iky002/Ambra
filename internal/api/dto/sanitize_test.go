@@ -70,3 +70,27 @@ func TestSanitizeItemPaths(t *testing.T) {
 		t.Fatalf("expected local .strm filesystem path cleared, got %q", pi.MediaSources[2].Path)
 	}
 }
+
+func TestNormalizeUITheme(t *testing.T) {
+	cases := []struct {
+		in     string
+		want   string
+		wantOK bool
+	}{
+		{"", "", true},
+		{"   ", "", true},
+		{"amber-obsidian", "amber-obsidian", true},
+		{"  Midnight-Ocean  ", "midnight-ocean", true},
+		{"oled-pure-2", "oled-pure-2", true},
+		{"bad_theme", "", false},
+		{"bad/theme", "", false},
+		{"<script>", "", false},
+		{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "", false}, // 41 chars
+	}
+	for _, tc := range cases {
+		got, ok := NormalizeUITheme(tc.in)
+		if ok != tc.wantOK || got != tc.want {
+			t.Fatalf("NormalizeUITheme(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.wantOK)
+		}
+	}
+}

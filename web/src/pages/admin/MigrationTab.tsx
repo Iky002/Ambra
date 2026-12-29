@@ -511,7 +511,7 @@ export function MigrationTab() {
                 value={sourceURL}
                 onChange={(e) => setSourceURL(e.target.value)}
                 placeholder={t('admin.migration.sourceUrlPlaceholder')}
-                className="w-full rounded-xl border border-white/10 bg-[#0d0d14] px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 outline-none transition-colors focus:border-amber-500/60"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-surface)] px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 outline-none transition-colors focus:border-amber-500/60"
               />
             </div>
 
@@ -525,7 +525,7 @@ export function MigrationTab() {
                 value={apiKey}
                 onChange={(e) => setApiKey(e.target.value)}
                 placeholder={t('admin.migration.apiKeyPlaceholder')}
-                className="w-full rounded-xl border border-white/10 bg-[#0d0d14] px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 outline-none transition-colors focus:border-amber-500/60"
+                className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-surface)] px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 outline-none transition-colors focus:border-amber-500/60"
               />
             </div>
           </div>
@@ -550,21 +550,21 @@ export function MigrationTab() {
           {testResult && (
             <div className="space-y-4 border-t border-white/8 pt-4">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <div className="rounded-xl border border-white/8 bg-[#0d0d14] p-3.5">
+                <div className="rounded-xl border border-white/8 bg-[var(--ambra-bg-surface)] p-3.5">
                   <p className="text-xs text-zinc-400">{t('admin.migration.sourceServer')}</p>
                   <p className="mt-1 truncate text-sm font-semibold text-zinc-100">
                     {testResult.server.ServerName}
                   </p>
                   <p className="mt-0.5 text-xs text-amber-400">Emby v{testResult.server.Version}</p>
                 </div>
-                <div className="rounded-xl border border-white/8 bg-[#0d0d14] p-3.5">
+                <div className="rounded-xl border border-white/8 bg-[var(--ambra-bg-surface)] p-3.5">
                   <p className="text-xs text-zinc-400">{t('admin.migration.discoveredUsers')}</p>
                   <p className="mt-1 text-xl font-bold text-zinc-100">{testResult.users.length}</p>
                   <p className="mt-0.5 text-xs text-zinc-500">
                     {t('admin.migration.discoveredUsersHint')}
                   </p>
                 </div>
-                <div className="rounded-xl border border-white/8 bg-[#0d0d14] p-3.5">
+                <div className="rounded-xl border border-white/8 bg-[var(--ambra-bg-surface)] p-3.5">
                   <p className="text-xs text-zinc-400">{t('admin.migration.sourceLibs')}</p>
                   <p className="mt-1 text-xl font-bold text-zinc-100">
                     {testResult.virtual_folders.length}
@@ -577,7 +577,7 @@ export function MigrationTab() {
               </div>
 
               {testResult.virtual_folders.length > 0 && (
-                <div className="rounded-xl border border-white/8 bg-[#0d0d14] p-3.5">
+                <div className="rounded-xl border border-white/8 bg-[var(--ambra-bg-surface)] p-3.5">
                   <p className="mb-2 flex items-center gap-1.5 text-xs font-medium text-zinc-300">
                     <FolderOpen className="h-3.5 w-3.5 text-amber-400" />
                     <span>{t('admin.migration.sourceLibsOverview')}</span>
@@ -644,7 +644,7 @@ export function MigrationTab() {
                     className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition-colors ${
                       checked
                         ? 'border-amber-500/40 bg-amber-500/10'
-                        : 'border-white/8 bg-[#0d0d14] hover:border-white/15'
+                        : 'border-white/8 bg-[var(--ambra-bg-surface)] hover:border-white/15'
                     }`}
                   >
                     <div className="flex min-w-0 items-center gap-2.5">
@@ -753,7 +753,7 @@ export function MigrationTab() {
                 </span>
               </div>
               {dryReport.conflicts.length > 0 && (
-                <div className="max-h-36 space-y-1.5 overflow-y-auto rounded-lg border border-white/8 bg-[#0d0d14] p-3 text-xs">
+                <div className="max-h-36 space-y-1.5 overflow-y-auto rounded-lg border border-white/8 bg-[var(--ambra-bg-surface)] p-3 text-xs">
                   {dryReport.conflicts.slice(0, 10).map((c, idx) => (
                     <div key={idx} className="flex items-start gap-2 text-amber-300/90">
                       <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -1002,7 +1002,7 @@ function StatCard({
         ? 'text-amber-300'
         : 'text-zinc-100'
   return (
-    <div className="rounded-xl border border-white/8 bg-[#0d0d14] p-3">
+    <div className="rounded-xl border border-white/8 bg-[var(--ambra-bg-surface)] p-3">
       <p className="text-[11px] text-zinc-400">{label}</p>
       <p className={`mt-1 text-lg font-bold ${valueClass}`}>{value}</p>
     </div>

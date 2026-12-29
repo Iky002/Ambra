@@ -91,6 +91,7 @@ export interface UserConfiguration {
   SubtitleLanguagePreference?: string
   AudioLanguagePreference?: string
   UICulture?: string
+  UITheme?: string
   DisplayMissingEpisodes?: boolean
   SubtitleMode?: string
   EnableLocalPassword?: boolean

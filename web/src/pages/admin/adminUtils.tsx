@@ -177,7 +177,7 @@ export function AdminModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className={`animate-modal-enter relative z-10 flex max-h-[90vh] w-full flex-col overflow-hidden rounded-2xl border border-white/12 bg-[#111118] shadow-2xl ${maxWidthClass}`}
+        className={`animate-modal-enter relative z-10 flex max-h-[90vh] w-full flex-col overflow-hidden rounded-2xl border border-white/12 bg-[var(--ambra-bg-panel)] shadow-2xl ${maxWidthClass}`}
       >
         <div className="flex items-start justify-between gap-4 border-b border-white/8 px-6 py-4">
           <div className="min-w-0">

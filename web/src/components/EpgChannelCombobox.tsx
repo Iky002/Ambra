@@ -129,7 +129,7 @@ export function EpgChannelCombobox({
 
   return (
     <div ref={containerRef} className="relative w-full min-w-[220px]">
-      <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#181822] pr-1.5 focus-within:border-amber-400/60">
+      <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-[var(--ambra-bg-elevated)] pr-1.5 focus-within:border-amber-400/60">
         <input
           ref={inputRef}
           type="text"
@@ -230,7 +230,7 @@ export function EpgChannelCombobox({
           id={listboxId}
           role="listbox"
           data-testid={dropdownTestId}
-          className="absolute left-0 right-0 z-30 mt-1 max-h-64 overflow-y-auto rounded-xl border border-white/12 bg-[#14141d] p-1 shadow-2xl"
+          className="absolute left-0 right-0 z-30 mt-1 max-h-64 overflow-y-auto rounded-xl border border-white/12 bg-[var(--ambra-bg-card)] p-1 shadow-2xl"
         >
           <button
             type="button"

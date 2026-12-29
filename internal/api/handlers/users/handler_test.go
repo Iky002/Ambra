@@ -201,8 +201,14 @@ func TestUsersAuthAndCRUD(t *testing.T) {
 	if rec := doReq(env.router, http.MethodPost, "/Users/nonexistent/Configuration", env.adminTok, `{}`); rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d", rec.Code)
 	}
-	if rec := doReq(env.router, http.MethodPost, "/Users/"+env.viewer.ID+"/Configuration", env.viewerTok, `{"SubtitleMode":"Always"}`); rec.Code != http.StatusNoContent {
+	if rec := doReq(env.router, http.MethodPost, "/Users/"+env.viewer.ID+"/Configuration", env.viewerTok, `{"UITheme":"bad/theme"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid UITheme, got %d", rec.Code)
+	}
+	if rec := doReq(env.router, http.MethodPost, "/Users/"+env.viewer.ID+"/Configuration", env.viewerTok, `{"SubtitleMode":"Always","UITheme":"  Midnight-Ocean "}`); rec.Code != http.StatusNoContent {
 		t.Fatalf("expected 204, got %d", rec.Code)
+	}
+	if rec := doReq(env.router, http.MethodGet, "/Users/"+env.viewer.ID, env.viewerTok, ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"UITheme":"midnight-ocean"`) {
+		t.Fatalf("expected persisted normalized UITheme in GET /Users/{Id}, got %d %s", rec.Code, rec.Body.String())
 	}
 
 	// POST /Users/{Id}/Password: forbidden -> 403; bad json -> 400; wrong current -> 401; not found -> 404; reset -> 204; self update -> 204

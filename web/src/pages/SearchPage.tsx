@@ -372,7 +372,7 @@ export function SearchPage() {
                 key={`${entry.source || 'src'}-${entry.tmdb_id || entry.douban_id || entry.title}-${idx}`}
                 className="flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/75 transition-all hover:border-violet-400/40"
               >
-                <div className="relative aspect-[2/3] w-full overflow-hidden bg-zinc-950">
+                <div className="ambra-media-surface relative aspect-[2/3] w-full overflow-hidden bg-zinc-950">
                   {entry.poster_url ? (
                     <img
                       src={entry.poster_url}
@@ -504,7 +504,7 @@ export function SearchPage() {
                   <Tv className="h-10 w-10 text-amber-400/70" />
                 )}
                 {ch.Number && (
-                  <span className="absolute left-2 top-2 rounded-md bg-black/75 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-300 ring-1 ring-amber-400/30 backdrop-blur-md">
+                  <span className="ambra-media-surface absolute left-2 top-2 rounded-md bg-black/75 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-300 ring-1 ring-amber-400/30 backdrop-blur-md">
                     #{ch.Number}
                   </span>
                 )}

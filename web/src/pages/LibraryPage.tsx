@@ -1101,7 +1101,7 @@ export function LibraryPage() {
             .sort(([a], [b]) => b.localeCompare(a))
             .map(([ym, groupItems]) => (
               <section key={ym} data-testid={`photo-timeline-group-${ym}`} className="space-y-3">
-                <div className="sticky top-16 z-10 flex items-center justify-between rounded-xl border border-white/10 bg-[#0d0d14]/92 px-3.5 py-2 backdrop-blur-md">
+                <div className="sticky top-16 z-10 flex items-center justify-between rounded-xl border border-white/10 bg-[var(--ambra-bg-surface)]/92 px-3.5 py-2 backdrop-blur-md">
                   <h2 className="flex items-center gap-2 text-sm font-semibold text-amber-300">
                     <Calendar className="h-4 w-4" />
                     <span>{ym === '0000-00' ? t('photoView.unknownDate') : ym}</span>

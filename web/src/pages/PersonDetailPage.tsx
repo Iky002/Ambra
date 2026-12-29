@@ -137,7 +137,7 @@ export function PersonDetailPage() {
       </div>
 
       {/* 演职员资料头部 */}
-      <section className="relative overflow-hidden rounded-3xl border border-white/10 bg-gradient-to-br from-zinc-900/90 via-[#0e0e16] to-zinc-950 p-6 sm:p-8">
+      <section className="relative overflow-hidden rounded-3xl border border-white/10 bg-gradient-to-br from-zinc-900/90 via-[var(--ambra-bg-surface)] to-zinc-950 p-6 sm:p-8">
         <div className="pointer-events-none absolute -right-16 -top-16 h-60 w-60 rounded-full bg-amber-500/10 blur-3xl" />
 
         <div className="relative z-10 flex flex-col items-center gap-6 sm:flex-row sm:items-start">

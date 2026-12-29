@@ -27,30 +27,31 @@ export const AmbraLogo: React.FC<AmbraLogoProps> = ({
         viewBox="0 0 128 128"
         fill="none"
         xmlns="http://www.w3.org/2000/svg"
-        className="shrink-0 drop-shadow-[0_6px_18px_rgba(245,158,11,0.30)]"
+        className="shrink-0"
+        style={{ filter: 'drop-shadow(0 6px 18px var(--ambra-logo-shadow, rgba(245,158,11,0.30)))' }}
         aria-label="Ambra Logo"
       >
         <defs>
           <linearGradient id={leftId} x1="58" y1="12" x2="26" y2="112" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#FEF3C7" />
-            <stop offset="32%" stopColor="#FBBF24" />
-            <stop offset="72%" stopColor="#EA580C" />
-            <stop offset="100%" stopColor="#9A3412" />
+            <stop offset="0%" style={{ stopColor: 'var(--ambra-logo-left-1, #FEF3C7)' }} />
+            <stop offset="32%" style={{ stopColor: 'var(--ambra-logo-left-2, #FBBF24)' }} />
+            <stop offset="72%" style={{ stopColor: 'var(--ambra-logo-left-3, #EA580C)' }} />
+            <stop offset="100%" style={{ stopColor: 'var(--ambra-logo-left-4, #9A3412)' }} />
           </linearGradient>
           <linearGradient id={rightId} x1="64" y1="16" x2="108" y2="112" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#FDE68A" />
-            <stop offset="40%" stopColor="#F59E0B" />
-            <stop offset="82%" stopColor="#C2410C" />
-            <stop offset="100%" stopColor="#7C2D12" />
+            <stop offset="0%" style={{ stopColor: 'var(--ambra-logo-right-1, #FDE68A)' }} />
+            <stop offset="40%" style={{ stopColor: 'var(--ambra-logo-right-2, #F59E0B)' }} />
+            <stop offset="82%" style={{ stopColor: 'var(--ambra-logo-right-3, #C2410C)' }} />
+            <stop offset="100%" style={{ stopColor: 'var(--ambra-logo-right-4, #7C2D12)' }} />
           </linearGradient>
           <linearGradient id={beamId} x1="36" y1="74" x2="96" y2="96" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#FFFBEB" stopOpacity="0.92" />
-            <stop offset="55%" stopColor="#FCD34D" stopOpacity="0.88" />
-            <stop offset="100%" stopColor="#EA580C" stopOpacity="0.72" />
+            <stop offset="0%" style={{ stopColor: 'var(--ambra-logo-beam-1, #FFFBEB)' }} stopOpacity="0.92" />
+            <stop offset="55%" style={{ stopColor: 'var(--ambra-logo-beam-2, #FCD34D)' }} stopOpacity="0.88" />
+            <stop offset="100%" style={{ stopColor: 'var(--ambra-logo-beam-3, #EA580C)' }} stopOpacity="0.72" />
           </linearGradient>
           <linearGradient id={apexId} x1="64" y1="12" x2="64" y2="56" gradientUnits="userSpaceOnUse">
             <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.75" />
-            <stop offset="100%" stopColor="#FDE68A" stopOpacity="0" />
+            <stop offset="100%" style={{ stopColor: 'var(--ambra-logo-apex, #FDE68A)' }} stopOpacity="0" />
           </linearGradient>
         </defs>
         <path

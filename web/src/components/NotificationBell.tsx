@@ -228,7 +228,7 @@ export function NotificationBell() {
           role="dialog"
           aria-label={t('notifications.title')}
           data-testid="notification-dropdown"
-          className="absolute right-0 z-50 mt-2 w-80 overflow-hidden rounded-2xl border border-white/12 bg-[#111118]/98 shadow-2xl shadow-black/60 backdrop-blur-xl sm:w-96"
+          className="absolute right-0 z-50 mt-2 w-80 overflow-hidden rounded-2xl border border-white/12 bg-[var(--ambra-bg-panel)]/98 shadow-2xl shadow-black/60 backdrop-blur-xl sm:w-96"
         >
           {/* 头部 */}
           <div className="flex items-center justify-between gap-2 border-b border-white/8 px-4 py-3">
@@ -331,7 +331,7 @@ export function NotificationBell() {
                   aria-label={t('notifications.composeLevelLabel')}
                   value={announceLevel}
                   onChange={(e) => setAnnounceLevel(e.target.value as NotificationLevel)}
-                  className="rounded-lg border border-white/10 bg-[#14141c] px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-amber-400/60"
+                  className="rounded-lg border border-white/10 bg-[var(--ambra-bg-card)] px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-amber-400/60"
                 >
                   <option value="Normal">{t('notifications.levelOptionNormal')}</option>
                   <option value="Warning">{t('notifications.levelOptionWarning')}</option>

@@ -1073,7 +1073,7 @@ export function ItemDetailPage() {
   return (
     <div className="relative">
       {/* 沉浸式大背景图与暗色渐变融合 */}
-      <div className="relative min-h-[420px] w-full overflow-hidden">
+      <div className="ambra-media-surface relative min-h-[420px] w-full overflow-hidden">
         {themeVideoPlaying && themeVideos[0] ? (
           <video
             src={resolveApiUrl(
@@ -1094,10 +1094,10 @@ export function ItemDetailPage() {
             className="absolute inset-0 h-full w-full object-cover object-top opacity-45"
           />
         ) : (
-          <div className="absolute inset-0 bg-gradient-to-br from-amber-950/20 via-zinc-900 to-[#09090d]" />
+          <div className="absolute inset-0 bg-gradient-to-br from-amber-950/20 via-zinc-900 to-[var(--ambra-bg-canvas)]" />
         )}
-        <div className="absolute inset-0 bg-gradient-to-t from-[#09090d] via-[#09090d]/75 to-[#09090d]/30" />
-        <div className="absolute inset-0 bg-gradient-to-r from-[#09090d]/90 via-[#09090d]/45 to-transparent" />
+        <div className="absolute inset-0 bg-gradient-to-t from-[var(--ambra-bg-canvas)] via-[var(--ambra-bg-canvas)]/75 to-[var(--ambra-bg-canvas)]/30" />
+        <div className="absolute inset-0 bg-gradient-to-r from-[var(--ambra-bg-canvas)]/90 via-[var(--ambra-bg-canvas)]/45 to-transparent" />
 
         <div className="relative z-10 mx-auto max-w-7xl px-4 pb-10 pt-10 lg:px-8 lg:pt-14">
           <div className="flex flex-col gap-8 md:flex-row">
@@ -2573,7 +2573,7 @@ export function ItemDetailPage() {
                   onClick={() => navigate(`/play/${extra.Id}`)}
                   className="group flex w-64 shrink-0 flex-col overflow-hidden rounded-2xl border border-white/8 bg-white/[0.03] text-left transition-all duration-200 hover:-translate-y-0.5 hover:border-amber-400/50 hover:bg-white/[0.06]"
                 >
-                  <div className="relative aspect-video w-full overflow-hidden bg-zinc-900">
+                  <div className="ambra-media-surface relative aspect-video w-full overflow-hidden bg-zinc-900">
                     {extraThumb ? (
                       <img
                         src={extraThumb}

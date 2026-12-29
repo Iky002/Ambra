@@ -1423,6 +1423,12 @@ func (h *Handler) UpdateUserConfiguration(w http.ResponseWriter, r *http.Request
 		httpx.Error(w, http.StatusBadRequest, "invalid configuration body")
 		return
 	}
+	normTheme, validTheme := dto.NormalizeUITheme(cfg.UITheme)
+	if !validTheme {
+		httpx.Error(w, http.StatusBadRequest, "invalid UITheme value")
+		return
+	}
+	cfg.UITheme = normTheme
 	if err := h.userRepo.UpdateUserConfig(r.Context(), targetID, cfg); err != nil {
 		if errors.Is(err, sqlite.ErrNotFound) {
 			httpx.Error(w, http.StatusNotFound, "User not found")

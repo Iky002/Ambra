@@ -1,20 +1,18 @@
 @import "tailwindcss";
+@import "./styles/themes.css";
 
 @layer base {
-  :root {
-    color-scheme: dark;
-  }
-
   body {
-    background-color: #09090d;
-    color: #f4f4f5;
+    background-color: var(--ambra-bg-canvas);
+    color: var(--ambra-text-primary);
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
     overflow-x: hidden;
+    transition: background-color 180ms ease, color 180ms ease;
   }
 
   * {
     scrollbar-width: thin;
-    scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+    scrollbar-color: var(--ambra-scrollbar) transparent;
   }
 
   *::-webkit-scrollbar {
@@ -27,12 +25,12 @@
   }
 
   *::-webkit-scrollbar-thumb {
-    background: rgba(255, 255, 255, 0.14);
+    background: var(--ambra-scrollbar);
     border-radius: 9999px;
   }
 
   *::-webkit-scrollbar-thumb:hover {
-    background: rgba(255, 255, 255, 0.28);
+    background: var(--ambra-scrollbar-hover);
   }
 }
 
@@ -70,8 +68,8 @@ input[type="range"].ambra-range::-webkit-slider-thumb {
   width: 14px;
   height: 14px;
   border-radius: 9999px;
-  background: #f59e0b;
-  box-shadow: 0 0 10px rgba(245, 158, 11, 0.65);
+  background: var(--ambra-accent);
+  box-shadow: 0 0 10px var(--ambra-accent-glow);
   transition: transform 0.15s ease;
 }
 

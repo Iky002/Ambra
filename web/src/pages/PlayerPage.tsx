@@ -2886,7 +2886,7 @@ export function PlayerPage() {
           setActivePanel('none')
         }
       }}
-      className={`relative flex h-screen w-screen select-none items-center justify-center overflow-hidden bg-black ${
+      className={`ambra-media-surface relative flex h-screen w-screen select-none items-center justify-center overflow-hidden bg-black ${
         osdVisible && !touchLocked ? 'cursor-default' : 'cursor-none'
       }`}
     >

@@ -1230,7 +1230,7 @@ export function LiveTvPage() {
         <div className="grid gap-6 lg:grid-cols-12">
           {/* 左栏：播放器与节目单 */}
           <div className="space-y-4 lg:col-span-8">
-            <div className="overflow-hidden rounded-2xl border border-white/10 bg-black shadow-2xl">
+            <div className="ambra-media-surface overflow-hidden rounded-2xl border border-white/10 bg-black shadow-2xl">
               <div className="relative aspect-video w-full bg-zinc-950">
                 <video
                   key={`${activeChannelId || 'none'}-${forceHls ? 'hls' : 'auto'}-${streamRetryTick}`}
