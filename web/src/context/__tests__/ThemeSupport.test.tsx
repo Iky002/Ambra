@@ -171,7 +171,7 @@ describe('Web Multi-Theme Engine & Per-User Persistence', () => {
     expect(document.documentElement.classList.contains('light')).toBe(true)
     expect(document.documentElement.classList.contains('dark')).toBe(false)
     expect(document.querySelector('meta[name="theme-color"]')?.getAttribute('content')).toBe(
-      '#f5f4ef',
+      '#f6f7f9',
     )
 
     applyThemeToDocument('oled-pure')

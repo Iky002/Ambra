@@ -1072,8 +1072,8 @@ export function ItemDetailPage() {
 
   return (
     <div className="relative">
-      {/* 沉浸式大背景图与暗色渐变融合 */}
-      <div className="ambra-media-surface relative min-h-[420px] w-full overflow-hidden">
+      {/* 沉浸式大背景图与渐变融合 */}
+      <div className="ambra-detail-hero relative min-h-[420px] w-full overflow-hidden">
         {themeVideoPlaying && themeVideos[0] ? (
           <video
             src={resolveApiUrl(
@@ -1084,14 +1084,14 @@ export function ItemDetailPage() {
             loop
             playsInline
             aria-label={t('detail.themeVideoPreview')}
-            className="absolute inset-0 h-full w-full object-cover opacity-55"
+            className="ambra-detail-backdrop absolute inset-0 h-full w-full object-cover opacity-55"
           />
         ) : backdrop ? (
           <img
             src={backdrop}
             alt={item.Name}
             onError={(e) => applyFallbackOrHide(e, backdropFallback)}
-            className="absolute inset-0 h-full w-full object-cover object-top opacity-45"
+            className="ambra-detail-backdrop absolute inset-0 h-full w-full object-cover object-top opacity-45"
           />
         ) : (
           <div className="absolute inset-0 bg-gradient-to-br from-amber-950/20 via-zinc-900 to-[var(--ambra-bg-canvas)]" />
@@ -1102,7 +1102,7 @@ export function ItemDetailPage() {
         <div className="relative z-10 mx-auto max-w-7xl px-4 pb-10 pt-10 lg:px-8 lg:pt-14">
           <div className="flex flex-col gap-8 md:flex-row">
             {/* 海报 */}
-            <div className="w-44 shrink-0 self-start overflow-hidden rounded-2xl bg-zinc-900 shadow-2xl shadow-black/80 ring-1 ring-white/15 sm:w-52 md:w-60">
+            <div className="ambra-detail-poster w-44 shrink-0 self-start overflow-hidden rounded-2xl bg-zinc-900 shadow-2xl shadow-black/80 ring-1 ring-white/15 sm:w-52 md:w-60">
               {poster ? (
                 <img
                   src={poster}
@@ -1177,7 +1177,7 @@ export function ItemDetailPage() {
                   {hasTrendingBadge && (
                     <Link
                       to="/trending"
-                      className="inline-flex items-center gap-1 rounded-md border border-orange-400/55 bg-gradient-to-r from-orange-950/90 via-amber-900/80 to-orange-950/90 px-2.5 py-0.5 text-[11px] font-semibold tracking-wide text-orange-200 shadow-[0_0_12px_rgba(249,115,22,0.22)] transition-opacity hover:opacity-90"
+                      className="ambra-badge-trending inline-flex items-center gap-1 rounded-md border border-orange-400/55 bg-gradient-to-r from-orange-950/90 via-amber-900/80 to-orange-950/90 px-2.5 py-0.5 text-[11px] font-semibold tracking-wide text-orange-200 shadow-[0_0_12px_rgba(249,115,22,0.22)] transition-opacity hover:opacity-90"
                     >
                       <Flame className="h-3 w-3 text-orange-400" />
                       <span>{t('itemDetailUi.trendingBadge')}</span>
@@ -1186,7 +1186,7 @@ export function ItemDetailPage() {
                   {item.Tags?.some((t) => t === '豆瓣Top250' || t === '豆瓣 Top250') && (
                     <Link
                       to={buildFilterLink('tag', '豆瓣Top250')}
-                      className="inline-flex items-center rounded-md border border-emerald-400/50 bg-gradient-to-r from-emerald-950/90 via-emerald-900/80 to-teal-950/90 px-2.5 py-0.5 text-[11px] font-semibold tracking-wide text-emerald-200 shadow-[0_0_12px_rgba(16,185,129,0.2)] transition-opacity hover:opacity-90"
+                      className="ambra-badge-douban inline-flex items-center rounded-md border border-emerald-400/50 bg-gradient-to-r from-emerald-950/90 via-emerald-900/80 to-teal-950/90 px-2.5 py-0.5 text-[11px] font-semibold tracking-wide text-emerald-200 shadow-[0_0_12px_rgba(16,185,129,0.2)] transition-opacity hover:opacity-90"
                     >
                       {t('itemDetailUi.doubanTop250Badge')}
                     </Link>
@@ -1194,7 +1194,7 @@ export function ItemDetailPage() {
                   {item.Tags?.some((t) => t === 'IMDb Top250' || t === 'IMDb Top 250') && (
                     <Link
                       to={buildFilterLink('tag', 'IMDb Top250')}
-                      className="inline-flex items-center rounded-md border border-amber-400/55 bg-gradient-to-r from-amber-950/90 via-yellow-900/75 to-amber-950/90 px-2.5 py-0.5 text-[11px] font-semibold tracking-wide text-amber-200 shadow-[0_0_12px_rgba(245,158,11,0.22)] transition-opacity hover:opacity-90"
+                      className="ambra-badge-imdb inline-flex items-center rounded-md border border-amber-400/55 bg-gradient-to-r from-amber-950/90 via-yellow-900/75 to-amber-950/90 px-2.5 py-0.5 text-[11px] font-semibold tracking-wide text-amber-200 shadow-[0_0_12px_rgba(245,158,11,0.22)] transition-opacity hover:opacity-90"
                     >
                       IMDb Top250
                     </Link>

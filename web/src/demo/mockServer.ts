@@ -511,7 +511,7 @@ function createInitialDemoMarketplaceCatalog(): MarketplaceCatalogPlugin[] {
       download_url: 'https://plugins.ambra.dev/wasm/anilist-1.2.0.wasm',
       sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
       homepage: 'https://github.com/ambra-plugins/anilist',
-      min_ambra_version: '0.19.11',
+      min_ambra_version: '0.19.12',
       repository_id: 'repo-ambra-official',
       repository_name: 'Ambra Official Repository',
       installed: false,
@@ -529,7 +529,7 @@ function createInitialDemoMarketplaceCatalog(): MarketplaceCatalogPlugin[] {
       download_url: 'https://community.ambra.dev/cn/danmaku-2.1.0.tar.gz',
       sha256: '8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4',
       homepage: 'https://github.com/ambra-plugins/danmaku',
-      min_ambra_version: '0.19.11',
+      min_ambra_version: '0.19.12',
       repository_id: 'repo-community-cn',
       repository_name: 'Ambra Community CN',
       installed: false,
@@ -546,7 +546,7 @@ function createInitialDemoMarketplaceCatalog(): MarketplaceCatalogPlugin[] {
       permissions: ['read:media-streams', 'write:chapters'],
       download_url: 'https://plugins.ambra.dev/wasm/intro-skipper-1.4.2.wasm',
       sha256: '2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae',
-      min_ambra_version: '0.19.11',
+      min_ambra_version: '0.19.12',
       repository_id: 'repo-ambra-official',
       repository_name: 'Ambra Official Repository',
       installed: false,
@@ -1450,7 +1450,7 @@ function createInitialDemoNotifications(): DemoNotificationRecord[] {
     {
       Id: 'notif-demo-01',
       Date: new Date(now - 15 * 60_000).toISOString(),
-      Name: '欢迎体验 Ambra v0.19.11',
+      Name: '欢迎体验 Ambra v0.19.12',
       Description: '已上线应用内通知中心、家长控制分级过滤与 Quick Connect 设备授权码登录。',
       Level: 'Normal',
       readByUsers: new Set(),
@@ -1583,7 +1583,7 @@ interface DemoOidcConfigState {
 
 function createInitialDemoUpdateInfo(): DemoUpdateInfoState {
   return {
-    CurrentVersion: 'v0.19.11',
+    CurrentVersion: 'v0.19.12',
     LatestVersion: 'v0.20.0',
     UpdateAvailable: true,
     IgnoredVersion: '',
@@ -4249,7 +4249,7 @@ export async function demoFetch<T>(
           UserId: sessionUserId,
           UserName: caller.user?.Name || sessionUserId,
           Client: 'Ambra Web',
-          ApplicationVersion: '0.19.11',
+          ApplicationVersion: '0.19.12',
           DeviceName: 'Web Browser (Demo)',
           DeviceId: `dev-web-${sessionUserId}`,
           LastActivityDate: new Date().toISOString(),
@@ -7783,7 +7783,7 @@ export async function demoFetch<T>(
       DeviceId: 'dev-demo-web-01',
       DeviceName: 'Ambra Web Demo',
       AppName: 'Ambra Web',
-      AppVersion: '0.19.11',
+      AppVersion: '0.19.12',
       DateAdded: new Date().toISOString(),
     }
     demoQuickConnectSessions.set(secret, session)
@@ -8705,7 +8705,7 @@ export async function demoFetch<T>(
     return undefined as T
   }
 
-  // ==================== v0.19.11: Media Requests, Discovery & Missing ====================
+  // ==================== v0.19.12: Media Requests, Discovery & Missing ====================
 
   if (pathname === '/emby/Requests' && method === 'GET') {
     const mine = qs.get('mine') === 'true'
@@ -9092,7 +9092,7 @@ export async function demoFetch<T>(
     return { Items: missingItems, TotalRecordCount: missingItems.length } as T
   }
 
-  // ==================== v0.19.11: Remote Plugin Marketplace ====================
+  // ==================== v0.19.12: Remote Plugin Marketplace ====================
 
   if (pathname === '/emby/Plugins/Marketplace/Repositories' && method === 'GET') {
     requireDemoAdmin(caller)
@@ -9202,7 +9202,7 @@ export async function demoFetch<T>(
     } as T
   }
 
-  // ==================== v0.19.11: DLNA PlayTo Casting ====================
+  // ==================== v0.19.12: DLNA PlayTo Casting ====================
 
   if (pathname === '/emby/Cast/Devices' && method === 'GET') {
     return { devices: demoCastDevices.map((d) => ({ ...d })) } as T
@@ -9296,7 +9296,7 @@ export async function demoFetch<T>(
     return { status: 'ok' } as T
   }
 
-  // ==================== v0.19.11: Books / Comics / PDF Reader ====================
+  // ==================== v0.19.12: Books / Comics / PDF Reader ====================
 
   const bookManifestMatch = pathname.match(/^\/emby\/Books\/([^/]+)\/Manifest$/)
   if (bookManifestMatch && method === 'GET') {
