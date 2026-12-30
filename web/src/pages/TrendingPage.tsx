@@ -498,7 +498,7 @@ export function TrendingPage() {
     doubanTvQuery.isFetching
 
   const tmdbSubFilterControl = (
-    <div className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1">
+    <div className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1">
       {TMDB_TYPE_PILLS.map((pill) => {
         const active = tmdbTypeFilter === pill.value
         return (
@@ -506,7 +506,7 @@ export function TrendingPage() {
             key={pill.value}
             type="button"
             onClick={() => setTmdbTypeFilter(pill.value)}
-            className={`rounded-lg px-3 py-1 text-xs font-medium transition-all ${
+            className={`shrink-0 whitespace-nowrap rounded-lg px-3 py-1 text-xs font-medium transition-all ${
               active
                 ? 'bg-amber-500 text-zinc-950 shadow-sm'
                 : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100'
@@ -700,13 +700,13 @@ export function TrendingPage() {
                 />
               </div>
 
-              <div className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1 text-xs">
+              <div className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1 text-xs">
                 {(['all', 'tmdb', 'douban'] as const).map((src) => (
                   <button
                     key={src}
                     type="button"
                     onClick={() => setDiscoverSource(src)}
-                    className={`rounded-lg px-2.5 py-1 font-medium transition-colors ${
+                    className={`shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1 font-medium transition-colors ${
                       discoverSource === src
                         ? 'bg-violet-500 text-white'
                         : 'text-zinc-400 hover:text-zinc-100'
@@ -721,13 +721,13 @@ export function TrendingPage() {
                 ))}
               </div>
 
-              <div className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1 text-xs">
+              <div className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1 text-xs">
                 {(['all', 'movie', 'tv'] as const).map((mt) => (
                   <button
                     key={mt}
                     type="button"
                     onClick={() => setDiscoverMediaType(mt)}
-                    className={`rounded-lg px-2.5 py-1 font-medium transition-colors ${
+                    className={`shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1 font-medium transition-colors ${
                       discoverMediaType === mt
                         ? 'bg-amber-500 text-zinc-950'
                         : 'text-zinc-400 hover:text-zinc-100'

@@ -1263,29 +1263,29 @@ export function PluginsTab() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <div className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1">
+          <div className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1">
             <button
               type="button"
               onClick={() => setActiveView('installed')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
                 activeView === 'installed'
                   ? 'bg-amber-500 text-zinc-950 shadow-sm'
                   : 'text-zinc-400 hover:text-zinc-100'
               }`}
             >
-              <Puzzle className="h-3.5 w-3.5" />
+              <Puzzle className="h-3.5 w-3.5 shrink-0" />
               <span>{L('admin.plugins.tabInstalled', '已安装插件', 'Installed Plugins')}</span>
             </button>
             <button
               type="button"
               onClick={() => setActiveView('marketplace')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
                 activeView === 'marketplace'
                   ? 'bg-amber-500 text-zinc-950 shadow-sm'
                   : 'text-zinc-400 hover:text-zinc-100'
               }`}
             >
-              <Store className="h-3.5 w-3.5" />
+              <Store className="h-3.5 w-3.5 shrink-0" />
               <span>{L('admin.plugins.tabMarketplace', '插件市场', 'Plugin Marketplace')}</span>
             </button>
           </div>

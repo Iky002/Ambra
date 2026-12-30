@@ -359,13 +359,13 @@ export function Layout() {
       )}
 
       {/* 主内容区 */}
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-w-0 flex-1 flex-col overflow-x-clip">
         {/* Serverless Demo 顶部克制提示条（仅 Demo 模式渲染） */}
         {demoActive && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/20 bg-gradient-to-r from-amber-500/12 via-orange-500/8 to-amber-500/12 px-4 py-1.5 text-xs text-amber-200/95 lg:px-8">
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2">
               <Sparkles className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-              <span>
+              <span className="truncate">
                 <strong className="font-semibold text-amber-300">{t('nav.demoTitle')}</strong>
                 <span className="hidden sm:inline">{t('nav.demoDesc')}</span>
               </span>
@@ -374,16 +374,16 @@ export function Layout() {
               type="button"
               disabled={switchingRole}
               onClick={() => void handleToggleDemoRole()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/25 disabled:opacity-50"
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-amber-400/35 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/25 disabled:opacity-50"
             >
               {isAdmin ? (
                 <>
-                  <ShieldCheck className="h-3.5 w-3.5 text-amber-300" />
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-amber-300" />
                   <span>{t('nav.demoSwitchGuest')}</span>
                 </>
               ) : (
                 <>
-                  <UserCheck className="h-3.5 w-3.5 text-sky-300" />
+                  <UserCheck className="h-3.5 w-3.5 shrink-0 text-sky-300" />
                   <span>{t('nav.demoSwitchAdmin')}</span>
                 </>
               )}
@@ -395,13 +395,13 @@ export function Layout() {
         {isAdmin && <ScanProgressBar variant="banner" />}
 
         {/* 顶部毛玻璃导航条 */}
-        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-4 border-b border-white/6 bg-[var(--ambra-bg-header)] px-4 backdrop-blur-xl lg:px-8">
-          <div className="flex items-center gap-3">
+        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-2 border-b border-white/6 bg-[var(--ambra-bg-header)] px-3 backdrop-blur-xl sm:gap-4 sm:px-4 lg:px-8">
+          <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-3">
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
               aria-label={t('nav.openNavMenu')}
-              className="rounded-xl p-2 text-zinc-400 hover:bg-white/8 hover:text-zinc-100 lg:hidden"
+              className="shrink-0 rounded-xl p-2 text-zinc-400 hover:bg-white/8 hover:text-zinc-100 lg:hidden"
             >
               <Menu className="h-5 w-5" />
             </button>
@@ -409,27 +409,27 @@ export function Layout() {
             <button
               type="button"
               onClick={() => setSearchOpen(true)}
-              className="flex w-56 items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-2 text-sm text-zinc-400 transition-all hover:border-amber-400/40 hover:bg-white/[0.07] hover:text-zinc-200 sm:w-80 md:w-96"
+              className="flex h-9 min-w-0 flex-1 items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/[0.04] px-3 text-sm text-zinc-400 transition-all hover:border-amber-400/40 hover:bg-white/[0.07] hover:text-zinc-200 sm:w-80 sm:flex-initial sm:gap-3 sm:px-3.5 md:w-96"
             >
-              <span className="flex items-center gap-2.5 truncate">
-                <Search className="h-4 w-4 text-zinc-400" />
+              <span className="flex min-w-0 items-center gap-2 truncate sm:gap-2.5">
+                <Search className="h-4 w-4 shrink-0 text-zinc-400" />
                 <span className="truncate">{t('nav.searchPlaceholder')}</span>
               </span>
-              <kbd className="hidden rounded-md border border-white/10 bg-black/40 px-1.5 py-0.5 text-[11px] font-medium text-zinc-400 sm:inline-block">
+              <kbd className="hidden shrink-0 rounded-md border border-white/10 bg-black/40 px-1.5 py-0.5 text-[11px] font-medium text-zinc-400 sm:inline-block">
                 ⌘K
               </kbd>
             </button>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             <ThemeSwitcher compact />
             <LanguageSwitcher compact />
             <NotificationBell />
             <Link
               to="/favorites"
-              className="hidden items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium text-zinc-400 transition-colors hover:bg-white/8 hover:text-zinc-100 sm:flex"
+              className="hidden h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-3 text-xs font-medium text-zinc-400 transition-colors hover:bg-white/8 hover:text-zinc-100 sm:inline-flex"
             >
-              <FolderHeart className="h-4 w-4 text-amber-400/80" />
+              <FolderHeart className="h-4 w-4 shrink-0 text-amber-400/80" />
               <span>{t('nav.favoritesShort')}</span>
             </Link>
           </div>

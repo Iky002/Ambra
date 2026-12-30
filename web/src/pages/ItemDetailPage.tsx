@@ -1742,22 +1742,22 @@ export function ItemDetailPage() {
                   </label>
 
                   <div className="block space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
                       <label
                         htmlFor="detail-subtitle-select"
-                        className="flex items-center gap-1.5 text-xs font-medium text-zinc-400"
+                        className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium text-zinc-400"
                       >
-                        <Subtitles className="h-3.5 w-3.5 text-amber-400" />
+                        <Subtitles className="h-3.5 w-3.5 shrink-0 text-amber-400" />
                         {t('detail.subtitleTrack')} ({subtitleStreams.length})
                       </label>
                       {isAdmin && (
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <button
                             type="button"
                             onClick={() => setRemoteSubModalOpen(true)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[11px] font-medium text-amber-300 transition-colors hover:border-amber-400/40 hover:bg-amber-500/15"
+                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[11px] font-medium text-amber-300 transition-colors hover:border-amber-400/40 hover:bg-amber-500/15"
                           >
-                            <ScanSearch className="h-3 w-3" />
+                            <ScanSearch className="h-3 w-3 shrink-0" />
                             <span>{t('itemDetailUi.searchSubtitlesOnlineBtn')}</span>
                           </button>
                           <button
@@ -1766,9 +1766,9 @@ export function ItemDetailPage() {
                               setSubError(null)
                               setSubModalOpen(true)
                             }}
-                            className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[11px] font-medium text-amber-300 transition-colors hover:border-amber-400/40 hover:bg-amber-500/15"
+                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[11px] font-medium text-amber-300 transition-colors hover:border-amber-400/40 hover:bg-amber-500/15"
                           >
-                            <Upload className="h-3 w-3" />
+                            <Upload className="h-3 w-3 shrink-0" />
                             <span>{t('detail.manageSubtitles')}</span>
                           </button>
                         </div>
@@ -1844,15 +1844,15 @@ export function ItemDetailPage() {
               {t('itemDetailUi.emptyAlbumTracks')}
             </div>
           ) : (
-            <div className="overflow-hidden rounded-2xl border border-white/8 bg-white/[0.02]">
+            <div className="overflow-x-auto rounded-2xl border border-white/8 bg-white/[0.02]">
               <table className="w-full text-left text-sm">
                 <thead className="border-b border-white/8 text-[11px] uppercase tracking-wider text-zinc-500">
                   <tr>
                     <th className="w-14 px-4 py-3 text-center">#</th>
                     <th className="px-3 py-3">{t('library.tracks')}</th>
                     <th className="hidden px-3 py-3 sm:table-cell">{t('library.artists')}</th>
-                    <th className="w-24 px-4 py-3 text-right">{t('itemDetailUi.durationLabel')}</th>
-                    <th className="w-20 px-4 py-3 text-right">{t('common.actions')}</th>
+                    <th className="w-24 px-4 py-3 text-right whitespace-nowrap">{t('itemDetailUi.durationLabel')}</th>
+                    <th className="w-20 px-4 py-3 text-right whitespace-nowrap">{t('common.actions')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/5">
@@ -1892,7 +1892,7 @@ export function ItemDetailPage() {
                           <div className="flex items-center gap-2">
                             <span className="font-medium">{track.Name}</span>
                             {isActive && (
-                              <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+                              <span className="shrink-0 whitespace-nowrap rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
                                 {isAudioPlaying
                                   ? t('itemDetailUi.trackPlaying')
                                   : t('itemDetailUi.trackPaused')}
@@ -2271,9 +2271,9 @@ export function ItemDetailPage() {
                   <div
                     key={ep.Id}
                     onClick={() => handlePlay(ep.Id, ep.UserData?.PlaybackPositionTicks || undefined)}
-                    className="group flex cursor-pointer gap-4 overflow-hidden rounded-2xl border border-white/8 bg-white/[0.03] p-3 transition-all duration-200 ease-out hover:translate-x-1 hover:border-amber-400/50 hover:bg-white/[0.06] hover:shadow-[0_8px_24px_rgba(0,0,0,0.4)]"
+                    className="group flex cursor-pointer gap-3 overflow-hidden rounded-2xl border border-white/8 bg-white/[0.03] p-3 transition-all duration-200 ease-out hover:translate-x-1 hover:border-amber-400/50 hover:bg-white/[0.06] hover:shadow-[0_8px_24px_rgba(0,0,0,0.4)] sm:gap-4"
                   >
-                    <div className="relative aspect-video w-40 shrink-0 overflow-hidden rounded-xl bg-zinc-900">
+                    <div className="ambra-media-surface relative aspect-video w-28 shrink-0 self-start overflow-hidden rounded-xl bg-zinc-900 sm:w-40">
                       {epThumb ? (
                         <img
                           src={epThumb}
@@ -2317,7 +2317,7 @@ export function ItemDetailPage() {
                             {ep.Name}
                           </p>
                           {ep.RunTimeTicks && (
-                            <span className="shrink-0 text-xs text-zinc-500">
+                            <span className="shrink-0 whitespace-nowrap text-xs text-zinc-500">
                               {formatTicks(ep.RunTimeTicks)}
                             </span>
                           )}
@@ -2329,15 +2329,15 @@ export function ItemDetailPage() {
                         )}
                       </div>
 
-                      <div className="mt-2 flex items-center justify-end gap-1.5">
+                      <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5">
                         <Link
                           to={`/item/${ep.Id}`}
                           onClick={(e) => e.stopPropagation()}
                           title={t('itemDetailUi.viewEpisodeDetailTitle')}
                           aria-label={t('itemDetailUi.viewEpisodeDetailAria', { name: ep.Name })}
-                          className="inline-flex items-center gap-1 rounded-lg bg-white/[0.04] px-2 py-1 text-[11px] text-zinc-300 transition-colors hover:bg-amber-500/15 hover:text-amber-200"
+                          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-white/[0.04] px-2 py-1 text-[11px] text-zinc-300 transition-colors hover:bg-amber-500/15 hover:text-amber-200"
                         >
-                          <Info className="h-3 w-3" />
+                          <Info className="h-3 w-3 shrink-0" />
                           <span>{t('detail.episodeDetail')}</span>
                         </Link>
                         <button
@@ -2356,13 +2356,13 @@ export function ItemDetailPage() {
                               ? t('itemDetailUi.unmarkEpisodePlayedAria', { name: ep.Name })
                               : t('itemDetailUi.markEpisodePlayedAria', { name: ep.Name })
                           }
-                          className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] transition-colors ${
+                          className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-[11px] transition-colors ${
                             epPlayed
                               ? 'bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
                               : 'bg-white/[0.04] text-zinc-400 hover:bg-white/10 hover:text-zinc-200'
                           }`}
                         >
-                          <Check className="h-3 w-3" />
+                          <Check className="h-3 w-3 shrink-0" />
                           <span>
                             {epPlayed
                               ? t('itemDetailUi.epPlayedShort')
@@ -2383,7 +2383,7 @@ export function ItemDetailPage() {
                               ? t('itemDetailUi.unfavEpisodeAria', { name: ep.Name })
                               : t('itemDetailUi.favEpisodeAria', { name: ep.Name })
                           }
-                          className={`rounded-lg p-1.5 transition-colors ${
+                          className={`shrink-0 rounded-lg p-1.5 transition-colors ${
                             epFav
                               ? 'bg-rose-500/15 text-rose-400 hover:bg-rose-500/25'
                               : 'bg-white/[0.04] text-zinc-400 hover:bg-white/10 hover:text-rose-300'
@@ -2404,7 +2404,7 @@ export function ItemDetailPage() {
       {/* 演职员列表 */}
       {item.People && item.People.length > 0 && (
         <section className="mx-auto max-w-7xl space-y-4 px-4 pt-10 lg:px-8">
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="text-lg font-semibold text-zinc-100">
               {t('detail.castAndCrew')}
               <span className="ml-2 text-xs font-normal text-zinc-500">
@@ -2415,19 +2415,19 @@ export function ItemDetailPage() {
               <button
                 type="button"
                 onClick={() => setShowAllCast((prev) => !prev)}
-                className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:bg-white/10 hover:text-amber-200"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:bg-white/10 hover:text-amber-200"
               >
                 {showAllCast ? (
                   <>
                     <span>{t('itemDetailUi.collapseCastBtn')}</span>
-                    <ChevronUp className="h-3.5 w-3.5" />
+                    <ChevronUp className="h-3.5 w-3.5 shrink-0" />
                   </>
                 ) : (
                   <>
                     <span>
                       {t('itemDetailUi.expandAllCastBtn', { count: item.People.length })}
                     </span>
-                    <ChevronDown className="h-3.5 w-3.5" />
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0" />
                   </>
                 )}
               </button>
@@ -2436,7 +2436,7 @@ export function ItemDetailPage() {
           <div
             className={
               showAllCast
-                ? 'grid grid-cols-3 gap-4 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-8'
+                ? 'grid grid-cols-3 gap-3 sm:grid-cols-5 sm:gap-4 md:grid-cols-6 lg:grid-cols-8'
                 : 'no-scrollbar -mx-1 flex gap-4 overflow-x-auto px-1 pb-4 pt-2'
             }
           >
@@ -2454,9 +2454,15 @@ export function ItemDetailPage() {
                 <Link
                   key={`${person.Id}-${person.Role}`}
                   to={`/person/${encodeURIComponent(person.Id || person.Name)}?name=${encodeURIComponent(person.Name)}`}
-                  className="group w-28 shrink-0 text-center transition-transform duration-200 hover:-translate-y-0.5"
+                  className={`group text-center transition-transform duration-200 hover:-translate-y-0.5 ${
+                    showAllCast ? 'w-full min-w-0' : 'w-28 shrink-0'
+                  }`}
                 >
-                  <div className="mx-auto flex h-24 w-24 items-center justify-center overflow-hidden rounded-full border border-white/10 bg-zinc-900 transition-all duration-300 group-hover:border-amber-400/70 group-hover:shadow-[0_0_18px_rgba(245,158,11,0.22)]">
+                  <div
+                    className={`mx-auto flex items-center justify-center overflow-hidden rounded-full border border-white/10 bg-zinc-900 transition-all duration-300 group-hover:border-amber-400/70 group-hover:shadow-[0_0_18px_rgba(245,158,11,0.22)] ${
+                      showAllCast ? 'h-20 w-20 sm:h-24 sm:w-24' : 'h-24 w-24'
+                    }`}
+                  >
                     {avatar ? (
                       <img
                         src={avatar}
@@ -3069,7 +3075,7 @@ export function ItemDetailPage() {
                     </span>
                   </div>
                 ) : episodeGroupsQuery.isError ? (
-                  <div className="space-y-3 rounded-xl border border-red-500/30 bg-red-950/40 p-4 text-sm text-red-200">
+                  <div className="space-y-3 rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-200">
                     <div className="flex items-start gap-2.5">
                       <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
                       <span>
@@ -3148,7 +3154,7 @@ export function ItemDetailPage() {
                     {episodeGroupError && (
                       <div
                         role="alert"
-                        className="flex items-center gap-2 rounded-xl border border-red-500/35 bg-red-950/50 px-3.5 py-2.5 text-xs text-red-200"
+                        className="flex items-center gap-2 rounded-xl border border-red-500/35 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-200"
                       >
                         <AlertTriangle className="h-4 w-4 shrink-0 text-red-400" />
                         <span>{episodeGroupError}</span>
@@ -3346,7 +3352,7 @@ export function ItemDetailPage() {
           <div className="space-y-4">
             <div
               role="alert"
-              className="flex items-start gap-3 rounded-xl border border-red-500/40 bg-red-950/60 p-4 text-sm text-red-100"
+              className="flex items-start gap-3 rounded-xl border border-red-500/40 bg-red-500/10 p-4 text-sm text-red-200"
             >
               <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-red-400" />
               <div className="space-y-1.5">

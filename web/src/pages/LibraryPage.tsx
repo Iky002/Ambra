@@ -1040,7 +1040,7 @@ export function LibraryPage() {
         <div
           role="tablist"
           aria-label={t('libraryUi.musicCategoryAria')}
-          className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1"
+          className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1"
         >
           {MUSIC_SUB_TABS.map((tab) => {
             const Icon = tab.icon
@@ -1055,13 +1055,13 @@ export function LibraryPage() {
                   setMusicSubTab(tab.id)
                   setPage(0)
                 }}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors ${
+                className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-medium transition-colors ${
                   active
                     ? 'bg-amber-500 text-zinc-950 shadow-sm'
                     : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100'
                 }`}
               >
-                <Icon className="h-3.5 w-3.5" />
+                <Icon className="h-3.5 w-3.5 shrink-0" />
                 <span>{t(tab.i18nKey)}</span>
               </button>
             )
@@ -1253,7 +1253,7 @@ export function LibraryPage() {
           role="region"
           aria-label={t('libraryUi.batchActionBarAria')}
           data-testid="batch-action-bar"
-          className={`fixed left-1/2 z-40 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 flex-wrap items-center gap-2 rounded-2xl border border-amber-400/35 bg-zinc-950/92 px-4 py-2.5 text-xs text-zinc-100 shadow-[0_12px_40px_rgba(0,0,0,0.75)] backdrop-blur-xl transition-all ${
+          className={`fixed left-1/2 z-40 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 flex-wrap items-center gap-2 rounded-2xl border border-amber-400/35 bg-zinc-950/92 px-4 py-2.5 text-xs text-zinc-100 shadow-2xl shadow-black/50 backdrop-blur-xl transition-all ${
             currentTrack ? 'bottom-40 lg:bottom-24' : 'bottom-6'
           }`}
         >

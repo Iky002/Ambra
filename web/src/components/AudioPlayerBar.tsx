@@ -294,7 +294,7 @@ export function AudioPlayerBar() {
   return (
     <div
       data-testid="audio-player-bar"
-      className="fixed inset-x-0 bottom-0 z-40 border-t border-white/10 bg-[var(--ambra-bg-surface)]/95 shadow-[0_-8px_32px_rgba(0,0,0,0.65)] backdrop-blur-2xl"
+      className="fixed inset-x-0 bottom-0 z-40 border-t border-white/10 bg-[var(--ambra-bg-surface)]/95 shadow-2xl shadow-black/50 backdrop-blur-2xl"
     >
       {/* LRC 歌词同步滚动抽屉 */}
       {lyricsOpen && (
@@ -937,7 +937,7 @@ export function AudioPlayerBar() {
         </div>
 
         {/* 右侧：倍速、定时、章节/书签、投屏、歌词、播放队列、设置、音量与关闭 */}
-        <div className="flex items-center gap-1 lg:justify-end">
+        <div className="flex w-full flex-wrap items-center justify-end gap-1 lg:w-auto">
           <button
             type="button"
             data-testid="audio-speed-btn"
@@ -948,7 +948,7 @@ export function AudioPlayerBar() {
             }}
             aria-label={t('audioBar.playbackSpeed')}
             title={t('audioBar.playbackSpeed')}
-            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1.5 font-mono text-xs font-medium transition-colors ${
+            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1.5 font-mono text-xs font-medium transition-colors ${
               speedOpen || playbackRate !== 1
                 ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40'
                 : 'text-zinc-300 hover:bg-white/8 hover:text-white'
@@ -967,13 +967,13 @@ export function AudioPlayerBar() {
             }}
             aria-label={t('audioBar.sleepTimer')}
             title={t('audioBar.sleepTimer')}
-            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium transition-colors ${
+            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-xs font-medium transition-colors ${
               sleepOpen || sleepTimerMode !== 'off'
                 ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40'
                 : 'text-zinc-300 hover:bg-white/8 hover:text-white'
             }`}
           >
-            <Moon className="h-3.5 w-3.5" />
+            <Moon className="h-3.5 w-3.5 shrink-0" />
             {sleepTimerMode !== 'off' && sleepTimerRemainingSec !== null && (
               <span
                 data-testid="audio-sleep-timer-badge"

@@ -45,7 +45,7 @@ export function QueryErrorState({
       data-testid="query-error-state"
       className={
         compact
-          ? 'rounded-2xl border border-red-500/25 bg-red-950/20 px-5 py-8 text-center'
+          ? 'rounded-2xl border border-red-500/25 bg-red-500/10 px-5 py-8 text-center'
           : 'flex min-h-[42vh] items-center justify-center px-4 py-8'
       }
     >

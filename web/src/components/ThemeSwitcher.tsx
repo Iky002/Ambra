@@ -69,7 +69,7 @@ export function ThemeSwitcher({ compact = false, align = 'right' }: ThemeSwitche
   }
 
   return (
-    <div ref={containerRef} className="relative">
+    <div ref={containerRef} className="relative shrink-0">
       <button
         ref={buttonRef}
         type="button"
@@ -79,12 +79,12 @@ export function ThemeSwitcher({ compact = false, align = 'right' }: ThemeSwitche
         aria-label={t('theme.switchLabel')}
         aria-expanded={open}
         aria-haspopup="listbox"
-        className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:bg-white/[0.08] hover:text-zinc-100"
+        className="inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-white/10 bg-white/[0.04] px-2.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:bg-white/[0.08] hover:text-zinc-100"
       >
-        <Palette className="h-3.5 w-3.5 text-amber-400/85" />
+        <Palette className="h-3.5 w-3.5 shrink-0 text-amber-400/85" />
         {!compact && <span className="max-w-[96px] truncate">{t(theme.nameKey)}</span>}
         <span
-          className="h-2.5 w-2.5 rounded-full ring-1 ring-white/25"
+          className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-white/25"
           style={{ backgroundColor: theme.preview.accent }}
           aria-hidden="true"
         />
@@ -93,8 +93,8 @@ export function ThemeSwitcher({ compact = false, align = 'right' }: ThemeSwitche
       {open && (
         <div
           data-testid="theme-switcher-menu"
-          className={`absolute top-full z-50 mt-2 w-60 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-white/12 bg-[var(--ambra-bg-panel)]/98 py-1.5 shadow-2xl shadow-black/50 backdrop-blur-xl ${
-            align === 'left' ? 'left-0' : '-right-16 sm:right-0'
+          className={`fixed top-16 z-50 mt-1 w-60 max-w-[calc(100vw-1.5rem)] overflow-hidden rounded-2xl border border-white/12 bg-[var(--ambra-bg-panel)]/98 py-1.5 shadow-2xl shadow-black/50 backdrop-blur-xl sm:absolute sm:top-full sm:mt-2 ${
+            align === 'left' ? 'left-3 sm:left-0' : 'right-3 sm:right-0'
           }`}
         >
           <div className="border-b border-white/8 px-3.5 py-1.5">
