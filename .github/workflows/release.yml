@@ -10,6 +10,11 @@ on:
         description: 'Release tag (e.g. v1.0.0) when triggered manually'
         required: true
         default: ''
+      refresh_base:
+        description: 'Force rebuild Docker base apt/apk layers (refresh OS security packages)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -397,6 +402,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
           VARIANT: ${{ matrix.variant }}
+          REFRESH_BASE: ${{ inputs.refresh_base || false }}
         run: |
           set -euo pipefail
           if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
@@ -404,7 +410,15 @@ jobs:
             exit 1
           fi
           SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          REPO_LOWER="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          CACHE_REF="ghcr.io/${REPO_LOWER}:buildcache-${VARIANT}"
           echo "version=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "cache_ref=${CACHE_REF}" >> "$GITHUB_OUTPUT"
+          if [ "${REFRESH_BASE}" = "true" ]; then
+            echo "cache_from=" >> "$GITHUB_OUTPUT"
+          else
+            echo "cache_from=type=registry,ref=${CACHE_REF}" >> "$GITHUB_OUTPUT"
+          fi
           IS_PRERELEASE=false
           if [[ "${RELEASE_TAG}" == *-* ]]; then
             IS_PRERELEASE=true
@@ -448,10 +462,11 @@ jobs:
           file: ./Dockerfile
           target: ${{ matrix.target }}
           platforms: linux/amd64,linux/arm64
+          pull: true
           build-args: |
             AMBRA_VERSION=${{ steps.validate-tag.outputs.version }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.variant }}
-          cache-to: type=gha,mode=min,scope=${{ matrix.variant }}
+          cache-from: ${{ steps.validate-tag.outputs.cache_from }}
+          cache-to: type=registry,ref=${{ steps.validate-tag.outputs.cache_ref }},mode=max,image-manifest=true,oci-mediatypes=true

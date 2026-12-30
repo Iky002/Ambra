@@ -153,7 +153,7 @@ export function DashboardTab() {
         setFeedback({
           type: 'success',
           message: t('admin.dashboard.upToDateFeedback', {
-            version: info?.CurrentVersion || sysInfo?.AmbraVersion || 'v0.19.14',
+            version: info?.CurrentVersion || sysInfo?.AmbraVersion || 'v0.19.15',
           }),
         })
       }
@@ -609,7 +609,7 @@ export function DashboardTab() {
               <StatusTile
                 label={t('admin.dashboard.tileVersion')}
                 value={
-                  sysInfo?.AmbraVersion || (sysInfo?.Version ? `v${sysInfo.Version}` : 'v0.19.14')
+                  sysInfo?.AmbraVersion || (sysInfo?.Version ? `v${sysInfo.Version}` : 'v0.19.15')
                 }
                 sub={
                   updateInfo?.CheckedAt || updateInfo?.LastCheckedAt

@@ -19,7 +19,7 @@ FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS go-builder
 
 ARG TARGETOS
 ARG TARGETARCH
-ARG AMBRA_VERSION=v0.19.14
+ARG AMBRA_VERSION=v0.19.15
 
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -51,9 +51,9 @@ RUN apk add --no-cache ca-certificates curl setpriv tzdata \
     && chown -R ambra:ambra /app /data
 
 WORKDIR /app
-COPY --from=go-builder /out/ambra /usr/local/bin/ambra
 COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --chmod=755 docker/healthcheck.sh /usr/local/bin/docker-healthcheck.sh
+COPY --from=go-builder /out/ambra /usr/local/bin/ambra
 
 EXPOSE 8096/tcp 1900/udp
 VOLUME ["/data"]
@@ -75,11 +75,16 @@ FROM debian:bookworm-slim AS runtime-full
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Asia/Shanghai
 
+# Static CJK font layer (~120MB): isolated so FFmpeg/VAAPI package refreshes do not re-download fonts
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/*
+
+# FFmpeg, VAAPI drivers, runtime utilities & non-root ambra user
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     ffmpeg \
-    fonts-noto-cjk \
     mesa-va-drivers \
     tzdata \
     && if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
@@ -92,9 +97,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && chown -R ambra:ambra /app /data
 
 WORKDIR /app
-COPY --from=go-builder /out/ambra /usr/local/bin/ambra
 COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --chmod=755 docker/healthcheck.sh /usr/local/bin/docker-healthcheck.sh
+COPY --from=go-builder /out/ambra /usr/local/bin/ambra
 
 EXPOSE 8096/tcp 1900/udp
 VOLUME ["/data"]
