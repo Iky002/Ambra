@@ -108,13 +108,13 @@ function HorizontalRow({
 
   return (
     <section className="space-y-4">
-      <div className="flex items-center justify-between px-4 lg:px-8">
-        <div className="flex items-center gap-3">
-          <h2 className="text-lg font-semibold tracking-tight text-zinc-100">{title}</h2>
+      <div className="flex items-center justify-between gap-2 px-4 lg:px-8">
+        <div className="flex min-w-0 items-center gap-3">
+          <h2 className="truncate text-lg font-semibold tracking-tight text-zinc-100">{title}</h2>
           {moreLink && (
             <Link
               to={moreLink}
-              className="text-xs font-medium text-amber-400/90 transition-colors hover:text-amber-300"
+              className="shrink-0 whitespace-nowrap text-xs font-medium text-amber-400/90 transition-colors hover:text-amber-300"
             >
               {t('home.viewAll')} →
             </Link>
@@ -336,7 +336,7 @@ export function HomePage() {
           <section
             key="hero"
             data-testid="home-section-hero"
-            className="ambra-media-surface ambra-home-hero relative h-[54vh] min-h-[380px] max-h-[560px] w-full overflow-hidden"
+            className="ambra-media-surface ambra-home-hero relative h-[54vh] min-h-[420px] max-h-[580px] w-full overflow-hidden"
           >
             {heroBackdrop && !heroImgFailed ? (
               <img
@@ -479,7 +479,7 @@ export function HomePage() {
                 type="button"
                 data-testid="customize-home-btn"
                 onClick={() => setCustomizeOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:text-amber-300"
+                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:text-amber-300"
               >
                 <SlidersHorizontal className="h-3.5 w-3.5" />
                 <span>{t('home.customizeHomeBtn')}</span>
@@ -653,7 +653,7 @@ export function HomePage() {
             type="button"
             data-testid="customize-home-btn"
             onClick={() => setCustomizeOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:text-amber-300"
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:text-amber-300"
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />
             <span>{t('home.customizeHomeBtn')}</span>

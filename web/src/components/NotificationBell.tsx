@@ -198,7 +198,7 @@ export function NotificationBell() {
   }
 
   return (
-    <div ref={containerRef} className="relative">
+    <div ref={containerRef} className="relative shrink-0">
       <button
         type="button"
         data-testid="notification-bell-button"
@@ -206,7 +206,7 @@ export function NotificationBell() {
         aria-expanded={open}
         aria-haspopup="dialog"
         onClick={() => setOpen((prev) => !prev)}
-        className={`relative flex h-9 w-9 items-center justify-center rounded-xl border transition-colors ${
+        className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition-colors ${
           open
             ? 'border-amber-400/50 bg-amber-500/15 text-amber-300'
             : 'border-white/10 bg-white/[0.04] text-zinc-300 hover:border-amber-400/40 hover:bg-white/[0.08] hover:text-zinc-100'
@@ -216,7 +216,7 @@ export function NotificationBell() {
         {unreadCount > 0 && (
           <span
             data-testid="notification-unread-badge"
-            className="absolute -top-1 -right-1 flex min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 py-0.5 text-[10px] leading-none font-bold text-zinc-950 shadow-sm ring-2 ring-[#09090d]"
+            className="absolute -top-1 -right-1 flex min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 py-0.5 text-[10px] leading-none font-bold text-zinc-950 shadow-sm ring-2 ring-[var(--ambra-bg-canvas)]"
           >
             {unreadCount > 99 ? '99+' : unreadCount}
           </span>
@@ -228,21 +228,21 @@ export function NotificationBell() {
           role="dialog"
           aria-label={t('notifications.title')}
           data-testid="notification-dropdown"
-          className="absolute right-0 z-50 mt-2 w-80 overflow-hidden rounded-2xl border border-white/12 bg-[var(--ambra-bg-panel)]/98 shadow-2xl shadow-black/60 backdrop-blur-xl sm:w-96"
+          className="absolute right-0 z-50 mt-2 w-80 max-w-[calc(100vw-1.5rem)] overflow-hidden rounded-2xl border border-white/12 bg-[var(--ambra-bg-panel)]/98 shadow-2xl shadow-black/60 backdrop-blur-xl sm:w-96"
         >
           {/* 头部 */}
-          <div className="flex items-center justify-between gap-2 border-b border-white/8 px-4 py-3">
-            <div className="flex items-center gap-2">
-              <Bell className="h-4 w-4 text-amber-400" />
-              <h2 className="text-sm font-semibold text-zinc-100">{t('notifications.title')}</h2>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 px-4 py-3">
+            <div className="flex min-w-0 items-center gap-2">
+              <Bell className="h-4 w-4 shrink-0 text-amber-400" />
+              <h2 className="whitespace-nowrap text-sm font-semibold text-zinc-100">{t('notifications.title')}</h2>
               {unreadCount > 0 && (
-                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+                <span className="shrink-0 whitespace-nowrap rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
                   {t('notifications.unreadCount', { count: unreadCount })}
                 </span>
               )}
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
               {isAdmin && (
                 <button
                   type="button"
@@ -250,13 +250,13 @@ export function NotificationBell() {
                     setComposeError(null)
                     setComposeOpen((prev) => !prev)
                   }}
-                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${
+                  className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${
                     composeOpen
                       ? 'bg-amber-500/20 text-amber-300'
                       : 'text-zinc-400 hover:bg-white/8 hover:text-zinc-100'
                   }`}
                 >
-                  <Megaphone className="h-3.5 w-3.5" />
+                  <Megaphone className="h-3.5 w-3.5 shrink-0" />
                   <span>{t('notifications.sendBroadcast')}</span>
                 </button>
               )}
@@ -266,9 +266,9 @@ export function NotificationBell() {
                   type="button"
                   disabled={markReadMutation.isPending}
                   onClick={() => markReadMutation.mutate(undefined)}
-                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-amber-300 transition-colors hover:bg-amber-500/15 disabled:opacity-50"
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-[11px] font-medium text-amber-300 transition-colors hover:bg-amber-500/15 disabled:opacity-50"
                 >
-                  <CheckCheck className="h-3.5 w-3.5" />
+                  <CheckCheck className="h-3.5 w-3.5 shrink-0" />
                   <span>{locale === 'zh-CN' ? '全部标为已读' : t('notifications.markAllRead')}</span>
                 </button>
               )}

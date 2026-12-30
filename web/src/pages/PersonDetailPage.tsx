@@ -227,7 +227,7 @@ export function PersonDetailPage() {
             </p>
           </div>
 
-          <div className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1">
+          <div className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1">
             {(
               [
                 { value: 'ALL', label: t('personDetail.filterAll', { count: allWorks.length }) },
@@ -239,7 +239,7 @@ export function PersonDetailPage() {
                 key={opt.value}
                 type="button"
                 onClick={() => setMediaFilter(opt.value)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                className={`shrink-0 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
                   mediaFilter === opt.value
                     ? 'bg-amber-500 text-zinc-950'
                     : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100'

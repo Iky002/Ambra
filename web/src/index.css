@@ -2,11 +2,15 @@
 @import "./styles/themes.css";
 
 @layer base {
+  html,
+  body {
+    overflow-x: clip;
+  }
+
   body {
     background-color: var(--ambra-bg-canvas);
     color: var(--ambra-text-primary);
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-    overflow-x: hidden;
     transition: background-color 180ms ease, color 180ms ease;
   }
 

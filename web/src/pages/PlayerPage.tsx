@@ -3121,7 +3121,7 @@ export function PlayerPage() {
           setActivePanel('none')
         }
       }}
-      className={`ambra-media-surface relative flex h-screen w-screen select-none items-center justify-center overflow-hidden bg-black ${
+      className={`ambra-media-surface relative flex h-[100dvh] w-full select-none items-center justify-center overflow-hidden bg-black ${
         osdVisible && !touchLocked ? 'cursor-default' : 'cursor-none'
       }`}
     >
@@ -3672,7 +3672,7 @@ export function PlayerPage() {
       {showStats && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="absolute left-5 top-20 z-30 w-88 rounded-2xl border border-white/15 bg-black/85 p-4 text-xs text-zinc-200 shadow-2xl backdrop-blur-xl"
+          className="absolute inset-x-4 top-20 z-30 max-w-[calc(100vw-2rem)] rounded-2xl border border-white/15 bg-black/85 p-4 text-xs text-zinc-200 shadow-2xl backdrop-blur-xl sm:inset-x-auto sm:left-5 sm:w-88"
         >
           <div className="mb-3 flex items-center justify-between border-b border-white/10 pb-2">
             <span className="flex items-center gap-1.5 font-semibold text-amber-400">
@@ -3854,15 +3854,15 @@ export function PlayerPage() {
       {/* 顶部 OSD 导航栏 */}
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`absolute inset-x-0 top-0 z-20 flex items-center justify-between bg-gradient-to-b from-black/85 via-black/45 to-transparent px-5 py-4 transition-opacity duration-300 ${
+        className={`absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-black/85 via-black/45 to-transparent px-3 py-3 transition-opacity duration-300 sm:px-5 sm:py-4 ${
           osdVisible && !touchLocked ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
       >
-        <div className="flex min-w-0 items-center gap-3">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3">
           <button
             type="button"
             onClick={handleExit}
-            className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/10 text-white backdrop-blur-md transition-colors hover:bg-white/20"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/10 text-white backdrop-blur-md transition-colors hover:bg-white/20"
             title={t('common.back')}
           >
             <ArrowLeft className="h-5 w-5" />
@@ -3872,10 +3872,10 @@ export function PlayerPage() {
               {item?.SeriesName ? `${item.SeriesName} · ` : ''}
               {item?.Name || t('playerUi.nowPlayingFallback')}
             </h1>
-            <div className="mt-0.5 flex items-center gap-2 text-[11px] text-zinc-300">
+            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-300 sm:gap-2">
               <PlayMethodBadge method={playMethod} />
               {activeSubtitleMeta.engine !== 'none' && (
-                <span className="rounded bg-white/10 px-1.5 py-0.5 text-zinc-200">
+                <span className="shrink-0 whitespace-nowrap rounded bg-white/10 px-1.5 py-0.5 text-zinc-200">
                   {t('playerUi.topSubtitleBadge', { label: activeSubtitleMeta.engineLabel })}
                 </span>
               )}
@@ -3883,7 +3883,7 @@ export function PlayerPage() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           <button
             type="button"
             data-testid="touch-lock-btn"
@@ -3893,17 +3893,17 @@ export function PlayerPage() {
               setOsdVisible(false)
               flashLockPrompt()
             }}
-            className="flex items-center gap-1.5 rounded-xl bg-white/10 px-2.5 py-2 text-xs font-medium text-zinc-200 backdrop-blur-md transition-colors hover:bg-white/20"
+            className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-white/10 px-2.5 py-2 text-xs font-medium text-zinc-200 backdrop-blur-md transition-colors hover:bg-white/20"
             title={t('playerUi.lockScreenBtn')}
             aria-label={t('playerUi.lockScreenBtn')}
           >
-            <Lock className="h-4 w-4" />
+            <Lock className="h-4 w-4 shrink-0" />
           </button>
 
           <button
             type="button"
             onClick={() => setShowShortcuts((s) => !s)}
-            className={`flex items-center gap-1.5 rounded-xl px-2.5 py-2 text-xs font-medium backdrop-blur-md transition-colors ${
+            className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-2 text-xs font-medium backdrop-blur-md transition-colors ${
               showShortcuts
                 ? 'bg-amber-500 text-zinc-950'
                 : 'bg-white/10 text-zinc-200 hover:bg-white/20'
@@ -3911,21 +3911,21 @@ export function PlayerPage() {
             title={t('playerUi.shortcutsBtnTitle')}
             aria-label={t('player.shortcuts')}
           >
-            <HelpCircle className="h-4 w-4" />
+            <HelpCircle className="h-4 w-4 shrink-0" />
             <span className="hidden sm:inline">?</span>
           </button>
 
           <button
             type="button"
             onClick={() => setShowStats((s) => !s)}
-            className={`flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium backdrop-blur-md transition-colors ${
+            className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-2 text-xs font-medium backdrop-blur-md transition-colors sm:px-3 ${
               showStats
                 ? 'bg-amber-500 text-zinc-950'
                 : 'bg-white/10 text-zinc-200 hover:bg-white/20'
             }`}
             title={t('playerUi.statsBtnTitle')}
           >
-            <Activity className="h-4 w-4" />
+            <Activity className="h-4 w-4 shrink-0" />
             <span className="hidden sm:inline">{t('playerUi.statsBtnShort')}</span>
           </button>
         </div>
@@ -3934,7 +3934,7 @@ export function PlayerPage() {
       {/* 底部 OSD 播放控制栏 */}
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/90 via-black/60 to-transparent px-5 pb-5 pt-12 transition-opacity duration-300 ${
+        className={`absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/90 via-black/60 to-transparent px-3 pb-4 pt-10 transition-opacity duration-300 sm:px-5 sm:pb-5 sm:pt-12 ${
           osdVisible && !touchLocked ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
       >
@@ -4097,9 +4097,9 @@ export function PlayerPage() {
         </div>
 
         {/* 按钮行 */}
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
           {/* 左侧控制 */}
-          <div className="flex items-center gap-2 sm:gap-3">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-3">
             {prevQueueItem && (
               <button
                 type="button"
@@ -4202,21 +4202,21 @@ export function PlayerPage() {
               />
             </div>
 
-            <span className="ml-1 font-mono text-xs text-zinc-300">
+            <span className="ml-1 shrink-0 whitespace-nowrap font-mono text-xs text-zinc-300">
               {formatSeconds(currentTime)} <span className="text-zinc-500">/</span>{' '}
               {formatSeconds(effectiveDurationSec)}
             </span>
           </div>
 
           {/* 右侧控制：章节 / 画质 / 音轨 / 字幕 / 倍速 / 画中画 / 全屏 */}
-          <div className="relative flex items-center gap-1.5 sm:gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-1.5 sm:relative sm:gap-2">
             {/* 章节列表 */}
             {chapters.length > 0 && (
-              <div className="relative">
+              <div className="sm:relative">
                 <button
                   type="button"
                   onClick={() => setActivePanel((p) => (p === 'chapters' ? 'none' : 'chapters'))}
-                  className={`flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium transition-colors ${
+                  className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-2 text-xs font-medium transition-colors ${
                     activePanel === 'chapters'
                       ? 'bg-amber-500 text-zinc-950'
                       : 'bg-white/10 text-zinc-200 hover:bg-white/20'
@@ -4228,7 +4228,7 @@ export function PlayerPage() {
                 </button>
 
                 {activePanel === 'chapters' && (
-                  <div className="absolute bottom-12 right-0 z-30 w-72 overflow-hidden rounded-2xl border border-white/15 bg-zinc-950/95 p-2 shadow-2xl backdrop-blur-xl">
+                  <div className="absolute bottom-[calc(100%-2rem)] left-1/2 z-30 max-h-[calc(100dvh-11rem)] max-w-[calc(100vw-1.5rem)] -translate-x-1/2 overflow-x-hidden overflow-y-auto sm:bottom-12 sm:left-auto sm:right-0 sm:max-h-[calc(100dvh-8rem)] sm:translate-x-0 w-72 rounded-2xl border border-white/15 bg-zinc-950/95 p-2 shadow-2xl backdrop-blur-xl">
                     <p className="px-2.5 py-1.5 text-[11px] font-semibold text-zinc-400">
                       {t('player.chapters')} ({chapters.length})
                     </p>
@@ -4264,11 +4264,11 @@ export function PlayerPage() {
 
             {/* 多版本切换 */}
             {(playbackInfo?.MediaSources?.length ?? 0) > 1 && (
-              <div className="relative">
+              <div className="sm:relative">
                 <button
                   type="button"
                   onClick={() => setActivePanel((p) => (p === 'version' ? 'none' : 'version'))}
-                  className={`flex items-center gap-1.5 rounded-xl px-2.5 py-2 text-xs font-medium transition-colors ${
+                  className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-2 text-xs font-medium transition-colors ${
                     activePanel === 'version'
                       ? 'bg-amber-500 text-zinc-950'
                       : 'bg-white/10 text-zinc-200 hover:bg-white/20'
@@ -4281,7 +4281,7 @@ export function PlayerPage() {
                 </button>
 
                 {activePanel === 'version' && (
-                  <div className="absolute bottom-12 right-0 z-30 w-64 overflow-hidden rounded-2xl border border-white/15 bg-zinc-950/95 p-2 shadow-2xl backdrop-blur-xl">
+                  <div className="absolute bottom-[calc(100%-2rem)] left-1/2 z-30 max-h-[calc(100dvh-11rem)] max-w-[calc(100vw-1.5rem)] -translate-x-1/2 overflow-x-hidden overflow-y-auto sm:bottom-12 sm:left-auto sm:right-0 sm:max-h-[calc(100dvh-8rem)] sm:translate-x-0 w-64 rounded-2xl border border-white/15 bg-zinc-950/95 p-2 shadow-2xl backdrop-blur-xl">
                     <p className="px-2.5 py-1.5 text-[11px] font-semibold text-zinc-400">
                       {t('playerUi.selectVersionCount', {
                         count: playbackInfo!.MediaSources.length,
@@ -4361,11 +4361,11 @@ export function PlayerPage() {
             )}
 
             {/* 画质 / 码率切换 */}
-            <div className="relative">
+            <div className="sm:relative">
               <button
                 type="button"
                 onClick={() => setActivePanel((p) => (p === 'quality' ? 'none' : 'quality'))}
-                className={`flex items-center gap-1.5 rounded-xl px-2.5 py-2 text-xs font-medium transition-colors ${
+                className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-2 text-xs font-medium transition-colors ${
                   activePanel === 'quality'
                     ? 'bg-amber-500 text-zinc-950'
                     : qualityPreset !== 'auto'
@@ -4387,7 +4387,7 @@ export function PlayerPage() {
               </button>
 
               {activePanel === 'quality' && (
-                <div className="absolute bottom-12 right-0 z-30 w-56 overflow-hidden rounded-2xl border border-white/15 bg-zinc-950/95 p-2 shadow-2xl backdrop-blur-xl">
+                <div className="absolute bottom-[calc(100%-2rem)] left-1/2 z-30 max-h-[calc(100dvh-11rem)] max-w-[calc(100vw-1.5rem)] -translate-x-1/2 overflow-x-hidden overflow-y-auto sm:bottom-12 sm:left-auto sm:right-0 sm:max-h-[calc(100dvh-8rem)] sm:translate-x-0 w-56 rounded-2xl border border-white/15 bg-zinc-950/95 p-2 shadow-2xl backdrop-blur-xl">
                   <p className="px-2.5 py-1.5 text-[11px] font-semibold text-zinc-400">
                     {t('playerUi.qualityBitrateLimitHeader')}
                   </p>
@@ -4424,11 +4424,11 @@ export function PlayerPage() {
 
             {/* 音轨切换 */}
             {audioStreams.length > 0 && (
-              <div className="relative">
+              <div className="sm:relative">
                 <button
                   type="button"
                   onClick={() => setActivePanel((p) => (p === 'audio' ? 'none' : 'audio'))}
-                  className={`flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium transition-colors ${
+                  className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-2 text-xs font-medium transition-colors ${
                     activePanel === 'audio'
                       ? 'bg-amber-500 text-zinc-950'
                       : 'bg-white/10 text-zinc-200 hover:bg-white/20'
@@ -4440,7 +4440,7 @@ export function PlayerPage() {
                 </button>
 
                 {activePanel === 'audio' && (
-                  <div className="absolute bottom-12 right-0 z-30 w-64 overflow-hidden rounded-2xl border border-white/15 bg-zinc-950/95 p-2 shadow-2xl backdrop-blur-xl">
+                  <div className="absolute bottom-[calc(100%-2rem)] left-1/2 z-30 max-h-[calc(100dvh-11rem)] max-w-[calc(100vw-1.5rem)] -translate-x-1/2 overflow-x-hidden overflow-y-auto sm:bottom-12 sm:left-auto sm:right-0 sm:max-h-[calc(100dvh-8rem)] sm:translate-x-0 w-64 rounded-2xl border border-white/15 bg-zinc-950/95 p-2 shadow-2xl backdrop-blur-xl">
                     <p className="px-2.5 py-1.5 text-[11px] font-semibold text-zinc-400">
                       {t('playerUi.selectAudioHeader')}
                     </p>
@@ -4469,11 +4469,11 @@ export function PlayerPage() {
             )}
 
             {/* 字幕切换 */}
-            <div className="relative">
+            <div className="sm:relative">
               <button
                 type="button"
                 onClick={() => setActivePanel((p) => (p === 'subtitle' ? 'none' : 'subtitle'))}
-                className={`flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium transition-colors ${
+                className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-2 text-xs font-medium transition-colors ${
                   activePanel === 'subtitle' || subtitleIndex !== undefined
                     ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40'
                     : 'bg-white/10 text-zinc-200 hover:bg-white/20'
@@ -4489,7 +4489,7 @@ export function PlayerPage() {
               </button>
 
               {activePanel === 'subtitle' && (
-                <div className="absolute bottom-12 right-0 z-30 w-80 overflow-hidden rounded-2xl border border-white/15 bg-zinc-950/95 p-2 shadow-2xl backdrop-blur-xl">
+                <div className="absolute bottom-[calc(100%-2rem)] left-1/2 z-30 max-h-[calc(100dvh-11rem)] max-w-[calc(100vw-1.5rem)] -translate-x-1/2 overflow-x-hidden overflow-y-auto sm:bottom-12 sm:left-auto sm:right-0 sm:max-h-[calc(100dvh-8rem)] sm:translate-x-0 w-80 rounded-2xl border border-white/15 bg-zinc-950/95 p-2 shadow-2xl backdrop-blur-xl">
                   <p className="px-2.5 py-1.5 text-[11px] font-semibold text-zinc-400">
                     {t('playerUi.clientDirectSubtitlesHeader')}
                   </p>
@@ -4553,13 +4553,13 @@ export function PlayerPage() {
             </div>
 
             {/* 字幕微调 */}
-            <div className="relative">
+            <div className="sm:relative">
               <button
                 type="button"
                 onClick={() =>
                   setActivePanel((p) => (p === 'subtitlePrefs' ? 'none' : 'subtitlePrefs'))
                 }
-                className={`flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium transition-colors ${
+                className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-2 text-xs font-medium transition-colors ${
                   activePanel === 'subtitlePrefs'
                     ? 'bg-amber-500 text-zinc-950'
                     : subtitlePrefs.offsetSec !== DEFAULT_SUBTITLE_PREFS.offsetSec
@@ -4573,7 +4573,7 @@ export function PlayerPage() {
               </button>
 
               {activePanel === 'subtitlePrefs' && (
-                <div className="absolute bottom-12 right-0 z-30 w-80 overflow-hidden rounded-2xl border border-white/15 bg-zinc-950/95 p-3.5 shadow-2xl backdrop-blur-xl">
+                <div className="absolute bottom-[calc(100%-2rem)] left-1/2 z-30 max-h-[calc(100dvh-11rem)] max-w-[calc(100vw-1.5rem)] -translate-x-1/2 overflow-x-hidden overflow-y-auto sm:bottom-12 sm:left-auto sm:right-0 sm:max-h-[calc(100dvh-8rem)] sm:translate-x-0 w-80 rounded-2xl border border-white/15 bg-zinc-950/95 p-3.5 shadow-2xl backdrop-blur-xl">
                   <div className="mb-3 flex items-center justify-between">
                     <div>
                       <p className="text-xs font-semibold text-white">{t('player.subtitleTweaks')}</p>
@@ -4737,18 +4737,18 @@ export function PlayerPage() {
             </div>
 
             {/* 倍速 */}
-            <div className="relative">
+            <div className="sm:relative">
               <button
                 type="button"
                 onClick={() => setActivePanel((p) => (p === 'speed' ? 'none' : 'speed'))}
-                className="flex items-center gap-1 rounded-xl bg-white/10 px-2.5 py-2 text-xs font-medium text-zinc-200 hover:bg-white/20"
+                className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl bg-white/10 px-2.5 py-2 text-xs font-medium text-zinc-200 hover:bg-white/20"
               >
                 <Gauge className="h-4 w-4" />
                 <span>{playbackRate}x</span>
               </button>
 
               {activePanel === 'speed' && (
-                <div className="absolute bottom-12 right-0 z-30 w-28 overflow-hidden rounded-2xl border border-white/15 bg-zinc-950/95 p-1.5 shadow-2xl backdrop-blur-xl">
+                <div className="absolute bottom-[calc(100%-2rem)] left-1/2 z-30 max-h-[calc(100dvh-11rem)] max-w-[calc(100vw-1.5rem)] -translate-x-1/2 overflow-x-hidden overflow-y-auto sm:bottom-12 sm:left-auto sm:right-0 sm:max-h-[calc(100dvh-8rem)] sm:translate-x-0 w-28 rounded-2xl border border-white/15 bg-zinc-950/95 p-1.5 shadow-2xl backdrop-blur-xl">
                   {[0.75, 1, 1.25, 1.5, 2].map((r) => (
                     <button
                       key={r}
@@ -4773,7 +4773,7 @@ export function PlayerPage() {
             </div>
 
             {/* 播放器设置 */}
-            <div className="relative">
+            <div className="sm:relative">
               <button
                 type="button"
                 onClick={() => setActivePanel((p) => (p === 'settings' ? 'none' : 'settings'))}
@@ -4788,7 +4788,7 @@ export function PlayerPage() {
               </button>
 
               {activePanel === 'settings' && (
-                <div className="absolute bottom-12 right-0 z-30 w-80 overflow-hidden rounded-2xl border border-white/15 bg-zinc-950/95 p-3 shadow-2xl backdrop-blur-xl">
+                <div className="absolute bottom-[calc(100%-2rem)] left-1/2 z-30 max-h-[calc(100dvh-11rem)] max-w-[calc(100vw-1.5rem)] -translate-x-1/2 overflow-x-hidden overflow-y-auto sm:bottom-12 sm:left-auto sm:right-0 sm:max-h-[calc(100dvh-8rem)] sm:translate-x-0 w-80 rounded-2xl border border-white/15 bg-zinc-950/95 p-3 shadow-2xl backdrop-blur-xl">
                   <p className="mb-2 text-[11px] font-semibold text-zinc-400">
                     {t('playerUi.engineSettingsHeader')}
                   </p>
@@ -4847,7 +4847,7 @@ export function PlayerPage() {
                 setAspectMode((prev) => (prev === 'contain' ? 'cover' : 'contain'))
                 pokeOsd()
               }}
-              className={`flex items-center gap-1 rounded-xl px-2.5 py-2 text-xs font-medium transition-colors ${
+              className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl px-2.5 py-2 text-xs font-medium transition-colors ${
                 aspectMode === 'cover'
                   ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40'
                   : 'bg-white/10 text-zinc-200 hover:bg-white/20'
@@ -4870,7 +4870,7 @@ export function PlayerPage() {
             <button
               type="button"
               onClick={() => setWatchTogetherOpen((v) => !v)}
-              className={`flex items-center gap-1 rounded-xl p-2 transition-colors ${
+              className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl p-2 transition-colors ${
                 watchTogetherOpen || activeParty
                   ? 'bg-amber-500 text-zinc-950'
                   : 'bg-white/10 text-zinc-200 hover:bg-white/20'
@@ -4970,10 +4970,10 @@ function PlayMethodBadge({ method }: { method: PlayMethodMode }) {
 
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold ${styleClass}`}
+      className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold ${styleClass}`}
     >
       {(method === 'Client WASM Remux' || method === 'Stream MKV (MSE)') && (
-        <Cpu className="h-3 w-3" />
+        <Cpu className="h-3 w-3 shrink-0" />
       )}
       {method}
     </span>

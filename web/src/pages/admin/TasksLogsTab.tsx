@@ -419,7 +419,7 @@ export function TasksLogsTab() {
 
       {/* 计划任务列表 */}
       <section className="space-y-4">
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="flex items-center gap-2 text-base font-semibold text-zinc-100">
               <CalendarClock className="h-4 w-4 text-amber-400" />
@@ -430,7 +430,7 @@ export function TasksLogsTab() {
           <button
             type="button"
             onClick={() => void refetchTasks()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:text-amber-300"
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:text-amber-300"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${tasksFetching ? 'animate-spin' : ''}`} />
             <span>{t('common.refresh')}</span>
@@ -576,7 +576,7 @@ export function TasksLogsTab() {
 
       {/* Sync / 离线转码任务监控 */}
       <section data-testid="sync-jobs-section" className="space-y-4">
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="flex items-center gap-2 text-base font-semibold text-zinc-100">
               <ArrowDownToLine className="h-4 w-4 text-amber-400" />
@@ -607,7 +607,7 @@ export function TasksLogsTab() {
             type="button"
             data-testid="refresh-sync-jobs-btn"
             onClick={() => void refetchSyncJobs()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:text-amber-300"
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:text-amber-300"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${syncJobsFetching ? 'animate-spin' : ''}`} />
             <span>
@@ -802,7 +802,7 @@ export function TasksLogsTab() {
 
       {/* 服务器日志文件与查看器 */}
       <section className="space-y-4">
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="flex items-center gap-2 text-base font-semibold text-zinc-100">
               <Terminal className="h-4 w-4 text-amber-400" />
@@ -813,7 +813,7 @@ export function TasksLogsTab() {
           <button
             type="button"
             onClick={() => void refetchLogs()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:text-amber-300"
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:text-amber-300"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${logsFetching ? 'animate-spin' : ''}`} />
             <span>{t('admin.plugins.refreshList')}</span>

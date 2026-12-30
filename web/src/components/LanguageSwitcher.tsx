@@ -49,7 +49,7 @@ export function LanguageSwitcher({ compact = false, align = 'right' }: LanguageS
   }
 
   return (
-    <div ref={containerRef} className="relative">
+    <div ref={containerRef} className="relative shrink-0">
       <button
         type="button"
         onClick={() => setOpen((prev) => !prev)}
@@ -57,17 +57,17 @@ export function LanguageSwitcher({ compact = false, align = 'right' }: LanguageS
         aria-label={t('common.language')}
         aria-expanded={open}
         aria-haspopup="listbox"
-        className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:bg-white/[0.08] hover:text-zinc-100"
+        className="inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-white/10 bg-white/[0.04] px-2.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:bg-white/[0.08] hover:text-zinc-100"
       >
-        <Globe className="h-3.5 w-3.5 text-amber-400/85" />
-        <span>{compact ? localeMeta.shortLabel : localeMeta.nativeName}</span>
+        <Globe className="h-3.5 w-3.5 shrink-0 text-amber-400/85" />
+        <span className="whitespace-nowrap">{compact ? localeMeta.shortLabel : localeMeta.nativeName}</span>
       </button>
 
       {open && (
         <div
           role="listbox"
           aria-label={t('common.language')}
-          className={`absolute top-full z-50 mt-2 w-48 overflow-hidden rounded-2xl border border-white/12 bg-[var(--ambra-bg-panel)]/98 py-1.5 shadow-2xl shadow-black/60 backdrop-blur-xl ${
+          className={`absolute top-full z-50 mt-2 w-48 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-white/12 bg-[var(--ambra-bg-panel)]/98 py-1.5 shadow-2xl shadow-black/60 backdrop-blur-xl ${
             align === 'left' ? 'left-0' : 'right-0'
           }`}
         >

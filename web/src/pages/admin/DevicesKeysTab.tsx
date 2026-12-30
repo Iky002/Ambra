@@ -251,7 +251,7 @@ export function DevicesKeysTab() {
 
       {/* 在线设备列表 */}
       <section className="space-y-4">
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="flex items-center gap-2 text-base font-semibold text-zinc-100">
               <Smartphone className="h-4 w-4 text-amber-400" />
@@ -266,7 +266,7 @@ export function DevicesKeysTab() {
           <button
             type="button"
             onClick={() => void refetchDevices()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:text-amber-300"
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:text-amber-300"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${devicesFetching ? 'animate-spin' : ''}`} />
             <span>{t('common.refresh')}</span>
@@ -345,7 +345,7 @@ export function DevicesKeysTab() {
 
       {/* API Key 管理 */}
       <section className="space-y-4">
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="flex items-center gap-2 text-base font-semibold text-zinc-100">
               <Key className="h-4 w-4 text-amber-400" />
@@ -360,7 +360,7 @@ export function DevicesKeysTab() {
           <button
             type="button"
             onClick={() => void refetchKeys()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:text-amber-300"
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:text-amber-300"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${keysFetching ? 'animate-spin' : ''}`} />
             <span>{t('common.refresh')}</span>

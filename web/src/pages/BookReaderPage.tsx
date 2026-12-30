@@ -487,7 +487,7 @@ export function BookReaderPage() {
                   onClick={() => handleThemeChange('sepia')}
                   title={t('bookReader.themeSepia')}
                   aria-pressed={theme === 'sepia'}
-                  className={`rounded-md px-1.5 py-0.5 text-[11px] font-medium transition-colors ${
+                  className={`shrink-0 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] font-medium transition-colors ${
                     theme === 'sepia'
                       ? 'bg-amber-500 text-zinc-950'
                       : 'opacity-70 hover:opacity-100'
@@ -516,20 +516,20 @@ export function BookReaderPage() {
           {/* CBZ Controls: View Mode + Fit Mode */}
           {manifest.format === 'cbz' && (
             <>
-              <div className="flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 p-0.5">
+              <div className="flex shrink-0 items-center gap-1 rounded-lg border border-white/15 bg-white/5 p-0.5">
                 <button
                   type="button"
                   data-testid="cbz-mode-single"
                   onClick={() => setCbzViewMode('single')}
                   title={t('bookReader.modeSingle')}
                   aria-pressed={cbzViewMode === 'single'}
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs ${
+                  className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-xs ${
                     cbzViewMode === 'single'
                       ? 'bg-amber-500 font-semibold text-zinc-950'
                       : 'text-zinc-300 hover:bg-white/10'
                   }`}
                 >
-                  <Square className="h-3.5 w-3.5" />
+                  <Square className="h-3.5 w-3.5 shrink-0" />
                   <span className="hidden md:inline">{t('bookReader.modeSingle')}</span>
                 </button>
                 <button
@@ -538,13 +538,13 @@ export function BookReaderPage() {
                   onClick={() => setCbzViewMode('double')}
                   title={t('bookReader.modeDouble')}
                   aria-pressed={cbzViewMode === 'double'}
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs ${
+                  className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-xs ${
                     cbzViewMode === 'double'
                       ? 'bg-amber-500 font-semibold text-zinc-950'
                       : 'text-zinc-300 hover:bg-white/10'
                   }`}
                 >
-                  <Columns2 className="h-3.5 w-3.5" />
+                  <Columns2 className="h-3.5 w-3.5 shrink-0" />
                   <span className="hidden md:inline">{t('bookReader.modeDouble')}</span>
                 </button>
                 <button
@@ -553,13 +553,13 @@ export function BookReaderPage() {
                   onClick={() => setCbzViewMode('webtoon')}
                   title={t('bookReader.modeWebtoon')}
                   aria-pressed={cbzViewMode === 'webtoon'}
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs ${
+                  className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-xs ${
                     cbzViewMode === 'webtoon'
                       ? 'bg-amber-500 font-semibold text-zinc-950'
                       : 'text-zinc-300 hover:bg-white/10'
                   }`}
                 >
-                  <ScrollText className="h-3.5 w-3.5" />
+                  <ScrollText className="h-3.5 w-3.5 shrink-0" />
                   <span className="hidden md:inline">{t('bookReader.modeWebtoon')}</span>
                 </button>
               </div>
@@ -571,12 +571,12 @@ export function BookReaderPage() {
                 title={
                   cbzFitMode === 'width' ? t('bookReader.fitHeight') : t('bookReader.fitWidth')
                 }
-                className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-xs text-zinc-200 hover:bg-white/10"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-xs text-zinc-200 hover:bg-white/10"
               >
                 {cbzFitMode === 'width' ? (
-                  <Maximize2 className="h-3.5 w-3.5" />
+                  <Maximize2 className="h-3.5 w-3.5 shrink-0" />
                 ) : (
-                  <Minimize2 className="h-3.5 w-3.5" />
+                  <Minimize2 className="h-3.5 w-3.5 shrink-0" />
                 )}
                 <span className="hidden sm:inline">
                   {cbzFitMode === 'width' ? t('bookReader.fitWidth') : t('bookReader.fitHeight')}
@@ -587,9 +587,9 @@ export function BookReaderPage() {
 
           {/* PDF Controls */}
           {manifest.format === 'pdf' && (
-            <div className="flex items-center gap-1.5">
+            <div className="flex shrink-0 items-center gap-1.5">
               <div className="flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2 py-1 text-xs">
-                <label htmlFor="pdf-page-input" className="text-zinc-400">
+                <label htmlFor="pdf-page-input" className="sr-only whitespace-nowrap text-zinc-400 sm:not-sr-only">
                   {t('bookReader.pageShort')}
                 </label>
                 <input
@@ -609,11 +609,13 @@ export function BookReaderPage() {
                 <button
                   type="button"
                   data-testid="pdf-save-progress-btn"
+                  title={savedNotice ? t('bookReader.saved') : t('bookReader.saveProgress')}
+                  aria-label={savedNotice ? t('bookReader.saved') : t('bookReader.saveProgress')}
                   onClick={() => persistProgress(Math.max(0, pdfPageInput - 1), true)}
-                  className="inline-flex items-center gap-1 rounded-md bg-amber-500 px-2 py-0.5 text-[11px] font-semibold text-zinc-950 hover:bg-amber-400"
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-amber-500 px-2 py-0.5 text-[11px] font-semibold text-zinc-950 hover:bg-amber-400"
                 >
-                  {savedNotice ? <Check className="h-3 w-3" /> : <Save className="h-3 w-3" />}
-                  <span>{savedNotice ? t('bookReader.saved') : t('bookReader.saveProgress')}</span>
+                  {savedNotice ? <Check className="h-3 w-3 shrink-0" /> : <Save className="h-3 w-3 shrink-0" />}
+                  <span className="hidden sm:inline">{savedNotice ? t('bookReader.saved') : t('bookReader.saveProgress')}</span>
                 </button>
               </div>
               <a

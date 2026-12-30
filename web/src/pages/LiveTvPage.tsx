@@ -1150,13 +1150,13 @@ export function LiveTvPage() {
                     setDvrFeedback(null)
                     setActiveSubTab(key)
                   }}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                  className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
                     selected
                       ? 'bg-amber-500 text-zinc-950 shadow-sm'
                       : 'text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100'
                   }`}
                 >
-                  <Icon className="h-3.5 w-3.5" />
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
                   <span>{label}</span>
                 </button>
               )
@@ -1482,7 +1482,7 @@ export function LiveTvPage() {
                         return (
                           <div
                             key={prog.Id}
-                            className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs"
+                            className="flex flex-col gap-2 px-3.5 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between sm:gap-3"
                           >
                             <div className="min-w-0 flex-1">
                               <p className="truncate font-medium text-zinc-200">{prog.Name}</p>
@@ -1492,12 +1492,12 @@ export function LiveTvPage() {
                                 </p>
                               )}
                             </div>
-                            <div className="flex shrink-0 items-center gap-2.5">
-                              <span className="font-mono text-[11px] text-zinc-400">
+                            <div className="flex shrink-0 flex-wrap items-center gap-2 sm:gap-2.5">
+                              <span className="shrink-0 whitespace-nowrap font-mono text-[11px] text-zinc-400">
                                 {formatTimeRange(prog.StartDate, prog.EndDate)}
                               </span>
                               {canManageLiveTv && (
-                                <div className="flex items-center gap-1.5">
+                                <div className="flex flex-wrap items-center gap-1.5">
                                   <button
                                     type="button"
                                     disabled={isScheduling || isScheduled}
@@ -1508,16 +1508,16 @@ export function LiveTvPage() {
                                         channelName: activeChannel.Name,
                                       })
                                     }
-                                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-60 ${
+                                    className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-60 ${
                                       isScheduled
                                         ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
                                         : 'border-amber-500/35 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
                                     }`}
                                   >
                                     {isScheduling ? (
-                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                      <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
                                     ) : (
-                                      <CircleDot className="h-3 w-3" />
+                                      <CircleDot className="h-3 w-3 shrink-0" />
                                     )}
                                     <span>
                                       {isScheduled
@@ -1543,16 +1543,16 @@ export function LiveTvPage() {
                                         RecordNewOnly: recordNewOnlyPref,
                                       })
                                     }
-                                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-60 ${
+                                    className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-60 ${
                                       scheduledSeriesNames.has(prog.Name.trim().toLowerCase())
                                         ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
                                         : 'border-sky-500/35 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20'
                                     }`}
                                   >
                                     {schedulingSeriesProgramId === prog.Id ? (
-                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                      <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
                                     ) : (
-                                      <Repeat className="h-3 w-3" />
+                                      <Repeat className="h-3 w-3 shrink-0" />
                                     )}
                                     <span>
                                       {scheduledSeriesNames.has(prog.Name.trim().toLowerCase())
@@ -2025,7 +2025,7 @@ export function LiveTvPage() {
 
                 <div
                   role="group"
-                  className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-zinc-900 p-0.5"
+                  className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-white/10 bg-zinc-900 p-0.5"
                 >
                   {(
                     [
@@ -2060,7 +2060,7 @@ export function LiveTvPage() {
                           setMappingStatusFilter(tab.key)
                           setMappingPage(1)
                         }}
-                        className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                        className={`shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
                           active
                             ? 'bg-amber-500/20 text-amber-300'
                             : 'text-zinc-400 hover:text-zinc-200'
@@ -2247,7 +2247,7 @@ export function LiveTvPage() {
           {playingRecording && (
             <div
               data-testid="dvr-recording-player"
-              className="overflow-hidden rounded-2xl border border-white/10 bg-black shadow-2xl"
+              className="ambra-media-surface overflow-hidden rounded-2xl border border-white/10 bg-black shadow-2xl"
             >
               <div className="flex items-center justify-between gap-3 border-b border-white/8 bg-zinc-950/90 px-4 py-2.5">
                 <div className="flex min-w-0 items-center gap-2">

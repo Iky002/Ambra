@@ -983,7 +983,7 @@ export function MetadataTab() {
                 )}
               </p>
               {(deletingItem?.Type === 'Series' || deletingItem?.Type === 'Season') && (
-                <p className="rounded-lg border border-red-400/30 bg-red-950/50 px-2.5 py-1.5 text-[11px] font-medium text-red-200">
+                <p className="rounded-lg border border-red-400/30 bg-red-500/10 px-2.5 py-1.5 text-[11px] font-medium text-red-200">
                   {adminLabel(
                     t,
                     locale,

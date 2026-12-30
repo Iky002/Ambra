@@ -229,29 +229,29 @@ export function SearchPage() {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h1 className="text-2xl font-bold text-white">{t('search.title')}</h1>
 
-          <div className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1">
+          <div className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1">
             <button
               type="button"
               onClick={() => setScope('library')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all ${
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition-all ${
                 scope === 'library'
                   ? 'bg-amber-500 text-zinc-950 shadow-sm'
                   : 'text-zinc-400 hover:text-zinc-100'
               }`}
             >
-              <Search className="h-3.5 w-3.5" />
+              <Search className="h-3.5 w-3.5 shrink-0" />
               <span>{L('search.scopeLibrary', '媒体库搜索', 'Library Search')}</span>
             </button>
             <button
               type="button"
               onClick={() => setScope('discover')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all ${
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition-all ${
                 scope === 'discover'
                   ? 'bg-violet-500 text-white shadow-sm'
                   : 'text-zinc-400 hover:text-zinc-100'
               }`}
             >
-              <Compass className="h-3.5 w-3.5" />
+              <Compass className="h-3.5 w-3.5 shrink-0" />
               <span>{L('discover.tabTitle', '全网发现', 'Discover')}</span>
             </button>
           </div>
@@ -285,7 +285,7 @@ export function SearchPage() {
                   key={pill.id}
                   type="button"
                   onClick={() => setTypeFilter(pill.id)}
-                  className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                  className={`shrink-0 whitespace-nowrap rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
                     active
                       ? 'bg-amber-500 text-zinc-950 shadow-sm'
                       : 'border border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/10 hover:text-white'
@@ -298,13 +298,13 @@ export function SearchPage() {
           </div>
         ) : (
           <div className="flex flex-wrap items-center gap-2.5">
-            <div className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1 text-xs">
+            <div className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1 text-xs">
               {(['all', 'tmdb', 'douban'] as const).map((src) => (
                 <button
                   key={src}
                   type="button"
                   onClick={() => setDiscoverSource(src)}
-                  className={`rounded-lg px-2.5 py-1 font-medium transition-colors ${
+                  className={`shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1 font-medium transition-colors ${
                     discoverSource === src
                       ? 'bg-violet-500 text-white'
                       : 'text-zinc-400 hover:text-zinc-100'
@@ -319,13 +319,13 @@ export function SearchPage() {
               ))}
             </div>
 
-            <div className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1 text-xs">
+            <div className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/80 p-1 text-xs">
               {(['all', 'movie', 'tv'] as const).map((mt) => (
                 <button
                   key={mt}
                   type="button"
                   onClick={() => setDiscoverMediaType(mt)}
-                  className={`rounded-lg px-2.5 py-1 font-medium transition-colors ${
+                  className={`shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1 font-medium transition-colors ${
                     discoverMediaType === mt
                       ? 'bg-amber-500 text-zinc-950'
                       : 'text-zinc-400 hover:text-zinc-100'
