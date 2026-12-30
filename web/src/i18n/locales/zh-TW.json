@@ -1803,6 +1803,7 @@
   "playerUi.statFontsMountedCount": "已掛載 {{count}} 個",
   "playerUi.statPlayMode": "播放模式",
   "playerUi.statSubtitleEngine": "字幕引擎",
+  "playerUi.statSubtitleExtracting": "字幕正在背景擷取中，大體積影片可能需要數十秒…",
   "playerUi.statSubtitleErrorPrefix": "字幕異常: {{error}}",
   "playerUi.statSubtitleNone": "關閉",
   "playerUi.statSubtitleOffset": "字幕偏移",

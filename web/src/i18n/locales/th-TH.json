@@ -1803,6 +1803,7 @@
   "playerUi.statFontsMountedCount": "โหลดแล้ว {{count}} รายการ",
   "playerUi.statPlayMode": "โหมดการเล่น",
   "playerUi.statSubtitleEngine": "เอนจินคำบรรยาย",
+  "playerUi.statSubtitleExtracting": "กำลังแยกคำบรรยายในพื้นหลัง (ไฟล์ขนาดใหญ่อาจใช้เวลาสักครู่)…",
   "playerUi.statSubtitleErrorPrefix": "ข้อผิดพลาดคำบรรยาย: {{error}}",
   "playerUi.statSubtitleNone": "ปิด",
   "playerUi.statSubtitleOffset": "การชดเชยเวลาคำบรรยาย",

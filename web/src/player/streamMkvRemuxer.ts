@@ -1246,12 +1246,68 @@ export function buildFmp4InitSegment(
   return concatBytes(buildFtypBox(), moov)
 }
 
+export interface Fmp4MediaSegmentMeta {
+  data: Uint8Array
+  startDtsMs: number
+  endDtsMs: number
+  minPtsMs: number
+  maxPtsMs: number
+}
+
 /**
- * 构建 fMP4 媒体分片（`moof + mdat`），将一组 MKV 帧封装为标准 ISO BMFF 分片。
- * 自动识别 B 帧（PTS 非单调重排）并推导单调 DTS 与有符号 CTS（`trun` v1 `sample_composition_time_offset`），
- * 避免画面抖动与倒退。
+ * 将一批视频帧按 B 帧重排闭合边界切分为（可立即封装的完整前缀 + 待并入下一分块的未闭合尾部），
+ * 避免 2MB Range 分块边界把一个 P+B 金字塔劈成两半导致 MSE 出现 DTS 断层与掉帧卡死。
+ * 对于单调无 B 帧重排的流，不截留任何帧（tail 为空）。
  */
-export function buildFmp4MediaSegment(
+export function splitCompleteReorderPrefix(
+  frames: MkvFrame[],
+  maxHoldFrames = 8,
+): { ready: MkvFrame[]; tail: MkvFrame[] } {
+  const n = frames.length
+  if (n < 2) {
+    return { ready: frames, tail: [] }
+  }
+  const hasReordering = frames.some((f, i) => i > 0 && f.timestampMs < frames[i - 1].timestampMs)
+  if (!hasReordering) {
+    return { ready: frames, tail: [] }
+  }
+
+  // 预计算 prefixMax[i] = max(pts[0..i]) 与 suffixMin[i] = min(pts[i..n-1])
+  const prefixMax = new Array<number>(n)
+  let runningMax = -Infinity
+  for (let i = 0; i < n; i++) {
+    if (frames[i].timestampMs > runningMax) runningMax = frames[i].timestampMs
+    prefixMax[i] = runningMax
+  }
+
+  const suffixMin = new Array<number>(n)
+  let runningMin = Infinity
+  for (let i = n - 1; i >= 0; i--) {
+    if (frames[i].timestampMs < runningMin) runningMin = frames[i].timestampMs
+    suffixMin[i] = runningMin
+  }
+
+  // 如果末尾最后几帧的 PTS 仍在上升跳变（意味着其后的 B 帧可能落在下一分块），回退到最近的闭合边界 cutIdx（prefixMax[cutIdx-1] <= suffixMin[cutIdx]）
+  const minCut = Math.max(1, n - maxHoldFrames)
+  for (let cut = n - 1; cut >= minCut; cut--) {
+    if (prefixMax[cut - 1] <= suffixMin[cut]) {
+      // 若 cut 处恰好是新关键帧或新重排组起点，在此切分最安全
+      if (frames[cut].isKeyframe || frames[cut].timestampMs >= prefixMax[cut - 1]) {
+        return {
+          ready: frames.slice(0, cut),
+          tail: frames.slice(cut),
+        }
+      }
+    }
+  }
+
+  return { ready: frames, tail: [] }
+}
+
+/**
+ * 构建 fMP4 媒体分片（`moof + mdat`）并返回精确起止 DTS，供流式泵循环无缝衔接相邻分片 `baseMediaDecodeTime`。
+ */
+export function buildFmp4MediaSegmentWithMeta(
   frames: MkvFrame[],
   opts: {
     sequenceNumber: number
@@ -1260,7 +1316,7 @@ export function buildFmp4MediaSegment(
     defaultSampleDuration?: number
     baseMediaDecodeTime?: number
   },
-): Uint8Array {
+): Fmp4MediaSegmentMeta {
   const timescale = opts.timescale ?? 1000
   const scaleFactor = timescale / 1000
   const defaultDur = opts.defaultSampleDuration ?? Math.max(1, Math.round(40 * scaleFactor))
@@ -1288,6 +1344,7 @@ export function buildFmp4MediaSegment(
   const dtsTicks = new Array<number>(sampleCount)
   const ctsOffsets = new Array<number>(sampleCount)
   const sampleDurs = new Array<number>(sampleCount)
+  const maxStepForChained = Math.max(inferredStep * 4, defaultDur * 4)
 
   if (sampleCount > 0) {
     if (hasReordering) {
@@ -1297,9 +1354,11 @@ export function buildFmp4MediaSegment(
           ? Math.max(0, Math.round(opts.baseMediaDecodeTime))
           : sortedPts[0]
       for (let i = 1; i < sampleCount; i++) {
+        const rawDelta = sortedPts[i] - sortedPts[i - 1]
         if (opts.baseMediaDecodeTime !== undefined) {
-          const delta = sortedPts[i] - sortedPts[i - 1]
-          dtsTicks[i] = dtsTicks[i - 1] + (delta > 0 ? delta : inferredStep)
+          const safeDelta =
+            rawDelta > 0 && rawDelta <= maxStepForChained ? rawDelta : inferredStep
+          dtsTicks[i] = dtsTicks[i - 1] + safeDelta
         } else {
           dtsTicks[i] = sortedPts[i] > dtsTicks[i - 1] ? sortedPts[i] : dtsTicks[i - 1] + inferredStep
         }
@@ -1348,6 +1407,12 @@ export function buildFmp4MediaSegment(
       : opts.baseMediaDecodeTime !== undefined
         ? Math.max(0, Math.round(opts.baseMediaDecodeTime))
         : 0
+
+  let totalDurTicks = 0
+  for (let i = 0; i < sampleCount; i++) {
+    totalDurTicks += sampleDurs[i]
+  }
+  const endDecodeTime = baseDecodeTime + totalDurTicks
 
   const includeCts = hasReordering || ctsOffsets.some((c) => c !== 0)
 
@@ -1406,7 +1471,39 @@ export function buildFmp4MediaSegment(
   new DataView(moof.buffer).setInt32(trunOffsetInMoof + 16, moof.byteLength + 8, false)
 
   const mdat = makeBox('mdat', ...frames.map((f) => f.data))
-  return concatBytes(moof, mdat)
+  let minPtsMs = Number.POSITIVE_INFINITY
+  let maxPtsMs = 0
+  for (const f of frames) {
+    if (f.timestampMs < minPtsMs) minPtsMs = f.timestampMs
+    if (f.timestampMs > maxPtsMs) maxPtsMs = f.timestampMs
+  }
+  if (!Number.isFinite(minPtsMs)) minPtsMs = baseDecodeTime / scaleFactor
+
+  return {
+    data: concatBytes(moof, mdat),
+    startDtsMs: baseDecodeTime / scaleFactor,
+    endDtsMs: endDecodeTime / scaleFactor,
+    minPtsMs,
+    maxPtsMs,
+  }
+}
+
+/**
+ * 构建 fMP4 媒体分片（`moof + mdat`），将一组 MKV 帧封装为标准 ISO BMFF 分片。
+ * 自动识别 B 帧（PTS 非单调重排）并推导单调 DTS 与有符号 CTS（`trun` v1 `sample_composition_time_offset`），
+ * 避免画面抖动与倒退。
+ */
+export function buildFmp4MediaSegment(
+  frames: MkvFrame[],
+  opts: {
+    sequenceNumber: number
+    trackId: number
+    timescale?: number
+    defaultSampleDuration?: number
+    baseMediaDecodeTime?: number
+  },
+): Uint8Array {
+  return buildFmp4MediaSegmentWithMeta(frames, opts).data
 }
 
 // ==================== 编码映射与能力探测 ====================
@@ -1613,6 +1710,7 @@ export class StreamMkvRemuxer {
   private pendingClusterResync = false
   private pendingKeyframeSync = false
   private pendingSeekTargetSec: number | null = null
+  private internalSnapTargetSec: number | null = null
   private disposed = false
   private pumpRunning = false
   private pumpGeneration = 0
@@ -1759,6 +1857,33 @@ export class StreamMkvRemuxer {
       absPos = absEnd
     }
 
+    // 追踪二级 SeekHead（mkvmerge 常见做法：头部 SeekHead 指向文件末尾的二级 SeekHead，由后者索引 Cues / Tags）
+    const visitedSeekHeads = new Set<number>()
+    const secondarySeekHeads = seekEntries.filter((s) => s.id === EBML_ID.SeekHead)
+    let secondaryHops = 0
+    for (const sh of secondarySeekHeads) {
+      if (secondaryHops >= 2) break
+      if (
+        sh.fileOffset <= 0 ||
+        sh.fileOffset >= this.totalBytes ||
+        visitedSeekHeads.has(sh.fileOffset)
+      ) {
+        continue
+      }
+      visitedSeekHeads.add(sh.fileOffset)
+      secondaryHops++
+      try {
+        const shEnd = Math.min(this.totalBytes - 1, sh.fileOffset + 64 * 1024 - 1)
+        const shRes = await this.fetchRange(sh.fileOffset, shEnd, opts.signal)
+        const extra = parseSeekHead(shRes.data, this.segmentDataOffset)
+        if (extra.length > 0) {
+          seekEntries = seekEntries.concat(extra)
+        }
+      } catch {
+        // 忽略二级 SeekHead 拉取失败
+      }
+    }
+
     // 若 Info 或 Tracks 未在头部扫描中命中（例如位于文件尾部或超大附件之后），按 SeekHead 偏移定向拉取
     if (!hasSegInfo) {
       const infoSeek = seekEntries.find((s) => s.id === EBML_ID.Info)
@@ -1797,14 +1922,31 @@ export class StreamMkvRemuxer {
     this.videoTrack = tracks.find((t) => t.trackType === 'video')
     const videoTrackNum = this.videoTrack?.trackNumber
 
-    // 若 Cues 不在头部但 SeekHead 中记录了 Cues 偏移（常见于大体积 MKV 尾部），按需发起一次小 Range 拉取
+    // 若 Cues 不在头部但 SeekHead 中记录了 Cues 偏移（常见于大体积 MKV 尾部），按需拉取完整 Cues（最高支持 8MB 蓝光索引）
     if (cues.length === 0) {
       const cuesSeek = seekEntries.find((s) => s.id === EBML_ID.Cues)
       if (cuesSeek && cuesSeek.fileOffset > 0 && cuesSeek.fileOffset < this.totalBytes) {
         try {
-          const cuesEnd = Math.min(this.totalBytes - 1, cuesSeek.fileOffset + 2 * 1024 * 1024 - 1)
+          const initialCuesLen = 2 * 1024 * 1024
+          const cuesEnd = Math.min(this.totalBytes - 1, cuesSeek.fileOffset + initialCuesLen - 1)
           const cuesRes = await this.fetchRange(cuesSeek.fileOffset, cuesEnd, opts.signal)
-          cues = parseCues(cuesRes.data, this.timecodeScale, this.segmentDataOffset, videoTrackNum)
+          let cuesBytes = cuesRes.data
+          const cuesRoot = readElementHeader(cuesBytes, 0)
+          if (
+            cuesRoot &&
+            cuesRoot.id === EBML_ID.Cues &&
+            !cuesRoot.isUnknown &&
+            cuesRoot.endOffset > cuesBytes.byteLength &&
+            cuesRoot.endOffset <= 8 * 1024 * 1024
+          ) {
+            const fullEnd = Math.min(this.totalBytes - 1, cuesSeek.fileOffset + cuesRoot.endOffset - 1)
+            const restStart = cuesSeek.fileOffset + cuesBytes.byteLength
+            if (fullEnd >= restStart) {
+              const restRes = await this.fetchRange(restStart, fullEnd, opts.signal)
+              cuesBytes = concatBytes(cuesBytes, restRes.data)
+            }
+          }
+          cues = parseCues(cuesBytes, this.timecodeScale, this.segmentDataOffset, videoTrackNum)
         } catch {
           // Cues 拉取失败不影响正常顺序播放，仅降级为线性估算 Seek
         }
@@ -2055,12 +2197,21 @@ export class StreamMkvRemuxer {
   private handleSeeking(): void {
     if (this.disposed || !this.videoEl) return
     const targetTime = this.videoEl.currentTime
+    if (
+      this.internalSnapTargetSec !== null &&
+      Math.abs(targetTime - this.internalSnapTargetSec) < 0.25
+    ) {
+      this.internalSnapTargetSec = null
+      this.wakePump()
+      return
+    }
+    this.internalSnapTargetSec = null
     if (this.isTimeBuffered(targetTime)) {
       this.wakePump()
       return
     }
 
-    // 中止当前分块拉取，递增 generation 并通过 seekChain 串行化 abort + 重启泵循环
+    // 中止当前分块拉取，递增 generation 并通过 seekChain 串行化 abort + 清理远端旧缓冲 + 重启泵循环
     const seekGen = ++this.pumpGeneration
     if (this.activeAbort) {
       this.activeAbort.abort()
@@ -2082,6 +2233,22 @@ export class StreamMkvRemuxer {
               // 忽略 abort 状态竞态
             }
           }
+          // 清理与新目标时间相距甚远的旧缓冲区间，防止 QuotaExceededError 与残留区间干扰 buffered 展示
+          try {
+            const buffered = sb.buffered
+            if (buffered && buffered.length > 0 && typeof sb.remove === 'function') {
+              for (let i = buffered.length - 1; i >= 0; i--) {
+                if (this.disposed || seekGen !== this.pumpGeneration) return
+                const rStart = buffered.start(i)
+                const rEnd = buffered.end(i)
+                if (rEnd < targetTime - 30 || rStart > targetTime + 60) {
+                  await this.removeFromBuffer(sb, rStart, rEnd, seekGen)
+                }
+              }
+            }
+          } catch {
+            // 忽略缓冲清理竞态
+          }
         }
         if (this.disposed || seekGen !== this.pumpGeneration) return
         const hitCue = Boolean(lookupCueOffset(this.cues, targetTime))
@@ -2093,6 +2260,18 @@ export class StreamMkvRemuxer {
         void this.startPumpLoop(seekGen)
       })
       .catch(() => undefined)
+  }
+
+  private setVideoCurrentTimeInternal(nextSec: number): boolean {
+    if (!this.videoEl) return false
+    this.internalSnapTargetSec = nextSec
+    try {
+      this.videoEl.currentTime = nextSec
+      return true
+    } catch {
+      this.internalSnapTargetSec = null
+      return false
+    }
   }
 
   private isTimeBuffered(timeSec: number): boolean {
@@ -2118,6 +2297,143 @@ export class StreamMkvRemuxer {
     return 0
   }
 
+  /**
+   * 检查 video.currentTime 是否正好停在已缓冲区间前方的微小缝隙中（例如 B 帧 PTS 偏移 80ms 或关键帧落在目标后 1–3s），
+   * 若存在则立即对齐 currentTime 进入已缓冲区间，解除浏览器 MSE 永久 waiting 卡死。
+   */
+  private snapVideoToBufferedAhead(maxForwardGapSec = 15): boolean {
+    if (!this.videoEl) return false
+    const cur = this.videoEl.currentTime
+    if (this.isTimeBuffered(cur)) return true
+    const buf = this.videoEl.buffered
+    let bestStart = Number.POSITIVE_INFINITY
+    let bestEnd = 0
+    for (let i = 0; i < buf.length; i++) {
+      const rStart = buf.start(i)
+      const rEnd = buf.end(i)
+      if (rStart > cur && rStart <= cur + maxForwardGapSec && rEnd > rStart + 0.02) {
+        if (rStart < bestStart) {
+          bestStart = rStart
+          bestEnd = rEnd
+        }
+      }
+    }
+    if (Number.isFinite(bestStart)) {
+      const snapped = Math.min(bestEnd - 0.005, bestStart + 0.005)
+      if (snapped > cur) {
+        return this.setVideoCurrentTimeInternal(snapped)
+      }
+    }
+    return false
+  }
+
+  /**
+   * 无 Cues 或稀疏索引 Seek 首次落点偏差较大时（如 VBR 导致偏早/偏晚超过 15 秒），
+   * 用最多 6 次轻量二分/割线探测快速收敛到目标时间前 0~12s，避免顺序下载数百 MB 空转。
+   */
+  private async convergeSeekByteOffset(
+    targetTimeSec: number,
+    initialByteOffset: number,
+    initialTimeSec: number,
+    generation: number,
+  ): Promise<number | null> {
+    const dataStart =
+      this.firstClusterOffset >= this.segmentDataOffset
+        ? this.firstClusterOffset
+        : this.segmentDataOffset
+    if (this.totalBytes <= dataStart + 512 * 1024) return null
+
+    let probeBytes = Math.min(512 * 1024, Math.max(128 * 1024, Math.floor(this.chunkSizeBytes / 2)))
+    const maxProbeBytes = Math.max(probeBytes, 2 * 1024 * 1024)
+    let loByte = initialTimeSec < targetTimeSec ? initialByteOffset : dataStart
+    let loTime = initialTimeSec < targetTimeSec ? initialTimeSec : 0
+    let hiByte = initialTimeSec > targetTimeSec ? initialByteOffset : this.totalBytes
+    let hiTime = initialTimeSec > targetTimeSec ? initialTimeSec : Math.max(this.durationSec, targetTimeSec + 60)
+
+    let bestByte = initialTimeSec <= targetTimeSec ? initialByteOffset : -1
+    let bestTime = initialTimeSec <= targetTimeSec ? initialTimeSec : -1
+
+    for (let iter = 0; iter < 6; iter++) {
+      if (this.disposed || generation !== this.pumpGeneration) return null
+      if (hiByte - loByte <= probeBytes) break
+
+      // 割线插值为主，向区间中点温和阻尼防止极端 VBR 震荡
+      let frac = 0.5
+      if (hiTime > loTime + 1) {
+        const secantFrac = (targetTimeSec - loTime) / (hiTime - loTime)
+        frac = Math.max(0.15, Math.min(0.85, secantFrac))
+      }
+      const midByte = Math.floor(loByte + (hiByte - loByte) * frac)
+      // 严格限制探测上界不超过 hiByte - 1，防止 clusterAbsByte 反向越界扩大搜索区间
+      const probeEnd = Math.min(hiByte - 1, this.totalBytes - 1, midByte + probeBytes - 1)
+      if (probeEnd <= midByte) break
+
+      const abortCtrl = new AbortController()
+      this.activeAbort = abortCtrl
+      let probeRes: { data: Uint8Array; totalBytes: number }
+      try {
+        probeRes = await this.fetchRange(midByte, probeEnd, abortCtrl.signal)
+      } catch {
+        return null
+      } finally {
+        if (this.activeAbort === abortCtrl) {
+          this.activeAbort = null
+        }
+      }
+      if (this.disposed || generation !== this.pumpGeneration) return null
+
+      const clusterRel = findNextClusterOffset(probeRes.data, 0)
+      if (clusterRel < 0) {
+        // 4K 高码率单个 Cluster 可能大于 512KB：适度放大一次探测窗口，若仍未命中则安全终止收敛，绝不盲目折半丢弃上半区间
+        if (probeBytes < maxProbeBytes) {
+          probeBytes = Math.min(maxProbeBytes, probeBytes * 2)
+          continue
+        }
+        break
+      }
+      const parsed = parseClusterFrames(probeRes.data.subarray(clusterRel), {
+        timecodeScale: this.timecodeScale,
+        clusterBaseTimecode: 0,
+      })
+      const clusterAbsByte = midByte + clusterRel
+      // 若 Cluster 恰好落在窗口末尾导致 Timecode 与帧均被截断（返回 0 且不在片头），视为本次探测无效并安全退出
+      if (parsed.frames.length === 0 && parsed.lastClusterTimecode === 0 && clusterAbsByte > dataStart + 64 * 1024) {
+        break
+      }
+      const probedSec =
+        parsed.frames.length > 0
+          ? parsed.frames[0].timestampMs / 1000
+          : (parsed.lastClusterTimecode * this.timecodeScale) / 1_000_000_000
+
+      if (!Number.isFinite(probedSec) || probedSec < 0) {
+        break
+      }
+
+      if (probedSec <= targetTimeSec) {
+        if (clusterAbsByte <= loByte) break
+        loByte = clusterAbsByte
+        loTime = probedSec
+        if (probedSec > bestTime) {
+          bestByte = clusterAbsByte
+          bestTime = probedSec
+        }
+        if (targetTimeSec - probedSec <= 12) {
+          return clusterAbsByte
+        }
+      } else {
+        if (clusterAbsByte >= hiByte) break
+        hiByte = clusterAbsByte
+        hiTime = probedSec
+        if (probedSec - targetTimeSec <= 3 && bestByte < 0) {
+          bestByte = clusterAbsByte
+          bestTime = probedSec
+        }
+      }
+    }
+
+    return bestByte >= dataStart ? bestByte : null
+  }
+
   private wakePump(): void {
     if (this.resumeResolver) {
       const fn = this.resumeResolver
@@ -2136,19 +2452,65 @@ export class StreamMkvRemuxer {
     if (this.pumpRunning && generation !== this.pumpGeneration) return
     this.pumpRunning = true
 
+    const MAX_UNBUFFERED_SEEK_BYTES = 48 * 1024 * 1024
+
     let leftover = new Uint8Array(0)
+    let pendingVideoTail: MkvFrame[] = []
     let lastClusterTimecode = 0
     let needClusterResync = this.pendingClusterResync
     let needKeyframeSync = this.pendingKeyframeSync
-    const seekWasLinear = this.pendingClusterResync
-    const seekTargetSec = this.pendingSeekTargetSec
+    let seekConverged = !this.pendingClusterResync
+    let seekTargetSec = this.pendingSeekTargetSec
+    let unbufferedFetchedBytes = 0
+    let appendedSpanStartSec: number | null = null
+    let appendedSpanEndSec: number | null = null
     this.pendingClusterResync = false
     this.pendingKeyframeSync = false
     this.pendingSeekTargetSec = null
 
+    const appendVideoFrames = async (framesToAppend: MkvFrame[]): Promise<void> => {
+      if (!this.videoTrack || !this.videoSb || framesToAppend.length === 0) return
+      const defaultVideoDur = this.videoTrack.defaultDurationNs
+        ? Math.max(1, Math.round(this.videoTrack.defaultDurationNs / 1_000_000))
+        : 40
+      const minPtsMs = framesToAppend.reduce(
+        (m, f) => Math.min(m, f.timestampMs),
+        Number.POSITIVE_INFINITY,
+      )
+      // 若与上一分片 DTS 连续（跨分块未发生 Seek 跳变），精准衔接上一分片真实 endDtsMs，杜绝 MSE 断层
+      const chainToleranceMs = Math.max(defaultVideoDur * 10, 500)
+      const useChainedDts =
+        this.nextVideoDtsMs !== null && Math.abs(minPtsMs - this.nextVideoDtsMs) <= chainToleranceMs
+      const baseDts = useChainedDts ? this.nextVideoDtsMs! : undefined
+      const segMeta = buildFmp4MediaSegmentWithMeta(framesToAppend, {
+        sequenceNumber: this.videoSeq++,
+        trackId: this.videoTrack.trackNumber,
+        defaultSampleDuration: defaultVideoDur,
+        baseMediaDecodeTime: baseDts,
+      })
+      this.nextVideoDtsMs = segMeta.endDtsMs
+      await this.appendToBuffer(this.videoSb, segMeta.data, generation)
+      if (generation !== this.pumpGeneration || this.disposed) return
+
+      const segStartSec = segMeta.minPtsMs / 1000
+      const segEndSec = Math.max(segMeta.maxPtsMs, segMeta.endDtsMs) / 1000
+      if (appendedSpanStartSec === null || segStartSec < appendedSpanStartSec) {
+        appendedSpanStartSec = segStartSec
+      }
+      if (appendedSpanEndSec === null || segEndSec > appendedSpanEndSec) {
+        appendedSpanEndSec = segEndSec
+      }
+    }
+
     try {
       while (!this.disposed && generation === this.pumpGeneration) {
         if (this.totalBytes > 0 && this.currentByteOffset >= this.totalBytes) {
+          if (pendingVideoTail.length > 0) {
+            const flushFrames = pendingVideoTail
+            pendingVideoTail = []
+            await appendVideoFrames(flushFrames)
+            if (generation !== this.pumpGeneration || this.disposed) break
+          }
           if (this.mediaSource && this.mediaSource.readyState === 'open') {
             try {
               this.mediaSource.endOfStream()
@@ -2159,8 +2521,33 @@ export class StreamMkvRemuxer {
           break
         }
 
-        // 背压控制：已缓冲超前超过阈值时暂停拉取
-        if (this.getBufferedAheadSec() >= this.maxBufferAheadSec) {
+        // 背压控制：
+        // 1) 当 currentTime 已在已缓冲区间内且超前 >= maxBufferAheadSec 时正常休眠等待播放推进；
+        // 2) 若累计已向 MSE 写入超过 1.5x maxBufferAheadSec 但 currentTime 仍停在未缓冲间隙（包括片头非 0 PTS 或 Seek 落点偏差），
+        //    绝不进入 waitForResume() 死锁，而是立即尝试对齐邻近缓冲，仍无法命中则安全回退服务端 HLS。
+        const curTime = this.videoEl?.currentTime ?? 0
+        const bufferedAhead = this.getBufferedAheadSec()
+        if (bufferedAhead >= this.maxBufferAheadSec) {
+          await this.waitForResume()
+          continue
+        }
+        const appendedAhead =
+          appendedSpanEndSec !== null && appendedSpanStartSec !== null && appendedSpanEndSec > curTime
+            ? Math.min(appendedSpanEndSec - curTime, appendedSpanEndSec - appendedSpanStartSec)
+            : 0
+        if (appendedAhead >= this.maxBufferAheadSec * 1.5) {
+          if (this.videoEl && !this.isTimeBuffered(curTime)) {
+            if (this.snapVideoToBufferedAhead(30)) {
+              seekTargetSec = null
+              unbufferedFetchedBytes = 0
+              await this.waitForResume()
+              continue
+            }
+            throw new StreamMkvFallbackError(
+              'invalid_mkv',
+              'MKV 已缓冲片段未能覆盖当前播放位置，已自动回退服务端 HLS',
+            )
+          }
           await this.waitForResume()
           continue
         }
@@ -2196,6 +2583,13 @@ export class StreamMkvRemuxer {
         if (chunkRes.data.byteLength === 0) break
 
         this.currentByteOffset = start + chunkRes.data.byteLength
+        const atEof = this.totalBytes > 0 && this.currentByteOffset >= this.totalBytes
+
+        if (this.videoEl && !this.isTimeBuffered(this.videoEl.currentTime)) {
+          unbufferedFetchedBytes += chunkRes.data.byteLength
+        } else {
+          unbufferedFetchedBytes = 0
+        }
 
         let combined = leftover.byteLength > 0 ? concatBytes(leftover, chunkRes.data) : chunkRes.data
 
@@ -2203,6 +2597,12 @@ export class StreamMkvRemuxer {
         if (needClusterResync) {
           const clusterOffset = findNextClusterOffset(combined, 0)
           if (clusterOffset < 0) {
+            if (unbufferedFetchedBytes > MAX_UNBUFFERED_SEEK_BYTES) {
+              throw new StreamMkvFallbackError(
+                'invalid_mkv',
+                'MKV Seek 后未能定位合法 Cluster，已安全回退服务端 HLS',
+              )
+            }
             // 保留尾部 16 字节防止 4 字节 Cluster 同步头跨分块截断
             leftover =
               combined.byteLength > 16 ? combined.slice(combined.byteLength - 16) : combined.slice()
@@ -2217,6 +2617,37 @@ export class StreamMkvRemuxer {
           clusterBaseTimecode: lastClusterTimecode,
         })
         lastClusterTimecode = parsed.lastClusterTimecode
+
+        // 无 Cues 线性 Seek（或稀疏索引）若首次落点偏离目标超过 15s，执行轻量二分探测而非顺序吞掉数百 MB
+        if (
+          !seekConverged &&
+          seekTargetSec !== null &&
+          parsed.frames.length > 0 &&
+          this.totalBytes > this.chunkSizeBytes * 2
+        ) {
+          const firstSec = parsed.frames[0].timestampMs / 1000
+          seekConverged = true
+          if (firstSec < seekTargetSec - 15 || firstSec > seekTargetSec + 10) {
+            const betterByte = await this.convergeSeekByteOffset(
+              seekTargetSec,
+              start,
+              firstSec,
+              generation,
+            )
+            if (generation !== this.pumpGeneration || this.disposed) break
+            if (betterByte !== null && Math.abs(betterByte - start) > 64 * 1024) {
+              this.currentByteOffset = betterByte
+              leftover = new Uint8Array(0)
+              pendingVideoTail = []
+              needClusterResync = false
+              needKeyframeSync = true
+              this.nextVideoDtsMs = null
+              appendedSpanStartSec = null
+              appendedSpanEndSec = null
+              continue
+            }
+          }
+        }
 
         // 处理跨分块未收齐的尾部字节（支持高达 32MB 的 4K UHD Remux 大关键帧拼接；超限精确对齐跳过或抛错回退 HLS，严禁原地清空停在帧中间）
         const remainingLen = combined.byteLength - parsed.consumedBytes
@@ -2282,59 +2713,41 @@ export class StreamMkvRemuxer {
             ? parsed.frames.filter((f) => f.trackNumber === this.audioTrack!.trackNumber)
             : []
 
+          if (pendingVideoTail.length > 0 && vFrames.length > 0) {
+            vFrames = pendingVideoTail.concat(vFrames)
+            pendingVideoTail = []
+          }
+
+          let syncedKeyframeSec: number | null = null
+
           // Seek 后精确对齐首个视频关键帧与音频时间戳偏移，防止黑屏/花屏与音画失步
           if (needKeyframeSync && this.videoTrack) {
             const kfIdx = vFrames.findIndex((f) => f.isKeyframe)
             if (kfIdx < 0) {
+              if (unbufferedFetchedBytes > MAX_UNBUFFERED_SEEK_BYTES) {
+                throw new StreamMkvFallbackError(
+                  'invalid_mkv',
+                  'MKV Seek 后未能找到视频关键帧，已安全回退服务端 HLS',
+                )
+              }
               continue
             }
             vFrames = vFrames.slice(kfIdx)
             const syncTimestampMs = vFrames[0].timestampMs
+            syncedKeyframeSec = syncTimestampMs / 1000
             aFrames = aFrames.filter((f) => f.timestampMs >= syncTimestampMs - 50)
             needKeyframeSync = false
-
-            // 无 Cues 线性 Seek 若落点略晚于目标时间，主动对齐 video.currentTime 至真实关键帧时间避免卡死在未缓冲间隙
-            if (
-              seekWasLinear &&
-              this.videoEl &&
-              seekTargetSec !== null &&
-              syncTimestampMs / 1000 > seekTargetSec + 0.5
-            ) {
-              try {
-                this.videoEl.currentTime = syncTimestampMs / 1000
-              } catch {
-                // 忽略测试环境只读 currentTime
-              }
-            }
           }
 
-          if (this.videoTrack && this.videoSb && vFrames.length > 0) {
-            const defaultVideoDur = this.videoTrack.defaultDurationNs
-              ? Math.max(1, Math.round(this.videoTrack.defaultDurationNs / 1_000_000))
-              : 40
-            const minPtsMs = vFrames.reduce(
-              (m, f) => Math.min(m, f.timestampMs),
-              Number.POSITIVE_INFINITY,
-            )
-            // 若与上一分片 DTS 连续（跨分块未发生 Seek 跳变），衔接 baseMediaDecodeTime 避免 B 帧跨分块 DTS 倒退
-            const useChainedDts =
-              this.nextVideoDtsMs !== null &&
-              Math.abs(minPtsMs - this.nextVideoDtsMs) <= defaultVideoDur * 6
-            const baseDts = useChainedDts ? this.nextVideoDtsMs! : undefined
-            const seg = buildFmp4MediaSegment(vFrames, {
-              sequenceNumber: this.videoSeq++,
-              trackId: this.videoTrack.trackNumber,
-              defaultSampleDuration: defaultVideoDur,
-              baseMediaDecodeTime: baseDts,
-            })
-            const sortedPts = vFrames.map((f) => Math.round(f.timestampMs)).sort((a, b) => a - b)
-            const segStartDts = baseDts ?? sortedPts[0]
-            const segSpan =
-              sortedPts.length > 1
-                ? Math.max(defaultVideoDur * (sortedPts.length - 1), sortedPts[sortedPts.length - 1] - sortedPts[0])
-                : 0
-            this.nextVideoDtsMs = segStartDts + segSpan + defaultVideoDur
-            await this.appendToBuffer(this.videoSb, seg, generation)
+          // 非 EOF 时保留未闭合的末尾 B 帧重排窗口至下一分块拼接，彻底消除跨块 B 帧劈裂造成的 MSE 断层
+          if (!atEof && vFrames.length > 0) {
+            const split = splitCompleteReorderPrefix(vFrames)
+            vFrames = split.ready
+            pendingVideoTail = split.tail
+          }
+
+          if (vFrames.length > 0) {
+            await appendVideoFrames(vFrames)
             if (generation !== this.pumpGeneration || this.disposed) break
           }
 
@@ -2347,6 +2760,45 @@ export class StreamMkvRemuxer {
                 : 21,
             })
             await this.appendToBuffer(this.audioSb, seg, generation)
+            if (generation !== this.pumpGeneration || this.disposed) break
+          }
+
+          // Seek 或首次起播后统一检查真实 buffered 范围：只要缓冲起点略晚于 currentTime（如片头非 0 PTS 或 50ms~15s 关键帧/B帧偏移），立即对齐解除卡缓冲
+          if (this.videoEl) {
+            if (seekTargetSec !== null) {
+              if (this.isTimeBuffered(this.videoEl.currentTime)) {
+                seekTargetSec = null
+                unbufferedFetchedBytes = 0
+              } else if (this.snapVideoToBufferedAhead(15)) {
+                seekTargetSec = null
+                unbufferedFetchedBytes = 0
+              } else if (
+                syncedKeyframeSec !== null &&
+                syncedKeyframeSec > seekTargetSec + 0.05 &&
+                syncedKeyframeSec <= seekTargetSec + 15
+              ) {
+                this.setVideoCurrentTimeInternal(syncedKeyframeSec)
+                seekTargetSec = null
+                unbufferedFetchedBytes = 0
+              }
+            } else if (this.videoEl.currentTime === 0 && !this.isTimeBuffered(0)) {
+              if (this.snapVideoToBufferedAhead(15)) {
+                unbufferedFetchedBytes = 0
+              }
+            }
+          }
+        }
+
+        // 兜底防失控：累计拉取超过 48MB 仍未覆盖当前播放时间时尝试对齐邻近缓冲或安全回退服务端 HLS，绝不空转下载数百 MB
+        if (unbufferedFetchedBytes > MAX_UNBUFFERED_SEEK_BYTES && this.videoEl) {
+          if (this.snapVideoToBufferedAhead(30)) {
+            seekTargetSec = null
+            unbufferedFetchedBytes = 0
+          } else {
+            throw new StreamMkvFallbackError(
+              'invalid_mkv',
+              'MKV Seek 缓冲未能在安全流量内命中目标位置，已自动回退服务端 HLS',
+            )
           }
         }
 

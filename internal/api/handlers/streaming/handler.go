@@ -83,6 +83,7 @@ type Handler struct {
 	httpClient           *http.Client
 	customProxyClient    bool
 	allowTestLocalPaths  bool
+	asyncSubtitleWait    time.Duration
 	probeGroup           singleflight.Group
 	probeFunc            func(ctx context.Context, targetURL string) (*scanner.ProbeResult, error)
 	auth                 AuthFuncs
@@ -1263,8 +1264,27 @@ func (h *Handler) handleSubtitle(w http.ResponseWriter, r *http.Request) {
 			extractExt = foundStream.Codec
 		}
 		allowLoopback := h.isAllowedStrmLoopback(mediaPath)
-		extractedPath, err := h.extractor.ExtractSubtitleWithOptions(r.Context(), mediaPath, extractHeaders, allowLoopback, itemID, sourceID, foundStream.StreamIndex, extractExt)
+		asyncParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("async")))
+		var extractedPath string
+		if asyncParam == "1" || asyncParam == "true" {
+			var pending bool
+			extractedPath, pending, err = h.extractor.ExtractSubtitleAsync(
+				r.Context(), mediaPath, extractHeaders, allowLoopback,
+				itemID, sourceID, foundStream.StreamIndex, extractExt, h.asyncSubtitleWait,
+			)
+			if pending {
+				w.Header().Set("Retry-After", "2")
+				w.Header().Set("Cache-Control", "no-store")
+				httpx.JSON(w, http.StatusAccepted, map[string]string{"status": "extracting"})
+				return
+			}
+		} else {
+			extractedPath, err = h.extractor.ExtractSubtitleWithOptions(r.Context(), mediaPath, extractHeaders, allowLoopback, itemID, sourceID, foundStream.StreamIndex, extractExt)
+		}
 		if err != nil {
+			if r.Context().Err() != nil && errors.Is(err, r.Context().Err()) {
+				return
+			}
 			if errors.Is(err, os.ErrPermission) {
 				logAndWritePermissionDenied(w, mediaPath, err)
 				return

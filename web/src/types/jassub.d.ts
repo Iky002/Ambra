@@ -17,16 +17,22 @@ declare module 'jassub' {
     maxRenderHeight?: number
     dropAllAnimations?: boolean
     offscreenRender?: boolean
+    onDemandRender?: boolean
+    targetFps?: number
+    timeOffset?: number
   }
 
-  export default class JASSUB {
+  export default class JASSUB extends EventTarget {
     constructor(options: JassubOptions)
-    ready: Promise<void>
+    ready?: Promise<void>
+    _loaded?: Promise<void>
+    timeOffset?: number
     setTrackByUrl(url: string): void
     setTrack(content: string): void
     freeTrack(): void
     setVideo(video: HTMLVideoElement): void
-    resize(force?: boolean, width?: number, height?: number, top?: number, left?: number): void
+    setCurrentTime?(isPaused?: boolean, currentTime?: number, rate?: number): void
+    resize(width?: number, height?: number, top?: number, left?: number, force?: boolean): void
     destroy(): Promise<void> | void
   }
 }

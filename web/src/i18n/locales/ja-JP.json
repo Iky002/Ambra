@@ -1803,6 +1803,7 @@
   "playerUi.statFontsMountedCount": "{{count}} 個ロード済",
   "playerUi.statPlayMode": "再生モード",
   "playerUi.statSubtitleEngine": "字幕エンジン",
+  "playerUi.statSubtitleExtracting": "字幕をバックグラウンドで抽出中（大容量ファイルは数十秒かかる場合があります）…",
   "playerUi.statSubtitleErrorPrefix": "字幕エラー: {{error}}",
   "playerUi.statSubtitleNone": "オフ",
   "playerUi.statSubtitleOffset": "字幕タイミング補正",
