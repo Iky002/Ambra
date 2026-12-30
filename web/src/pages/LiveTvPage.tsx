@@ -1945,7 +1945,7 @@ export function LiveTvPage() {
               </h2>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
               {listingProviders.length > 0 && (
                 <select
                   aria-label={t('liveTvUi.selectListingProviderAria')}
@@ -1955,7 +1955,7 @@ export function LiveTvPage() {
                     setDraftMappings({})
                     setMappingPage(1)
                   }}
-                  className="rounded-xl border border-white/10 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400/50"
+                  className="h-8 max-w-full rounded-xl border border-white/10 bg-zinc-900 px-3 text-xs text-zinc-100 outline-none focus:border-amber-400/50 sm:max-w-xs"
                 >
                   {listingProviders.map((prov, idx) => (
                     <option key={prov.Id || idx} value={prov.Id || ''}>
@@ -1970,9 +1970,9 @@ export function LiveTvPage() {
                   setDraftMappings({})
                   void refetchMappings()
                 }}
-                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-xs text-zinc-300 hover:border-amber-400/40 hover:text-amber-300"
+                className="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border border-white/10 bg-white/[0.04] px-3 text-xs text-zinc-300 hover:border-amber-400/40 hover:text-amber-300"
               >
-                <RefreshCw className="h-3 w-3" />
+                <RefreshCw className="h-3 w-3 shrink-0" />
                 <span>{t('common.refresh')}</span>
               </button>
             </div>

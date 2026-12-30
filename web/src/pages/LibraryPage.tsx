@@ -857,7 +857,7 @@ export function LibraryPage() {
       {advancedOpen && (
         <div
           data-testid="advanced-filters-panel"
-          className="grid grid-cols-1 gap-3 rounded-2xl border border-amber-500/20 bg-zinc-950/75 p-4 backdrop-blur-md sm:grid-cols-2 lg:grid-cols-6"
+          className="grid grid-cols-1 gap-3 rounded-2xl border border-amber-500/20 bg-zinc-950/75 p-4 backdrop-blur-md sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-7"
         >
           <label className="space-y-1 text-xs">
             <span className="block text-[11px] font-medium text-zinc-400">
@@ -870,7 +870,7 @@ export function LibraryPage() {
                 setGenreFilter(e.target.value)
                 updateUrlParam('genre', e.target.value)
               }}
-              className="w-full rounded-xl border border-white/10 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400/50"
+              className="h-9 w-full rounded-xl border border-white/10 bg-zinc-900 px-3 text-xs text-zinc-100 outline-none focus:border-amber-400/50"
             >
               <option value="">{t('libraryUi.allGenres')}</option>
               {genreOptions.map((g) => (
@@ -892,7 +892,7 @@ export function LibraryPage() {
                 setYearFilter(e.target.value)
                 updateUrlParam('year', e.target.value)
               }}
-              className="w-full rounded-xl border border-white/10 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400/50"
+              className="h-9 w-full rounded-xl border border-white/10 bg-zinc-900 px-3 text-xs text-zinc-100 outline-none focus:border-amber-400/50"
             >
               <option value="">{t('libraryUi.allYears')}</option>
               {yearOptions.map((y) => (
@@ -914,7 +914,7 @@ export function LibraryPage() {
                 setResolutionFilter((e.target.value as '' | '4K' | 'HD') || '')
                 setPage(0)
               }}
-              className="w-full rounded-xl border border-white/10 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400/50"
+              className="h-9 w-full rounded-xl border border-white/10 bg-zinc-900 px-3 text-xs text-zinc-100 outline-none focus:border-amber-400/50"
             >
               <option value="">{t('libraryUi.allResolutions')}</option>
               <option value="4K">{t('libraryUi.res4kUhd')}</option>
@@ -933,7 +933,7 @@ export function LibraryPage() {
                 setVideoCodecFilter(e.target.value)
                 setPage(0)
               }}
-              className="w-full rounded-xl border border-white/10 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400/50"
+              className="h-9 w-full rounded-xl border border-white/10 bg-zinc-900 px-3 text-xs text-zinc-100 outline-none focus:border-amber-400/50"
             >
               <option value="">{t('libraryUi.allCodecs')}</option>
               {codecOptions.map((codec) => (
@@ -955,7 +955,7 @@ export function LibraryPage() {
                 setMinRatingFilter(e.target.value)
                 setPage(0)
               }}
-              className="w-full rounded-xl border border-white/10 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400/50"
+              className="h-9 w-full rounded-xl border border-white/10 bg-zinc-900 px-3 text-xs text-zinc-100 outline-none focus:border-amber-400/50"
             >
               <option value="">{t('libraryUi.anyRating')}</option>
               <option value="9">{t('libraryUi.minRatingOption', { score: '9.0' })}</option>
@@ -965,7 +965,7 @@ export function LibraryPage() {
             </select>
           </label>
 
-          <div className="flex items-end gap-2">
+          <div className="flex items-end gap-2 xl:col-span-2">
             <button
               type="button"
               data-testid="filter-hdr-toggle"
@@ -974,13 +974,13 @@ export function LibraryPage() {
                 setHdrOnly((v) => !v)
                 setPage(0)
               }}
-              className={`flex flex-1 items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
+              className={`flex h-9 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 text-xs font-semibold transition-colors ${
                 hdrOnly
                   ? 'border-amber-400/60 bg-amber-500/20 text-amber-300'
                   : 'border-white/10 bg-zinc-900 text-zinc-300 hover:bg-white/8'
               }`}
             >
-              <Sparkles className="h-3.5 w-3.5" />
+              <Sparkles className="h-3.5 w-3.5 shrink-0" />
               <span>HDR</span>
             </button>
 
@@ -992,13 +992,13 @@ export function LibraryPage() {
                 setLikedOnly((v) => !v)
                 setPage(0)
               }}
-              className={`flex flex-1 items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
+              className={`flex h-9 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 text-xs font-semibold transition-colors ${
                 likedOnly
                   ? 'border-rose-400/60 bg-rose-500/20 text-rose-300'
                   : 'border-white/10 bg-zinc-900 text-zinc-300 hover:bg-white/8'
               }`}
             >
-              <Heart className={`h-3.5 w-3.5 ${likedOnly ? 'fill-current' : ''}`} />
+              <Heart className={`h-3.5 w-3.5 shrink-0 ${likedOnly ? 'fill-current' : ''}`} />
               <span>{t('libraryUi.likedOnly')}</span>
             </button>
           </div>

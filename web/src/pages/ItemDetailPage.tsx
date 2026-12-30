@@ -1666,135 +1666,155 @@ export function ItemDetailPage() {
 
               {/* 多版本、音轨、字幕选择器 */}
               {!isSeries && !isMusicAlbum && !isMusicArtist && !isAudio && mediaSources.length > 0 && (
-                <div className="grid gap-3 rounded-2xl border border-white/10 bg-zinc-950/70 p-4 backdrop-blur-md sm:grid-cols-3">
-                  {mediaSources.length > 1 && (
-                    <label className="block space-y-1.5">
-                      <span className="flex items-center gap-1.5 text-xs font-medium text-zinc-400">
-                        <Layers className="h-3.5 w-3.5 text-amber-400" />
-                        {t('itemDetailUi.videoVersionLabel')}
+                <div
+                  data-testid="detail-track-selector"
+                  className="rounded-2xl border border-white/10 bg-zinc-950/70 p-4 backdrop-blur-md"
+                >
+                  <div
+                    className={`grid gap-3 ${
+                      mediaSources.length > 1 ? 'sm:grid-cols-3' : 'sm:grid-cols-2'
+                    }`}
+                  >
+                    {mediaSources.length > 1 && (
+                      <label className="block min-w-0 space-y-1.5">
+                        <span className="flex items-center gap-1.5 whitespace-nowrap text-xs font-medium text-zinc-400">
+                          <Layers className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                          <span className="truncate" title={t('itemDetailUi.videoVersionLabel')}>
+                            {t('itemDetailUi.videoVersionLabel')}
+                          </span>
+                        </span>
+                        <select
+                          value={activeSource?.Id || ''}
+                          onChange={(e) => {
+                            const next = mediaSources.find((s) => s.Id === e.target.value)
+                            const prefs = loadPlaybackPrefs(userId)
+                            const nextStreams = next?.MediaStreams || []
+                            const nextAudioStreams = nextStreams.filter((s) => s.Type === 'Audio')
+                            const pickedAudioIdx = next
+                              ? pickPreferredAudioIndex(
+                                  nextAudioStreams,
+                                  prefs.preferredAudioLang,
+                                  next.DefaultAudioStreamIndex,
+                                  locale,
+                                )
+                              : undefined
+                            const pickedAudioStream =
+                              nextAudioStreams.find((s) => s.Index === pickedAudioIdx) ||
+                              nextAudioStreams[0]
+                            setSelectedSourceId(e.target.value)
+                            setUserExplicitlyDisabledSub(false)
+                            setSelectedAudioIdx(pickedAudioIdx)
+                            setSelectedSubIdx(
+                              next
+                                ? pickPreferredSubtitleIndex(
+                                    nextStreams.filter((s) => s.Type === 'Subtitle'),
+                                    prefs.preferredSubtitleLang,
+                                    next.DefaultSubtitleStreamIndex,
+                                    locale,
+                                    prefs.subtitleMode,
+                                    pickedAudioStream,
+                                  )
+                                : undefined,
+                            )
+                          }}
+                          className="h-9 w-full rounded-xl border border-white/10 bg-zinc-900 px-3 text-xs text-zinc-100 outline-none focus:border-amber-400/50"
+                        >
+                          {mediaSources.map((src) => (
+                            <option key={src.Id} value={src.Id}>
+                              {src.Name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+
+                    <label className="block min-w-0 space-y-1.5">
+                      <span className="flex items-center gap-1.5 whitespace-nowrap text-xs font-medium text-zinc-400">
+                        <Volume2 className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                        <span
+                          className="truncate"
+                          title={`${t('detail.audioTrack')} (${audioStreams.length})`}
+                        >
+                          {t('detail.audioTrack')} ({audioStreams.length})
+                        </span>
                       </span>
                       <select
-                        value={activeSource?.Id || ''}
-                        onChange={(e) => {
-                          const next = mediaSources.find((s) => s.Id === e.target.value)
-                          const prefs = loadPlaybackPrefs(userId)
-                          const nextStreams = next?.MediaStreams || []
-                          const nextAudioStreams = nextStreams.filter((s) => s.Type === 'Audio')
-                          const pickedAudioIdx = next
-                            ? pickPreferredAudioIndex(
-                                nextAudioStreams,
-                                prefs.preferredAudioLang,
-                                next.DefaultAudioStreamIndex,
-                                locale,
-                              )
-                            : undefined
-                          const pickedAudioStream =
-                            nextAudioStreams.find((s) => s.Index === pickedAudioIdx) ||
-                            nextAudioStreams[0]
-                          setSelectedSourceId(e.target.value)
-                          setUserExplicitlyDisabledSub(false)
-                          setSelectedAudioIdx(pickedAudioIdx)
-                          setSelectedSubIdx(
-                            next
-                              ? pickPreferredSubtitleIndex(
-                                  nextStreams.filter((s) => s.Type === 'Subtitle'),
-                                  prefs.preferredSubtitleLang,
-                                  next.DefaultSubtitleStreamIndex,
-                                  locale,
-                                  prefs.subtitleMode,
-                                  pickedAudioStream,
-                                )
-                              : undefined,
-                          )
-                        }}
-                        className="w-full rounded-xl border border-white/10 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400/50"
+                        value={selectedAudioIdx ?? ''}
+                        onChange={(e) =>
+                          setSelectedAudioIdx(e.target.value ? Number(e.target.value) : undefined)
+                        }
+                        className="h-9 w-full rounded-xl border border-white/10 bg-zinc-900 px-3 text-xs text-zinc-100 outline-none focus:border-amber-400/50"
                       >
-                        {mediaSources.map((src) => (
-                          <option key={src.Id} value={src.Id}>
-                            {src.Name}
+                        {audioStreams.length === 0 && (
+                          <option value="">{t('itemDetailUi.defaultAudioTrack')}</option>
+                        )}
+                        {audioStreams.map((a) => (
+                          <option key={a.Index} value={a.Index}>
+                            {getAudioLabel(a)}
                           </option>
                         ))}
                       </select>
                     </label>
-                  )}
 
-                  <label className="block space-y-1.5">
-                    <span className="flex items-center gap-1.5 text-xs font-medium text-zinc-400">
-                      <Volume2 className="h-3.5 w-3.5 text-amber-400" />
-                      {t('detail.audioTrack')} ({audioStreams.length})
-                    </span>
-                    <select
-                      value={selectedAudioIdx ?? ''}
-                      onChange={(e) =>
-                        setSelectedAudioIdx(e.target.value ? Number(e.target.value) : undefined)
-                      }
-                      className="w-full rounded-xl border border-white/10 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400/50"
-                    >
-                      {audioStreams.length === 0 && (
-                        <option value="">{t('itemDetailUi.defaultAudioTrack')}</option>
-                      )}
-                      {audioStreams.map((a) => (
-                        <option key={a.Index} value={a.Index}>
-                          {getAudioLabel(a)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  <div className="block space-y-1.5">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <label
-                        htmlFor="detail-subtitle-select"
-                        className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium text-zinc-400"
-                      >
+                    <label htmlFor="detail-subtitle-select" className="block min-w-0 space-y-1.5">
+                      <span className="flex items-center gap-1.5 whitespace-nowrap text-xs font-medium text-zinc-400">
                         <Subtitles className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-                        {t('detail.subtitleTrack')} ({subtitleStreams.length})
-                      </label>
-                      {isAdmin && (
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setRemoteSubModalOpen(true)}
-                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[11px] font-medium text-amber-300 transition-colors hover:border-amber-400/40 hover:bg-amber-500/15"
-                          >
-                            <ScanSearch className="h-3 w-3 shrink-0" />
-                            <span>{t('itemDetailUi.searchSubtitlesOnlineBtn')}</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSubError(null)
-                              setSubModalOpen(true)
-                            }}
-                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[11px] font-medium text-amber-300 transition-colors hover:border-amber-400/40 hover:bg-amber-500/15"
-                          >
-                            <Upload className="h-3 w-3 shrink-0" />
-                            <span>{t('detail.manageSubtitles')}</span>
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                    <select
-                      id="detail-subtitle-select"
-                      value={selectedSubIdx ?? -1}
-                      onChange={(e) => {
-                        const v = Number(e.target.value)
-                        setSelectedSubIdx(v === -1 ? undefined : v)
-                        setUserExplicitlyDisabledSub(v === -1)
-                      }}
-                      className="w-full rounded-xl border border-white/10 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400/50"
-                    >
-                      <option value={-1}>{t('detail.subtitleOff')}</option>
-                      {subtitleStreams.map((s) => {
-                        const meta = getSubtitleMeta(s)
-                        return (
-                          <option key={s.Index} value={s.Index}>
-                            {meta.displayLabel}
-                          </option>
-                        )
-                      })}
-                    </select>
+                        <span
+                          className="truncate"
+                          title={`${t('detail.subtitleTrack')} (${subtitleStreams.length})`}
+                        >
+                          {t('detail.subtitleTrack')} ({subtitleStreams.length})
+                        </span>
+                      </span>
+                      <select
+                        id="detail-subtitle-select"
+                        value={selectedSubIdx ?? -1}
+                        onChange={(e) => {
+                          const v = Number(e.target.value)
+                          setSelectedSubIdx(v === -1 ? undefined : v)
+                          setUserExplicitlyDisabledSub(v === -1)
+                        }}
+                        className="h-9 w-full rounded-xl border border-white/10 bg-zinc-900 px-3 text-xs text-zinc-100 outline-none focus:border-amber-400/50"
+                      >
+                        <option value={-1}>{t('detail.subtitleOff')}</option>
+                        {subtitleStreams.map((s) => {
+                          const meta = getSubtitleMeta(s)
+                          return (
+                            <option key={s.Index} value={s.Index}>
+                              {meta.displayLabel}
+                            </option>
+                          )
+                        })}
+                      </select>
+                    </label>
                   </div>
+
+                  {isAdmin && (
+                    <div
+                      data-testid="detail-subtitle-admin-actions"
+                      className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-white/8 pt-3"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setRemoteSubModalOpen(true)}
+                        className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-xs font-medium text-amber-300 transition-colors hover:border-amber-400/40 hover:bg-amber-500/15"
+                      >
+                        <ScanSearch className="h-3.5 w-3.5 shrink-0" />
+                        <span>{t('itemDetailUi.searchSubtitlesOnlineBtn')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSubError(null)
+                          setSubModalOpen(true)
+                        }}
+                        className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-xs font-medium text-amber-300 transition-colors hover:border-amber-400/40 hover:bg-amber-500/15"
+                      >
+                        <Upload className="h-3.5 w-3.5 shrink-0" />
+                        <span>{t('detail.manageSubtitles')}</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 

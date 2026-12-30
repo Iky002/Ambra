@@ -499,124 +499,126 @@ export function UsersTab() {
             return (
               <div
                 key={u.Id}
-                className={`rounded-2xl border p-4 transition-colors ${
+                className={`flex flex-col rounded-2xl border p-4 transition-colors ${
                   isDisabled
                     ? 'border-red-500/20 bg-red-500/[0.03]'
                     : 'border-white/8 bg-white/[0.03] hover:border-white/15'
                 }`}
               >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex min-w-0 items-center gap-3">
-                    <div
-                      className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-sm font-bold ring-1 ${
-                        isAdminUser
-                          ? 'bg-gradient-to-br from-amber-500/30 to-orange-500/20 text-amber-300 ring-amber-400/40'
-                          : 'bg-white/8 text-zinc-200 ring-white/15'
-                      }`}
-                    >
-                      {u.Name.slice(0, 1).toUpperCase()}
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <p className="truncate text-sm font-semibold text-zinc-100">{u.Name}</p>
-                        {isSelf && (
-                          <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
-                            {t('admin.users.selfBadge')}
-                          </span>
-                        )}
-                        {isAdminUser ? (
-                          <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 ring-1 ring-amber-500/30">
-                            <ShieldCheck className="h-3 w-3" />
-                            {t('admin.users.roleAdmin')}
-                          </span>
-                        ) : (
-                          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400">
-                            {t('admin.users.roleMember')}
-                          </span>
-                        )}
-                        {isDisabled && (
-                          <span className="inline-flex items-center gap-1 rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-red-300 ring-1 ring-red-500/30">
-                            <Ban className="h-3 w-3" />
-                            {t('admin.users.disabledBadge')}
-                          </span>
-                        )}
-                      </div>
-                      <p
-                        className="mt-1 text-xs text-zinc-400"
-                        title={formatDateTime(u.LastActivityDate || u.LastLoginDate)}
+                <div className="flex-1">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <div
+                        className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-sm font-bold ring-1 ${
+                          isAdminUser
+                            ? 'bg-gradient-to-br from-amber-500/30 to-orange-500/20 text-amber-300 ring-amber-400/40'
+                            : 'bg-white/8 text-zinc-200 ring-white/15'
+                        }`}
                       >
-                        {t('admin.users.lastActive', {
-                          time: formatRelativeTime(u.LastActivityDate || u.LastLoginDate),
-                        })}
-                      </p>
+                        {u.Name.slice(0, 1).toUpperCase()}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="truncate text-sm font-semibold text-zinc-100">{u.Name}</p>
+                          {isSelf && (
+                            <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
+                              {t('admin.users.selfBadge')}
+                            </span>
+                          )}
+                          {isAdminUser ? (
+                            <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 ring-1 ring-amber-500/30">
+                              <ShieldCheck className="h-3 w-3" />
+                              {t('admin.users.roleAdmin')}
+                            </span>
+                          ) : (
+                            <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400">
+                              {t('admin.users.roleMember')}
+                            </span>
+                          )}
+                          {isDisabled && (
+                            <span className="inline-flex items-center gap-1 rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-red-300 ring-1 ring-red-500/30">
+                              <Ban className="h-3 w-3" />
+                              {t('admin.users.disabledBadge')}
+                            </span>
+                          )}
+                        </div>
+                        <p
+                          className="mt-1 text-xs text-zinc-400"
+                          title={formatDateTime(u.LastActivityDate || u.LastLoginDate)}
+                        >
+                          {t('admin.users.lastActive', {
+                            time: formatRelativeTime(u.LastActivityDate || u.LastLoginDate),
+                          })}
+                        </p>
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                <div className="mt-3 flex flex-wrap gap-1.5 text-[11px] text-zinc-400">
-                  <span className="rounded-md bg-white/[0.04] px-2 py-0.5">
-                    {allFolders
-                      ? t('admin.users.libAll')
-                      : t('admin.users.libLimited', { count: folderCount })}
-                  </span>
-                  <span className="rounded-md bg-white/[0.04] px-2 py-0.5">
-                    {u.Policy?.IsAdministrator || u.Policy?.EnableVideoPlaybackTranscoding
-                      ? t('admin.users.transcodeAllow')
-                      : t('admin.users.transcodeDeny')}
-                  </span>
-                  <span className="rounded-md bg-white/[0.04] px-2 py-0.5">
-                    {Boolean(u.Policy?.IsAdministrator || u.Policy?.EnableContentDownloading)
-                      ? t('admin.users.downloadAllow')
-                      : t('admin.users.downloadDeny')}
-                  </span>
-                  <span className="rounded-md bg-white/[0.04] px-2 py-0.5">
-                    {isAdminUser || Boolean(u.Policy?.EnableContentDeletion)
-                      ? t('admin.users.deleteAllow')
-                      : t('admin.users.deleteDeny')}
-                  </span>
-                  {u.Policy?.MaxParentalRating !== undefined &&
-                    u.Policy?.MaxParentalRating !== null && (
-                      <span className="rounded-md bg-amber-500/10 px-2 py-0.5 text-amber-300 ring-1 ring-amber-500/20">
-                        {t('admin.users.ratingBadge', {
-                          rating: getParentalRatingLabel(u.Policy.MaxParentalRating) || '',
+                  <div className="mt-3 flex flex-wrap gap-1.5 text-[11px] text-zinc-400">
+                    <span className="rounded-md bg-white/[0.04] px-2 py-0.5">
+                      {allFolders
+                        ? t('admin.users.libAll')
+                        : t('admin.users.libLimited', { count: folderCount })}
+                    </span>
+                    <span className="rounded-md bg-white/[0.04] px-2 py-0.5">
+                      {u.Policy?.IsAdministrator || u.Policy?.EnableVideoPlaybackTranscoding
+                        ? t('admin.users.transcodeAllow')
+                        : t('admin.users.transcodeDeny')}
+                    </span>
+                    <span className="rounded-md bg-white/[0.04] px-2 py-0.5">
+                      {Boolean(u.Policy?.IsAdministrator || u.Policy?.EnableContentDownloading)
+                        ? t('admin.users.downloadAllow')
+                        : t('admin.users.downloadDeny')}
+                    </span>
+                    <span className="rounded-md bg-white/[0.04] px-2 py-0.5">
+                      {isAdminUser || Boolean(u.Policy?.EnableContentDeletion)
+                        ? t('admin.users.deleteAllow')
+                        : t('admin.users.deleteDeny')}
+                    </span>
+                    {u.Policy?.MaxParentalRating !== undefined &&
+                      u.Policy?.MaxParentalRating !== null && (
+                        <span className="rounded-md bg-amber-500/10 px-2 py-0.5 text-amber-300 ring-1 ring-amber-500/20">
+                          {t('admin.users.ratingBadge', {
+                            rating: getParentalRatingLabel(u.Policy.MaxParentalRating) || '',
+                          })}
+                        </span>
+                      )}
+                    {(u.Policy?.BlockUnratedItems?.length ?? 0) > 0 && (
+                      <span className="rounded-md bg-orange-500/10 px-2 py-0.5 text-orange-300 ring-1 ring-orange-500/20">
+                        {t('admin.users.unratedBadge', {
+                          count: u.Policy!.BlockUnratedItems!.length,
                         })}
                       </span>
                     )}
-                  {(u.Policy?.BlockUnratedItems?.length ?? 0) > 0 && (
-                    <span className="rounded-md bg-orange-500/10 px-2 py-0.5 text-orange-300 ring-1 ring-orange-500/20">
-                      {t('admin.users.unratedBadge', {
-                        count: u.Policy!.BlockUnratedItems!.length,
-                      })}
-                    </span>
-                  )}
-                  {(u.Policy?.BlockedTags?.length ?? 0) > 0 && (
-                    <span className="rounded-md bg-rose-500/10 px-2 py-0.5 text-rose-300 ring-1 ring-rose-500/20">
-                      {t('admin.users.blockedTagsBadge', { count: u.Policy!.BlockedTags!.length })}
-                    </span>
-                  )}
-                  {(u.Policy?.AllowedTags?.length ?? 0) > 0 && (
-                    <span className="rounded-md bg-emerald-500/10 px-2 py-0.5 text-emerald-300 ring-1 ring-emerald-500/20">
-                      {t('admin.users.allowedTagsBadge', { count: u.Policy!.AllowedTags!.length })}
-                    </span>
-                  )}
+                    {(u.Policy?.BlockedTags?.length ?? 0) > 0 && (
+                      <span className="rounded-md bg-rose-500/10 px-2 py-0.5 text-rose-300 ring-1 ring-rose-500/20">
+                        {t('admin.users.blockedTagsBadge', { count: u.Policy!.BlockedTags!.length })}
+                      </span>
+                    )}
+                    {(u.Policy?.AllowedTags?.length ?? 0) > 0 && (
+                      <span className="rounded-md bg-emerald-500/10 px-2 py-0.5 text-emerald-300 ring-1 ring-emerald-500/20">
+                        {t('admin.users.allowedTagsBadge', { count: u.Policy!.AllowedTags!.length })}
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-white/6 pt-3">
                   <button
                     type="button"
                     onClick={() => openPolicyModal(u)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-amber-400/40 hover:text-amber-300"
+                    className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.05] px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-amber-400/40 hover:text-amber-300"
                   >
-                    <Shield className="h-3.5 w-3.5" />
+                    <Shield className="h-3.5 w-3.5 shrink-0" />
                     <span>{t('admin.users.policyBtn')}</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => openPasswordModal(u)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-amber-400/40 hover:text-amber-300"
+                    className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.05] px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-amber-400/40 hover:text-amber-300"
                   >
-                    <KeyRound className="h-3.5 w-3.5" />
+                    <KeyRound className="h-3.5 w-3.5 shrink-0" />
                     <span>{t('admin.users.changePwBtn')}</span>
                   </button>
 
@@ -628,9 +630,9 @@ export function UsersTab() {
                       setDeleteTarget(u)
                     }}
                     title={isSelf ? t('admin.users.cannotDeleteSelf') : t('admin.users.deleteUserTitle')}
-                    className="ml-auto inline-flex items-center gap-1.5 rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-35"
+                    className="ml-auto inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-35"
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    <Trash2 className="h-3.5 w-3.5 shrink-0" />
                     <span>{t('common.delete')}</span>
                   </button>
                 </div>
