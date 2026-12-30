@@ -316,4 +316,181 @@ func TestStreamSubtitlePGSPendingOnSlowFirstByte(t *testing.T) {
 	}
 }
 
+func TestBuildSubtitleStreamExtractArgsHTTPInput(t *testing.T) {
+	args := BuildSubtitleStreamExtractArgs("https://cdn.example.com/movie.mkv", 3)
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "-max_redirects 0") {
+		t.Fatalf("expected -max_redirects 0 for HTTP input, got: %s", joined)
+	}
+	if !strings.Contains(joined, "-f sup pipe:1") {
+		t.Fatalf("expected -f sup pipe:1, got: %s", joined)
+	}
+}
+
+func TestStreamSubtitlePGSDeduplicatesWithAsyncAndSync(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake ffmpeg requires unix")
+	}
+	tmp := t.TempDir()
+	mediaFile := filepath.Join(tmp, "shared.mkv")
+	if err := os.WriteFile(mediaFile, []byte("mkv"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Direction A: StreamSubtitlePGS starts first; ExtractSubtitleAsync (timeout + join) and ExtractSubtitleWithOptions join the same job.
+	countFileA := filepath.Join(tmp, "count-a.txt")
+	fakeStreamFFmpeg := filepath.Join(tmp, "fake-dir-a.sh")
+	scriptA := "#!/bin/sh\n" +
+		"echo x >> \"" + countFileA + "\"\n" +
+		"printf 'PG\\000\\000\\000\\001\\000\\000\\000\\000\\200\\000\\000'\n" +
+		"sleep 0.25\n" +
+		"printf 'PG\\000\\000\\000\\002\\000\\000\\000\\000\\200\\000\\000'\n"
+	if err := os.WriteFile(fakeStreamFFmpeg, []byte(scriptA), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgA := config.Default(filepath.Join(tmp, "data-a"))
+	cfgA.FFmpegPath = fakeStreamFFmpeg
+	extA := NewExtractor(cfgA)
+	ctx := context.Background()
+
+	streamDone := make(chan error, 1)
+	go func() {
+		_, streamed, pending, err := extA.StreamSubtitlePGS(
+			ctx, mediaFile, nil, false, "item-a", "ms-1", 4, 256<<20, 3*time.Second,
+			func(chunk []byte) error { return nil },
+		)
+		if err != nil || !streamed || pending {
+			streamDone <- err
+			return
+		}
+		streamDone <- nil
+	}()
+	// Wait until StreamSubtitlePGS has registered the active job
+	time.Sleep(40 * time.Millisecond)
+
+	// ExtractSubtitleAsync with short wait returns pending=true via waitActivePgsStreamJob
+	pShort, pendingShort, err := extA.ExtractSubtitleAsync(ctx, mediaFile, nil, false, "item-a", "ms-1", 4, "sup", 30*time.Millisecond)
+	if err != nil || !pendingShort || pShort != "" {
+		t.Fatalf("expected pending=true joining active pgs stream, got path=%q pending=%v err=%v", pShort, pendingShort, err)
+	}
+
+	// Cancelled context joining active pgs stream returns context.Canceled
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := extA.ExtractSubtitleAsync(cancelCtx, mediaFile, nil, false, "item-a", "ms-1", 4, "sup", time.Second); err == nil {
+		t.Fatalf("expected error on cancelled context")
+	}
+
+	// ExtractSubtitleWithOptions joins the same active pgs stream and returns the committed cache path
+	syncPath, err := extA.ExtractSubtitleWithOptions(ctx, mediaFile, nil, false, "item-a", "ms-1", 4, "sup")
+	if err != nil || syncPath == "" {
+		t.Fatalf("ExtractSubtitleWithOptions joining active pgs stream failed: path=%q err=%v", syncPath, err)
+	}
+	if err := <-streamDone; err != nil {
+		t.Fatalf("StreamSubtitlePGS error: %v", err)
+	}
+	if invRaw, err := os.ReadFile(countFileA); err != nil || len(strings.Split(strings.TrimSpace(string(invRaw)), "\n")) != 1 {
+		t.Fatalf("expected 1 ffmpeg spawn for Direction A, err=%v raw=%q", err, invRaw)
+	}
+
+	// Direction B: ExtractSubtitleAsync starts first; StreamSubtitlePGS waits on activeSubExtracts instead of spawning a second FFmpeg.
+	countFileB := filepath.Join(tmp, "count-b.txt")
+	fakeAsyncFFmpeg := filepath.Join(tmp, "fake-dir-b.sh")
+	scriptB := "#!/bin/sh\n" +
+		"echo x >> \"" + countFileB + "\"\n" +
+		"sleep 0.25\n" +
+		"out=\"\"\n" +
+		"for arg in \"$@\"; do out=\"$arg\"; done\n" +
+		"printf 'PG\\000\\000\\000\\005\\000\\000\\000\\000\\200\\000\\000' > \"$out\"\n"
+	if err := os.WriteFile(fakeAsyncFFmpeg, []byte(scriptB), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgB := config.Default(filepath.Join(tmp, "data-b"))
+	cfgB.FFmpegPath = fakeAsyncFFmpeg
+	extB := NewExtractor(cfgB)
+
+	if _, pending, err := extB.ExtractSubtitleAsync(ctx, mediaFile, nil, false, "item-b", "ms-1", 6, "sup", 30*time.Millisecond); err != nil || !pending {
+		t.Fatalf("expected initial ExtractSubtitleAsync pending=true, got pending=%v err=%v", pending, err)
+	}
+	// StreamSubtitlePGS with short firstByteWait hits activeSubExtracts timeout -> pending=true
+	if _, streamed, pending, err := extB.StreamSubtitlePGS(ctx, mediaFile, nil, false, "item-b", "ms-1", 6, 256<<20, 30*time.Millisecond, func([]byte) error { return nil }); err != nil || streamed || !pending {
+		t.Fatalf("expected pending=true on activeSubExtracts short wait, got streamed=%v pending=%v err=%v", streamed, pending, err)
+	}
+	// StreamSubtitlePGS with long wait completes and returns cachedPath without spawning a second FFmpeg
+	cachedB, streamedB, pendingB, err := extB.StreamSubtitlePGS(ctx, mediaFile, nil, false, "item-b", "ms-1", 6, 256<<20, 3*time.Second, func([]byte) error { return nil })
+	if err != nil || streamedB || pendingB || cachedB == "" {
+		t.Fatalf("expected cachedPath after activeSubExtracts completes, got path=%q streamed=%v pending=%v err=%v", cachedB, streamedB, pendingB, err)
+	}
+	if invRaw, err := os.ReadFile(countFileB); err != nil || len(strings.Split(strings.TrimSpace(string(invRaw)), "\n")) != 1 {
+		t.Fatalf("expected 1 ffmpeg spawn for Direction B, err=%v raw=%q", err, invRaw)
+	}
+}
+
+func TestStreamSubtitlePGSErrorsMaxBytesAndCancel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake ffmpeg requires unix")
+	}
+	tmp := t.TempDir()
+	mediaFile := filepath.Join(tmp, "err.mkv")
+	if err := os.WriteFile(mediaFile, []byte("mkv"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// 1. Empty stdout -> error, no cache file committed, temp file cleaned up
+	emptyFFmpeg := filepath.Join(tmp, "empty.sh")
+	if err := os.WriteFile(emptyFFmpeg, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg1 := config.Default(filepath.Join(tmp, "d1"))
+	cfg1.FFmpegPath = emptyFFmpeg
+	ext1 := NewExtractor(cfg1)
+	if _, _, _, err := ext1.StreamSubtitlePGS(ctx, mediaFile, nil, false, "item-empty", "ms-1", 1, 256<<20, 2*time.Second, func([]byte) error { return nil }); err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("expected empty stream error, got %v", err)
+	}
+
+	// 2. Exceeds maxBytes -> error + reader cleanup removes temp file
+	bigFFmpeg := filepath.Join(tmp, "big.sh")
+	if err := os.WriteFile(bigFFmpeg, []byte("#!/bin/sh\nprintf 'PG12345678901234567890'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg2 := config.Default(filepath.Join(tmp, "d2"))
+	cfg2.FFmpegPath = bigFFmpeg
+	ext2 := NewExtractor(cfg2)
+	if _, _, _, err := ext2.StreamSubtitlePGS(ctx, mediaFile, nil, false, "item-big", "ms-1", 1, 8, 2*time.Second, func([]byte) error { return nil }); err == nil || !strings.Contains(err.Error(), "maximum size") {
+		t.Fatalf("expected maxBytes error, got %v", err)
+	}
+
+	// 3. Delayed failure after caller got pending=true -> error cached in recentSubErrs and surfaced on follow-up poll
+	failFFmpeg := filepath.Join(tmp, "fail.sh")
+	if err := os.WriteFile(failFFmpeg, []byte("#!/bin/sh\nsleep 0.15\necho 'boom' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg3 := config.Default(filepath.Join(tmp, "d3"))
+	cfg3.FFmpegPath = failFFmpeg
+	ext3 := NewExtractor(cfg3)
+	if _, _, pending, err := ext3.StreamSubtitlePGS(ctx, mediaFile, nil, false, "item-fail", "ms-1", 1, 256<<20, 30*time.Millisecond, func([]byte) error { return nil }); err != nil || !pending {
+		t.Fatalf("expected initial pending=true before delayed fail, got pending=%v err=%v", pending, err)
+	}
+	time.Sleep(250 * time.Millisecond)
+	if _, _, _, err := ext3.StreamSubtitlePGS(ctx, mediaFile, nil, false, "item-fail", "ms-1", 1, 256<<20, 2*time.Second, func([]byte) error { return nil }); err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("expected cached recentSubErr 'boom' on follow-up poll, got %v", err)
+	}
+
+	// 4. Context cancellation during slow stream returns context.Canceled cleanly
+	slowFFmpeg := filepath.Join(tmp, "slow-cancel.sh")
+	if err := os.WriteFile(slowFFmpeg, []byte("#!/bin/sh\nsleep 0.4\nprintf 'PG1234'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg4 := config.Default(filepath.Join(tmp, "d4"))
+	cfg4.FFmpegPath = slowFFmpeg
+	ext4 := NewExtractor(cfg4)
+	cancelCtx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer cancel()
+	if _, _, _, err := ext4.StreamSubtitlePGS(cancelCtx, mediaFile, nil, false, "item-cancel", "ms-1", 1, 256<<20, 2*time.Second, func([]byte) error { return nil }); err == nil {
+		t.Fatalf("expected context deadline error during slow stream")
+	}
+}
+
+
 
