@@ -519,8 +519,8 @@ export function TasksLogsTab() {
                     )}
                   </div>
 
-                  <div className="mt-4 flex items-center justify-between border-t border-white/6 pt-3">
-                    <span className="font-mono text-[11px] text-zinc-500">
+                  <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-white/6 pt-3">
+                    <span className="min-w-0 truncate font-mono text-[11px] text-zinc-500">
                       {task.LastExecutionResult?.EndTimeUtc
                         ? t('admin.tasks.lastEnded', {
                             time: formatDateTime(task.LastExecutionResult.EndTimeUtc),
@@ -528,13 +528,13 @@ export function TasksLogsTab() {
                         : `Key: ${task.Key || task.Id}`}
                     </span>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
                       <button
                         type="button"
                         onClick={() => handleOpenTriggers(task)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:text-amber-300"
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-amber-400/40 hover:text-amber-300"
                       >
-                        <Clock className="h-3.5 w-3.5" />
+                        <Clock className="h-3.5 w-3.5 shrink-0" />
                         <span>{t('admin.tasks.triggersBtn')}</span>
                       </button>
                       {isRunning && (
@@ -542,12 +542,12 @@ export function TasksLogsTab() {
                           type="button"
                           disabled={stoppingTaskId === task.Id}
                           onClick={() => void handleStopTask(task.Id, task.Name)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/30 bg-red-500/15 px-3 py-1.5 text-xs font-semibold text-red-300 transition-colors hover:bg-red-500/25 disabled:opacity-50"
+                          className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-red-500/30 bg-red-500/15 px-3 py-1.5 text-xs font-semibold text-red-300 transition-colors hover:bg-red-500/25 disabled:opacity-50"
                         >
                           {stoppingTaskId === task.Id ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
                           ) : (
-                            <Square className="h-3 w-3 fill-current" />
+                            <Square className="h-3 w-3 shrink-0 fill-current" />
                           )}
                           <span>{t('admin.dashboard.stopBtn')}</span>
                         </button>
@@ -556,12 +556,12 @@ export function TasksLogsTab() {
                         type="button"
                         disabled={isRunning || isTriggering}
                         onClick={() => void handleRunTask(task.Id, task.Name)}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-300 ring-1 ring-amber-500/30 transition-colors hover:bg-amber-500/25 disabled:opacity-50"
+                        className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-300 ring-1 ring-amber-500/30 transition-colors hover:bg-amber-500/25 disabled:opacity-50"
                       >
                         {isTriggering ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
                         ) : (
-                          <Play className="h-3.5 w-3.5 fill-current" />
+                          <Play className="h-3.5 w-3.5 shrink-0 fill-current" />
                         )}
                         <span>{t('admin.tasks.runNowBtn')}</span>
                       </button>

@@ -575,10 +575,10 @@ export function SettingsTab() {
 
               <div className="grid gap-4 sm:grid-cols-2">
                 <div>
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <div className="mb-1.5 flex min-h-6 items-center justify-between gap-2">
                     <label
                       htmlFor="settings-tmdb-key"
-                      className="block text-xs font-medium text-zinc-300"
+                      className="block truncate text-xs font-medium text-zinc-300"
                     >
                       {t('admin.settings.tmdbKeyLabel')}
                     </label>
@@ -589,9 +589,9 @@ export function SettingsTab() {
                           setTmdbApiKey('')
                           setTmdbKeyCleared(true)
                         }}
-                        className="inline-flex items-center gap-1 rounded-md border border-red-500/30 bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-300 transition-colors hover:bg-red-500/20"
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-red-500/30 bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-300 transition-colors hover:bg-red-500/20"
                       >
-                        <Trash2 className="h-3 w-3" />
+                        <Trash2 className="h-3 w-3 shrink-0" />
                         <span>{t('admin.plugins.clearSecret')}</span>
                       </button>
                     )}
@@ -599,9 +599,9 @@ export function SettingsTab() {
                       <button
                         type="button"
                         onClick={() => setTmdbKeyCleared(false)}
-                        className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-300 transition-colors hover:bg-amber-500/20"
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-300 transition-colors hover:bg-amber-500/20"
                       >
-                        <RotateCcw className="h-3 w-3" />
+                        <RotateCcw className="h-3 w-3 shrink-0" />
                         <span>{t('admin.plugins.undoClearSecret')}</span>
                       </button>
                     )}
@@ -623,7 +623,7 @@ export function SettingsTab() {
                             ? t('admin.settings.tmdbKeyConfiguredPlaceholder')
                             : t('admin.settings.tmdbKeyEmptyPlaceholder')
                       }
-                      className="w-full rounded-xl border border-white/10 bg-zinc-900/90 py-2.5 pl-3.5 pr-10 font-mono text-sm text-zinc-100 placeholder-zinc-500 outline-none transition-colors focus:border-amber-400/60"
+                      className="h-[42px] w-full rounded-xl border border-white/10 bg-zinc-900/90 pl-3.5 pr-10 font-mono text-sm text-zinc-100 placeholder-zinc-500 outline-none transition-colors focus:border-amber-400/60"
                     />
                     <button
                       type="button"
@@ -646,7 +646,7 @@ export function SettingsTab() {
                 <div>
                   <label
                     htmlFor="settings-tmdb-lang"
-                    className="mb-1.5 block text-xs font-medium text-zinc-300"
+                    className="mb-1.5 flex min-h-6 items-center text-xs font-medium text-zinc-300"
                   >
                     {t('admin.settings.tmdbLangLabel')}
                   </label>
@@ -654,7 +654,7 @@ export function SettingsTab() {
                     id="settings-tmdb-lang"
                     value={tmdbLanguage}
                     onChange={(e) => setTmdbLanguage(e.target.value)}
-                    className="w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3.5 py-2.5 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
+                    className="h-[42px] w-full rounded-xl border border-white/10 bg-[var(--ambra-bg-elevated)] px-3.5 text-sm text-zinc-100 outline-none transition-colors focus:border-amber-400/60"
                   >
                     {TMDB_LANGUAGE_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
@@ -1242,7 +1242,7 @@ export function SettingsTab() {
                   value={oidcProviderName}
                   onChange={(e) => setOidcProviderName(e.target.value)}
                   placeholder="Authentik / Keycloak / Authelia"
-                  className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                  className="h-[42px] w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3.5 text-sm text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
                 />
               </div>
 
@@ -1259,7 +1259,7 @@ export function SettingsTab() {
                   value={oidcIssuer}
                   onChange={(e) => setOidcIssuer(e.target.value)}
                   placeholder="https://sso.example.com/application/o/ambra/"
-                  className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3.5 py-2.5 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                  className="h-[42px] w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3.5 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
                 />
               </div>
             </div>
@@ -1268,7 +1268,7 @@ export function SettingsTab() {
               <div>
                 <label
                   htmlFor="oidc-client-id"
-                  className="mb-1.5 block text-xs font-medium text-zinc-300"
+                  className="mb-1.5 flex min-h-6 items-center text-xs font-medium text-zinc-300"
                 >
                   {t('admin.settings.oidcClientIdLabel')}
                 </label>
@@ -1278,15 +1278,15 @@ export function SettingsTab() {
                   value={oidcClientId}
                   onChange={(e) => setOidcClientId(e.target.value)}
                   placeholder="ambra-web-client"
-                  className="w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3.5 py-2.5 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                  className="h-[42px] w-full rounded-xl border border-white/10 bg-zinc-900/90 px-3.5 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
                 />
               </div>
 
               <div>
-                <div className="mb-1.5 flex items-center justify-between gap-2">
+                <div className="mb-1.5 flex min-h-6 items-center justify-between gap-2">
                   <label
                     htmlFor="oidc-client-secret"
-                    className="block text-xs font-medium text-zinc-300"
+                    className="block truncate text-xs font-medium text-zinc-300"
                   >
                     {t('admin.settings.oidcClientSecretLabel')}
                   </label>
@@ -1297,9 +1297,9 @@ export function SettingsTab() {
                         setOidcClientSecret('')
                         setOidcSecretCleared(true)
                       }}
-                      className="inline-flex items-center gap-1 rounded-md border border-red-500/30 bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-300 transition-colors hover:bg-red-500/20"
+                      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-red-500/30 bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-300 transition-colors hover:bg-red-500/20"
                     >
-                      <Trash2 className="h-3 w-3" />
+                      <Trash2 className="h-3 w-3 shrink-0" />
                       <span>{t('common.clear')}</span>
                     </button>
                   )}
@@ -1318,7 +1318,7 @@ export function SettingsTab() {
                         ? MASKED_SECRET
                         : t('admin.settings.oidcClientSecretPlaceholder')
                     }
-                    className="w-full rounded-xl border border-white/10 bg-zinc-900/90 py-2.5 pl-3.5 pr-10 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                    className="h-[42px] w-full rounded-xl border border-white/10 bg-zinc-900/90 pl-3.5 pr-10 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
                   />
                   <button
                     type="button"

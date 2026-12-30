@@ -696,7 +696,7 @@ export function TrendingPage() {
                   value={discoverQueryText}
                   onChange={(e) => setDiscoverQueryText(e.target.value)}
                   placeholder={L('discover.searchPlaceholder', '筛选全网片名...', 'Filter titles...')}
-                  className="w-44 rounded-xl border border-white/10 bg-black/40 py-1.5 pl-8 pr-3 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-violet-400/60 sm:w-56"
+                  className="w-44 rounded-xl border border-white/10 bg-black/40 py-2 pl-8 pr-3 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-violet-400/60 sm:w-56"
                 />
               </div>
 

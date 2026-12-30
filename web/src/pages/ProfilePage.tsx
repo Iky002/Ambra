@@ -615,13 +615,13 @@ export function ProfilePage() {
 
       <div className="grid gap-6 md:grid-cols-2">
         {/* 修改密码 */}
-        <section className="rounded-2xl border border-white/10 bg-zinc-950/70 p-6 backdrop-blur-md">
+        <section className="flex flex-col rounded-2xl border border-white/10 bg-zinc-950/70 p-6 backdrop-blur-md">
           <div className="mb-4 flex items-center gap-2">
             <KeyRound className="h-4 w-4 text-amber-400" />
             <h2 className="text-base font-semibold text-white">{t('profile.changePassword')}</h2>
           </div>
 
-          <form onSubmit={handlePasswordSubmit} className="space-y-4">
+          <form onSubmit={handlePasswordSubmit} className="flex flex-1 flex-col gap-4">
             <label className="block space-y-1.5">
               <span className="text-xs font-medium text-zinc-300">{t('profile.currentPassword')}</span>
               <input
@@ -661,7 +661,7 @@ export function ProfilePage() {
             <button
               type="submit"
               disabled={passwordMutation.isPending}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-amber-400 disabled:opacity-50"
+              className="mt-auto inline-flex w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-amber-400 disabled:opacity-50"
             >
               {passwordMutation.isPending ? (
                 <Loader2 className="h-4 w-4 animate-spin" />

@@ -153,7 +153,7 @@ export function DashboardTab() {
         setFeedback({
           type: 'success',
           message: t('admin.dashboard.upToDateFeedback', {
-            version: info?.CurrentVersion || sysInfo?.AmbraVersion || 'v0.19.18',
+            version: info?.CurrentVersion || sysInfo?.AmbraVersion || 'v0.19.19',
           }),
         })
       }
@@ -600,7 +600,7 @@ export function DashboardTab() {
           />
         ) : (
           <>
-            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            <div className="grid gap-4 sm:grid-cols-2 2xl:grid-cols-4">
               <StatusTile
                 label={t('admin.dashboard.tileServerName')}
                 value={sysInfo?.ServerName || 'Ambra'}
@@ -609,7 +609,7 @@ export function DashboardTab() {
               <StatusTile
                 label={t('admin.dashboard.tileVersion')}
                 value={
-                  sysInfo?.AmbraVersion || (sysInfo?.Version ? `v${sysInfo.Version}` : 'v0.19.18')
+                  sysInfo?.AmbraVersion || (sysInfo?.Version ? `v${sysInfo.Version}` : 'v0.19.19')
                 }
                 sub={
                   updateInfo?.CheckedAt || updateInfo?.LastCheckedAt
@@ -630,9 +630,9 @@ export function DashboardTab() {
                     data-testid="check-update-btn"
                     disabled={checkingUpdate}
                     onClick={() => void handleCheckUpdate()}
-                    className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-300 transition-colors hover:bg-amber-500/20 disabled:opacity-50"
+                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-300 transition-colors hover:bg-amber-500/20 disabled:opacity-50"
                   >
-                    <RefreshCw className={`h-3 w-3 ${checkingUpdate ? 'animate-spin' : ''}`} />
+                    <RefreshCw className={`h-3 w-3 shrink-0 ${checkingUpdate ? 'animate-spin' : ''}`} />
                     <span>{t('admin.dashboard.checkUpdateBtn')}</span>
                   </button>
                 }
@@ -1226,9 +1226,11 @@ function StatusTile({
   action?: React.ReactNode
 }) {
   return (
-    <div className="rounded-2xl border border-white/8 bg-white/[0.03] p-4">
-      <div className="flex items-center justify-between gap-2">
-        <p className="text-xs text-zinc-500">{label}</p>
+    <div className="min-w-0 rounded-2xl border border-white/8 bg-white/[0.03] p-4">
+      <div className="flex min-h-6 flex-wrap items-center justify-between gap-x-2 gap-y-1">
+        <p className="min-w-0 truncate text-xs text-zinc-500" title={label}>
+          {label}
+        </p>
         {action}
       </div>
       <p
@@ -1266,119 +1268,121 @@ function SessionCard({
   const tc = session.TranscodingInfo
 
   return (
-    <div className="rounded-2xl border border-white/8 bg-white/[0.03] p-4 transition-colors hover:border-white/15">
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-3">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-400 ring-1 ring-amber-500/25">
-            <MonitorPlay className="h-5 w-5" />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <p className="truncate text-sm font-semibold text-zinc-100">
-                {session.UserName || t('admin.dashboard.unknownUser')}
-              </p>
-              <span className="rounded bg-white/8 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
-                {session.Client || 'Client'} {session.ApplicationVersion || ''}
-              </span>
+    <div className="flex flex-col rounded-2xl border border-white/8 bg-white/[0.03] p-4 transition-colors hover:border-white/15">
+      <div className="flex-1">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-400 ring-1 ring-amber-500/25">
+              <MonitorPlay className="h-5 w-5" />
             </div>
-            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-zinc-400">
-              <span className="truncate">
-                {session.DeviceName || session.DeviceId || t('admin.dashboard.unknownDevice')}
-              </span>
-              {session.RemoteEndPoint && (
-                <span
-                  data-testid="session-remote-endpoint"
-                  className="inline-flex items-center gap-1 rounded bg-white/6 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400"
-                >
-                  <Globe className="h-2.5 w-2.5 text-zinc-500" />
-                  {session.RemoteEndPoint}
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <p className="truncate text-sm font-semibold text-zinc-100">
+                  {session.UserName || t('admin.dashboard.unknownUser')}
+                </p>
+                <span className="shrink-0 whitespace-nowrap rounded bg-white/8 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
+                  {session.Client || 'Client'} {session.ApplicationVersion || ''}
+                </span>
+              </div>
+              <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+                <span className="truncate">
+                  {session.DeviceName || session.DeviceId || t('admin.dashboard.unknownDevice')}
+                </span>
+                {session.RemoteEndPoint && (
+                  <span
+                    data-testid="session-remote-endpoint"
+                    className="inline-flex items-center gap-1 rounded bg-white/6 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400"
+                  >
+                    <Globe className="h-2.5 w-2.5 text-zinc-500" />
+                    {session.RemoteEndPoint}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+          <span className="shrink-0 text-[11px] text-zinc-500">
+            {formatRelativeTime(session.LastActivityDate)}
+          </span>
+        </div>
+
+        {item ? (
+          <div className="mt-4 rounded-xl border border-amber-500/20 bg-amber-500/[0.06] p-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                {isPaused ? (
+                  <Pause className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                ) : (
+                  <Play className="h-3.5 w-3.5 shrink-0 fill-amber-400 text-amber-400" />
+                )}
+                <p className="truncate text-xs font-semibold text-zinc-100">
+                  {item.SeriesName ? `${item.SeriesName} · ` : ''}
+                  {item.Name}
+                </p>
+              </div>
+              {session.PlayState?.PlayMethod && (
+                <span className="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                  {session.PlayState.PlayMethod}
                 </span>
               )}
             </div>
-          </div>
-        </div>
-        <span className="shrink-0 text-[11px] text-zinc-500">
-          {formatRelativeTime(session.LastActivityDate)}
-        </span>
-      </div>
 
-      {item ? (
-        <div className="mt-4 rounded-xl border border-amber-500/20 bg-amber-500/[0.06] p-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2">
-              {isPaused ? (
-                <Pause className="h-3.5 w-3.5 shrink-0 text-amber-300" />
-              ) : (
-                <Play className="h-3.5 w-3.5 shrink-0 fill-amber-400 text-amber-400" />
-              )}
-              <p className="truncate text-xs font-semibold text-zinc-100">
-                {item.SeriesName ? `${item.SeriesName} · ` : ''}
-                {item.Name}
-              </p>
-            </div>
-            {session.PlayState?.PlayMethod && (
-              <span className="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
-                {session.PlayState.PlayMethod}
-              </span>
+            {tc && (
+              <div
+                data-testid="session-transcoding-badges"
+                className="mt-2 flex flex-wrap items-center gap-1.5"
+              >
+                {tc.VideoCodec && (
+                  <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase text-sky-300 ring-1 ring-sky-500/25">
+                    {tc.VideoCodec}
+                  </span>
+                )}
+                {tc.AudioCodec && (
+                  <span className="rounded bg-violet-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase text-violet-300 ring-1 ring-violet-500/25">
+                    {tc.AudioCodec}
+                  </span>
+                )}
+                {tc.HardwareAccelerationType && (
+                  <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-emerald-300 ring-1 ring-emerald-500/25">
+                    <Zap className="h-2.5 w-2.5" />
+                    {tc.HardwareAccelerationType}
+                  </span>
+                )}
+                {typeof tc.Framerate === 'number' && tc.Framerate > 0 && (
+                  <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-zinc-200">
+                    {Math.round(tc.Framerate)} FPS
+                  </span>
+                )}
+                {tc.TranscodeReasons && tc.TranscodeReasons.length > 0 && (
+                  <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-200 ring-1 ring-amber-500/25">
+                    {tc.TranscodeReasons.join(', ')}
+                  </span>
+                )}
+              </div>
             )}
-          </div>
 
-          {tc && (
-            <div
-              data-testid="session-transcoding-badges"
-              className="mt-2 flex flex-wrap items-center gap-1.5"
-            >
-              {tc.VideoCodec && (
-                <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase text-sky-300 ring-1 ring-sky-500/25">
-                  {tc.VideoCodec}
-                </span>
-              )}
-              {tc.AudioCodec && (
-                <span className="rounded bg-violet-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase text-violet-300 ring-1 ring-violet-500/25">
-                  {tc.AudioCodec}
-                </span>
-              )}
-              {tc.HardwareAccelerationType && (
-                <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-emerald-300 ring-1 ring-emerald-500/25">
-                  <Zap className="h-2.5 w-2.5" />
-                  {tc.HardwareAccelerationType}
-                </span>
-              )}
-              {typeof tc.Framerate === 'number' && tc.Framerate > 0 && (
-                <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-zinc-200">
-                  {Math.round(tc.Framerate)} FPS
-                </span>
-              )}
-              {tc.TranscodeReasons && tc.TranscodeReasons.length > 0 && (
-                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-200 ring-1 ring-amber-500/25">
-                  {tc.TranscodeReasons.join(', ')}
-                </span>
-              )}
+            <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-amber-500 to-orange-400 transition-all duration-500"
+                style={{ width: `${pct}%` }}
+              />
             </div>
-          )}
 
-          <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-            <div
-              className="h-full rounded-full bg-gradient-to-r from-amber-500 to-orange-400 transition-all duration-500"
-              style={{ width: `${pct}%` }}
-            />
+            <div className="mt-1.5 flex items-center justify-between text-[11px] font-mono text-zinc-400">
+              <span>{formatTicks(posTicks)}</span>
+              <span>
+                {runTicks > 0
+                  ? `${Math.round(pct)}% · ${formatTicks(runTicks)}`
+                  : t('admin.dashboard.liveOrUnknownDuration')}
+              </span>
+            </div>
           </div>
-
-          <div className="mt-1.5 flex items-center justify-between text-[11px] font-mono text-zinc-400">
-            <span>{formatTicks(posTicks)}</span>
-            <span>
-              {runTicks > 0
-                ? `${Math.round(pct)}% · ${formatTicks(runTicks)}`
-                : t('admin.dashboard.liveOrUnknownDuration')}
-            </span>
+        ) : (
+          <div className="mt-3 flex items-center gap-1.5 text-xs text-zinc-500">
+            <ShieldCheck className="h-3.5 w-3.5 text-zinc-500" />
+            <span>{t('admin.dashboard.idleOnline')}</span>
           </div>
-        </div>
-      ) : (
-        <div className="mt-3 flex items-center gap-1.5 text-xs text-zinc-500">
-          <ShieldCheck className="h-3.5 w-3.5 text-zinc-500" />
-          <span>{t('admin.dashboard.idleOnline')}</span>
-        </div>
-      )}
+        )}
+      </div>
 
       {/* 远程控制操作栏 */}
       <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/6 pt-3">
@@ -1386,27 +1390,27 @@ function SessionCard({
           type="button"
           disabled={busy || !item}
           onClick={() => onRemoteCommand(session, 'PlayPause')}
-          className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition-colors hover:border-amber-400/40 hover:text-amber-300 disabled:cursor-not-allowed disabled:opacity-40"
+          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition-colors hover:border-amber-400/40 hover:text-amber-300 disabled:cursor-not-allowed disabled:opacity-40"
         >
-          {isPaused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+          {isPaused ? <Play className="h-3 w-3 shrink-0" /> : <Pause className="h-3 w-3 shrink-0" />}
           <span>{t('admin.dashboard.playPauseBtn')}</span>
         </button>
         <button
           type="button"
           disabled={busy || !item}
           onClick={() => onRemoteCommand(session, 'Stop')}
-          className="inline-flex items-center gap-1 rounded-lg border border-red-500/25 bg-red-500/10 px-2.5 py-1 text-[11px] font-medium text-red-300 transition-colors hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-red-500/25 bg-red-500/10 px-2.5 py-1 text-[11px] font-medium text-red-300 transition-colors hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-40"
         >
-          <Square className="h-3 w-3 fill-current" />
+          <Square className="h-3 w-3 shrink-0 fill-current" />
           <span>{t('admin.dashboard.stopBtn')}</span>
         </button>
         <button
           type="button"
           disabled={busy}
           onClick={() => onOpenMessage(session)}
-          className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition-colors hover:border-amber-400/40 hover:text-amber-300 disabled:opacity-40"
+          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition-colors hover:border-amber-400/40 hover:text-amber-300 disabled:opacity-40"
         >
-          <MessageSquare className="h-3 w-3" />
+          <MessageSquare className="h-3 w-3 shrink-0" />
           <span>{t('admin.dashboard.sendMsgBtn')}</span>
         </button>
       </div>

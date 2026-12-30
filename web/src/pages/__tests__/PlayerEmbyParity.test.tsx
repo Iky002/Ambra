@@ -519,6 +519,14 @@ describe('Stream 3: ItemDetailPage Emby Parity (Media Info / Chapters / Subtitle
     await user.click(screen.getByRole('button', { name: '复制路径' }))
     expect(clipboardSpy).toHaveBeenCalledWith('/media/movies/Interstellar.2014.2160p.mkv')
 
+    // 1.5) 验证单版本选轨网格使用 2 列布局，且管理员字幕管理按钮独立在底部操作栏不挤压选轨下拉框
+    const trackSelector = screen.getByTestId('detail-track-selector')
+    const trackGrid = trackSelector.firstElementChild as HTMLElement
+    expect(trackGrid.className).toContain('sm:grid-cols-2')
+    expect(trackGrid.className).not.toContain('sm:grid-cols-3')
+    const adminSubActions = screen.getByTestId('detail-subtitle-admin-actions')
+    expect(trackGrid.contains(adminSubActions)).toBe(false)
+
     // 2) 验证外挂字幕管理弹窗（删除外挂字幕 + 上传新字幕）
     await user.click(screen.getByRole('button', { name: '管理字幕' }))
     expect(await screen.findByText('当前字幕轨道 (2)')).toBeInTheDocument()

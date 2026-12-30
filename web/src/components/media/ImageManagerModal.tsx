@@ -315,7 +315,7 @@ export function ImageManagerModal({
                 <p className="mt-1 text-xs text-zinc-500">{t('modal.images.emptyCurrentHint')}</p>
               </div>
             ) : (
-              <div className="grid gap-4 sm:grid-cols-2">
+              <div className="grid items-start gap-4 sm:grid-cols-2">
                 {currentImages.map((img) => {
                   const rawType = img.ImageType || 'Primary'
                   const lowerType = rawType.toLowerCase()
@@ -384,9 +384,9 @@ export function ImageManagerModal({
                               index: img.ImageIndex ?? 0,
                             })
                           }
-                          className="inline-flex items-center gap-1.5 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/20 disabled:opacity-50"
+                          className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/20 disabled:opacity-50"
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
+                          <Trash2 className="h-3.5 w-3.5 shrink-0" />
                           {t('modal.images.deleteBtn')}
                         </button>
                       </div>
