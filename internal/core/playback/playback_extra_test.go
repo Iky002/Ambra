@@ -469,7 +469,10 @@ func TestSubtitleShiftASSRenderSRTAndLimits(t *testing.T) {
 		t.Fatalf("expected oversized subtitle file error, got %v", err)
 	}
 
-	// 5. Binary Blu-ray PGS (.sup) > 16 MiB (e.g. 20 MiB) succeeds up to MaxBitmapSubtitleFileSize (128 MiB)
+	// 5. Binary Blu-ray PGS (.sup) > 16 MiB (e.g. 20 MiB) succeeds up to MaxBitmapSubtitleFileSize (256 MiB)
+	if MaxBitmapSubtitleFileSize != 256<<20 {
+		t.Fatalf("expected MaxBitmapSubtitleFileSize=256 MiB, got %d", MaxBitmapSubtitleFileSize)
+	}
 	bigSup := filepath.Join(dir, "bluray.sup")
 	fsup, err := os.Create(bigSup)
 	if err != nil {

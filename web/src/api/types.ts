@@ -920,6 +920,63 @@ export interface UserTraktUpdate {
   SyncWatched?: boolean
 }
 
+export interface UserSimklStatus {
+  Enabled: boolean
+  Configured: boolean
+  ClientId: string
+  ClientSecretConfigured: boolean
+  AccessTokenConfigured: boolean
+  RefreshTokenConfigured: boolean
+  ScrobblePlayback: boolean
+  SyncWatched: boolean
+}
+
+export interface UserSimklUpdate {
+  ClientId?: string
+  ClientSecret?: string
+  AccessToken?: string
+  RefreshToken?: string
+  ScrobblePlayback?: boolean
+  SyncWatched?: boolean
+}
+
+export interface UserWeTrakrStatus {
+  Enabled: boolean
+  Configured: boolean
+  ClientId: string
+  AccessTokenConfigured: boolean
+  RefreshTokenConfigured: boolean
+  ScrobblePlayback: boolean
+  SyncWatched: boolean
+}
+
+export interface UserWeTrakrUpdate {
+  ClientId?: string
+  AccessToken?: string
+  RefreshToken?: string
+  ScrobblePlayback?: boolean
+  SyncWatched?: boolean
+}
+
+export interface TrackerDeviceCodeRequest {
+  ClientId?: string
+  ClientSecret?: string
+  ScrobblePlayback?: boolean
+  SyncWatched?: boolean
+}
+
+export interface TrackerDeviceCodeResponse {
+  UserCode: string
+  VerificationUrl: string
+  VerificationUrlComplete?: string
+  ExpiresIn: number
+  Interval: number
+}
+
+export interface TrackerDeviceTokenResponse {
+  Status: 'pending' | 'slow_down' | 'expired' | 'denied' | 'authorized'
+}
+
 export interface UpdateInfo {
   CurrentVersion: string
   LatestVersion: string

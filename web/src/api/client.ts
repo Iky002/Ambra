@@ -101,6 +101,13 @@ import type {
   UserPolicy,
   UserTraktStatus,
   UserTraktUpdate,
+  UserSimklStatus,
+  UserSimklUpdate,
+  UserWeTrakrStatus,
+  UserWeTrakrUpdate,
+  TrackerDeviceCodeRequest,
+  TrackerDeviceCodeResponse,
+  TrackerDeviceTokenResponse,
   VirtualFolderInfo,
   WebhookInfo,
   WebhookTestResult,
@@ -161,7 +168,7 @@ export function buildEmbyAuthHeader(token?: string): string {
     'Client="Ambra Web"',
     'Device="Web Browser"',
     `DeviceId="${deviceId}"`,
-    'Version="0.19.13"',
+    'Version="0.19.14"',
   ]
   if (token) {
     parts.push(`Token="${token}"`)
@@ -384,6 +391,42 @@ export const api = {
     }),
   disconnectUserTrakt: () =>
     embyFetch<void>('/emby/Users/Me/Trakt', { method: 'DELETE' }),
+
+  getUserSimkl: () => embyFetch<UserSimklStatus>('/emby/Users/Me/Simkl'),
+  updateUserSimkl: (config: UserSimklUpdate) =>
+    embyFetch<UserSimklStatus>('/emby/Users/Me/Simkl', {
+      method: 'POST',
+      body: JSON.stringify(config),
+    }),
+  disconnectUserSimkl: () =>
+    embyFetch<void>('/emby/Users/Me/Simkl', { method: 'DELETE' }),
+  startSimklDeviceAuth: (req: TrackerDeviceCodeRequest) =>
+    embyFetch<TrackerDeviceCodeResponse>('/emby/Users/Me/Simkl/DeviceCode', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    }),
+  pollSimklDeviceToken: () =>
+    embyFetch<TrackerDeviceTokenResponse>('/emby/Users/Me/Simkl/DeviceToken', {
+      method: 'POST',
+    }),
+
+  getUserWeTrakr: () => embyFetch<UserWeTrakrStatus>('/emby/Users/Me/WeTrakr'),
+  updateUserWeTrakr: (config: UserWeTrakrUpdate) =>
+    embyFetch<UserWeTrakrStatus>('/emby/Users/Me/WeTrakr', {
+      method: 'POST',
+      body: JSON.stringify(config),
+    }),
+  disconnectUserWeTrakr: () =>
+    embyFetch<void>('/emby/Users/Me/WeTrakr', { method: 'DELETE' }),
+  startWeTrakrDeviceAuth: (req: TrackerDeviceCodeRequest) =>
+    embyFetch<TrackerDeviceCodeResponse>('/emby/Users/Me/WeTrakr/DeviceCode', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    }),
+  pollWeTrakrDeviceToken: () =>
+    embyFetch<TrackerDeviceTokenResponse>('/emby/Users/Me/WeTrakr/DeviceToken', {
+      method: 'POST',
+    }),
 
   getPublicSystemInfo: () =>
     embyFetch<PublicSystemInfo>('/emby/System/Info/Public', {}, false),

@@ -44,6 +44,8 @@ var (
 		"X-Api-Key",
 		"Client-Key",
 		"trakt-api-key",
+		"simkl-api-key",
+		"wetrakr-api-key",
 		"X-Emby-Token",
 		"X-MediaBrowser-Token",
 		"X-Emby-Authorization",
