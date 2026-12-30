@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/ambra-media/ambra/internal/api/dto"
 	"github.com/ambra-media/ambra/internal/api/httpx"
@@ -520,7 +521,7 @@ func (h *Handler) handleUniversal(w http.ResponseWriter, r *http.Request, urlExt
 		return
 	}
 	q := httpx.ParseQuery(r)
-	mediaPath, srcBitrate, srcContainer, err := h.resolveAudioPath(r.Context(), itemID, q.Get("MediaSourceId"))
+	mediaPath, srcBitrate, srcContainer, matchedSrc, err := h.resolveAudioSourceWithStreams(r.Context(), itemID, q.Get("MediaSourceId"))
 	if errors.Is(err, sqlite.ErrNotFound) {
 		httpx.Error(w, http.StatusNotFound, "audio item not found")
 		return
@@ -583,13 +584,55 @@ func (h *Handler) handleUniversal(w http.ResponseWriter, r *http.Request, urlExt
 		}
 	}
 	startTimeTicks := q.Int64("StartTimeTicks", 0)
+	audioStreamIndex := -1
+	if rawIdx := strings.TrimSpace(q.Get("AudioStreamIndex")); rawIdx != "" {
+		parsedIdx, parseErr := strconv.Atoi(rawIdx)
+		if parseErr != nil || parsedIdx < 0 || parsedIdx > 256 {
+			httpx.Error(w, http.StatusBadRequest, "invalid audio stream index")
+			return
+		}
+		if matchedSrc != nil && len(matchedSrc.Streams) > 0 {
+			validAudioStream := false
+			for _, st := range matchedSrc.Streams {
+				if st.StreamIndex == parsedIdx && strings.EqualFold(st.StreamType, "Audio") && !st.IsExternal {
+					validAudioStream = true
+					break
+				}
+			}
+			if !validAudioStream {
+				httpx.Error(w, http.StatusBadRequest, "invalid audio stream index")
+				return
+			}
+		}
+		audioStreamIndex = parsedIdx
+	}
 
-	// Direct play if no seek offset is requested, source container is supported by client, and within bitrate limit.
+	// Only bypass DirectPlay for AudioStreamIndex when selecting a track from a video/multi-audio container.
+	// Single-track audio items (e.g. .mp3/.flac/.m4a with AudioStreamIndex=0) still DirectPlay cleanly.
+	needsTrackSelect := false
+	if audioStreamIndex >= 0 {
+		if matchedSrc != nil && len(matchedSrc.Streams) > 0 {
+			embeddedAudioCount := 0
+			hasVideo := false
+			for _, st := range matchedSrc.Streams {
+				if strings.EqualFold(st.StreamType, "Video") {
+					hasVideo = true
+				} else if strings.EqualFold(st.StreamType, "Audio") && !st.IsExternal {
+					embeddedAudioCount++
+				}
+			}
+			needsTrackSelect = hasVideo || embeddedAudioCount > 1
+		} else {
+			needsTrackSelect = audioStreamIndex > 0
+		}
+	}
+
+	// Direct play if no seek offset or multi-track selection is requested, source container is supported by client, and within bitrate limit.
 	// For extensionless remote STRM 302 signed URLs without seek, custom headers, or bitrate limits, prefer 302 redirect over FFmpeg transcode.
 	bitrateOK := maxBitrate <= 0 || srcBitrate <= 0 || srcBitrate <= maxBitrate
 	directContainerOK := isContainerAllowed(srcExt, allowedContainers) && (urlExt == "" || urlExt == srcExt)
 	extensionless302OK := isRemote && is302 && !forceProxy && len(resolvedHeaders) == 0 && srcExt == ""
-	if startTimeTicks <= 0 && bitrateOK && (directContainerOK || extensionless302OK) {
+	if startTimeTicks <= 0 && !needsTrackSelect && bitrateOK && (directContainerOK || extensionless302OK) {
 		if isRemote && is302 && !forceProxy && len(resolvedHeaders) == 0 {
 			w.Header().Set("Cache-Control", "no-store")
 			http.Redirect(w, r, mediaPath, http.StatusFound)
@@ -659,7 +702,7 @@ func (h *Handler) handleUniversal(w http.ResponseWriter, r *http.Request, urlExt
 		audioSampleRate = maxAudioSampleRate
 	}
 
-	h.streamTranscodeAudioWithHeaders(w, r, mediaPath, resolvedHeaders, targetContainer, q.Get("AudioCodec"), targetBitrate, startTimeTicks, audioChannels, audioSampleRate)
+	h.streamTranscodeAudioWithOptions(w, r, mediaPath, resolvedHeaders, targetContainer, q.Get("AudioCodec"), targetBitrate, startTimeTicks, audioChannels, audioSampleRate, audioStreamIndex)
 }
 
 func logAndWritePermissionDenied(w http.ResponseWriter, path string, err error) {
@@ -673,10 +716,14 @@ func logAndWritePermissionDenied(w http.ResponseWriter, path string, err error) 
 }
 
 func (h *Handler) streamTranscodeAudio(w http.ResponseWriter, r *http.Request, mediaPath, targetContainer, targetCodec string, bitrate int, startTimeTicks int64, audioChannels, audioSampleRate int) {
-	h.streamTranscodeAudioWithHeaders(w, r, mediaPath, nil, targetContainer, targetCodec, bitrate, startTimeTicks, audioChannels, audioSampleRate)
+	h.streamTranscodeAudioWithOptions(w, r, mediaPath, nil, targetContainer, targetCodec, bitrate, startTimeTicks, audioChannels, audioSampleRate, -1)
 }
 
 func (h *Handler) streamTranscodeAudioWithHeaders(w http.ResponseWriter, r *http.Request, mediaPath string, inputHeaders map[string]string, targetContainer, targetCodec string, bitrate int, startTimeTicks int64, audioChannels, audioSampleRate int) {
+	h.streamTranscodeAudioWithOptions(w, r, mediaPath, inputHeaders, targetContainer, targetCodec, bitrate, startTimeTicks, audioChannels, audioSampleRate, -1)
+}
+
+func (h *Handler) streamTranscodeAudioWithOptions(w http.ResponseWriter, r *http.Request, mediaPath string, inputHeaders map[string]string, targetContainer, targetCodec string, bitrate int, startTimeTicks int64, audioChannels, audioSampleRate, audioStreamIndex int) {
 	if pol, _, isAdmin := h.callerPolicy(r); !isAdmin && pol != nil {
 		if !pol.EnableMediaPlayback {
 			httpx.Error(w, http.StatusForbidden, "media playback is disabled for this user")
@@ -788,11 +835,11 @@ func (h *Handler) streamTranscodeAudioWithHeaders(w http.ResponseWriter, r *http
 		}
 	}
 
-	// [M-08] Cancel child FFmpeg and close stdout pipe immediately when io.Copy returns
+	// [M-08] Cancel child FFmpeg and close stdout pipe immediately when streaming stops
 	// so disconnected clients cannot block cmd.Wait() while holding transcodeSem / stream slots.
 	procCtx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	args := netutil.FilterFFmpegArgs(ffmpegPath, buildAudioFFmpegArgs(ffmpegInput, muxFmt, encoder, bitrate, startTimeTicks, audioChannels, audioSampleRate))
+	args := netutil.FilterFFmpegArgs(ffmpegPath, buildAudioFFmpegArgsWithStream(ffmpegInput, muxFmt, encoder, bitrate, startTimeTicks, audioChannels, audioSampleRate, audioStreamIndex))
 	cmd := exec.CommandContext(procCtx, ffmpegPath, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -828,16 +875,117 @@ func (h *Handler) streamTranscodeAudioWithHeaders(w http.ResponseWriter, r *http
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(initial[:n])
-	if readErr == nil {
-		_, _ = io.Copy(w, stdout)
+	_, writeErr := w.Write(initial[:n])
+	if writeErr == nil && readErr == nil {
+		burstBytes, bytesPerSec := audioTranscodePaceParams(bitrate, encoder, audioChannels, audioSampleRate)
+		_ = copyPacedAudioStream(procCtx, w, stdout, int64(n), burstBytes, bytesPerSec)
 	}
 	cancel()
 	_ = stdout.Close()
 	_ = cmd.Wait()
 }
 
+// audioTranscodePaceParams returns (burstBytes, steadyBytesPerSec) for paced FFmpeg stdout streaming.
+// An initial burst ensures instant playback start and seek responsiveness, while 4x real-time pacing
+// comfortably sustains 2x+ playback speeds and VBR/container overhead (including lossless FLAC/PCM)
+// while still letting OS pipe backpressure throttle FFmpeg so demuxing large MKV files does not peg CPU.
+func audioTranscodePaceParams(bitrate int, encoder string, channels, sampleRate int) (burstBytes int64, steadyBytesPerSec int64) {
+	encLower := strings.ToLower(strings.TrimSpace(encoder))
+	if encLower == "flac" || strings.HasPrefix(encLower, "pcm_") {
+		ch := channels
+		if ch <= 0 {
+			ch = 2
+		}
+		sr := sampleRate
+		if sr <= 0 {
+			sr = 48_000
+		}
+		// Uncompressed 16-bit PCM baseline (bytes/sec), with safe floor for high-bitrate lossless streams.
+		baseBytesPerSec := int64(ch) * int64(sr) * 2
+		if baseBytesPerSec < 192*1024 {
+			baseBytesPerSec = 192 * 1024
+		}
+		steadyBytesPerSec = baseBytesPerSec * 4
+		burstBytes = baseBytesPerSec * 15
+		if burstBytes < 2*1024*1024 {
+			burstBytes = 2 * 1024 * 1024
+		}
+		return burstBytes, steadyBytesPerSec
+	}
+
+	if bitrate <= 0 {
+		bitrate = 192_000
+	}
+	if bitrate > maxAudioBitrate {
+		bitrate = maxAudioBitrate
+	}
+	streamBytesPerSec := int64(bitrate / 8)
+	if streamBytesPerSec < 24*1024 {
+		streamBytesPerSec = 24 * 1024
+	}
+	steadyBytesPerSec = streamBytesPerSec * 4
+	burstBytes = streamBytesPerSec * 25
+	if burstBytes < 512*1024 {
+		burstBytes = 512 * 1024
+	}
+	return burstBytes, steadyBytesPerSec
+}
+
+func copyPacedAudioStream(ctx context.Context, w io.Writer, src io.Reader, initialWritten, burstBytes, bytesPerSec int64) error {
+	flusher, _ := w.(http.Flusher)
+	buf := make([]byte, 16*1024)
+	totalWritten := initialWritten
+	var paceStart time.Time
+	var paceStartBytes int64
+
+	for {
+		n, readErr := src.Read(buf)
+		if n > 0 {
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				return writeErr
+			}
+			totalWritten += int64(n)
+			if bytesPerSec > 0 && totalWritten > burstBytes {
+				if paceStart.IsZero() {
+					paceStart = time.Now()
+					paceStartBytes = totalWritten
+				} else {
+					excess := totalWritten - paceStartBytes
+					expected := time.Duration(float64(excess) / float64(bytesPerSec) * float64(time.Second))
+					elapsed := time.Since(paceStart)
+					if elapsed-expected > 2*time.Second {
+						// Reset pacing window after a long client pause so resume does not trigger a giant burst.
+						paceStart = time.Now()
+						paceStartBytes = totalWritten
+					} else if wait := expected - elapsed; wait > 5*time.Millisecond {
+						if flusher != nil {
+							flusher.Flush()
+						}
+						timer := time.NewTimer(wait)
+						select {
+						case <-ctx.Done():
+							timer.Stop()
+							return ctx.Err()
+						case <-timer.C:
+						}
+					}
+				}
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return nil
+			}
+			return readErr
+		}
+	}
+}
+
 func buildAudioFFmpegArgs(mediaPath, muxFmt, encoder string, bitrate int, startTimeTicks int64, audioChannels, audioSampleRate int) []string {
+	return buildAudioFFmpegArgsWithStream(mediaPath, muxFmt, encoder, bitrate, startTimeTicks, audioChannels, audioSampleRate, -1)
+}
+
+func buildAudioFFmpegArgsWithStream(mediaPath, muxFmt, encoder string, bitrate int, startTimeTicks int64, audioChannels, audioSampleRate, audioStreamIndex int) []string {
 	if bitrate > maxAudioBitrate {
 		bitrate = maxAudioBitrate
 	}
@@ -864,6 +1012,14 @@ func buildAudioFFmpegArgs(mediaPath, muxFmt, encoder string, bitrate int, startT
 	args = append(args,
 		"-i", mediaPath,
 		"-vn",
+		"-sn",
+		"-dn",
+		"-threads", "1",
+	)
+	if audioStreamIndex >= 0 {
+		args = append(args, "-map", fmt.Sprintf("0:%d", audioStreamIndex))
+	}
+	args = append(args,
 		"-c:a", encoder,
 		"-b:a", strconv.Itoa(bitrate),
 	)
@@ -874,7 +1030,7 @@ func buildAudioFFmpegArgs(mediaPath, muxFmt, encoder string, bitrate int, startT
 		args = append(args, "-ar", strconv.Itoa(audioSampleRate))
 	}
 	if muxFmt == "mp4" {
-		args = append(args, "-movflags", "frag_keyframe+empty_moov")
+		args = append(args, "-movflags", "frag_keyframe+empty_moov", "-frag_duration", "1000000")
 	}
 	args = append(args, "-f", muxFmt, "pipe:1")
 	return args
@@ -1420,8 +1576,13 @@ func (h *Handler) handleAudioHLSSegment(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *Handler) resolveAudioPath(ctx context.Context, itemID, mediaSourceID string) (string, int, string, error) {
+	p, br, container, _, err := h.resolveAudioSourceWithStreams(ctx, itemID, mediaSourceID)
+	return p, br, container, err
+}
+
+func (h *Handler) resolveAudioSourceWithStreams(ctx context.Context, itemID, mediaSourceID string) (string, int, string, *sqlite.MediaSourceRecord, error) {
 	if h.repo == nil {
-		return "", 0, "", sqlite.ErrNotFound
+		return "", 0, "", nil, sqlite.ErrNotFound
 	}
 	sources, err := h.repo.GetMediaSourcesByItemID(ctx, itemID)
 	if err == nil && len(sources) > 0 {
@@ -1441,17 +1602,18 @@ func (h *Handler) resolveAudioPath(ctx context.Context, itemID, mediaSourceID st
 				container = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(item.Container), "."))
 			}
 		}
-		return selected.Path, selected.Bitrate, container, nil
+		matched := selected
+		return selected.Path, selected.Bitrate, container, &matched, nil
 	}
 	item, err := h.repo.GetItemRecordByID(ctx, itemID)
 	if err != nil {
-		return "", 0, "", err
+		return "", 0, "", nil, err
 	}
 	if item.Path == "" {
-		return "", 0, "", sqlite.ErrNotFound
+		return "", 0, "", nil, sqlite.ErrNotFound
 	}
 	container := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(item.Container), "."))
-	return item.Path, 0, container, nil
+	return item.Path, 0, container, nil, nil
 }
 
 func serveAudioFile(w http.ResponseWriter, r *http.Request, mediaPath string) {

@@ -19,7 +19,7 @@ FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS go-builder
 
 ARG TARGETOS
 ARG TARGETARCH
-ARG AMBRA_VERSION=v0.19.12
+ARG AMBRA_VERSION=v0.19.13
 
 WORKDIR /src
 COPY go.mod go.sum ./

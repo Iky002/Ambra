@@ -71,10 +71,15 @@ describe('i18n locale dictionaries', () => {
       const keys = Object.keys(dict).sort()
       expect(keys).toEqual(baseKeys)
 
+      const singleBracePlaceholder = /(?<!\{)\{[a-zA-Z_]\w*\}(?!\})/
       for (const key of baseKeys) {
         const value = dict[key]
         expect(typeof value).toBe('string')
         expect(value.trim().length, `${code}:${key} should be non-empty`).toBeGreaterThan(0)
+        expect(
+          singleBracePlaceholder.test(value),
+          `${code}:${key} must use double-brace {{var}} placeholders, got: ${value}`,
+        ).toBe(false)
         expect(
           extractPlaceholders(value),
           `${code}:${key} placeholders should match zh-CN`,
@@ -256,5 +261,24 @@ describe('I18nProvider & LanguageSwitcher', () => {
     }
 
     expect(screen.getByTestId('formatted-date').textContent).toContain('2569')
+  })
+
+  it('interpolates home.recommendedBecause, watchTogether.memberCount, and admin.dashboard.updateCheckFailedDetail across all locales', async () => {
+    const { translateForLocale } = await import('../I18nContext')
+    for (const { code } of SUPPORTED_LOCALES) {
+      const rec = translateForLocale(code, 'home.recommendedBecause', { name: '盗梦空间' })
+      expect(rec).toContain('盗梦空间')
+      expect(rec).not.toContain('{name}')
+
+      const members = translateForLocale(code, 'watchTogether.memberCount', { count: 4 })
+      expect(members).toContain('4')
+      expect(members).not.toContain('{count}')
+
+      const fail = translateForLocale(code, 'admin.dashboard.updateCheckFailedDetail', {
+        reason: 'timeout',
+      })
+      expect(fail).toContain('timeout')
+      expect(fail).not.toContain('{reason}')
+    }
   })
 })

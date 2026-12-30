@@ -468,4 +468,42 @@ func TestSubtitleShiftASSRenderSRTAndLimits(t *testing.T) {
 	if _, _, err := ServeSubtitle(bigPath, "vtt", 0); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
 		t.Fatalf("expected oversized subtitle file error, got %v", err)
 	}
+
+	// 5. Binary Blu-ray PGS (.sup) > 16 MiB (e.g. 20 MiB) succeeds up to MaxBitmapSubtitleFileSize (128 MiB)
+	bigSup := filepath.Join(dir, "bluray.sup")
+	fsup, err := os.Create(bigSup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fsup.Write([]byte("PG\x00\x00")); err != nil {
+		_ = fsup.Close()
+		t.Fatal(err)
+	}
+	if err := fsup.Truncate(20 << 20); err != nil {
+		_ = fsup.Close()
+		t.Fatal(err)
+	}
+	_ = fsup.Close()
+	ct, rawSup, err := ServeSubtitle(bigSup, "sup", 0)
+	if err != nil {
+		t.Fatalf("expected 20 MiB .sup to succeed, got %v", err)
+	}
+	if ct != "application/octet-stream" || len(rawSup) != 20<<20 {
+		t.Fatalf("unexpected .sup response: ct=%q len=%d", ct, len(rawSup))
+	}
+
+	// 6. Oversized .sup (> MaxBitmapSubtitleFileSize) is rejected
+	hugeSup := filepath.Join(dir, "too_big.sup")
+	fhuge, err := os.Create(hugeSup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fhuge.Truncate(MaxBitmapSubtitleFileSize + 1); err != nil {
+		_ = fhuge.Close()
+		t.Fatal(err)
+	}
+	_ = fhuge.Close()
+	if _, _, err := ServeSubtitle(hugeSup, "sup", 0); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("expected oversized .sup file error, got %v", err)
+	}
 }
