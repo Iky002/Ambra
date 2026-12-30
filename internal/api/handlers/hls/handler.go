@@ -596,6 +596,12 @@ func (h *Handler) handleMasterPlaylist(w http.ResponseWriter, r *http.Request) {
 		variants := transcode.BuildABRVariants(width, height, params.VideoBitrate, params.AudioBitrate, params.VideoCodec, params.AudioCodec, preservedQuery)
 		m3u8 = transcode.BuildABRMasterPlaylistWithOptions(variants, params.SegmentContainer, subtitles)
 	} else {
+		playlistVideoCodec := params.VideoCodec
+		if strings.EqualFold(strings.TrimSpace(playlistVideoCodec), "copy") &&
+			!strings.EqualFold(strings.TrimSpace(params.SubtitleMethod), "Encode") &&
+			strings.TrimSpace(params.SourceVideoCodec) != "" {
+			playlistVideoCodec = params.SourceVideoCodec
+		}
 		m3u8 = transcode.BuildMasterPlaylist(transcode.PlaylistParams{
 			ItemID:           item.ID,
 			DurationTicks:    resolveRuntimeTicks(item, effectiveSrc),
@@ -604,7 +610,7 @@ func (h *Handler) handleMasterPlaylist(w http.ResponseWriter, r *http.Request) {
 			Bandwidth:        bw,
 			Width:            width,
 			Height:           height,
-			VideoCodec:       params.VideoCodec,
+			VideoCodec:       playlistVideoCodec,
 			AudioCodec:       params.AudioCodec,
 			Query:            preservedQuery,
 			Subtitles:        subtitles,
@@ -2046,7 +2052,8 @@ func shouldStripDolbyVisionForHLSRequest(videoCodec, sourceVideoCodec, videoRang
 		return false
 	}
 	srcLower := strings.ToLower(strings.TrimSpace(sourceVideoCodec))
-	if !strings.Contains(srcLower, "hevc") && !strings.Contains(srcLower, "h265") {
+	if !strings.Contains(srcLower, "hevc") && !strings.Contains(srcLower, "h265") &&
+		!strings.HasPrefix(srcLower, "hvc1") && !strings.HasPrefix(srcLower, "hev1") {
 		return false
 	}
 	switch strings.ToUpper(strings.TrimSpace(videoRangeType)) {

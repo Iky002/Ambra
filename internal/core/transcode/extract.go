@@ -20,14 +20,15 @@ import (
 )
 
 const (
-	defaultExtractTimeout   = 45 * time.Second
-	localProtocolWhitelist  = "file,pipe"
-	remoteProtocolWhitelist = "http,https,tcp,tls,crypto"
-	maxProbeAttachmentBytes = 4 << 20 // 4 MiB
-	maxFontAttachments      = 64
-	maxSingleFontBytes      = int64(32 << 20)  // 32 MiB
-	maxTotalFontBytes       = int64(128 << 20) // 128 MiB
-	maxAttachmentNameBytes  = 255
+	defaultExtractTimeout         = 45 * time.Second
+	defaultSubtitleExtractTimeout = 5 * time.Minute
+	localProtocolWhitelist        = "file,pipe"
+	remoteProtocolWhitelist       = "http,https,tcp,tls,crypto"
+	maxProbeAttachmentBytes       = 4 << 20 // 4 MiB
+	maxFontAttachments            = 64
+	maxSingleFontBytes            = int64(32 << 20)  // 32 MiB
+	maxTotalFontBytes             = int64(128 << 20) // 128 MiB
+	maxAttachmentNameBytes        = 255
 )
 
 func protocolWhitelistForInput(mediaPath string) string {
@@ -190,7 +191,7 @@ func (e *Extractor) ExtractSubtitleWithOptions(ctx context.Context, mediaPath st
 		_ = tmpFile.Close()
 		defer os.Remove(tmpPath)
 
-		runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultExtractTimeout)
+		runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultSubtitleExtractTimeout)
 		defer cancel()
 
 		ffInput, closeProxy, proxyErr := startExtractorInputProxyWithPolicy(resolvedMedia, headers, e.httpClient, true, allowLoopback)
@@ -247,6 +248,10 @@ func BuildSubtitleExtractArgs(mediaPath string, streamIndex int, targetExt, outP
 	}
 	args = append(args,
 		"-i", mediaPath,
+		"-vn",
+		"-an",
+		"-dn",
+		"-threads", "1",
 		"-map", "0:"+strconv.Itoa(streamIndex),
 		"-c:s", subCodec,
 		outPath,

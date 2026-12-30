@@ -161,7 +161,7 @@ export function buildEmbyAuthHeader(token?: string): string {
     'Client="Ambra Web"',
     'Device="Web Browser"',
     `DeviceId="${deviceId}"`,
-    'Version="0.19.12"',
+    'Version="0.19.13"',
   ]
   if (token) {
     parts.push(`Token="${token}"`)
@@ -2498,6 +2498,7 @@ export function getHlsMasterUrl(
     maxWidth?: number
     maxHeight?: number
     videoCodec?: string
+    segmentContainer?: 'ts' | 'm4s' | 'mp4'
     abr?: boolean
   },
 ): string {
@@ -2509,6 +2510,7 @@ export function getHlsMasterUrl(
     q.set('AudioStreamIndex', String(options.audioStreamIndex))
   }
   if (options?.videoCodec) q.set('VideoCodec', options.videoCodec)
+  if (options?.segmentContainer) q.set('SegmentContainer', options.segmentContainer)
   if (options?.abr) {
     q.set('abr', 'true')
   } else {

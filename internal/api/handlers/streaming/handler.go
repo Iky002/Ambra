@@ -1330,6 +1330,48 @@ func (h *Handler) handleSubtitle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if playback.IsBitmapSubtitleExt(filepath.Ext(realSub)) {
+		if fi.Size() > playback.MaxBitmapSubtitleFileSize {
+			slog.Error("failed to serve subtitle", "path", origSubPath, "error", fmt.Errorf("subtitle file exceeds maximum size of %d bytes", playback.MaxBitmapSubtitleFileSize))
+			httpx.Error(w, http.StatusInternalServerError, "failed to serve subtitle")
+			return
+		}
+		f, openErr := os.Open(realSub)
+		if openErr != nil {
+			if errors.Is(openErr, os.ErrPermission) {
+				logAndWritePermissionDenied(w, origSubPath, openErr)
+				return
+			}
+			if os.IsNotExist(openErr) {
+				httpx.Error(w, http.StatusNotFound, "subtitle file missing")
+				return
+			}
+			slog.Error("failed to serve subtitle", "path", origSubPath, "error", openErr)
+			httpx.Error(w, http.StatusInternalServerError, "failed to serve subtitle")
+			return
+		}
+		defer f.Close()
+		fStat, fStatErr := f.Stat()
+		if fStatErr != nil {
+			slog.Error("failed to stat subtitle", "path", origSubPath, "error", fStatErr)
+			httpx.Error(w, http.StatusInternalServerError, "failed to serve subtitle")
+			return
+		}
+		if !fStat.Mode().IsRegular() {
+			httpx.Error(w, http.StatusForbidden, "subtitle file is not a regular file")
+			return
+		}
+		if fStat.Size() > playback.MaxBitmapSubtitleFileSize {
+			slog.Error("failed to serve subtitle", "path", origSubPath, "error", fmt.Errorf("subtitle file exceeds maximum size of %d bytes", playback.MaxBitmapSubtitleFileSize))
+			httpx.Error(w, http.StatusInternalServerError, "failed to serve subtitle")
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+		http.ServeContent(w, r, filepath.Base(realSub), fStat.ModTime(), io.NewSectionReader(f, 0, fStat.Size()))
+		return
+	}
+
 	q := httpx.ParseQuery(r)
 	startTicks := q.Int64("StartPositionTicks", 0)
 	addVttTimeMap := false

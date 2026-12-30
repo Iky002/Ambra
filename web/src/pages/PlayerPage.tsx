@@ -442,6 +442,7 @@ export function PlayerPage() {
   const [preferWasmRemux, setPreferWasmRemuxState] = useState<boolean>(() => getPreferWasmRemux())
   const [useProxyDirect, setUseProxyDirect] = useState(false)
   const [forceServerHls, setForceServerHls] = useState(false)
+  const [forceVideoTranscode, setForceVideoTranscode] = useState(false)
   const [wasmProgress, setWasmProgress] = useState<WasmProgressState | null>(null)
   const [wasmFallbackNotice, setWasmFallbackNotice] = useState<string | null>(null)
   const wasmSupported = useMemo(() => canUseWasmRemux(), [])
@@ -454,6 +455,7 @@ export function PlayerPage() {
       setPreferWasmRemux(next)
       setUseProxyDirect(false)
       setForceServerHls(false)
+      setForceVideoTranscode(false)
       setWasmFallbackNotice(null)
       return next
     })
@@ -495,6 +497,7 @@ export function PlayerPage() {
       setTextCues([])
       setUseProxyDirect(false)
       setForceServerHls(false)
+      setForceVideoTranscode(false)
       setWasmFallbackNotice(null)
       setBuffering(true)
       setEpisodeIdSynced(id)
@@ -887,27 +890,73 @@ export function PlayerPage() {
       audioCodecLower === 'mp3' ||
       audioCodecLower.startsWith('mp4a')
     const videoCodecLower = (videoStream?.Codec || '').trim().toLowerCase()
-    const isBrowserCompatHlsVideoCodec =
+    const videoProfileLower = (videoStream?.Profile || '').trim().toLowerCase()
+    const videoRangeTypeUpper = (videoStream?.VideoRangeType || '').trim().toUpperCase()
+    const isH264VideoCodec =
       !videoCodecLower ||
       videoCodecLower === 'h264' ||
       videoCodecLower === 'avc' ||
-      videoCodecLower === 'avc1' ||
+      videoCodecLower === 'avc1'
+    const isH264TenBit =
+      isH264VideoCodec &&
+      Boolean(videoCodecLower) &&
+      ((videoStream?.BitDepth !== undefined && videoStream.BitDepth > 8) ||
+        /high\s*10/.test(videoProfileLower))
+    const isHevcVideoCodec =
       videoCodecLower === 'hevc' ||
       videoCodecLower === 'h265' ||
       videoCodecLower === 'hev1' ||
       videoCodecLower === 'hvc1'
+    const isHevcTenBit =
+      isHevcVideoCodec &&
+      ((videoStream?.BitDepth !== undefined && videoStream.BitDepth >= 10) ||
+        /main\s*10/.test(videoProfileLower))
+    const isDolbyVisionProfile5 = videoRangeTypeUpper === 'DOVI'
+    const browserSupportsHevcVideo = (() => {
+      if (!isHevcVideoCodec) return false
+      const probeMimes = isHevcTenBit
+        ? ['video/mp4; codecs="hvc1.2.4.L120.90"', 'video/mp4; codecs="hev1.2.4.L120.90"']
+        : ['video/mp4; codecs="hvc1.1.6.L120.90"', 'video/mp4; codecs="hev1.1.6.L120.90"']
+      if (typeof MediaSource !== 'undefined' && typeof MediaSource.isTypeSupported === 'function') {
+        // When MSE is available (desktop Chrome/Edge/Firefox/Safari), trust MediaSource.isTypeSupported directly
+        // so native <video>.canPlayType('maybe') does not cause false positives for hls.js MSE playback.
+        return probeMimes.some((mime) => MediaSource.isTypeSupported(mime))
+      }
+      if (typeof document !== 'undefined') {
+        try {
+          const probeVideo = document.createElement('video')
+          if (typeof probeVideo.canPlayType === 'function') {
+            return probeMimes.some((mime) => probeVideo.canPlayType(mime) !== '')
+          }
+        } catch {
+          // ignore probe errors in headless/non-DOM environments
+        }
+      }
+      return false
+    })()
 
-    const useRemuxOnlyCopyParam =
-      !canServerTranscode &&
-      canRemux &&
+    const isBrowserCompatHlsVideoCodec =
+      !isDolbyVisionProfile5 &&
+      ((isH264VideoCodec && !isH264TenBit) || (isHevcVideoCodec && browserSupportsHevcVideo))
+
+    // 只要浏览器原生支持当前视频编码、未降码率且未发生视频解码失败，即使是管理员/有转码权限也优先走 VideoCodec=copy（零视频重编码，HEVC 自动用 fMP4 m4s）
+    const preferVideoCopyParam =
+      !forceVideoTranscode &&
+      (canRemux || canServerTranscode) &&
       qualityPreset === 'auto' &&
       isBrowserCompatHlsVideoCodec
 
+    const effectivePlaySessionId =
+      forceVideoTranscode && playbackInfo?.PlaySessionId
+        ? `${playbackInfo.PlaySessionId}-tc`
+        : playbackInfo?.PlaySessionId
+
     const fallbackMasterHlsUrl = getHlsMasterUrl(id, {
       mediaSourceId: activeSource.Id,
-      playSessionId: playbackInfo?.PlaySessionId,
+      playSessionId: effectivePlaySessionId,
       audioStreamIndex: effectiveAudioIndex,
-      videoCodec: useRemuxOnlyCopyParam ? 'copy' : undefined,
+      videoCodec: preferVideoCopyParam ? 'copy' : undefined,
+      segmentContainer: preferVideoCopyParam && isHevcVideoCodec ? 'm4s' : undefined,
       maxStreamingBitrate:
         qualityPreset !== 'auto' && !activeQuality.abr ? activeQuality.maxBitrate : undefined,
       maxWidth: qualityPreset !== 'auto' && !activeQuality.abr ? activeQuality.maxWidth : undefined,
@@ -917,7 +966,7 @@ export function PlayerPage() {
     })
 
     let hlsUrl =
-      qualityPreset !== 'auto' || needsTrackSwitchRemux || isExternalAudioSelected
+      qualityPreset !== 'auto' || needsTrackSwitchRemux || isExternalAudioSelected || forceVideoTranscode
         ? fallbackMasterHlsUrl
         : activeSource.TranscodingUrl
           ? resolveApiUrl(activeSource.TranscodingUrl)
@@ -933,13 +982,29 @@ export function PlayerPage() {
       urlVideoCodec = (parsedHls.searchParams.get('VideoCodec') || '').trim().toLowerCase()
       urlAudioCodec = (parsedHls.searchParams.get('AudioCodec') || '').trim().toLowerCase()
       urlSubtitleMethod = (parsedHls.searchParams.get('SubtitleMethod') || '').trim().toLowerCase()
-      if (useRemuxOnlyCopyParam && !urlVideoCodec && urlSubtitleMethod !== 'encode') {
-        parsedHls.searchParams.set('VideoCodec', 'copy')
+      let mutated = false
+      if (!isBrowserCompatHlsVideoCodec && urlVideoCodec === 'copy' && canServerTranscode) {
+        // Backend Tier 4 may suggest VideoCodec=copy for HEVC/DV5/H264-10bit even when this browser cannot decode it.
+        parsedHls.searchParams.delete('VideoCodec')
+        parsedHls.searchParams.delete('SegmentContainer')
+        urlVideoCodec = ''
+        mutated = true
+      } else if (preferVideoCopyParam && urlSubtitleMethod !== 'encode') {
+        if (!urlVideoCodec) {
+          parsedHls.searchParams.set('VideoCodec', 'copy')
+          urlVideoCodec = 'copy'
+          mutated = true
+        }
+        if (urlVideoCodec === 'copy' && isHevcVideoCodec && !parsedHls.searchParams.get('SegmentContainer')) {
+          parsedHls.searchParams.set('SegmentContainer', 'm4s')
+          mutated = true
+        }
+      }
+      if (mutated) {
         hlsUrl =
           hlsUrl.startsWith('http://') || hlsUrl.startsWith('https://')
             ? parsedHls.toString()
             : `${parsedHls.pathname}${parsedHls.search}`
-        urlVideoCodec = 'copy'
       }
     } catch {
       // ignore URL parse failure
@@ -949,10 +1014,12 @@ export function PlayerPage() {
       (audioStreams.length > 0 && !isBrowserCompatAudioCodec) ||
       (Boolean(urlAudioCodec) && urlAudioCodec !== 'copy')
     const hlsNeedsVideoTranscode =
+      forceVideoTranscode ||
       qualityPreset !== 'auto' ||
       !isBrowserCompatHlsVideoCodec ||
       urlSubtitleMethod === 'encode' ||
       (Boolean(urlVideoCodec) && urlVideoCodec !== 'copy')
+    const usingVideoCopy = urlVideoCodec === 'copy' && urlSubtitleMethod !== 'encode'
 
     const canRemuxOrVideoTranscode = hlsNeedsVideoTranscode
       ? canServerTranscode
@@ -991,6 +1058,7 @@ export function PlayerPage() {
       isStrm,
       requiresRemux,
       withinWasmThreshold,
+      usingVideoCopy,
       canFallbackToServerHls,
       canDecodeFallbackToServerHls,
     }
@@ -1015,7 +1083,7 @@ export function PlayerPage() {
       }
     }
 
-    if (qualityPreset !== 'auto' || forceServerHls || isExternalAudioSelected) {
+    if (qualityPreset !== 'auto' || forceServerHls || forceVideoTranscode || isExternalAudioSelected) {
       return buildServerHlsOrBlocked(null)
     }
 
@@ -1115,6 +1183,9 @@ export function PlayerPage() {
     effectiveAudioIndex,
     playbackInfo?.PlaySessionId,
     videoStream?.Codec,
+    videoStream?.BitDepth,
+    videoStream?.Profile,
+    videoStream?.VideoRangeType,
     activeAudioStream?.Codec,
     audioStreams.length,
     preferWasmRemux,
@@ -1124,6 +1195,7 @@ export function PlayerPage() {
     awaitingUserPolicy,
     useProxyDirect,
     forceServerHls,
+    forceVideoTranscode,
     qualityPreset,
     needsTrackSwitchRemux,
     isExternalAudioSelected,
@@ -1133,6 +1205,8 @@ export function PlayerPage() {
   const isHybridVideoOnly = Boolean(
     streamPlan?.strategy === 'stream-mkv' && streamPlan.videoOnly && !forceServerHls,
   )
+  const usingVideoCopyRef = useRef(false)
+  usingVideoCopyRef.current = Boolean(streamPlan?.usingVideoCopy)
 
   // 挂载视频流 (DirectPlay / Stream MKV (MSE) / Client WASM Remux / Server HLS 自动降级)
   useEffect(() => {
@@ -1257,10 +1331,9 @@ export function PlayerPage() {
       if (activeServerHlsSessionRef.current) {
         const prevSessionId = activeServerHlsSessionRef.current.playSessionId
         activeServerHlsSessionRef.current = null
-        void api.stopActiveEncodings?.({
-          playSessionId: prevSessionId,
-          deviceId: getDeviceId(),
-        })?.catch(() => undefined)
+        void api.stopActiveEncodings?.(
+          prevSessionId ? { playSessionId: prevSessionId } : { deviceId: getDeviceId() },
+        )?.catch(() => undefined)
       }
 
       let hlsPlaySessionId = playbackMetaRef.current.playSessionId
@@ -1324,6 +1397,22 @@ export function PlayerPage() {
           hls.destroy()
           if (hlsRef.current === hls) {
             hlsRef.current = null
+          }
+          const isCopyEscalatableError =
+            data.type === Hls.ErrorTypes.MEDIA_ERROR ||
+            (data.type === Hls.ErrorTypes.NETWORK_ERROR &&
+              typeof httpStatus === 'number' &&
+              httpStatus >= 500)
+          if (
+            isCopyEscalatableError &&
+            streamPlan.usingVideoCopy &&
+            !forceVideoTranscode &&
+            canServerTranscode
+          ) {
+            captureResumePosition()
+            setForceVideoTranscode(true)
+            setForceServerHls(true)
+            return
           }
           setBuffering(false)
           setPlayerError(tRef.current('playerUi.errHlsPlayback', { details: data.details }))
@@ -1537,10 +1626,9 @@ export function PlayerPage() {
       if (activeServerHlsSessionRef.current) {
         const prevSessionId = activeServerHlsSessionRef.current.playSessionId
         activeServerHlsSessionRef.current = null
-        void api.stopActiveEncodings?.({
-          playSessionId: prevSessionId,
-          deviceId: getDeviceId(),
-        })?.catch(() => undefined)
+        void api.stopActiveEncodings?.(
+          prevSessionId ? { playSessionId: prevSessionId } : { deviceId: getDeviceId() },
+        )?.catch(() => undefined)
       }
       if (streamMkvRef.current) {
         streamMkvRef.current.dispose()
@@ -1570,6 +1658,8 @@ export function PlayerPage() {
     initialStartTicks,
     useProxyDirect,
     forceServerHls,
+    forceVideoTranscode,
+    canServerTranscode,
     preferWasmRemux,
     selectedEmbeddedAudioOrdinal,
     retryNonce,
@@ -1975,7 +2065,9 @@ export function PlayerPage() {
         SubtitleStreamIndex: resolvedSubIndex,
         PlayMethod:
           latestPlayMethod === 'Server HLS'
-            ? 'Transcode'
+            ? usingVideoCopyRef.current
+              ? 'DirectStream'
+              : 'Transcode'
             : latestPlayMethod === 'Proxy Direct'
               ? 'DirectStream'
               : 'DirectPlay',
@@ -2419,6 +2511,7 @@ export function PlayerPage() {
         setQualityPreset(presetId)
         if (presetId === 'auto') {
           setForceServerHls(false)
+          setForceVideoTranscode(false)
         }
       }
       setActivePanel('none')
@@ -2519,6 +2612,7 @@ export function PlayerPage() {
         captureResumePosition()
         setUseProxyDirect(false)
         setForceServerHls(false)
+        setForceVideoTranscode(false)
         setWasmFallbackNotice(null)
         setAudioIndex(nextIndex)
         setQueryAudioIndex(nextIndex)
@@ -3148,6 +3242,20 @@ export function PlayerPage() {
                     ? t('playerUi.fallbackWasmDecodeFailed')
                     : t('playerUi.fallbackDirectDecodeFailed'),
             )
+            if (canServerTranscode) {
+              setForceVideoTranscode(true)
+            }
+            setForceServerHls(true)
+            return
+          }
+          if (
+            playMethod === 'Server HLS' &&
+            streamPlan?.usingVideoCopy &&
+            !forceVideoTranscode &&
+            canServerTranscode
+          ) {
+            captureResumePosition()
+            setForceVideoTranscode(true)
             setForceServerHls(true)
             return
           }
@@ -4000,6 +4108,7 @@ export function PlayerPage() {
                                   prefs.subtitleMode === 'OnlyForced')
                               setUseProxyDirect(false)
                               setForceServerHls(false)
+                              setForceVideoTranscode(false)
                               setWasmFallbackNotice(null)
                               setSelectedSourceId(src.Id)
                               setQuerySourceId(src.Id)

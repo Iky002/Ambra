@@ -289,12 +289,19 @@ func isHDRSource(params SessionParams) bool {
 	return strings.HasPrefix(vrt, "DOVI") || vrt == "HDR10" || vrt == "HDR10PLUS" || vrt == "HLG"
 }
 
+func isHEVCSourceCodec(codec string) bool {
+	srcCodec := strings.ToLower(strings.TrimSpace(codec))
+	return strings.Contains(srcCodec, "hevc") ||
+		strings.Contains(srcCodec, "h265") ||
+		strings.HasPrefix(srcCodec, "hvc1") ||
+		strings.HasPrefix(srcCodec, "hev1")
+}
+
 func shouldStripDolbyVision(params SessionParams) bool {
 	if !params.StripDolbyVision {
 		return false
 	}
-	srcCodec := strings.ToLower(strings.TrimSpace(params.SourceVideoCodec))
-	if !strings.Contains(srcCodec, "hevc") && !strings.Contains(srcCodec, "h265") {
+	if !isHEVCSourceCodec(params.SourceVideoCodec) {
 		return false
 	}
 	vrt := strings.ToUpper(strings.TrimSpace(params.VideoRangeType))
@@ -657,6 +664,9 @@ func BuildFFmpegArgs(params SessionParams, startSeg int, outDir string, caps *HW
 		// Video encoding: DirectStream (-c:v copy) vs Transcode
 		if isVideoCopy {
 			args = append(args, "-c:v", "copy")
+			if (ext == "mp4" || ext == "m4s") && isHEVCSourceCodec(params.SourceVideoCodec) {
+				args = append(args, "-tag:v", "hvc1")
+			}
 			if shouldStripDolbyVision(params) && caps != nil && strings.TrimSpace(caps.DoviStripBSF) != "" {
 				args = append(args, "-bsf:v", strings.TrimSpace(caps.DoviStripBSF))
 			}

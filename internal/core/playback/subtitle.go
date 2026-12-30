@@ -19,11 +19,30 @@ import (
 )
 
 const (
-	maxSubtitleFileSize = 16 << 20 // 16 MiB
-	maxSubtitleLineSize = 4 * 1024 * 1024
+	maxSubtitleFileSize       = 16 << 20  // 16 MiB for text subtitles
+	MaxBitmapSubtitleFileSize = 128 << 20 // 128 MiB for binary bitmap subtitles (e.g. Blu-ray PGS .sup)
+	maxSubtitleLineSize       = 4 * 1024 * 1024
 )
 
+// IsBitmapSubtitleExt reports whether the extension (with or without leading dot) is a binary bitmap subtitle format.
+func IsBitmapSubtitleExt(ext string) bool {
+	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), ".")) {
+	case "sup", "pgssub":
+		return true
+	default:
+		return false
+	}
+}
+
+func subtitleMaxSizeForPath(filePath string) int64 {
+	if IsBitmapSubtitleExt(filepath.Ext(filePath)) {
+		return MaxBitmapSubtitleFileSize
+	}
+	return maxSubtitleFileSize
+}
+
 func readLimitedSubtitleFile(filePath string) ([]byte, error) {
+	maxSize := subtitleMaxSizeForPath(filePath)
 	fi, err := os.Stat(filePath)
 	if err != nil {
 		return nil, err
@@ -31,8 +50,8 @@ func readLimitedSubtitleFile(filePath string) ([]byte, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("subtitle file is not a regular file")
 	}
-	if fi.Size() > maxSubtitleFileSize {
-		return nil, fmt.Errorf("subtitle file exceeds maximum size of %d bytes", maxSubtitleFileSize)
+	if fi.Size() > maxSize {
+		return nil, fmt.Errorf("subtitle file exceeds maximum size of %d bytes", maxSize)
 	}
 	f, err := os.Open(filePath)
 	if err != nil {
@@ -46,15 +65,15 @@ func readLimitedSubtitleFile(filePath string) ([]byte, error) {
 	if !fStat.Mode().IsRegular() {
 		return nil, fmt.Errorf("subtitle file is not a regular file")
 	}
-	if fStat.Size() > maxSubtitleFileSize {
-		return nil, fmt.Errorf("subtitle file exceeds maximum size of %d bytes", maxSubtitleFileSize)
+	if fStat.Size() > maxSize {
+		return nil, fmt.Errorf("subtitle file exceeds maximum size of %d bytes", maxSize)
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxSubtitleFileSize+1))
+	raw, err := io.ReadAll(io.LimitReader(f, maxSize+1))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(raw)) > maxSubtitleFileSize {
-		return nil, fmt.Errorf("subtitle file exceeds maximum size of %d bytes", maxSubtitleFileSize)
+	if int64(len(raw)) > maxSize {
+		return nil, fmt.Errorf("subtitle file exceeds maximum size of %d bytes", maxSize)
 	}
 	return raw, nil
 }

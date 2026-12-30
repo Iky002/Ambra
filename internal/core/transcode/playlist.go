@@ -645,10 +645,10 @@ func hlsCodecsAttr(videoCodec, audioCodec string) string {
 		return a
 	}
 	v := "avc1.640028"
-	switch vc {
-	case "hevc", "h265":
+	switch {
+	case vc == "hevc" || vc == "h265" || strings.HasPrefix(vc, "hvc1") || strings.HasPrefix(vc, "hev1"):
 		v = "hvc1.1.6.L120.90"
-	case "av1", "av01":
+	case vc == "av1" || vc == "av01":
 		v = "av01.0.08M.08"
 	}
 	return v + "," + a

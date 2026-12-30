@@ -2000,4 +2000,156 @@ describe('Stream C: PlayerPage 综合修复 (P0-1/P0-2/P0-3/P1-10/P1-11/P0-5)', 
     expect(screen.queryByText('原著电子书')).not.toBeInTheDocument()
     expect(screen.queryByText('剧照')).not.toBeInTheDocument()
   })
+
+  it('prefers VideoCodec=copy + SegmentContainer=m4s for admin HEVC HLS fallback and auto-escalates on fatal MEDIA_ERROR', async () => {
+    saveAuth({
+      accessToken: 'tok-admin-copy',
+      userId: 'u-admin',
+      serverId: 'srv-1',
+      userName: 'admin',
+      isAdmin: true,
+      deviceId: 'dev-admin',
+    })
+
+    const origMS = globalThis.MediaSource
+    let hlsErrorHandler:
+      | ((evt: string, data: { fatal: boolean; type: string; details: string }) => void)
+      | null = null
+    const loadedUrls: string[] = []
+
+    vi.spyOn(Hls, 'isSupported').mockReturnValue(true)
+    vi.spyOn(Hls.prototype, 'loadSource').mockImplementation((url: string) => {
+      loadedUrls.push(url)
+    })
+    vi.spyOn(Hls.prototype, 'attachMedia').mockImplementation(() => undefined)
+    vi.spyOn(Hls.prototype, 'recoverMediaError').mockImplementation(() => undefined)
+    vi.spyOn(Hls.prototype, 'destroy').mockImplementation(() => undefined)
+    vi.spyOn(Hls.prototype, 'on').mockImplementation(function (
+      this: Hls,
+      event: string,
+      handler: (...args: unknown[]) => void,
+    ) {
+      if (event === Hls.Events.ERROR) {
+        hlsErrorHandler = handler as typeof hlsErrorHandler
+      }
+      return this
+    } as unknown as Hls['on'])
+
+    wasmRemuxerMod.setPreferWasmRemux(false)
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url === '/emby/Users/u-admin') {
+        return jsonRes({
+          Id: 'u-admin',
+          Name: 'admin',
+          Policy: {
+            IsAdministrator: true,
+            EnableVideoPlaybackTranscoding: true,
+            EnableAudioPlaybackTranscoding: true,
+            EnablePlaybackRemuxing: true,
+          },
+        })
+      }
+      if (url === '/emby/Users/u-admin/Items/hevc-mkv-1') {
+        return jsonRes({ Id: 'hevc-mkv-1', Name: 'HEVC BluRay', Type: 'Movie' })
+      }
+      if (url.startsWith('/emby/Items/hevc-mkv-1/PlaybackInfo')) {
+        return jsonRes({
+          PlaySessionId: 'ps-hevc-copy',
+          MediaSources: [
+            {
+              Id: 'ms-hevc-1',
+              Container: 'mkv',
+              Size: 10 * 1024 * 1024 * 1024,
+              SupportsDirectPlay: false,
+              TranscodingUrl: '/emby/Videos/hevc-mkv-1/master.m3u8?MediaSourceId=ms-hevc-1&PlaySessionId=ps-hevc-copy&VideoCodec=copy&AudioCodec=aac',
+              MediaStreams: [
+                { Index: 0, Type: 'Video', Codec: 'hevc', BitDepth: 10, Profile: 'Main 10' },
+                { Index: 1, Type: 'Audio', Codec: 'ac3', Channels: 6 },
+              ],
+            },
+          ],
+        })
+      }
+      if (url.startsWith('/emby/Sessions/Playing')) {
+        return { ok: true, status: 204, headers: new Headers(), json: async () => undefined, text: async () => '' } as Response
+      }
+      return jsonRes({})
+    })
+
+    // 1. Browser supports 10-bit HEVC (Main 10: hvc1.2.4) in MSE -> injects SegmentContainer=m4s even when Tier 4 TranscodingUrl already has VideoCodec=copy
+    // @ts-expect-error mock MediaSource
+    globalThis.MediaSource = {
+      isTypeSupported: vi.fn((mime: string) => mime.includes('hvc1.2.4') || mime.includes('avc1')),
+    }
+    try {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      const r1 = render(
+        <QueryClientProvider client={qc}>
+          <AuthProvider>
+            <AudioPlayerProvider>
+              <MemoryRouter initialEntries={['/play/hevc-mkv-1']}>
+                <Routes>
+                  <Route path="/play/:id" element={<PlayerPage />} />
+                </Routes>
+              </MemoryRouter>
+            </AudioPlayerProvider>
+          </AuthProvider>
+        </QueryClientProvider>,
+      )
+
+      await waitFor(() => {
+        expect(loadedUrls.length).toBe(1)
+      })
+      expect(loadedUrls[0]).toContain('VideoCodec=copy')
+      expect(loadedUrls[0]).toContain('SegmentContainer=m4s')
+
+      // 2. Fatal MEDIA_ERROR after 2 recovery attempts -> auto-escalates to full H.264 transcode with distinct PlaySessionId
+      expect(hlsErrorHandler).not.toBeNull()
+      act(() => {
+        hlsErrorHandler?.(Hls.Events.ERROR, { fatal: true, type: Hls.ErrorTypes.MEDIA_ERROR, details: 'bufferAppendError' })
+        hlsErrorHandler?.(Hls.Events.ERROR, { fatal: true, type: Hls.ErrorTypes.MEDIA_ERROR, details: 'bufferAppendError' })
+        hlsErrorHandler?.(Hls.Events.ERROR, { fatal: true, type: Hls.ErrorTypes.MEDIA_ERROR, details: 'bufferAppendError' })
+      })
+
+      await waitFor(() => {
+        expect(loadedUrls.length).toBe(2)
+      })
+      expect(loadedUrls[1]).not.toContain('VideoCodec=copy')
+      expect(loadedUrls[1]).not.toContain('SegmentContainer=m4s')
+      expect(loadedUrls[1]).toContain('PlaySessionId=ps-hevc-copy-tc')
+      r1.unmount()
+
+      // 3. Browser WITHOUT 10-bit HEVC support (e.g. Firefox or 8-bit-only decoder) -> strips Tier 4 VideoCodec=copy and transcodes HEVC -> H.264
+      loadedUrls.length = 0
+      // @ts-expect-error mock MediaSource without 10-bit HEVC
+      globalThis.MediaSource = {
+        isTypeSupported: vi.fn((mime: string) => mime.includes('avc1') || mime.includes('hvc1.1.6')),
+      }
+      const qc2 = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      const r2 = render(
+        <QueryClientProvider client={qc2}>
+          <AuthProvider>
+            <AudioPlayerProvider>
+              <MemoryRouter initialEntries={['/play/hevc-mkv-1']}>
+                <Routes>
+                  <Route path="/play/:id" element={<PlayerPage />} />
+                </Routes>
+              </MemoryRouter>
+            </AudioPlayerProvider>
+          </AuthProvider>
+        </QueryClientProvider>,
+      )
+
+      await waitFor(() => {
+        expect(loadedUrls.length).toBe(1)
+      })
+      expect(loadedUrls[0]).not.toContain('VideoCodec=copy')
+      expect(loadedUrls[0]).not.toContain('SegmentContainer=m4s')
+      r2.unmount()
+    } finally {
+      globalThis.MediaSource = origMS
+      wasmRemuxerMod.setPreferWasmRemux(true)
+    }
+  })
 })
