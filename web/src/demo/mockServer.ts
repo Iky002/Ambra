@@ -64,7 +64,11 @@ import type {
   UserDto,
   UserItemDataDto,
   UserPolicy,
+  UserSimklStatus,
   UserTraktStatus,
+  UserWeTrakrStatus,
+  TrackerDeviceCodeResponse,
+  TrackerDeviceTokenResponse,
   VirtualFolderInfo,
   WebhookInfo,
   WebhookTestResult,
@@ -128,6 +132,10 @@ function maskApiKeyToken(token: string): string {
 
 let store: DemoState = createInitialDemoState()
 const demoTraktAccounts = new Map<string, UserTraktStatus>()
+const demoSimklAccounts = new Map<string, UserSimklStatus>()
+const demoWeTrakrAccounts = new Map<string, UserWeTrakrStatus>()
+const demoPendingSimklDevice = new Map<string, { clientId: string; hasSecret: boolean; scrobble: boolean; watched: boolean }>()
+const demoPendingWeTrakrDevice = new Map<string, { clientId: string; scrobble: boolean; watched: boolean }>()
 const demoTokenUserMap = new Map<string, string>()
 const demoRawApiKeys = new Map<string, string>()
 
@@ -511,7 +519,7 @@ function createInitialDemoMarketplaceCatalog(): MarketplaceCatalogPlugin[] {
       download_url: 'https://plugins.ambra.dev/wasm/anilist-1.2.0.wasm',
       sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
       homepage: 'https://github.com/ambra-plugins/anilist',
-      min_ambra_version: '0.19.13',
+      min_ambra_version: '0.19.14',
       repository_id: 'repo-ambra-official',
       repository_name: 'Ambra Official Repository',
       installed: false,
@@ -529,7 +537,7 @@ function createInitialDemoMarketplaceCatalog(): MarketplaceCatalogPlugin[] {
       download_url: 'https://community.ambra.dev/cn/danmaku-2.1.0.tar.gz',
       sha256: '8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4',
       homepage: 'https://github.com/ambra-plugins/danmaku',
-      min_ambra_version: '0.19.13',
+      min_ambra_version: '0.19.14',
       repository_id: 'repo-community-cn',
       repository_name: 'Ambra Community CN',
       installed: false,
@@ -546,7 +554,7 @@ function createInitialDemoMarketplaceCatalog(): MarketplaceCatalogPlugin[] {
       permissions: ['read:media-streams', 'write:chapters'],
       download_url: 'https://plugins.ambra.dev/wasm/intro-skipper-1.4.2.wasm',
       sha256: '2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae',
-      min_ambra_version: '0.19.13',
+      min_ambra_version: '0.19.14',
       repository_id: 'repo-ambra-official',
       repository_name: 'Ambra Official Repository',
       installed: false,
@@ -1450,7 +1458,7 @@ function createInitialDemoNotifications(): DemoNotificationRecord[] {
     {
       Id: 'notif-demo-01',
       Date: new Date(now - 15 * 60_000).toISOString(),
-      Name: '欢迎体验 Ambra v0.19.13',
+      Name: '欢迎体验 Ambra v0.19.14',
       Description: '已上线应用内通知中心、家长控制分级过滤与 Quick Connect 设备授权码登录。',
       Level: 'Normal',
       readByUsers: new Set(),
@@ -1583,7 +1591,7 @@ interface DemoOidcConfigState {
 
 function createInitialDemoUpdateInfo(): DemoUpdateInfoState {
   return {
-    CurrentVersion: 'v0.19.13',
+    CurrentVersion: 'v0.19.14',
     LatestVersion: 'v0.20.0',
     UpdateAvailable: true,
     IgnoredVersion: '',
@@ -1638,6 +1646,10 @@ let demoOidcConfig: DemoOidcConfigState = createInitialDemoOidcConfig()
 export function resetDemoStore(): void {
   store = createInitialDemoState()
   demoTraktAccounts.clear()
+  demoSimklAccounts.clear()
+  demoWeTrakrAccounts.clear()
+  demoPendingSimklDevice.clear()
+  demoPendingWeTrakrDevice.clear()
   demoTokenUserMap.clear()
   demoRevokedTokens.clear()
   demoPlaylistOwners.clear()
@@ -2461,6 +2473,221 @@ export async function demoFetch<T>(
       demoTraktAccounts.set(caller.userId, { ...status })
     }
     return status as T
+  }
+
+  if (pathname === '/emby/Users/Me/Simkl') {
+    if (!caller.userId) throw new ApiError(403, 'A personal user session is required')
+    const enabled = store.plugins.find((p) => p.Id === 'ambra.builtin.simkl')?.Enabled === true
+    if (method === 'DELETE') {
+      demoSimklAccounts.delete(caller.userId)
+      demoPendingSimklDevice.delete(caller.userId)
+      return undefined as T
+    }
+    const status: UserSimklStatus = {
+      Configured: false,
+      ClientId: '',
+      ClientSecretConfigured: false,
+      AccessTokenConfigured: false,
+      RefreshTokenConfigured: false,
+      ScrobblePlayback: true,
+      SyncWatched: true,
+      ...demoSimklAccounts.get(caller.userId),
+      Enabled: enabled,
+    }
+    if (method === 'POST') {
+      if (!enabled) throw new ApiError(403, 'Simkl is disabled by the administrator')
+      const body = parseJsonBody(options)
+      const clientId = String(body.ClientId ?? status.ClientId).trim()
+      const clientSecret = typeof body.ClientSecret === 'string' ? body.ClientSecret.trim() : undefined
+      const token = typeof body.AccessToken === 'string' ? body.AccessToken.trim() : undefined
+      const refreshToken = typeof body.RefreshToken === 'string' ? body.RefreshToken.trim() : undefined
+      if (
+        !clientId ||
+        (token === undefined && (!status.Configured || clientId !== status.ClientId)) ||
+        token === '' ||
+        token === DEMO_MASKED_SECRET
+      ) {
+        throw new ApiError(400, 'A valid Client ID and Access Token are required')
+      }
+      if (clientSecret === DEMO_MASKED_SECRET) {
+        throw new ApiError(400, 'Invalid Client Secret')
+      }
+      if (refreshToken === DEMO_MASKED_SECRET) {
+        throw new ApiError(400, 'Invalid Refresh Token')
+      }
+      const clientChanged = clientId !== status.ClientId
+      if (clientChanged && clientSecret === undefined) {
+        status.ClientSecretConfigured = false
+      }
+      status.ClientId = clientId
+      if (clientSecret !== undefined) {
+        status.ClientSecretConfigured = clientSecret !== ''
+      }
+      if (token !== undefined) {
+        status.AccessTokenConfigured = true
+        if (refreshToken === undefined) {
+          status.RefreshTokenConfigured = false
+        }
+      }
+      if (refreshToken !== undefined) {
+        status.RefreshTokenConfigured = refreshToken !== ''
+      }
+      status.Configured = true
+      if (typeof body.ScrobblePlayback === 'boolean') status.ScrobblePlayback = body.ScrobblePlayback
+      if (typeof body.SyncWatched === 'boolean') status.SyncWatched = body.SyncWatched
+      demoSimklAccounts.set(caller.userId, { ...status })
+      demoPendingSimklDevice.delete(caller.userId)
+    }
+    return status as T
+  }
+
+  if (pathname === '/emby/Users/Me/Simkl/DeviceCode' && method === 'POST') {
+    if (!caller.userId) throw new ApiError(403, 'A personal user session is required')
+    const enabled = store.plugins.find((p) => p.Id === 'ambra.builtin.simkl')?.Enabled === true
+    if (!enabled) throw new ApiError(403, 'Simkl is disabled by the administrator')
+    const body = parseJsonBody(options)
+    const existing = demoSimklAccounts.get(caller.userId)
+    const clientId = String(body.ClientId ?? existing?.ClientId ?? '').trim()
+    const clientSecret = typeof body.ClientSecret === 'string' ? body.ClientSecret.trim() : undefined
+    if (!clientId) throw new ApiError(400, 'A valid Client ID is required')
+    if (clientSecret === DEMO_MASKED_SECRET) throw new ApiError(400, 'Invalid Client Secret')
+    demoPendingSimklDevice.set(caller.userId, {
+      clientId,
+      hasSecret:
+        clientSecret !== undefined
+          ? clientSecret !== ''
+          : Boolean(existing?.ClientId === clientId && existing?.ClientSecretConfigured),
+      scrobble: typeof body.ScrobblePlayback === 'boolean' ? body.ScrobblePlayback : (existing?.ScrobblePlayback ?? true),
+      watched: typeof body.SyncWatched === 'boolean' ? body.SyncWatched : (existing?.SyncWatched ?? true),
+    })
+    const resp: TrackerDeviceCodeResponse = {
+      UserCode: 'SMKL-DEMO',
+      VerificationUrl: 'https://simkl.com/pin',
+      VerificationUrlComplete: 'https://simkl.com/pin?code=SMKL-DEMO',
+      ExpiresIn: 600,
+      Interval: 5,
+    }
+    return resp as T
+  }
+
+  if (pathname === '/emby/Users/Me/Simkl/DeviceToken' && method === 'POST') {
+    if (!caller.userId) throw new ApiError(403, 'A personal user session is required')
+    const enabled = store.plugins.find((p) => p.Id === 'ambra.builtin.simkl')?.Enabled === true
+    if (!enabled) throw new ApiError(403, 'Simkl is disabled by the administrator')
+    const pending = demoPendingSimklDevice.get(caller.userId)
+    if (!pending) {
+      return { Status: 'expired' } as TrackerDeviceTokenResponse as T
+    }
+    demoPendingSimklDevice.delete(caller.userId)
+    demoSimklAccounts.set(caller.userId, {
+      Enabled: true,
+      Configured: true,
+      ClientId: pending.clientId,
+      ClientSecretConfigured: pending.hasSecret,
+      AccessTokenConfigured: true,
+      RefreshTokenConfigured: true,
+      ScrobblePlayback: pending.scrobble,
+      SyncWatched: pending.watched,
+    })
+    return { Status: 'authorized' } as TrackerDeviceTokenResponse as T
+  }
+
+  if (pathname === '/emby/Users/Me/WeTrakr') {
+    if (!caller.userId) throw new ApiError(403, 'A personal user session is required')
+    const enabled = store.plugins.find((p) => p.Id === 'ambra.builtin.wetrakr')?.Enabled === true
+    if (method === 'DELETE') {
+      demoWeTrakrAccounts.delete(caller.userId)
+      demoPendingWeTrakrDevice.delete(caller.userId)
+      return undefined as T
+    }
+    const status: UserWeTrakrStatus = {
+      Configured: false,
+      ClientId: '',
+      AccessTokenConfigured: false,
+      RefreshTokenConfigured: false,
+      ScrobblePlayback: true,
+      SyncWatched: true,
+      ...demoWeTrakrAccounts.get(caller.userId),
+      Enabled: enabled,
+    }
+    if (method === 'POST') {
+      if (!enabled) throw new ApiError(403, 'WeTrakr is disabled by the administrator')
+      const body = parseJsonBody(options)
+      const clientId = String(body.ClientId ?? status.ClientId).trim()
+      const token = typeof body.AccessToken === 'string' ? body.AccessToken.trim() : undefined
+      const refreshToken = typeof body.RefreshToken === 'string' ? body.RefreshToken.trim() : undefined
+      if (
+        !clientId ||
+        (token === undefined && (!status.Configured || clientId !== status.ClientId)) ||
+        token === '' ||
+        token === DEMO_MASKED_SECRET
+      ) {
+        throw new ApiError(400, 'A valid Client ID and Access Token are required')
+      }
+      if (refreshToken === DEMO_MASKED_SECRET) {
+        throw new ApiError(400, 'Invalid Refresh Token')
+      }
+      status.ClientId = clientId
+      if (token !== undefined) {
+        status.AccessTokenConfigured = true
+        if (refreshToken === undefined) {
+          status.RefreshTokenConfigured = false
+        }
+      }
+      if (refreshToken !== undefined) {
+        status.RefreshTokenConfigured = refreshToken !== ''
+      }
+      status.Configured = true
+      if (typeof body.ScrobblePlayback === 'boolean') status.ScrobblePlayback = body.ScrobblePlayback
+      if (typeof body.SyncWatched === 'boolean') status.SyncWatched = body.SyncWatched
+      demoWeTrakrAccounts.set(caller.userId, { ...status })
+      demoPendingWeTrakrDevice.delete(caller.userId)
+    }
+    return status as T
+  }
+
+  if (pathname === '/emby/Users/Me/WeTrakr/DeviceCode' && method === 'POST') {
+    if (!caller.userId) throw new ApiError(403, 'A personal user session is required')
+    const enabled = store.plugins.find((p) => p.Id === 'ambra.builtin.wetrakr')?.Enabled === true
+    if (!enabled) throw new ApiError(403, 'WeTrakr is disabled by the administrator')
+    const body = parseJsonBody(options)
+    const existing = demoWeTrakrAccounts.get(caller.userId)
+    const clientId = String(body.ClientId ?? existing?.ClientId ?? '').trim()
+    if (!clientId) throw new ApiError(400, 'A valid Client ID is required')
+    demoPendingWeTrakrDevice.set(caller.userId, {
+      clientId,
+      scrobble: typeof body.ScrobblePlayback === 'boolean' ? body.ScrobblePlayback : (existing?.ScrobblePlayback ?? true),
+      watched: typeof body.SyncWatched === 'boolean' ? body.SyncWatched : (existing?.SyncWatched ?? true),
+    })
+    const resp: TrackerDeviceCodeResponse = {
+      UserCode: 'WTRK-DEMO',
+      VerificationUrl: 'https://wetrakr.com/activate',
+      VerificationUrlComplete: 'https://wetrakr.com/activate?code=WTRK-DEMO',
+      ExpiresIn: 600,
+      Interval: 5,
+    }
+    return resp as T
+  }
+
+  if (pathname === '/emby/Users/Me/WeTrakr/DeviceToken' && method === 'POST') {
+    if (!caller.userId) throw new ApiError(403, 'A personal user session is required')
+    const enabled = store.plugins.find((p) => p.Id === 'ambra.builtin.wetrakr')?.Enabled === true
+    if (!enabled) throw new ApiError(403, 'WeTrakr is disabled by the administrator')
+    const pending = demoPendingWeTrakrDevice.get(caller.userId)
+    if (!pending) {
+      return { Status: 'expired' } as TrackerDeviceTokenResponse as T
+    }
+    demoPendingWeTrakrDevice.delete(caller.userId)
+    demoWeTrakrAccounts.set(caller.userId, {
+      Enabled: true,
+      Configured: true,
+      ClientId: pending.clientId,
+      AccessTokenConfigured: true,
+      RefreshTokenConfigured: true,
+      ScrobblePlayback: pending.scrobble,
+      SyncWatched: pending.watched,
+    })
+    return { Status: 'authorized' } as TrackerDeviceTokenResponse as T
   }
 
   // ==================== 0. 首次运行初始化向导 ====================
@@ -4249,7 +4476,7 @@ export async function demoFetch<T>(
           UserId: sessionUserId,
           UserName: caller.user?.Name || sessionUserId,
           Client: 'Ambra Web',
-          ApplicationVersion: '0.19.13',
+          ApplicationVersion: '0.19.14',
           DeviceName: 'Web Browser (Demo)',
           DeviceId: `dev-web-${sessionUserId}`,
           LastActivityDate: new Date().toISOString(),
@@ -5400,7 +5627,10 @@ export async function demoFetch<T>(
     requireDemoAdmin(caller)
     const rawPluginId = decodeURIComponent(pluginCfgMatch[1])
     const canonicalId = resolveCanonicalPluginId(rawPluginId)
-    const personalTrakt = canonicalId === 'ambra.builtin.trakt'
+    const personalTracker =
+      canonicalId === 'ambra.builtin.trakt' ||
+      canonicalId === 'ambra.builtin.simkl' ||
+      canonicalId === 'ambra.builtin.wetrakr'
 
     if (method === 'GET') {
       const cfg = store.pluginConfigs.get(canonicalId) || store.pluginConfigs.get(rawPluginId) || {}
@@ -5410,7 +5640,7 @@ export async function demoFetch<T>(
       const body = parseJsonBody(options)
       const prevCfg =
         store.pluginConfigs.get(canonicalId) || store.pluginConfigs.get(rawPluginId) || {}
-      const nextCfg = personalTrakt
+      const nextCfg = personalTracker
         ? Object.fromEntries(
             Object.entries(body).filter(([key]) =>
               ['Enabled', 'enabled', 'Priority', 'priority'].includes(key),
@@ -7783,7 +8013,7 @@ export async function demoFetch<T>(
       DeviceId: 'dev-demo-web-01',
       DeviceName: 'Ambra Web Demo',
       AppName: 'Ambra Web',
-      AppVersion: '0.19.13',
+      AppVersion: '0.19.14',
       DateAdded: new Date().toISOString(),
     }
     demoQuickConnectSessions.set(secret, session)
@@ -8429,6 +8659,10 @@ export async function demoFetch<T>(
           }
         }
         demoTraktAccounts.delete(userId)
+        demoSimklAccounts.delete(userId)
+        demoWeTrakrAccounts.delete(userId)
+        demoPendingSimklDevice.delete(userId)
+        demoPendingWeTrakrDevice.delete(userId)
         pushActivity(`已删除用户「${removed.user.Name}」`, 'UserDeleted', undefined, caller.userId)
       }
       return undefined as T
@@ -8705,7 +8939,7 @@ export async function demoFetch<T>(
     return undefined as T
   }
 
-  // ==================== v0.19.13: Media Requests, Discovery & Missing ====================
+  // ==================== v0.19.14: Media Requests, Discovery & Missing ====================
 
   if (pathname === '/emby/Requests' && method === 'GET') {
     const mine = qs.get('mine') === 'true'
@@ -9092,7 +9326,7 @@ export async function demoFetch<T>(
     return { Items: missingItems, TotalRecordCount: missingItems.length } as T
   }
 
-  // ==================== v0.19.13: Remote Plugin Marketplace ====================
+  // ==================== v0.19.14: Remote Plugin Marketplace ====================
 
   if (pathname === '/emby/Plugins/Marketplace/Repositories' && method === 'GET') {
     requireDemoAdmin(caller)
@@ -9202,7 +9436,7 @@ export async function demoFetch<T>(
     } as T
   }
 
-  // ==================== v0.19.13: DLNA PlayTo Casting ====================
+  // ==================== v0.19.14: DLNA PlayTo Casting ====================
 
   if (pathname === '/emby/Cast/Devices' && method === 'GET') {
     return { devices: demoCastDevices.map((d) => ({ ...d })) } as T
@@ -9296,7 +9530,7 @@ export async function demoFetch<T>(
     return { status: 'ok' } as T
   }
 
-  // ==================== v0.19.13: Books / Comics / PDF Reader ====================
+  // ==================== v0.19.14: Books / Comics / PDF Reader ====================
 
   const bookManifestMatch = pathname.match(/^\/emby\/Books\/([^/]+)\/Manifest$/)
   if (bookManifestMatch && method === 'GET') {

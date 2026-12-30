@@ -35,6 +35,8 @@ import {
 } from '../player/playbackPrefs'
 import { FeedbackBanner } from './admin/adminUtils'
 import { TraktSettings } from '../components/TraktSettings'
+import { SimklSettings } from '../components/SimklSettings'
+import { WeTrakrSettings } from '../components/WeTrakrSettings'
 import { TwoFactorSettings } from '../components/TwoFactorSettings'
 
 const ALLOWED_AVATAR_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
@@ -757,8 +759,10 @@ export function ProfilePage() {
       {/* 两步验证 (TOTP 2FA) */}
       <TwoFactorSettings key={`2fa-${userId}`} userId={userId} />
 
-      {/* Quick Connect 授权新设备 */}
-      <TraktSettings key={userId} userId={userId} />
+      {/* 个人媒体追踪绑定 (Trakt / Simkl / WeTrakr) */}
+      <TraktSettings key={`trakt-${userId}`} userId={userId} />
+      <SimklSettings key={`simkl-${userId}`} userId={userId} />
+      <WeTrakrSettings key={`wetrakr-${userId}`} userId={userId} />
 
       <section className="rounded-2xl border border-white/10 bg-zinc-950/70 p-6 backdrop-blur-md">
         <div className="mb-4 flex items-center gap-2">

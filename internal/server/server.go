@@ -47,6 +47,7 @@ import (
 	"github.com/ambra-media/ambra/internal/api/handlers/system"
 	"github.com/ambra-media/ambra/internal/api/handlers/tasks"
 	"github.com/ambra-media/ambra/internal/api/handlers/users"
+	"github.com/ambra-media/ambra/internal/api/handlers/usertracker"
 	"github.com/ambra-media/ambra/internal/api/handlers/usertrakt"
 	"github.com/ambra-media/ambra/internal/api/middleware"
 	"github.com/ambra-media/ambra/internal/api/ws"
@@ -78,12 +79,14 @@ import (
 	"github.com/ambra-media/ambra/internal/plugins/ext"
 	"github.com/ambra-media/ambra/internal/plugins/fanart"
 	"github.com/ambra-media/ambra/internal/plugins/nfo"
+	"github.com/ambra-media/ambra/internal/plugins/simkl"
 	"github.com/ambra-media/ambra/internal/plugins/strm"
 	"github.com/ambra-media/ambra/internal/plugins/subtitles"
 	"github.com/ambra-media/ambra/internal/plugins/tmdb"
 	"github.com/ambra-media/ambra/internal/plugins/trakt"
 	"github.com/ambra-media/ambra/internal/plugins/tvdb"
 	"github.com/ambra-media/ambra/internal/plugins/wasmhost"
+	"github.com/ambra-media/ambra/internal/plugins/wetrakr"
 	"github.com/ambra-media/ambra/internal/store/sqlite"
 	"github.com/ambra-media/ambra/web"
 )
@@ -124,6 +127,8 @@ type Server struct {
 	reqSyncCancel    context.CancelFunc
 	reqSyncDone      chan struct{}
 	stopTrakt        func()
+	stopSimkl        func()
+	stopWeTrakr      func()
 	opsHandler       *ops.Handler
 	notifHandler     *notifications.Handler
 	syncHandler        *syncapi.Handler
@@ -156,6 +161,10 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	registry.Register(strm.New(snap.EnableSTRM302))
 	traktPlugin := trakt.New()
 	registry.Register(traktPlugin)
+	simklPlugin := simkl.New()
+	registry.Register(simklPlugin)
+	wetrakrPlugin := wetrakr.New()
+	registry.Register(wetrakrPlugin)
 	arrPlugin := arr.New()
 	registry.Register(arrPlugin)
 	registry.Register(subtitles.NewOpenSubtitles())
@@ -198,14 +207,24 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 
 	userRepo := sqlite.NewUserRepo(store)
 	traktPlugin.SetUserConfigStore(userRepo)
+	simklPlugin.SetUserConfigStore(userRepo)
+	wetrakrPlugin.SetUserConfigStore(userRepo)
 	libRepo := sqlite.NewLibraryRepo(store)
 	stopTrakt := traktPlugin.SubscribeEvents(bus, libRepo)
+	stopSimkl := simklPlugin.SubscribeEvents(bus, libRepo)
+	stopWeTrakr := wetrakrPlugin.SubscribeEvents(bus, libRepo)
 
 	authSvc := auth.NewService(userRepo, cfg)
 	if err := authSvc.EnsureDefaultAdmin(ctx); err != nil {
 		authSvc.Close()
 		if stopTrakt != nil {
 			stopTrakt()
+		}
+		if stopSimkl != nil {
+			stopSimkl()
+		}
+		if stopWeTrakr != nil {
+			stopWeTrakr()
 		}
 		if wHost != nil {
 			_ = wHost.Close(context.Background())
@@ -590,6 +609,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	})
 
 	usertrakt.New(traktPlugin, userRepo).RegisterRoutes(mediaMux, authMW.RequireAuth)
+	usertracker.New(simklPlugin, wetrakrPlugin, userRepo).RegisterRoutes(mediaMux, authMW.RequireAuth)
 
 	// Phase 3: FFmpeg Dynamic HLS, Encoding, LiveStreams & Audio
 	resolveStreamURL := func(c context.Context, rawPath string) (string, error) {
@@ -944,6 +964,12 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		if stopTrakt != nil {
 			stopTrakt()
 		}
+		if stopSimkl != nil {
+			stopSimkl()
+		}
+		if stopWeTrakr != nil {
+			stopWeTrakr()
+		}
 		if libWatcher != nil {
 			_ = libWatcher.Close()
 		}
@@ -1165,6 +1191,8 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		reqSyncCancel:    reqSyncCancel,
 		reqSyncDone:      reqSyncDone,
 		stopTrakt:        stopTrakt,
+		stopSimkl:        stopSimkl,
+		stopWeTrakr:      stopWeTrakr,
 		opsHandler:       opsH,
 		notifHandler:     notifH,
 		syncHandler:        syncH,
@@ -1394,6 +1422,12 @@ func (s *Server) Close() error {
 	}
 	if s.stopTrakt != nil {
 		s.stopTrakt()
+	}
+	if s.stopSimkl != nil {
+		s.stopSimkl()
+	}
+	if s.stopWeTrakr != nil {
+		s.stopWeTrakr()
 	}
 	if s.Scheduler != nil {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

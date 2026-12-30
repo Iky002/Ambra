@@ -347,6 +347,31 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 	}
+
+	var v10 int
+	if err := s.Writer.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 10`).Scan(&v10); err != nil {
+		return err
+	}
+	if v10 == 0 {
+		tx, err := s.Writer.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		trackerSQL, err := migrationsFS.ReadFile("migrations/010_user_simkl_wetrakr.sql")
+		if err != nil {
+			return fmt.Errorf("read migration 010: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, string(trackerSQL)); err != nil {
+			return fmt.Errorf("migration 010 user Simkl/WeTrakr accounts: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (10, ?)`, time.Now().Unix()); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

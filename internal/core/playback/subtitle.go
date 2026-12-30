@@ -20,7 +20,7 @@ import (
 
 const (
 	maxSubtitleFileSize       = 16 << 20  // 16 MiB for text subtitles
-	MaxBitmapSubtitleFileSize = 128 << 20 // 128 MiB for binary bitmap subtitles (e.g. Blu-ray PGS .sup)
+	MaxBitmapSubtitleFileSize = 256 << 20 // 256 MiB for binary bitmap subtitles (e.g. Blu-ray PGS .sup)
 	maxSubtitleLineSize       = 4 * 1024 * 1024
 )
 

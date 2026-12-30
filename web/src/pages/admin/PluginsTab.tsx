@@ -526,6 +526,15 @@ export function PluginsTab() {
   const isTraktPlugin = (p: PluginInfo | null) =>
     Boolean(p && `${p.Id} ${p.Name}`.toLowerCase().includes('trakt'))
 
+  const isSimklPlugin = (p: PluginInfo | null) =>
+    Boolean(p && `${p.Id} ${p.Name}`.toLowerCase().includes('simkl'))
+
+  const isWeTrakrPlugin = (p: PluginInfo | null) =>
+    Boolean(p && `${p.Id} ${p.Name}`.toLowerCase().includes('wetrakr'))
+
+  const isPersonalTrackerPlugin = (p: PluginInfo | null) =>
+    isTraktPlugin(p) || isSimklPlugin(p) || isWeTrakrPlugin(p)
+
   const isStrmPlugin = (p: PluginInfo | null) =>
     Boolean(p && `${p.Id} ${p.Name}`.toLowerCase().includes('strm'))
 
@@ -932,12 +941,16 @@ export function PluginsTab() {
           delete rest.AllowedLoopbackHosts
         }
 
-        if (isTraktPlugin(plugin)) {
+        if (isPersonalTrackerPlugin(plugin)) {
           delete rest.client_id
           delete rest.ClientId
           delete rest.ClientID
+          delete rest.client_secret
+          delete rest.ClientSecret
           delete rest.access_token
           delete rest.AccessToken
+          delete rest.refresh_token
+          delete rest.RefreshToken
           delete rest.scrobble_playback
           delete rest.ScrobblePlayback
           delete rest.sync_watched
@@ -1176,7 +1189,7 @@ export function PluginsTab() {
       payload.base_url = fanartBaseUrl.trim() || DEFAULT_FANART_BASE_URL
     }
 
-    if (isTraktPlugin(editingPlugin)) {
+    if (isPersonalTrackerPlugin(editingPlugin)) {
       for (const key of Object.keys(payload)) {
         if (!['Enabled', 'enabled', 'Priority', 'priority'].includes(key)) delete payload[key]
       }
@@ -2524,6 +2537,18 @@ export function PluginsTab() {
                   </div>
                 )}
 
+                {isSimklPlugin(editingPlugin) && (
+                  <div className="rounded-xl border border-sky-500/20 bg-sky-500/[0.04] p-4 text-xs leading-relaxed text-zinc-400">
+                    {t('simkl.adminDescription')}
+                  </div>
+                )}
+
+                {isWeTrakrPlugin(editingPlugin) && (
+                  <div className="rounded-xl border border-violet-500/20 bg-violet-500/[0.04] p-4 text-xs leading-relaxed text-zinc-400">
+                    {t('wetrakr.adminDescription')}
+                  </div>
+                )}
+
                 {isStrmPlugin(editingPlugin) && (
                   <div className="space-y-3">
                     <ToggleSwitch
@@ -2555,7 +2580,7 @@ export function PluginsTab() {
                   </div>
                 )}
 
-                {!isTraktPlugin(editingPlugin) && (
+                {!isPersonalTrackerPlugin(editingPlugin) && (
                   <div>
                     <label className="mb-1.5 block text-xs font-medium text-zinc-400">
                       {t('admin.plugins.extraJsonLabel')}
