@@ -60,7 +60,11 @@ import { useI18n } from '../i18n/I18nContext'
 import { AssJassubRenderer } from '../player/assRenderer'
 import { parseBif, type BifArchive } from '../player/bifParser'
 import { PgsCanvasRenderer } from '../player/pgsRenderer'
-import { fetchSubtitleWithPolling, withAsyncSubtitleQuery } from '../player/subtitleFetch'
+import {
+  fetchSubtitleWithPolling,
+  withAsyncSubtitleQuery,
+  withPgsStreamQuery,
+} from '../player/subtitleFetch'
 import {
   loadPlaybackPrefs,
   pickPreferredAudioIndex,
@@ -433,6 +437,10 @@ export function PlayerPage() {
   const isDraggingSeekRef = useRef(false)
   const pendingDragSeekSecRef = useRef<number | null>(null)
   const [playMethod, setPlayMethod] = useState<PlayMethodMode>('DirectPlay')
+  const [streamMkvAttachState, setStreamMkvAttachState] = useState<
+    'idle' | 'attaching' | 'ready' | 'failed'
+  >('idle')
+  const [streamMkvReadyNonce, setStreamMkvReadyNonce] = useState(0)
   const [nextUpCountdown, setNextUpCountdown] = useState<number | null>(null)
 
   const captureResumePosition = useCallback(() => {
@@ -823,6 +831,21 @@ export function PlayerPage() {
 
   const selectedEmbeddedAudioOrdinalRef = useRef(selectedEmbeddedAudioOrdinal)
   selectedEmbeddedAudioOrdinalRef.current = selectedEmbeddedAudioOrdinal
+
+  const embeddedSubtitleStreams = useMemo(
+    () =>
+      subtitleStreams
+        .filter((s) => !s.IsExternal)
+        .slice()
+        .sort((a, b) => a.Index - b.Index),
+    [subtitleStreams],
+  )
+
+  const selectedEmbeddedSubtitleOrdinal = useMemo(() => {
+    if (!activeSubtitleStream || activeSubtitleStream.IsExternal) return undefined
+    const idx = embeddedSubtitleStreams.findIndex((s) => s.Index === activeSubtitleStream.Index)
+    return idx >= 0 ? idx : undefined
+  }, [embeddedSubtitleStreams, activeSubtitleStream])
 
   const isExternalAudioSelected = Boolean(activeAudioStream?.IsExternal)
 
@@ -1506,6 +1529,7 @@ export function PlayerPage() {
     const fallbackFromStreamMkv = (err: unknown, duringPlayback = false) => {
       if (cancelled) return
       captureResumePosition()
+      setStreamMkvAttachState('failed')
       if (streamMkvRef.current) {
         streamMkvRef.current.dispose()
         streamMkvRef.current = null
@@ -1550,23 +1574,28 @@ export function PlayerPage() {
     }
 
     if (streamPlan.strategy === 'blocked') {
+      setStreamMkvAttachState('idle')
       setBuffering(false)
       setWasmProgress(null)
       setPlayerError(
         streamPlan.blockedReason || tRef.current('player.transcodePermissionRequired'),
       )
     } else if (streamPlan.strategy === 'direct') {
+      setStreamMkvAttachState('idle')
       setPlayMethod('DirectPlay')
       video.src = streamPlan.directUrl
       video.addEventListener('loadedmetadata', startPlayback, { once: true })
     } else if (streamPlan.strategy === 'proxy-direct') {
+      setStreamMkvAttachState('idle')
       setPlayMethod('Proxy Direct')
       video.src = streamPlan.proxyDirectUrl
       video.addEventListener('loadedmetadata', startPlayback, { once: true })
     } else if (streamPlan.strategy === 'hls') {
+      setStreamMkvAttachState('idle')
       mountServerHls(streamPlan.hlsUrl)
     } else if (streamPlan.strategy === 'stream-mkv') {
       // 大体积 MKV 流式解复用路径（HTTP Range + 纯 TS EBML/fMP4 + MSE；STRM 自动走 proxyDirectUrl）
+      setStreamMkvAttachState('attaching')
       setPlayMethod('Stream MKV (MSE)')
       const streamMkv = new StreamMkvRemuxer()
       streamMkvRef.current = streamMkv
@@ -1608,6 +1637,8 @@ export function PlayerPage() {
         .then(() => {
           if (cancelled) return
           setPlayMethod('Stream MKV (MSE)')
+          setStreamMkvAttachState('ready')
+          setStreamMkvReadyNonce((n) => n + 1)
           startPlayback()
         })
         .catch((err: unknown) => {
@@ -1616,6 +1647,7 @@ export function PlayerPage() {
         })
     } else {
       // Client WASM Remux 路径：失败/超阈值/超时时自动无感回退服务端 HLS
+      setStreamMkvAttachState('idle')
       mountWasmRemux()
     }
 
@@ -1638,6 +1670,7 @@ export function PlayerPage() {
         streamMkvRef.current.dispose()
         streamMkvRef.current = null
       }
+      setStreamMkvAttachState('idle')
       if (wasmRemuxerRef.current) {
         wasmRemuxerRef.current.dispose()
         wasmRemuxerRef.current = null
@@ -1771,6 +1804,14 @@ export function PlayerPage() {
   const activeSubtitleKey = activeSubtitleStream
     ? `${id || ''}|${activeSource?.Id || ''}|${activeSubtitleStream.Index}|${activeSubtitleStream.DeliveryUrl || ''}|${activeSubtitleStream.Codec || ''}`
     : ''
+  // 仅当选中内封 PGS 字幕时响应 StreamMkvRemuxer 挂载状态变化（ASS/VTT 恒为空串，非 stream-mkv 策略归一化为 'server' 避免多余重挂）
+  const usesStreamMkv = streamPlan?.strategy === 'stream-mkv' && !forceServerHls
+  const pgsInlineKey =
+    activeSubtitleMeta.engine === 'pgs' && activeSubtitleStream && !activeSubtitleStream.IsExternal
+      ? usesStreamMkv
+        ? `mkv|${streamMkvAttachState}|${streamMkvReadyNonce}|${selectedEmbeddedSubtitleOrdinal ?? ''}`
+        : 'server'
+      : ''
 
   // 字幕渲染引擎切换与生命周期管理（JASSUB WASM / PGS Canvas / Native VTT）
   useEffect(() => {
@@ -1783,6 +1824,7 @@ export function PlayerPage() {
     setLoadedFontCount(0)
 
     const cleanupEngines = async () => {
+      streamMkvRef.current?.setSubtitleSink?.(null, null)
       const prevAss = assRendererRef.current
       assRendererRef.current = null
       if (prevAss) {
@@ -1859,19 +1901,88 @@ export function PlayerPage() {
           if (!pgsCanvasRef.current) return
           const renderer = new PgsCanvasRenderer(pgsCanvasRef.current)
           pgsRendererRef.current = renderer
-          await renderer.loadFromUrl(subUrl, {
-            signal: controller.signal,
-            onExtracting,
-          })
-          if (cancelled || pgsRendererRef.current !== renderer) {
-            renderer.destroy()
-            return
-          }
-          setSubtitleExtracting(false)
+          renderer.setTimeOffset(subtitlePrefsRef.current.offsetSec)
           if (videoRef.current) {
-            renderer.setTimeOffset(subtitlePrefsRef.current.offsetSec)
             renderer.renderAtTime(videoRef.current.currentTime)
           }
+
+          const streamSubUrl = isSameOriginUrl(subUrl) ? withPgsStreamQuery(subUrl) : subUrl
+          const wantsInlineMkvPgs =
+            usesStreamMkv &&
+            !currentSubStream.IsExternal &&
+            selectedEmbeddedSubtitleOrdinal !== undefined
+
+          if (
+            wantsInlineMkvPgs &&
+            (streamMkvAttachState === 'idle' || streamMkvAttachState === 'attaching')
+          ) {
+            // 等待 MKV 头部解析完成，避免首帧或挂载中盲目拉起服务端整盘 FFmpeg 扫描
+            return
+          }
+
+          const loadProgressiveFromServer = async () => {
+            await renderer.loadFromUrl(streamSubUrl, {
+              signal: controller.signal,
+              onExtracting,
+              onStreamStart: () => {
+                if (!cancelled && pgsRendererRef.current === renderer) {
+                  setSubtitleExtracting(false)
+                }
+              },
+            })
+            if (cancelled || pgsRendererRef.current !== renderer) {
+              renderer.destroy()
+              return
+            }
+            setSubtitleExtracting(false)
+            if (videoRef.current) {
+              renderer.setTimeOffset(subtitlePrefsRef.current.offsetSec)
+              renderer.renderAtTime(videoRef.current.currentTime)
+            }
+          }
+
+          if (
+            wantsInlineMkvPgs &&
+            streamMkvAttachState === 'ready' &&
+            streamMkvRef.current &&
+            typeof streamMkvRef.current.setSubtitleSink === 'function'
+          ) {
+            renderer.startInlineMode()
+            const attachedInline = streamMkvRef.current.setSubtitleSink(
+              selectedEmbeddedSubtitleOrdinal,
+              {
+                onPacket: (ptsSec, data) => {
+                  if (!cancelled && pgsRendererRef.current === renderer) {
+                    renderer.pushMkvPacket(ptsSec, data)
+                  }
+                },
+                onReset: () => {
+                  if (!cancelled && pgsRendererRef.current === renderer) {
+                    renderer.resetInlineEpoch()
+                  }
+                },
+                onUnsupported: () => {
+                  if (cancelled || pgsRendererRef.current !== renderer) return
+                  void loadProgressiveFromServer().catch((err) => {
+                    if (!cancelled && !controller.signal.aborted) {
+                      setSubtitleExtracting(false)
+                      setSubtitleError(
+                        err instanceof Error
+                          ? err.message
+                          : tRef.current('playerUi.errSubtitleLoadFailed'),
+                      )
+                    }
+                  })
+                },
+              },
+            )
+            if (attachedInline) {
+              setSubtitleExtracting(false)
+              return
+            }
+          }
+
+          await loadProgressiveFromServer()
         } else {
           const res = await fetchSubtitleWithPolling(subUrl, {
             signal: controller.signal,
@@ -1903,7 +2014,7 @@ export function PlayerPage() {
       controller.abort()
       void cleanupEngines()
     }
-  }, [activeSubtitleKey, resolveSubtitleUrl, id, activeSource?.Id])
+  }, [activeSubtitleKey, pgsInlineKey, resolveSubtitleUrl, id, activeSource?.Id])
 
   // 字幕时间轴偏移实时同步至 ASS (JASSUB) 与 PGS Canvas 引擎
   useEffect(() => {

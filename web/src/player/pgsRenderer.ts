@@ -202,90 +202,92 @@ function decodeLazyObjectImageData(
   return new ImageData(rgba, drawW, drawH)
 }
 
+const MAX_SUP_LEFTOVER_BYTES = 128 * 1024
+
 /**
- * 解析完整 .sup PGS 二进制流为按 PTS 排序的 DisplaySet 列表。
- * 解析阶段仅保存紧凑 RLE 字节流与 1KB 调色板快照，在实际渲染/访问时按需惰性解码 RGBA ImageData 并受 LRU 容量约束。
+ * 增量式 PGS 字幕流解析器：
+ * - `pushSupChunk(chunk)`: 支持任意字节边界切分的标准 `.sup` HTTP 流式输入（边下边显）；
+ * - `pushMkvPacket(ptsSec, payload)`: 支持 Matroska `S_HDMV/PGS` 原始轨数据包（无 10 字节 PG+PTS+DTS 前缀），供 Stream MKV (MSE) 零服务端开销直解；
+ * - 惰性解码 + 有界 LRU 缓存，避免整片位图常驻内存。
  */
-export function parsePgsSup(buffer: ArrayBuffer): PgsDisplaySet[] {
-  const view = new DataView(buffer)
-  const bytes = new Uint8Array(buffer)
-  const displaySets: PgsDisplaySet[] = []
-  const decodedLruCache = new Map<number, ImageData>()
-  let nextLazyObjectId = 1
-
-  const getCachedOrDecode = (key: number, factory: () => ImageData): ImageData => {
-    const hit = decodedLruCache.get(key)
-    if (hit) {
-      decodedLruCache.delete(key)
-      decodedLruCache.set(key, hit)
-      return hit
-    }
-    const decoded = factory()
-    if (decodedLruCache.size >= MAX_PGS_DECODED_CACHE_ENTRIES) {
-      const oldestKey = decodedLruCache.keys().next().value
-      if (oldestKey !== undefined) {
-        decodedLruCache.delete(oldestKey)
-      }
-    }
-    decodedLruCache.set(key, decoded)
-    return decoded
-  }
-
-  const palettes = new Map<number, Map<number, PgsPaletteEntry>>()
-  const objects = new Map<number, PgsObject>()
-  const windows = new Map<number, PgsWindow>()
-
-  // 多分片 ODS 拼接缓冲
-  const pendingOds = new Map<
+export class PgsStreamParser {
+  private decodedLruCache = new Map<number, ImageData>()
+  private nextLazyObjectId = 1
+  private palettes = new Map<number, Map<number, PgsPaletteEntry>>()
+  private objects = new Map<number, PgsObject>()
+  private windows = new Map<number, PgsWindow>()
+  private pendingOds = new Map<
     number,
     { width: number; height: number; expectedLen: number; chunks: Uint8Array[]; totalLen: number }
   >()
-
-  let currentPcs: {
+  private currentPcs: {
     pts: number
     width: number
     height: number
     paletteId: number
     compositionObjects: PgsCompositionObject[]
   } | null = null
+  private leftover = new Uint8Array(0)
 
-  let offset = 0
-  const totalBytes = bytes.length
-
-  while (offset + 13 <= totalBytes) {
-    // 检查 'PG' 魔数 (0x50 0x47)
-    if (bytes[offset] !== 0x50 || bytes[offset + 1] !== 0x47) {
-      offset++
-      continue
+  private getCachedOrDecode(key: number, factory: () => ImageData): ImageData {
+    const hit = this.decodedLruCache.get(key)
+    if (hit) {
+      this.decodedLruCache.delete(key)
+      this.decodedLruCache.set(key, hit)
+      return hit
     }
+    const decoded = factory()
+    if (this.decodedLruCache.size >= MAX_PGS_DECODED_CACHE_ENTRIES) {
+      const oldestKey = this.decodedLruCache.keys().next().value
+      if (oldestKey !== undefined) {
+        this.decodedLruCache.delete(oldestKey)
+      }
+    }
+    this.decodedLruCache.set(key, decoded)
+    return decoded
+  }
 
-    const ptsTicks = view.getUint32(offset + 2, false)
-    // const dtsTicks = view.getUint32(offset + 6, false)
-    const segType = bytes[offset + 10]
-    const segSize = view.getUint16(offset + 11, false)
-    const payloadStart = offset + 13
-    const payloadEnd = payloadStart + segSize
+  /** Seek 跨越不同 MKV Cluster 时清理未闭合的临时段，保留已解码缓存 */
+  resetTransient(): void {
+    this.currentPcs = null
+    this.pendingOds.clear()
+    this.leftover = new Uint8Array(0)
+  }
 
-    if (payloadEnd > totalBytes) break
+  /** 重置全部解析状态 */
+  reset(): void {
+    this.decodedLruCache.clear()
+    this.palettes.clear()
+    this.objects.clear()
+    this.windows.clear()
+    this.pendingOds.clear()
+    this.currentPcs = null
+    this.leftover = new Uint8Array(0)
+  }
 
-    const pts = ptsTicks / 90000
-
+  private processSegment(
+    bytes: Uint8Array,
+    view: DataView,
+    pts: number,
+    segType: number,
+    segSize: number,
+    payloadStart: number,
+    payloadEnd: number,
+    out: PgsDisplaySet[],
+  ): void {
     if (segType === SEG_PCS && segSize >= 11) {
       const width = view.getUint16(payloadStart, false)
       const height = view.getUint16(payloadStart + 2, false)
-      // frameRate = bytes[payloadStart + 4]
-      // compositionNumber = view.getUint16(payloadStart + 5, false)
       const compositionState = bytes[payloadStart + 7]
-      // paletteUpdateFlag = bytes[payloadStart + 8]
       const paletteId = bytes[payloadStart + 9]
       const numObjects = bytes[payloadStart + 10]
 
       // Epoch Start (0x80) 重置状态
       if (compositionState === 0x80) {
-        palettes.clear()
-        objects.clear()
-        windows.clear()
-        pendingOds.clear()
+        this.palettes.clear()
+        this.objects.clear()
+        this.windows.clear()
+        this.pendingOds.clear()
       }
 
       const compositionObjects: PgsCompositionObject[] = []
@@ -325,7 +327,7 @@ export function parsePgsSup(buffer: ArrayBuffer): PgsDisplaySet[] {
         })
       }
 
-      currentPcs = { pts, width, height, paletteId, compositionObjects }
+      this.currentPcs = { pts, width, height, paletteId, compositionObjects }
     } else if (segType === SEG_WDS && segSize >= 1) {
       const numWindows = bytes[payloadStart]
       let pos = payloadStart + 1
@@ -335,15 +337,15 @@ export function parsePgsSup(buffer: ArrayBuffer): PgsDisplaySet[] {
         const y = view.getUint16(pos + 3, false)
         const width = view.getUint16(pos + 5, false)
         const height = view.getUint16(pos + 7, false)
-        windows.set(id, { id, x, y, width, height })
+        this.windows.set(id, { id, x, y, width, height })
         pos += 9
       }
     } else if (segType === SEG_PDS && segSize >= 2) {
       const paletteId = bytes[payloadStart]
-      let palette = palettes.get(paletteId)
+      let palette = this.palettes.get(paletteId)
       if (!palette) {
         palette = new Map()
-        palettes.set(paletteId, palette)
+        this.palettes.set(paletteId, palette)
       }
       let pos = payloadStart + 2
       while (pos + 5 <= payloadEnd) {
@@ -357,7 +359,6 @@ export function parsePgsSup(buffer: ArrayBuffer): PgsDisplaySet[] {
       }
     } else if (segType === SEG_ODS && segSize >= 4) {
       const objectId = view.getUint16(payloadStart, false)
-      // version = bytes[payloadStart + 2]
       const seqFlag = bytes[payloadStart + 3]
       const isFirst = (seqFlag & 0x80) !== 0
       const isLast = (seqFlag & 0x40) !== 0
@@ -372,20 +373,20 @@ export function parsePgsSup(buffer: ArrayBuffer): PgsDisplaySet[] {
         const rleSlice = bytes.subarray(payloadStart + 11, payloadEnd)
 
         if (!isValidPgsDimensions(width, height)) {
-          pendingOds.delete(objectId)
-          objects.delete(objectId)
+          this.pendingOds.delete(objectId)
+          this.objects.delete(objectId)
         } else if (isLast) {
           if (rleSlice.length <= MAX_PGS_ODS_BYTES) {
-            objects.set(objectId, {
+            this.objects.set(objectId, {
               id: objectId,
               width,
               height,
               rleData: rleSlice.slice(),
             })
           }
-          pendingOds.delete(objectId)
+          this.pendingOds.delete(objectId)
         } else if (rleSlice.length <= MAX_PGS_ODS_BYTES) {
-          pendingOds.set(objectId, {
+          this.pendingOds.set(objectId, {
             width,
             height,
             expectedLen: Math.max(0, dataLen - 4),
@@ -394,11 +395,11 @@ export function parsePgsSup(buffer: ArrayBuffer): PgsDisplaySet[] {
           })
         }
       } else {
-        const pending = pendingOds.get(objectId)
+        const pending = this.pendingOds.get(objectId)
         if (pending) {
           const rleSlice = bytes.subarray(payloadStart + 4, payloadEnd)
           if (pending.totalLen + rleSlice.length > MAX_PGS_ODS_BYTES) {
-            pendingOds.delete(objectId)
+            this.pendingOds.delete(objectId)
           } else {
             pending.chunks.push(rleSlice.slice())
             pending.totalLen += rleSlice.length
@@ -410,31 +411,32 @@ export function parsePgsSup(buffer: ArrayBuffer): PgsDisplaySet[] {
                 merged.set(c, writePos)
                 writePos += c.length
               }
-              objects.set(objectId, {
+              this.objects.set(objectId, {
                 id: objectId,
                 width: pending.width,
                 height: pending.height,
                 rleData: merged,
               })
-              pendingOds.delete(objectId)
+              this.pendingOds.delete(objectId)
             }
           }
         }
       }
-    } else if (segType === SEG_END && currentPcs) {
-      const palette = palettes.get(currentPcs.paletteId)
+    } else if (segType === SEG_END && this.currentPcs) {
+      const palette = this.palettes.get(this.currentPcs.paletteId)
       const renderedObjects: PgsDisplaySet['objects'] = []
 
       if (
         palette &&
-        currentPcs.compositionObjects.length > 0 &&
-        (currentPcs.width === 0 ||
-          currentPcs.height === 0 ||
-          isValidPgsDimensions(currentPcs.width, currentPcs.height))
+        this.currentPcs.compositionObjects.length > 0 &&
+        (this.currentPcs.width === 0 ||
+          this.currentPcs.height === 0 ||
+          isValidPgsDimensions(this.currentPcs.width, this.currentPcs.height))
       ) {
+        const parserRef = this
         let paletteTable: Uint8Array | null = null
-        for (const comp of currentPcs.compositionObjects) {
-          const obj = objects.get(comp.objectId)
+        for (const comp of this.currentPcs.compositionObjects) {
+          const obj = this.objects.get(comp.objectId)
           if (!obj || !isValidPgsDimensions(obj.width, obj.height)) continue
 
           const srcX = comp.cropped ? comp.cropX : 0
@@ -450,13 +452,13 @@ export function parsePgsSup(buffer: ArrayBuffer): PgsDisplaySet[] {
           const snappedRle = obj.rleData
           const snappedObjW = obj.width
           const snappedObjH = obj.height
-          const cacheKey = nextLazyObjectId++
+          const cacheKey = this.nextLazyObjectId++
 
           renderedObjects.push({
             x: comp.x,
             y: comp.y,
             get imageData(): ImageData {
-              return getCachedOrDecode(cacheKey, () =>
+              return parserRef.getCachedOrDecode(cacheKey, () =>
                 decodeLazyObjectImageData(
                   snappedRle,
                   snappedObjW,
@@ -473,28 +475,106 @@ export function parsePgsSup(buffer: ArrayBuffer): PgsDisplaySet[] {
         }
       }
 
-      const safeWidth = isValidPgsDimensions(currentPcs.width, currentPcs.height)
-        ? currentPcs.width
+      const safeWidth = isValidPgsDimensions(this.currentPcs.width, this.currentPcs.height)
+        ? this.currentPcs.width
         : 1920
-      const safeHeight = isValidPgsDimensions(currentPcs.width, currentPcs.height)
-        ? currentPcs.height
+      const safeHeight = isValidPgsDimensions(this.currentPcs.width, this.currentPcs.height)
+        ? this.currentPcs.height
         : 1080
 
-      displaySets.push({
-        pts: currentPcs.pts,
+      out.push({
+        pts: this.currentPcs.pts,
         width: safeWidth,
         height: safeHeight,
-        paletteId: currentPcs.paletteId,
+        paletteId: this.currentPcs.paletteId,
         objects: renderedObjects,
         isClear: renderedObjects.length === 0,
       })
 
-      currentPcs = null
+      this.currentPcs = null
     }
-
-    offset = payloadEnd
   }
 
+  /**
+   * 增量解析标准 `.sup` 字节块，自动拼接跨块截断段，返回本次新闭合的 DisplaySet。
+   */
+  pushSupChunk(chunk: Uint8Array): PgsDisplaySet[] {
+    if (chunk.byteLength === 0) return []
+    let bytes: Uint8Array
+    if (this.leftover.byteLength > 0) {
+      bytes = new Uint8Array(this.leftover.byteLength + chunk.byteLength)
+      bytes.set(this.leftover, 0)
+      bytes.set(chunk, this.leftover.byteLength)
+    } else {
+      bytes = chunk
+    }
+
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    const totalBytes = bytes.byteLength
+    const out: PgsDisplaySet[] = []
+    let offset = 0
+
+    while (offset + 13 <= totalBytes) {
+      if (bytes[offset] !== 0x50 || bytes[offset + 1] !== 0x47) {
+        offset++
+        continue
+      }
+
+      const ptsTicks = view.getUint32(offset + 2, false)
+      const segType = bytes[offset + 10]
+      const segSize = view.getUint16(offset + 11, false)
+      const payloadStart = offset + 13
+      const payloadEnd = payloadStart + segSize
+
+      if (payloadEnd > totalBytes) break
+
+      this.processSegment(bytes, view, ptsTicks / 90000, segType, segSize, payloadStart, payloadEnd, out)
+      offset = payloadEnd
+    }
+
+    const remaining = totalBytes - offset
+    if (remaining > 0 && remaining <= MAX_SUP_LEFTOVER_BYTES) {
+      this.leftover = bytes.slice(offset)
+    } else {
+      this.leftover = new Uint8Array(0)
+    }
+
+    return out
+  }
+
+  /**
+   * 解析 Matroska `S_HDMV/PGS` 轨原始数据包（每个段仅含 1B segType + 2B segSize + payload，时间戳来自 MKV Block）。
+   * 若单包未携带显式 `0x80 END` 段但以 PCS 起始且包含段数据，某些封装器会分多块发送同一 PTS 的段，
+   * 状态机将跨包保留 `currentPcs` / `palettes` / `objects` 直至收到 `0x80 END` 提交渲染。
+   */
+  pushMkvPacket(ptsSec: number, payload: Uint8Array): PgsDisplaySet[] {
+    if (payload.byteLength < 3 || !Number.isFinite(ptsSec) || ptsSec < 0) return []
+    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength)
+    const totalBytes = payload.byteLength
+    const out: PgsDisplaySet[] = []
+    let offset = 0
+
+    while (offset + 3 <= totalBytes) {
+      const segType = payload[offset]
+      const segSize = view.getUint16(offset + 1, false)
+      const payloadStart = offset + 3
+      const payloadEnd = payloadStart + segSize
+      if (payloadEnd > totalBytes) break
+      this.processSegment(payload, view, ptsSec, segType, segSize, payloadStart, payloadEnd, out)
+      offset = payloadEnd
+    }
+
+    return out
+  }
+}
+
+/**
+ * 解析完整 .sup PGS 二进制流为按 PTS 排序的 DisplaySet 列表。
+ * 解析阶段仅保存紧凑 RLE 字节流与 1KB 调色板快照，在实际渲染/访问时按需惰性解码 RGBA ImageData 并受 LRU 容量约束。
+ */
+export function parsePgsSup(buffer: ArrayBuffer): PgsDisplaySet[] {
+  const parser = new PgsStreamParser()
+  const displaySets = parser.pushSupChunk(new Uint8Array(buffer))
   return displaySets.sort((a, b) => a.pts - b.pts)
 }
 
@@ -505,12 +585,14 @@ export class PgsCanvasRenderer {
   private canvas: HTMLCanvasElement
   private ctx: CanvasRenderingContext2D | null
   private displaySets: PgsDisplaySet[] = []
-  private lastRenderedIndex = -2
+  /** undefined=尚未渲染或需强制重绘，null=已清屏，PgsDisplaySet=当前画布上已绘制的对象引用 */
+  private lastRenderedDisplaySet: PgsDisplaySet | null | undefined = undefined
   private timeOffset = 0
   private lastTimeSec: number | null = null
   private offscreenCanvas: HTMLCanvasElement
   private offscreenCtx: CanvasRenderingContext2D | null
   private abortController: AbortController | null = null
+  private streamParser = new PgsStreamParser()
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas
@@ -526,15 +608,110 @@ export class PgsCanvasRenderer {
     const next = Number.isFinite(seconds) ? seconds : 0
     if (next === this.timeOffset) return
     this.timeOffset = next
-    this.lastRenderedIndex = -2
+    this.lastRenderedDisplaySet = undefined
     if (this.lastTimeSec !== null) {
       this.renderAtTime(this.lastTimeSec)
     }
   }
 
+  /**
+   * 按 PTS 严格升序增量合并新解析的 DisplaySet（支持流式顺序追加与 Seek 后乱序插入去重），
+   * 仅当当前画面命中的 DisplaySet 对象引用发生变化时才重绘 Canvas。
+   */
+  private mergeDisplaySets(incoming: PgsDisplaySet[]): void {
+    if (incoming.length === 0) return
+    const EPS = 0.0005
+    for (const ds of incoming) {
+      const len = this.displaySets.length
+      if (len === 0 || ds.pts > this.displaySets[len - 1].pts + EPS) {
+        this.displaySets.push(ds)
+        continue
+      }
+      // 标准 lower_bound：寻找首个 pts >= ds.pts 的位置 pos
+      let lo = 0
+      let hi = len
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1
+        if (this.displaySets[mid].pts < ds.pts) {
+          lo = mid + 1
+        } else {
+          hi = mid
+        }
+      }
+      const pos = lo
+      // 仅在严格不破坏左右邻居升序不变式的前提下，覆盖与 ds.pts 差值 <= EPS 的最近邻居
+      let replaceIdx = -1
+      let bestDist = EPS + 1
+      for (const cand of [pos - 1, pos]) {
+        if (cand < 0 || cand >= len) continue
+        const dist = Math.abs(this.displaySets[cand].pts - ds.pts)
+        if (dist <= EPS && dist < bestDist) {
+          const prevOk = cand === 0 || ds.pts >= this.displaySets[cand - 1].pts
+          const nextOk = cand + 1 === len || ds.pts <= this.displaySets[cand + 1].pts
+          if (prevOk && nextOk) {
+            replaceIdx = cand
+            bestDist = dist
+          }
+        }
+      }
+      if (replaceIdx >= 0) {
+        this.displaySets[replaceIdx] = ds
+      } else {
+        this.displaySets.splice(pos, 0, ds)
+      }
+    }
+    if (this.lastTimeSec !== null) {
+      this.renderAtTime(this.lastTimeSec)
+    }
+  }
+
+  /**
+   * 启动 Stream MKV (MSE) 内联 PGS 直解模式（零服务端 FFmpeg 提取、零等待）。
+   */
+  startInlineMode(): void {
+    this.cancel()
+    this.displaySets = []
+    this.lastRenderedDisplaySet = undefined
+    this.streamParser.reset()
+    this.clear()
+  }
+
+  /**
+   * 投喂来自 MKV Cluster 的原始 `S_HDMV/PGS` 字幕包，闭合后立即上屏渲染。
+   */
+  pushMkvPacket(ptsSec: number, payload: Uint8Array): number {
+    const produced = this.streamParser.pushMkvPacket(ptsSec, payload)
+    if (produced.length > 0) {
+      this.mergeDisplaySets(produced)
+    }
+    return produced.length
+  }
+
+  /**
+   * 返回当前已解析并缓存的 PGS DisplaySet 数量。
+   */
+  getCueCount(): number {
+    return this.displaySets.length
+  }
+
+  /**
+   * Seek 跳转到未缓冲新 MKV Cluster 时清空旧区间 DisplaySet 与解析器状态，防止跨未缓冲跳转残留旧字幕。
+   */
+  resetInlineEpoch(): void {
+    this.displaySets = []
+    this.streamParser.reset()
+    this.lastRenderedDisplaySet = undefined
+    this.clear()
+  }
+
   async loadFromUrl(
     url: string,
-    opts?: { signal?: AbortSignal; onExtracting?: () => void; retryDelayMs?: number },
+    opts?: {
+      signal?: AbortSignal
+      onExtracting?: () => void
+      onStreamStart?: () => void
+      retryDelayMs?: number
+    },
   ): Promise<number> {
     this.cancel()
     const controller = new AbortController()
@@ -573,13 +750,60 @@ export class PgsCanvasRenderer {
       if (!res.ok || res.status === 202) {
         throw new Error(`加载 PGS 字幕失败 (${res.status})`)
       }
+
+      // 优先使用 ReadableStream 渐进式流式解析（边提边显，开播 1–3 秒即可出字幕，无需等待整部影片扫完）
+      if (res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader()
+        this.displaySets = []
+        this.lastRenderedDisplaySet = undefined
+        this.streamParser.reset()
+        this.clear()
+        let streamNotified = false
+        try {
+          while (true) {
+            if (controller.signal.aborted || this.abortController !== controller) {
+              await reader.cancel().catch(() => undefined)
+              return 0
+            }
+            const { done, value } = await reader.read()
+            if (controller.signal.aborted || this.abortController !== controller) {
+              await reader.cancel().catch(() => undefined)
+              return 0
+            }
+            if (done) break
+            if (value && value.byteLength > 0) {
+              if (!streamNotified) {
+                streamNotified = true
+                opts?.onStreamStart?.()
+              }
+              const produced = this.streamParser.pushSupChunk(value)
+              if (produced.length > 0) {
+                this.mergeDisplaySets(produced)
+              }
+            }
+          }
+        } catch (err) {
+          if (controller.signal.aborted || this.abortController !== controller) {
+            return 0
+          }
+          throw err
+        } finally {
+          reader.releaseLock?.()
+        }
+        return this.displaySets.length
+      }
+
       const buf = await res.arrayBuffer()
       if (controller.signal.aborted || this.abortController !== controller) {
         return 0
       }
+      opts?.onStreamStart?.()
       this.displaySets = parsePgsSup(buf)
-      this.lastRenderedIndex = -2
+      this.lastRenderedDisplaySet = undefined
       this.clear()
+      if (this.lastTimeSec !== null) {
+        this.renderAtTime(this.lastTimeSec)
+      }
       return this.displaySets.length
     } finally {
       opts?.signal?.removeEventListener('abort', onExternalAbort)
@@ -608,29 +832,24 @@ export class PgsCanvasRenderer {
       }
     }
 
-    if (idx === this.lastRenderedIndex) return
-    this.lastRenderedIndex = idx
+    const targetDs = idx === -1 ? null : this.displaySets[idx]
+    if (targetDs === this.lastRenderedDisplaySet) return
+    this.lastRenderedDisplaySet = targetDs
 
-    if (idx === -1) {
-      this.clear()
-      return
-    }
-
-    const ds = this.displaySets[idx]
-    if (ds.isClear) {
+    if (!targetDs || targetDs.isClear) {
       this.clear()
       return
     }
 
     // 与视频坐标系对齐
-    if (this.canvas.width !== ds.width || this.canvas.height !== ds.height) {
-      this.canvas.width = ds.width
-      this.canvas.height = ds.height
+    if (this.canvas.width !== targetDs.width || this.canvas.height !== targetDs.height) {
+      this.canvas.width = targetDs.width
+      this.canvas.height = targetDs.height
     }
 
     this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height)
 
-    for (const obj of ds.objects) {
+    for (const obj of targetDs.objects) {
       if (!this.offscreenCtx) continue
       this.offscreenCanvas.width = obj.imageData.width
       this.offscreenCanvas.height = obj.imageData.height
@@ -655,8 +874,9 @@ export class PgsCanvasRenderer {
   destroy(): void {
     this.cancel()
     this.displaySets = []
-    this.lastRenderedIndex = -2
+    this.lastRenderedDisplaySet = undefined
     this.lastTimeSec = null
+    this.streamParser.reset()
     this.clear()
   }
 }

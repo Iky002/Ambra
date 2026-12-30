@@ -38,6 +38,14 @@ export const EBML_ID = {
   SamplingFrequency: 0xb5,
   Channels: 0x9f,
   BitDepth: 0x6264,
+  ContentEncodings: 0x6d80,
+  ContentEncoding: 0x6240,
+  ContentEncodingScope: 0x5032,
+  ContentEncodingType: 0x5033,
+  ContentCompression: 0x5034,
+  ContentEncryption: 0x5035,
+  ContentCompAlgo: 0x4254,
+  ContentCompSettings: 0x4255,
 
   Cues: 0x1c53bb6b,
   CuePoint: 0xbb,
@@ -122,6 +130,18 @@ export interface MkvTrackInfo {
   sampleRate?: number
   channels?: number
   bitDepth?: number
+  /** Matroska ContentCompAlgo: 0=zlib, 3=header stripping; undefined=未压缩 */
+  contentCompressionAlgo?: number
+  /** Matroska ContentCompSettings (如 header stripping 前缀字节) */
+  contentCompressionSettings?: Uint8Array
+  /** Matroska ContentEncodingType===1 表示加密，不可前端直解 */
+  isEncrypted?: boolean
+}
+
+export interface MkvSubtitleSink {
+  onPacket: (ptsSec: number, data: Uint8Array) => void
+  onReset?: () => void
+  onUnsupported?: () => void
 }
 
 export interface MkvCuePoint {
@@ -456,6 +476,9 @@ function parseTrackEntry(data: Uint8Array, start: number, end: number): MkvTrack
   let sampleRate: number | undefined
   let channels: number | undefined
   let bitDepth: number | undefined
+  let contentCompressionAlgo: number | undefined
+  let contentCompressionSettings: Uint8Array | undefined
+  let isEncrypted = false
 
   let pos = start
   while (pos < end) {
@@ -508,6 +531,70 @@ function parseTrackEntry(data: Uint8Array, start: number, end: number): MkvTrack
         }
         break
       }
+      case EBML_ID.ContentEncodings: {
+        let cePos = el.dataOffset
+        let frameEncodingCount = 0
+        while (cePos < el.endOffset) {
+          const ceEl = readElementHeader(data, cePos)
+          if (!ceEl || ceEl.isUnknown || ceEl.endOffset > el.endOffset) {
+            isEncrypted = true
+            break
+          }
+          if (ceEl.id === EBML_ID.ContentEncoding) {
+            let encScope = 1 // Matroska 规范默认 1 = 仅作用于所有帧内容
+            let encType = 0
+            let hasComp = false
+            let hasEnc = false
+            let compAlgo = 0 // Matroska 规范默认 ContentCompAlgo = 0 (zlib)
+            let compSettings: Uint8Array | undefined
+            let innerPos = ceEl.dataOffset
+            while (innerPos < ceEl.endOffset) {
+              const innerEl = readElementHeader(data, innerPos)
+              if (!innerEl || innerEl.isUnknown || innerEl.endOffset > ceEl.endOffset) {
+                isEncrypted = true
+                break
+              }
+              if (innerEl.id === EBML_ID.ContentEncodingScope) {
+                encScope = readUintBE(data, innerEl.dataOffset, innerEl.size)
+              } else if (innerEl.id === EBML_ID.ContentEncodingType) {
+                encType = readUintBE(data, innerEl.dataOffset, innerEl.size)
+              } else if (innerEl.id === EBML_ID.ContentEncryption) {
+                hasEnc = true
+              } else if (innerEl.id === EBML_ID.ContentCompression) {
+                hasComp = true
+                let compPos = innerEl.dataOffset
+                while (compPos < innerEl.endOffset) {
+                  const compEl = readElementHeader(data, compPos)
+                  if (!compEl || compEl.isUnknown || compEl.endOffset > innerEl.endOffset) {
+                    isEncrypted = true
+                    break
+                  }
+                  if (compEl.id === EBML_ID.ContentCompAlgo) {
+                    compAlgo = readUintBE(data, compEl.dataOffset, compEl.size)
+                  } else if (compEl.id === EBML_ID.ContentCompSettings) {
+                    compSettings = data.slice(compEl.dataOffset, compEl.endOffset)
+                  }
+                  compPos = compEl.endOffset
+                }
+              }
+              innerPos = innerEl.endOffset
+            }
+            // 仅作用于 CodecPrivate (scope===2) 的编码不影响帧负载解码
+            if ((encScope & 1) !== 0) {
+              frameEncodingCount++
+              if (frameEncodingCount > 1 || encType !== 0 || hasEnc) {
+                // 多重嵌套压缩或加密不走前端直解，回退服务端流式提取
+                isEncrypted = true
+              } else if (hasComp) {
+                contentCompressionAlgo = compAlgo
+                contentCompressionSettings = compSettings
+              }
+            }
+          }
+          cePos = ceEl.endOffset
+        }
+        break
+      }
     }
 
     pos = el.endOffset
@@ -535,7 +622,84 @@ function parseTrackEntry(data: Uint8Array, start: number, end: number): MkvTrack
     sampleRate,
     channels,
     bitDepth,
+    contentCompressionAlgo,
+    contentCompressionSettings,
+    isEncrypted: isEncrypted || undefined,
   }
+}
+
+const MAX_INLINE_DECOMPRESSED_SUB_BYTES = 16 * 1024 * 1024
+
+/**
+ * 判断一条 MKV 字幕轨是否支持在 Stream MKV (MSE) 模式下直接从分块内联喂给前端 PgsCanvasRenderer。
+ * 支持未压缩、Header Stripping (algo=3) 以及浏览器原生 DecompressionStream('deflate') 解压 zlib (algo=0)。
+ */
+export function canDecodeMkvSubtitleTrackInline(track?: MkvTrackInfo): boolean {
+  if (!track || track.trackType !== 'subtitle' || track.isEncrypted) return false
+  if (track.codecId.trim().toUpperCase() !== 'S_HDMV/PGS') return false
+  const algo = track.contentCompressionAlgo
+  if (algo === undefined || algo === 3) return true
+  if (algo === 0) {
+    return typeof DecompressionStream !== 'undefined'
+  }
+  return false
+}
+
+/**
+ * 解码单帧 MKV 轨负载（处理未压缩、Header Stripping 与 zlib 压缩）。
+ */
+export async function decodeMkvTrackPayload(
+  track: MkvTrackInfo,
+  payload: Uint8Array,
+): Promise<Uint8Array | null> {
+  if (track.isEncrypted) return null
+  const algo = track.contentCompressionAlgo
+  if (algo === undefined) {
+    return payload
+  }
+  if (algo === 3) {
+    const prefix = track.contentCompressionSettings
+    if (!prefix || prefix.byteLength === 0) return payload
+    return concatBytes(prefix, payload)
+  }
+  if (algo === 0) {
+    if (typeof DecompressionStream === 'undefined') return null
+    try {
+      const ds = new DecompressionStream('deflate')
+      const writer = ds.writable.getWriter()
+      const copy = new Uint8Array(payload.byteLength)
+      copy.set(payload)
+      const writePromise = writer
+        .write(copy)
+        .then(() => writer.close())
+        .catch(() => undefined)
+      const reader = ds.readable.getReader()
+      const chunks: Uint8Array[] = []
+      let total = 0
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (value && value.byteLength > 0) {
+            total += value.byteLength
+            if (total > MAX_INLINE_DECOMPRESSED_SUB_BYTES) {
+              await Promise.allSettled([reader.cancel(), writer.abort()])
+              return null
+            }
+            chunks.push(value)
+          }
+        }
+      } finally {
+        reader.releaseLock?.()
+        await writePromise
+        writer.releaseLock?.()
+      }
+      return concatBytes(...chunks)
+    } catch {
+      return null
+    }
+  }
+  return null
 }
 
 /**
@@ -1701,6 +1865,14 @@ export class StreamMkvRemuxer {
   private durationSec = 0
   private videoTrack?: MkvTrackInfo
   private audioTrack?: MkvTrackInfo
+  private subtitleTracks: MkvTrackInfo[] = []
+  private inlinePgsTrackNumbers = new Set<number>()
+  private activeSubtitleTrack?: MkvTrackInfo
+  private subtitleSink: MkvSubtitleSink | null = null
+  private subtitleSinkGen = 0
+  private recentSubtitlePackets: Array<{ trackNumber: number; ptsSec: number; data: Uint8Array }> = []
+  private recentSubtitleBytes = 0
+  private subtitleDispatchChain: Promise<void> = Promise.resolve()
   private cues: MkvCuePoint[] = []
 
   private currentByteOffset = 0
@@ -1920,6 +2092,12 @@ export class StreamMkvRemuxer {
     this.pendingSeekTargetSec = null
 
     this.videoTrack = tracks.find((t) => t.trackType === 'video')
+    this.subtitleTracks = tracks.filter((t) => t.trackType === 'subtitle')
+    this.inlinePgsTrackNumbers = new Set(
+      this.subtitleTracks
+        .filter((t) => canDecodeMkvSubtitleTrackInline(t))
+        .map((t) => t.trackNumber),
+    )
     const videoTrackNum = this.videoTrack?.trackNumber
 
     // 若 Cues 不在头部但 SeekHead 中记录了 Cues 偏移（常见于大体积 MKV 尾部），按需拉取完整 Cues（最高支持 8MB 蓝光索引）
@@ -2194,6 +2372,91 @@ export class StreamMkvRemuxer {
     }
   }
 
+  /**
+   * 动态订阅/切换当前 MKV 内的内联 PGS 字幕轨（0-based 内封字幕序号，与 MediaStreams 顺序一致）。
+   * 返回 true 表示当前轨可由前端直接从已拉取的 MKV 分块实时解出（0 服务端开销、0 秒出字幕）；
+   * 返回 false 表示不支持内联直解（非 PGS、加密或不支持压缩算法），调用方应回退服务端渐进式流式提取。
+   */
+  setSubtitleSink(subtitleOrdinal: number | null, sink: MkvSubtitleSink | null): boolean {
+    this.subtitleSinkGen++
+    if (
+      this.disposed ||
+      subtitleOrdinal === null ||
+      !sink ||
+      !Number.isInteger(subtitleOrdinal) ||
+      subtitleOrdinal < 0 ||
+      subtitleOrdinal >= this.subtitleTracks.length
+    ) {
+      this.activeSubtitleTrack = undefined
+      this.subtitleSink = null
+      return false
+    }
+    const track = this.subtitleTracks[subtitleOrdinal]
+    if (!track || !canDecodeMkvSubtitleTrackInline(track)) {
+      this.activeSubtitleTrack = undefined
+      this.subtitleSink = null
+      return false
+    }
+    this.activeSubtitleTrack = track
+    this.subtitleSink = sink
+    const gen = this.subtitleSinkGen
+    // 立即回放当前已拉取分块窗口内缓存的该轨字幕包（切轨时当前画面秒出字幕）
+    const replay = this.recentSubtitlePackets.filter((p) => p.trackNumber === track.trackNumber)
+    for (const pkt of replay) {
+      this.enqueueSubtitlePacket(track, pkt.ptsSec, pkt.data, gen, sink)
+    }
+    return true
+  }
+
+  private enqueueSubtitlePacket(
+    track: MkvTrackInfo,
+    ptsSec: number,
+    rawPayload: Uint8Array,
+    sinkGen: number,
+    sink: MkvSubtitleSink,
+  ): void {
+    this.subtitleDispatchChain = this.subtitleDispatchChain
+      .then(async () => {
+        if (this.disposed || sinkGen !== this.subtitleSinkGen || this.subtitleSink !== sink) return
+        const decoded = await decodeMkvTrackPayload(track, rawPayload)
+        if (this.disposed || sinkGen !== this.subtitleSinkGen || this.subtitleSink !== sink) return
+        if (!decoded) {
+          this.activeSubtitleTrack = undefined
+          this.subtitleSink = null
+          sink.onUnsupported?.()
+          return
+        }
+        sink.onPacket(ptsSec, decoded)
+      })
+      .catch(() => undefined)
+  }
+
+  private ingestSubtitleFrames(frames: MkvFrame[]): void {
+    if (this.inlinePgsTrackNumbers.size === 0 || frames.length === 0) return
+    const MAX_RECENT_SUB_BYTES = 2 * 1024 * 1024
+    const activeTrack = this.activeSubtitleTrack
+    const activeSink = this.subtitleSink
+    const activeGen = this.subtitleSinkGen
+
+    for (const f of frames) {
+      if (!this.inlinePgsTrackNumbers.has(f.trackNumber)) continue
+      const ptsSec = f.timestampMs / 1000
+      this.recentSubtitlePackets.push({
+        trackNumber: f.trackNumber,
+        ptsSec,
+        data: f.data,
+      })
+      this.recentSubtitleBytes += f.data.byteLength
+      while (this.recentSubtitleBytes > MAX_RECENT_SUB_BYTES && this.recentSubtitlePackets.length > 1) {
+        const evicted = this.recentSubtitlePackets.shift()
+        if (evicted) this.recentSubtitleBytes -= evicted.data.byteLength
+      }
+      if (activeTrack && activeSink && f.trackNumber === activeTrack.trackNumber) {
+        this.enqueueSubtitlePacket(activeTrack, ptsSec, f.data, activeGen, activeSink)
+      }
+    }
+  }
+
   private handleSeeking(): void {
     if (this.disposed || !this.videoEl) return
     const targetTime = this.videoEl.currentTime
@@ -2210,6 +2473,12 @@ export class StreamMkvRemuxer {
       this.wakePump()
       return
     }
+
+    // 跳转到未缓冲新位置时先递增 subtitleSinkGen 拦截所有 Seek 前仍在异步解压的旧包，再清空缓存并通知渲染器复位
+    this.subtitleSinkGen++
+    this.recentSubtitlePackets = []
+    this.recentSubtitleBytes = 0
+    this.subtitleSink?.onReset?.()
 
     // 中止当前分块拉取，递增 generation 并通过 seekChain 串行化 abort + 清理远端旧缓冲 + 重启泵循环
     const seekGen = ++this.pumpGeneration
@@ -2703,6 +2972,7 @@ export class StreamMkvRemuxer {
         if (generation !== this.pumpGeneration || this.disposed) break
 
         if (parsed.frames.length > 0) {
+          this.ingestSubtitleFrames(parsed.frames)
           await this.evictOldBuffers(generation)
           if (generation !== this.pumpGeneration || this.disposed) break
 
@@ -3091,6 +3361,11 @@ export class StreamMkvRemuxer {
     if (this.disposed) return
     this.disposed = true
     this.pumpGeneration++
+    this.subtitleSinkGen++
+    this.subtitleSink = null
+    this.activeSubtitleTrack = undefined
+    this.recentSubtitlePackets = []
+    this.recentSubtitleBytes = 0
     this.wakePump()
 
     if (this.activeAbort) {

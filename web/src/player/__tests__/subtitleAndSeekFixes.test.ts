@@ -1,10 +1,18 @@
+import { deflateSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fetchSubtitleWithPolling, withAsyncSubtitleQuery } from '../subtitleFetch'
-import { PgsCanvasRenderer } from '../pgsRenderer'
+import {
+  fetchSubtitleWithPolling,
+  withAsyncSubtitleQuery,
+  withPgsStreamQuery,
+} from '../subtitleFetch'
+import { PgsCanvasRenderer, PgsStreamParser } from '../pgsRenderer'
 import { computeVideoContentBox } from '../assRenderer'
 import {
   buildFmp4MediaSegmentWithMeta,
+  canDecodeMkvSubtitleTrackInline,
+  decodeMkvTrackPayload,
   EBML_ID,
+  parseTracks,
   splitCompleteReorderPrefix,
   StreamMkvRemuxer,
   type MkvFrame,
@@ -515,3 +523,460 @@ describe('StreamMkvRemuxer B-frame boundary splitting, secondary SeekHead & seek
     }
   })
 })
+
+function buildSupSegment(pts90k: number, segType: number, payload: Uint8Array): Uint8Array {
+  const out = new Uint8Array(13 + payload.byteLength)
+  const v = new DataView(out.buffer)
+  out[0] = 0x50 // 'P'
+  out[1] = 0x47 // 'G'
+  v.setUint32(2, pts90k >>> 0, false)
+  v.setUint32(6, 0, false)
+  out[10] = segType
+  v.setUint16(11, payload.byteLength, false)
+  out.set(payload, 13)
+  return out
+}
+
+function buildMkvPgsSegment(segType: number, payload: Uint8Array): Uint8Array {
+  const out = new Uint8Array(3 + payload.byteLength)
+  const v = new DataView(out.buffer)
+  out[0] = segType
+  v.setUint16(1, payload.byteLength, false)
+  out.set(payload, 3)
+  return out
+}
+
+function makeVisiblePgsPayloads() {
+  // PCS: 1920x1080, 1 object (id=0, window=0, x=10, y=20)
+  const pcs = new Uint8Array([
+    0x07, 0x80, // width 1920
+    0x04, 0x38, // height 1080
+    0x10, // frame rate
+    0x00, 0x01, // comp number
+    0x80, // epoch start
+    0x00, // palette update = 0
+    0x00, // palette id = 0
+    0x01, // 1 composition object
+    0x00, 0x00, // object id = 0
+    0x00, // window id = 0
+    0x00, // not cropped
+    0x00, 0x0a, // x = 10
+    0x00, 0x14, // y = 20
+  ])
+  // PDS: palette id=0, version=0, entry 1 = bright white opaque (Y=235, Cr=128, Cb=128, A=255)
+  const pds = new Uint8Array([0x00, 0x00, 0x01, 0xeb, 0x80, 0x80, 0xff])
+  // ODS: object id=0, version=0, first+last(0xc0), dataLen=7 (4 bytes w/h + 3 bytes RLE: 2x color1 + EOL)
+  const ods = new Uint8Array([
+    0x00, 0x00, 0x00, 0xc0,
+    0x00, 0x00, 0x07,
+    0x00, 0x02, // width 2
+    0x00, 0x01, // height 1
+    0x01, 0x01, 0x00, 0x00, // 2 pixels of color 1 + EOL
+  ])
+  const end = new Uint8Array(0)
+  return { pcs, pds, ods, end }
+}
+
+describe('Progressive PGS streaming & Stream MKV inline PGS decoding', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('withPgsStreamQuery appends stream=1 only to bitmap .sup/.pgssub stream URLs', () => {
+    expect(withPgsStreamQuery('/emby/Videos/1/ms1/Subtitles/2/Stream.sup?api_key=abc')).toBe(
+      '/emby/Videos/1/ms1/Subtitles/2/Stream.sup?api_key=abc&stream=1',
+    )
+    expect(withPgsStreamQuery('/emby/Videos/1/ms1/Subtitles/2/Stream.sup?stream=1')).toBe(
+      '/emby/Videos/1/ms1/Subtitles/2/Stream.sup?stream=1',
+    )
+    expect(withPgsStreamQuery('/emby/Videos/1/ms1/Subtitles/2/Stream.ass')).toBe(
+      '/emby/Videos/1/ms1/Subtitles/2/Stream.ass',
+    )
+    expect(withPgsStreamQuery('blob:https://example.com/abc')).toBe('blob:https://example.com/abc')
+  })
+
+  it('PgsStreamParser.pushSupChunk parses incremental display sets split across arbitrary chunk boundaries', () => {
+    const { pcs, pds, ods, end } = makeVisiblePgsPayloads()
+    const ds1 = concat(
+      buildSupSegment(90_000 * 2, 0x16, pcs),
+      buildSupSegment(90_000 * 2, 0x14, pds),
+      buildSupSegment(90_000 * 2, 0x15, ods),
+      buildSupSegment(90_000 * 2, 0x80, end),
+    )
+    const ds2 = concat(
+      buildSupSegment(90_000 * 5, 0x16, new Uint8Array([0x07, 0x80, 0x04, 0x38, 0x10, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00])),
+      buildSupSegment(90_000 * 5, 0x80, end),
+    )
+    const full = concat(ds1, ds2)
+
+    const parser = new PgsStreamParser()
+    const collected = []
+    // Feed in tiny 7-byte slices to stress cross-chunk framing
+    for (let i = 0; i < full.byteLength; i += 7) {
+      collected.push(...parser.pushSupChunk(full.subarray(i, Math.min(full.byteLength, i + 7))))
+    }
+    expect(collected).toHaveLength(2)
+    expect(collected[0].pts).toBeCloseTo(2.0, 3)
+    expect(collected[0].isClear).toBe(false)
+    expect(collected[0].objects).toHaveLength(1)
+    expect(collected[0].objects[0].x).toBe(10)
+    expect(collected[0].objects[0].y).toBe(20)
+    expect(collected[1].pts).toBeCloseTo(5.0, 3)
+    expect(collected[1].isClear).toBe(true)
+  })
+
+  it('PgsStreamParser.pushMkvPacket parses raw MKV S_HDMV/PGS blocks without 10-byte PG+PTS header', () => {
+    const { pcs, pds, ods, end } = makeVisiblePgsPayloads()
+    const parser = new PgsStreamParser()
+
+    expect(parser.pushMkvPacket(12.5, buildMkvPgsSegment(0x16, pcs))).toHaveLength(0)
+    expect(parser.pushMkvPacket(12.5, buildMkvPgsSegment(0x14, pds))).toHaveLength(0)
+    expect(parser.pushMkvPacket(12.5, buildMkvPgsSegment(0x15, ods))).toHaveLength(0)
+    const emitted = parser.pushMkvPacket(12.5, buildMkvPgsSegment(0x80, end))
+
+    expect(emitted).toHaveLength(1)
+    expect(emitted[0].pts).toBeCloseTo(12.5, 3)
+    expect(emitted[0].isClear).toBe(false)
+    expect(emitted[0].objects).toHaveLength(1)
+  })
+
+  it('PgsCanvasRenderer.loadFromUrl renders early DisplaySets progressively before HTTP stream finishes', async () => {
+    const { pcs, pds, ods, end } = makeVisiblePgsPayloads()
+    const ds1 = concat(
+      buildSupSegment(90_000 * 1, 0x16, pcs),
+      buildSupSegment(90_000 * 1, 0x14, pds),
+      buildSupSegment(90_000 * 1, 0x15, ods),
+      buildSupSegment(90_000 * 1, 0x80, end),
+    )
+    const ds2 = concat(
+      buildSupSegment(90_000 * 10, 0x16, pcs),
+      buildSupSegment(90_000 * 10, 0x80, end),
+    )
+
+    let releaseSecondChunk!: () => void
+    const secondChunkGate = new Promise<void>((resolve) => {
+      releaseSecondChunk = resolve
+    })
+
+    const body = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        controller.enqueue(ds1)
+        await secondChunkGate
+        controller.enqueue(ds2)
+        controller.close()
+      },
+    })
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(body, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } }),
+    )
+
+    const canvas = document.createElement('canvas')
+    const renderer = new PgsCanvasRenderer(canvas)
+    renderer.renderAtTime(1.5)
+
+    const loadPromise = renderer.loadFromUrl('/emby/Videos/1/ms1/Subtitles/2/Stream.sup?stream=1')
+
+    // Wait briefly for chunk #1 to be processed while stream is still open!
+    await new Promise((r) => setTimeout(r, 25))
+    expect(renderer.getCueCount()).toBe(1)
+
+    releaseSecondChunk()
+    const total = await loadPromise
+    expect(total).toBe(2)
+    expect(renderer.getCueCount()).toBe(2)
+    renderer.destroy()
+  })
+
+  it('parseTracks & decodeMkvTrackPayload handle zlib (algo=0), header stripping (algo=3), and reject encrypted tracks', async () => {
+    const rawPayload = new Uint8Array([0x16, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef])
+    const deflated = new Uint8Array(deflateSync(rawPayload))
+
+    const tracksBody = concat(
+      // Track 3: S_HDMV/PGS with zlib ContentCompression (implicit default algo=0)
+      ebmlEl(
+        EBML_ID.TrackEntry,
+        ebmlEl(EBML_ID.TrackNumber, uintBytes(3)),
+        ebmlEl(EBML_ID.TrackType, uintBytes(0x11)),
+        ebmlEl(EBML_ID.CodecID, strBytes('S_HDMV/PGS')),
+        ebmlEl(
+          EBML_ID.ContentEncodings,
+          ebmlEl(
+            EBML_ID.ContentEncoding,
+            ebmlEl(EBML_ID.ContentEncodingType, uintBytes(0)),
+            ebmlEl(EBML_ID.ContentCompression),
+          ),
+        ),
+      ),
+      // Track 4: S_HDMV/PGS with header stripping (algo=3, settings=[0x16, 0x00])
+      ebmlEl(
+        EBML_ID.TrackEntry,
+        ebmlEl(EBML_ID.TrackNumber, uintBytes(4)),
+        ebmlEl(EBML_ID.TrackType, uintBytes(0x11)),
+        ebmlEl(EBML_ID.CodecID, strBytes('S_HDMV/PGS')),
+        ebmlEl(
+          EBML_ID.ContentEncodings,
+          ebmlEl(
+            EBML_ID.ContentEncoding,
+            ebmlEl(
+              EBML_ID.ContentCompression,
+              ebmlEl(EBML_ID.ContentCompAlgo, uintBytes(3)),
+              ebmlEl(EBML_ID.ContentCompSettings, new Uint8Array([0x16, 0x00])),
+            ),
+          ),
+        ),
+      ),
+      // Track 5: Encrypted S_HDMV/PGS (ContentEncodingType=1)
+      ebmlEl(
+        EBML_ID.TrackEntry,
+        ebmlEl(EBML_ID.TrackNumber, uintBytes(5)),
+        ebmlEl(EBML_ID.TrackType, uintBytes(0x11)),
+        ebmlEl(EBML_ID.CodecID, strBytes('S_HDMV/PGS')),
+        ebmlEl(
+          EBML_ID.ContentEncodings,
+          ebmlEl(
+            EBML_ID.ContentEncoding,
+            ebmlEl(EBML_ID.ContentEncodingType, uintBytes(1)),
+          ),
+        ),
+      ),
+    )
+
+    const tracks = parseTracks(tracksBody)
+    expect(tracks).toHaveLength(3)
+    expect(tracks[0].contentCompressionAlgo).toBe(0)
+    expect(canDecodeMkvSubtitleTrackInline(tracks[0])).toBe(true)
+    expect(tracks[1].contentCompressionAlgo).toBe(3)
+    expect(canDecodeMkvSubtitleTrackInline(tracks[1])).toBe(true)
+    expect(tracks[2].isEncrypted).toBe(true)
+    expect(canDecodeMkvSubtitleTrackInline(tracks[2])).toBe(false)
+
+    const decodedZlib = await decodeMkvTrackPayload(tracks[0], deflated)
+    expect(Array.from(decodedZlib)).toEqual(Array.from(rawPayload))
+
+    const decodedStrip = await decodeMkvTrackPayload(tracks[1], new Uint8Array([0x04, 0xde, 0xad, 0xbe, 0xef]))
+    expect(Array.from(decodedStrip)).toEqual(Array.from(rawPayload))
+  })
+
+  it('StreamMkvRemuxer delivers zlib-compressed inline S_HDMV/PGS packets, replays on track switch, and resets on seek', async () => {
+    const { pcs, pds, ods, end } = makeVisiblePgsPayloads()
+    const mkvPgsBundle1 = concat(
+      buildMkvPgsSegment(0x16, pcs),
+      buildMkvPgsSegment(0x14, pds),
+      buildMkvPgsSegment(0x15, ods),
+      buildMkvPgsSegment(0x80, end),
+    )
+    const mkvPgsBundle2 = concat(
+      buildMkvPgsSegment(0x16, pcs),
+      buildMkvPgsSegment(0x80, end),
+    )
+
+    const ebmlHeader = ebmlEl(EBML_ID.EBML, ebmlEl(EBML_ID.DocType, strBytes('matroska')))
+    const info = ebmlEl(
+      EBML_ID.Info,
+      ebmlEl(EBML_ID.TimecodeScale, uintBytes(1_000_000)),
+      ebmlEl(EBML_ID.Duration, float64Bytes(120_000)),
+    )
+    const avcC = new Uint8Array([0x01, 0x64, 0x00, 0x28, 0xff, 0xe1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x28])
+    const tracks = ebmlEl(
+      EBML_ID.Tracks,
+      ebmlEl(
+        EBML_ID.TrackEntry,
+        ebmlEl(EBML_ID.TrackNumber, uintBytes(1)),
+        ebmlEl(EBML_ID.TrackType, uintBytes(1)),
+        ebmlEl(EBML_ID.CodecID, strBytes('V_MPEG4/ISO/AVC')),
+        ebmlEl(EBML_ID.CodecPrivate, avcC),
+      ),
+      ebmlEl(
+        EBML_ID.TrackEntry,
+        ebmlEl(EBML_ID.TrackNumber, uintBytes(3)),
+        ebmlEl(EBML_ID.TrackType, uintBytes(0x11)),
+        ebmlEl(EBML_ID.CodecID, strBytes('S_HDMV/PGS')),
+        ebmlEl(
+          EBML_ID.ContentEncodings,
+          ebmlEl(
+            EBML_ID.ContentEncoding,
+            ebmlEl(EBML_ID.ContentCompression, ebmlEl(EBML_ID.ContentCompAlgo, uintBytes(0))),
+          ),
+        ),
+      ),
+    )
+    const cluster1 = ebmlEl(
+      EBML_ID.Cluster,
+      ebmlEl(EBML_ID.Timecode, uintBytes(0)),
+      makeSimpleBlock(1, 0, 0x80, new Uint8Array(64).fill(0x11)),
+      makeSimpleBlock(3, 1500, 0x00, new Uint8Array(deflateSync(mkvPgsBundle1))),
+    )
+    const cluster2 = ebmlEl(
+      EBML_ID.Cluster,
+      ebmlEl(EBML_ID.Timecode, uintBytes(60_000)),
+      makeSimpleBlock(1, 0, 0x80, new Uint8Array(64).fill(0x22)),
+      makeSimpleBlock(3, 500, 0x00, new Uint8Array(deflateSync(mkvPgsBundle2))),
+    )
+    const c1Pos = info.byteLength + tracks.byteLength
+    const c2Pos = c1Pos + cluster1.byteLength
+    const cues = ebmlEl(
+      EBML_ID.Cues,
+      ebmlEl(
+        EBML_ID.CuePoint,
+        ebmlEl(EBML_ID.CueTime, uintBytes(0)),
+        ebmlEl(
+          EBML_ID.CueTrackPositions,
+          ebmlEl(EBML_ID.CueTrack, uintBytes(1)),
+          ebmlEl(EBML_ID.CueClusterPosition, uintBytes(c1Pos)),
+        ),
+      ),
+      ebmlEl(
+        EBML_ID.CuePoint,
+        ebmlEl(EBML_ID.CueTime, uintBytes(60_000)),
+        ebmlEl(
+          EBML_ID.CueTrackPositions,
+          ebmlEl(EBML_ID.CueTrack, uintBytes(1)),
+          ebmlEl(EBML_ID.CueClusterPosition, uintBytes(c2Pos)),
+        ),
+      ),
+    )
+    const segment = ebmlEl(EBML_ID.Segment, concat(info, tracks, cluster1, cluster2, cues))
+    const fileBytes = concat(ebmlHeader, segment)
+
+    const ranges: Array<[number, number]> = []
+    class MockSourceBuffer extends EventTarget {
+      updating = false
+      get buffered() {
+        return {
+          length: ranges.length,
+          start: (i: number) => ranges[i][0],
+          end: (i: number) => ranges[i][1],
+        } as unknown as TimeRanges
+      }
+      abort() {}
+      remove() {
+        ranges.length = 0
+        queueMicrotask(() => this.dispatchEvent(new Event('updateend')))
+      }
+      appendBuffer() {
+        ranges.push([0, 2])
+        queueMicrotask(() => this.dispatchEvent(new Event('updateend')))
+      }
+    }
+    class MockMediaSource extends EventTarget {
+      readyState = 'open'
+      duration = 0
+      static isTypeSupported = () => true
+      constructor() {
+        super()
+        queueMicrotask(() => this.dispatchEvent(new Event('sourceopen')))
+      }
+      addSourceBuffer() {
+        return new MockSourceBuffer()
+      }
+      endOfStream() {
+        this.readyState = 'ended'
+      }
+    }
+
+    const origMS = globalThis.MediaSource
+    const origCreateObj = URL.createObjectURL
+    const origRevokeObj = URL.revokeObjectURL
+    globalThis.MediaSource = MockMediaSource as unknown as typeof MediaSource
+    URL.createObjectURL = vi.fn(() => 'blob:mock-ms-pgs')
+    URL.revokeObjectURL = vi.fn()
+
+    try {
+      const mockFetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const range = ((init?.headers || {}) as Record<string, string>).Range || ''
+        const m = /bytes=(\d+)-(\d+)/.exec(range)
+        const s = m ? Number(m[1]) : 0
+        const e = m ? Math.min(fileBytes.byteLength - 1, Number(m[2])) : fileBytes.byteLength - 1
+        const slice = fileBytes.slice(s, e + 1)
+        return new Response(slice, {
+          status: 206,
+          headers: {
+            'Content-Range': `bytes ${s}-${e}/${fileBytes.byteLength}`,
+            'Content-Length': String(slice.byteLength),
+          },
+        })
+      }) as unknown as typeof fetch
+
+      const videoEl = document.createElement('video')
+      Object.defineProperty(videoEl, 'buffered', {
+        configurable: true,
+        get: () =>
+          ({
+            length: ranges.length,
+            start: (i: number) => ranges[i][0],
+            end: (i: number) => ranges[i][1],
+          }) as unknown as TimeRanges,
+      })
+      Object.defineProperty(videoEl, 'src', {
+        configurable: true,
+        set: () => {},
+        get: () => 'blob:mock-ms-pgs',
+      })
+
+      const remuxer = new StreamMkvRemuxer()
+      await remuxer.attach(videoEl, '/emby/Videos/pgs-inline/stream', {}, {
+        fetchImpl: mockFetch,
+        initialHeaderBytes: fileBytes.byteLength,
+        chunkSizeBytes: 256 * 1024,
+      })
+
+      // Wait for initial pump to ingest cluster 1 + 2 PGS packets into recent ring buffer
+      await new Promise((r) => setTimeout(r, 50))
+
+      // Attach inline subtitle sink mid-playback -> must replay buffered packets!
+      const received: Array<{ pts: number; bytes: Uint8Array }> = []
+      const onReset = vi.fn()
+      const attached = remuxer.setSubtitleSink(0, {
+        onPacket: (ptsSec, data) => {
+          received.push({ pts: ptsSec, bytes: data })
+        },
+        onReset,
+      })
+      expect(attached).toBe(true)
+
+      await new Promise((r) => setTimeout(r, 50))
+      expect(received.length).toBeGreaterThanOrEqual(1)
+      expect(received[0].pts).toBeCloseTo(1.5, 2)
+      expect(Array.from(received[0].bytes)).toEqual(Array.from(mkvPgsBundle1))
+
+      // Out-of-bounds ordinal must return false (never mis-match MKV trackNumber)
+      expect(
+        remuxer.setSubtitleSink(3, {
+          onPacket: () => {},
+        }),
+      ).toBe(false)
+
+      // Feed received inline packet into PgsCanvasRenderer in inline mode
+      const canvas = document.createElement('canvas')
+      const renderer = new PgsCanvasRenderer(canvas)
+      renderer.startInlineMode()
+      renderer.pushMkvPacket(received[0].pts, received[0].bytes)
+      expect(renderer.getCueCount()).toBe(1)
+
+      // resetInlineEpoch clears stale pre-seek displaySets to prevent ghost subtitles after unbuffered seeks
+      renderer.resetInlineEpoch()
+      expect(renderer.getCueCount()).toBe(0)
+
+      // Re-attach valid ordinal 0 and trigger seek -> sink.onReset must fire
+      expect(
+        remuxer.setSubtitleSink(0, {
+          onPacket: () => {},
+          onReset,
+        }),
+      ).toBe(true)
+      Object.defineProperty(videoEl, 'currentTime', { configurable: true, writable: true, value: 60.0 })
+      videoEl.dispatchEvent(new Event('seeking'))
+      await new Promise((r) => setTimeout(r, 40))
+      expect(onReset).toHaveBeenCalled()
+
+      renderer.destroy()
+      remuxer.dispose()
+    } finally {
+      globalThis.MediaSource = origMS
+      URL.createObjectURL = origCreateObj
+      URL.revokeObjectURL = origRevokeObj
+    }
+  })
+})
+
