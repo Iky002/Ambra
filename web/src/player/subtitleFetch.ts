@@ -45,6 +45,20 @@ export function withAsyncSubtitleQuery(url: string): string {
   return `${base}${sep}async=1${hash}`
 }
 
+/**
+ * 为同源 Ambra 位图 PGS 字幕接口附加 `stream=1`，启用服务端边提边传的渐进式流式输出。
+ */
+export function withPgsStreamQuery(url: string): string {
+  if (!url || /^(data|blob):/i.test(url)) return url
+  if (!/\/Subtitles\/\d+\/Stream\.(sup|pgssub)(?:[?#]|$)/i.test(url)) return url
+  if (/[?&]stream=/i.test(url)) return url
+  const hashIdx = url.indexOf('#')
+  const base = hashIdx >= 0 ? url.slice(0, hashIdx) : url
+  const hash = hashIdx >= 0 ? url.slice(hashIdx) : ''
+  const sep = base.includes('?') ? '&' : '?'
+  return `${base}${sep}stream=1${hash}`
+}
+
 function parseRetryAfterMs(res: Response, fallbackMs: number): number {
   const raw = res.headers?.get?.('retry-after')?.trim()
   if (raw) {

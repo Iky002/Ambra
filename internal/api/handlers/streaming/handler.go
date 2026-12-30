@@ -1265,8 +1265,50 @@ func (h *Handler) handleSubtitle(w http.ResponseWriter, r *http.Request) {
 		}
 		allowLoopback := h.isAllowedStrmLoopback(mediaPath)
 		asyncParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("async")))
+		streamParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("stream")))
 		var extractedPath string
-		if asyncParam == "1" || asyncParam == "true" {
+		if r.Method == http.MethodGet && (streamParam == "1" || streamParam == "true") && playback.IsBitmapSubtitleExt(extractExt) {
+			headersSent := false
+			rc := http.NewResponseController(w)
+			var streamed, pending bool
+			extractedPath, streamed, pending, err = h.extractor.StreamSubtitlePGS(
+				r.Context(), mediaPath, extractHeaders, allowLoopback,
+				itemID, sourceID, foundStream.StreamIndex,
+				playback.MaxBitmapSubtitleFileSize, h.asyncSubtitleWait,
+				func(chunk []byte) error {
+					if !headersSent {
+						w.Header().Set("Content-Type", "application/octet-stream")
+						w.Header().Set("Cache-Control", "no-store")
+						w.Header().Set("X-Content-Type-Options", "nosniff")
+						w.Header().Set("X-Accel-Buffering", "no")
+						w.WriteHeader(http.StatusOK)
+						headersSent = true
+					}
+					if _, wErr := w.Write(chunk); wErr != nil {
+						return wErr
+					}
+					_ = rc.Flush()
+					return nil
+				},
+			)
+			if pending && !headersSent {
+				w.Header().Set("Retry-After", "2")
+				w.Header().Set("Cache-Control", "no-store")
+				httpx.JSON(w, http.StatusAccepted, map[string]string{"status": "extracting"})
+				return
+			}
+			if streamed || headersSent {
+				if err != nil && r.Context().Err() == nil {
+					slog.Warn("progressive pgs subtitle stream ended early", "item_id", itemID, "path", mediaPath, "error", err)
+					// When running under a real net/http.Server, abort the stream instead of sending a clean
+					// chunked 0-byte terminator so clients detect truncation rather than silent EOF.
+					if r.Context().Value(http.ServerContextKey) != nil {
+						panic(http.ErrAbortHandler)
+					}
+				}
+				return
+			}
+		} else if asyncParam == "1" || asyncParam == "true" {
 			var pending bool
 			extractedPath, pending, err = h.extractor.ExtractSubtitleAsync(
 				r.Context(), mediaPath, extractHeaders, allowLoopback,

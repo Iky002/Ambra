@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -94,6 +96,9 @@ type Extractor struct {
 	sf            singleflight.Group
 	errMu         sync.Mutex
 	recentSubErrs map[string]cachedExtractErr
+	pgsStreamsMu      sync.Mutex
+	pgsStreams        map[string]*pgsStreamJob
+	activeSubExtracts map[string]chan struct{}
 }
 
 // SetHTTPClient overrides the HTTP client used for remote loopback proxy fetches (primarily for unit tests).
@@ -224,6 +229,16 @@ func (e *Extractor) ExtractSubtitleWithOptions(ctx context.Context, mediaPath st
 	}
 
 	sfKey := "sub:" + outPath
+	if ext == "sup" {
+		if joinedPath, joined, _, jErr := e.waitActivePgsStreamJob(ctx, sfKey, outPath, 0); joined {
+			if jErr != nil {
+				return "", jErr
+			}
+			if joinedPath != "" {
+				return joinedPath, nil
+			}
+		}
+	}
 	res, err, _ := e.sf.Do(sfKey, func() (any, error) {
 		return e.runSubtitleExtract(ctx, resolvedMedia, headers, allowLoopback, outPath, streamIndex, ext)
 	})
@@ -257,6 +272,11 @@ func (e *Extractor) ExtractSubtitleAsync(ctx context.Context, mediaPath string, 
 	if waitTimeout <= 0 {
 		waitTimeout = defaultAsyncSubtitleWait
 	}
+	if ext == "sup" {
+		if joinedPath, joined, joinedPending, jErr := e.waitActivePgsStreamJob(ctx, sfKey, outPath, waitTimeout); joined {
+			return joinedPath, joinedPending, jErr
+		}
+	}
 
 	ch := e.sf.DoChan(sfKey, func() (any, error) {
 		p, extractErr := e.runSubtitleExtract(ctx, resolvedMedia, headers, allowLoopback, outPath, streamIndex, ext)
@@ -284,6 +304,28 @@ func (e *Extractor) ExtractSubtitleAsync(ctx context.Context, mediaPath string, 
 func (e *Extractor) runSubtitleExtract(ctx context.Context, resolvedMedia string, headers map[string]string, allowLoopback bool, outPath string, streamIndex int, ext string) (string, error) {
 	if fileReady(outPath) {
 		return outPath, nil
+	}
+	if ext == "sup" {
+		sfKey := "sub:" + outPath
+		e.pgsStreamsMu.Lock()
+		if fileReady(outPath) {
+			e.pgsStreamsMu.Unlock()
+			return outPath, nil
+		}
+		if e.activeSubExtracts == nil {
+			e.activeSubExtracts = make(map[string]chan struct{})
+		}
+		doneCh := make(chan struct{})
+		e.activeSubExtracts[sfKey] = doneCh
+		e.pgsStreamsMu.Unlock()
+		defer func() {
+			e.pgsStreamsMu.Lock()
+			if e.activeSubExtracts[sfKey] == doneCh {
+				delete(e.activeSubExtracts, sfKey)
+			}
+			close(doneCh)
+			e.pgsStreamsMu.Unlock()
+		}()
 	}
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
 		return "", fmt.Errorf("create subtitle cache dir: %w", err)
@@ -358,6 +400,480 @@ func BuildSubtitleExtractArgs(mediaPath string, streamIndex int, targetExt, outP
 		outPath,
 	)
 	return args
+}
+
+// BuildSubtitleStreamExtractArgs builds FFmpeg arguments that mux a raw PGS (.sup) stream directly to stdout
+// so callers can stream early DisplaySets to the client while writing the complete cache file to disk.
+func BuildSubtitleStreamExtractArgs(mediaPath string, streamIndex int) []string {
+	args := []string{
+		"-hide_banner",
+		"-loglevel", "error",
+		"-protocol_whitelist", protocolWhitelistForInput(mediaPath),
+	}
+	if isHTTPInput(mediaPath) {
+		args = append(args, "-max_redirects", "0")
+	}
+	args = append(args,
+		"-i", mediaPath,
+		"-vn",
+		"-an",
+		"-dn",
+		"-threads", "1",
+		"-map", "0:"+strconv.Itoa(streamIndex),
+		"-c:s", "copy",
+		"-f", "sup",
+		"pipe:1",
+	)
+	return args
+}
+
+type pgsStreamJob struct {
+	mu            sync.Mutex
+	cond          *sync.Cond
+	tmpPath       string
+	outPath       string
+	written       int64
+	done          bool
+	committed     bool
+	pendingCommit bool
+	err           error
+	readers       int
+}
+
+func (j *pgsStreamJob) releaseReader() {
+	j.mu.Lock()
+	j.readers--
+	shouldCommit := j.done && j.pendingCommit && !j.committed && j.readers == 0
+	shouldRemove := j.done && !j.committed && !j.pendingCommit && j.readers == 0
+	tmpPath := j.tmpPath
+	outPath := j.outPath
+	if shouldCommit {
+		j.pendingCommit = false
+	}
+	j.mu.Unlock()
+	if shouldCommit && tmpPath != "" && outPath != "" {
+		if err := os.Rename(tmpPath, outPath); err != nil {
+			_ = os.Remove(tmpPath)
+		}
+		return
+	}
+	if shouldRemove && tmpPath != "" {
+		_ = os.Remove(tmpPath)
+	}
+}
+
+func (e *Extractor) waitActivePgsStreamJob(ctx context.Context, sfKey, outPath string, waitTimeout time.Duration) (path string, joined bool, pending bool, err error) {
+	e.pgsStreamsMu.Lock()
+	job := e.pgsStreams[sfKey]
+	if job == nil {
+		e.pgsStreamsMu.Unlock()
+		return "", false, false, nil
+	}
+	job.mu.Lock()
+	job.readers++
+	job.mu.Unlock()
+	e.pgsStreamsMu.Unlock()
+	released := false
+	releaseOnce := func() {
+		if !released {
+			released = true
+			job.releaseReader()
+		}
+	}
+	defer releaseOnce()
+
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+
+	var timeoutCh <-chan time.Time
+	var timer *time.Timer
+	timedOut := make(chan struct{})
+	if waitTimeout > 0 {
+		timer = time.NewTimer(waitTimeout)
+		timeoutCh = timer.C
+	}
+	go func() {
+		if timer != nil {
+			defer timer.Stop()
+		}
+		select {
+		case <-ctx.Done():
+			job.mu.Lock()
+			job.cond.Broadcast()
+			job.mu.Unlock()
+		case <-timeoutCh:
+			close(timedOut)
+			job.mu.Lock()
+			job.cond.Broadcast()
+			job.mu.Unlock()
+		case <-stopWatch:
+		}
+	}()
+
+	job.mu.Lock()
+	for !job.done && ctx.Err() == nil {
+		select {
+		case <-timedOut:
+			job.mu.Unlock()
+			return "", true, true, nil
+		default:
+		}
+		job.cond.Wait()
+	}
+	jobErr := job.err
+	job.mu.Unlock()
+
+	if ctx.Err() != nil {
+		return "", true, false, ctx.Err()
+	}
+	if jobErr != nil {
+		return "", true, false, jobErr
+	}
+	// Release before checking fileReady so Windows deferred rename runs when we are the last reader.
+	releaseOnce()
+	if fileReady(outPath) {
+		return outPath, true, false, nil
+	}
+	return "", true, true, nil
+}
+
+// StreamSubtitlePGS streams an embedded PGS (.sup) track progressively as FFmpeg extracts it,
+// while simultaneously caching the complete .sup atomically under SubtitleCacheDir().
+// Concurrent requests share a single FFmpeg process via the growing temp file.
+// If the subtitle is already cached on disk, cachedPath is returned with streamed=false, pending=false.
+// If no bytes arrive within firstByteWait, pending=true is returned so the HTTP handler can respond 202 Accepted
+// without tripping reverse-proxy 504 timeouts while extraction continues in the background.
+func (e *Extractor) StreamSubtitlePGS(
+	ctx context.Context,
+	mediaPath string,
+	headers map[string]string,
+	allowLoopback bool,
+	itemID, mediaSourceID string,
+	streamIndex int,
+	maxBytes int64,
+	firstByteWait time.Duration,
+	onChunk func([]byte) error,
+) (cachedPath string, streamed bool, pending bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, false, err
+	}
+	resolvedMedia, err := resolveMediaInputPathWithOpts(mediaPath, e.httpClient, allowLoopback)
+	if err != nil {
+		return "", false, false, err
+	}
+	outPath := e.SubtitleCachePath(itemID, mediaSourceID, streamIndex, "sup")
+	if fileReady(outPath) {
+		return outPath, false, false, nil
+	}
+	sfKey := "sub:" + outPath
+	if prevErr := e.consumeRecentSubErr(sfKey); prevErr != nil {
+		return "", false, false, prevErr
+	}
+	if firstByteWait <= 0 {
+		firstByteWait = defaultAsyncSubtitleWait
+	}
+	if maxBytes <= 0 {
+		maxBytes = 256 << 20
+	}
+
+	e.pgsStreamsMu.Lock()
+	if fileReady(outPath) {
+		e.pgsStreamsMu.Unlock()
+		return outPath, false, false, nil
+	}
+	// If a non-streaming ExtractSubtitleAsync/WithOptions is already running for this track, wait on it
+	// rather than spawning a second concurrent FFmpeg process on the same media file.
+	if activeCh := e.activeSubExtracts[sfKey]; activeCh != nil {
+		e.pgsStreamsMu.Unlock()
+		timer := time.NewTimer(firstByteWait)
+		defer timer.Stop()
+		select {
+		case <-activeCh:
+			if fileReady(outPath) {
+				return outPath, false, false, nil
+			}
+			if prevErr := e.consumeRecentSubErr(sfKey); prevErr != nil {
+				return "", false, false, prevErr
+			}
+			return "", false, false, fmt.Errorf("extracted subtitle stream %d is unavailable", streamIndex)
+		case <-ctx.Done():
+			return "", false, false, ctx.Err()
+		case <-timer.C:
+			return "", false, true, nil
+		}
+	}
+	if e.pgsStreams == nil {
+		e.pgsStreams = make(map[string]*pgsStreamJob)
+	}
+	job, exists := e.pgsStreams[sfKey]
+	if !exists {
+		if mkErr := os.MkdirAll(filepath.Dir(outPath), 0o700); mkErr != nil {
+			e.pgsStreamsMu.Unlock()
+			return "", false, false, fmt.Errorf("create subtitle cache dir: %w", mkErr)
+		}
+		tmpFile, tmpErr := os.CreateTemp(filepath.Dir(outPath), ".ambra-pgs-stream-*.sup")
+		if tmpErr != nil {
+			e.pgsStreamsMu.Unlock()
+			return "", false, false, fmt.Errorf("create subtitle stream temp file: %w", tmpErr)
+		}
+		job = &pgsStreamJob{
+			tmpPath: tmpFile.Name(),
+			outPath: outPath,
+			readers: 1,
+		}
+		job.cond = sync.NewCond(&job.mu)
+		e.pgsStreams[sfKey] = job
+		e.pgsStreamsMu.Unlock()
+
+		go e.runPgsStreamProducer(context.WithoutCancel(ctx), job, tmpFile, sfKey, resolvedMedia, headers, allowLoopback, streamIndex, maxBytes)
+	} else {
+		job.mu.Lock()
+		job.readers++
+		job.mu.Unlock()
+		e.pgsStreamsMu.Unlock()
+	}
+	defer job.releaseReader()
+
+	stopWatch := make(chan struct{})
+	firstByteTimer := time.NewTimer(firstByteWait)
+	firstByteExpired := make(chan struct{})
+	go func() {
+		defer firstByteTimer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				job.mu.Lock()
+				job.cond.Broadcast()
+				job.mu.Unlock()
+				return
+			case <-firstByteTimer.C:
+				close(firstByteExpired)
+				job.mu.Lock()
+				job.cond.Broadcast()
+				job.mu.Unlock()
+				// Continue watching ctx.Done until reader exits
+				select {
+				case <-ctx.Done():
+					job.mu.Lock()
+					job.cond.Broadcast()
+					job.mu.Unlock()
+				case <-stopWatch:
+				}
+				return
+			case <-stopWatch:
+				return
+			}
+		}
+	}()
+	defer close(stopWatch)
+
+	var readerFile *os.File
+	defer func() {
+		if readerFile != nil {
+			_ = readerFile.Close()
+		}
+	}()
+
+	openReadable := func() (*os.File, error) {
+		if readerFile != nil {
+			return readerFile, nil
+		}
+		f, openErr := os.Open(job.tmpPath)
+		if openErr != nil && os.IsNotExist(openErr) {
+			f, openErr = os.Open(job.outPath)
+		}
+		if openErr != nil {
+			return nil, openErr
+		}
+		readerFile = f
+		return readerFile, nil
+	}
+
+	const chunkBufSize = 32 * 1024
+	buf := make([]byte, chunkBufSize)
+	var offset int64
+
+	for {
+		job.mu.Lock()
+		for offset >= job.written && !job.done && ctx.Err() == nil {
+			if offset == 0 {
+				select {
+				case <-firstByteExpired:
+					job.mu.Unlock()
+					return "", false, true, nil
+				default:
+				}
+			}
+			job.cond.Wait()
+		}
+		avail := job.written
+		done := job.done
+		jobErr := job.err
+		job.mu.Unlock()
+
+		if ctx.Err() != nil {
+			return "", streamed, false, ctx.Err()
+		}
+
+		for offset < avail {
+			f, openErr := openReadable()
+			if openErr != nil {
+				return "", streamed, false, openErr
+			}
+			toRead := avail - offset
+			if toRead > int64(len(buf)) {
+				toRead = int64(len(buf))
+			}
+			n, readErr := f.ReadAt(buf[:toRead], offset)
+			if n > 0 {
+				if cbErr := onChunk(buf[:n]); cbErr != nil {
+					return "", streamed, false, cbErr
+				}
+				streamed = true
+				offset += int64(n)
+			}
+			if readErr != nil && readErr != io.EOF {
+				return "", streamed, false, readErr
+			}
+			if n == 0 {
+				if done {
+					if jobErr != nil {
+						return "", streamed, false, jobErr
+					}
+					return "", streamed, false, io.ErrUnexpectedEOF
+				}
+				break
+			}
+		}
+
+		if done && offset >= avail {
+			if jobErr != nil {
+				return "", streamed, false, jobErr
+			}
+			return "", streamed, false, nil
+		}
+	}
+}
+
+func (e *Extractor) runPgsStreamProducer(
+	baseCtx context.Context,
+	job *pgsStreamJob,
+	tmpFile *os.File,
+	sfKey string,
+	resolvedMedia string,
+	headers map[string]string,
+	allowLoopback bool,
+	streamIndex int,
+	maxBytes int64,
+) {
+	runCtx, cancel := context.WithTimeout(baseCtx, defaultSubtitleExtractTimeout)
+	defer cancel()
+
+	var extractErr error
+	var totalWritten int64
+	var committed bool
+
+	defer func() {
+		_ = tmpFile.Close()
+		readyToCommit := false
+		if extractErr == nil && totalWritten > 0 {
+			readyToCommit = true
+		} else if extractErr == nil && totalWritten == 0 {
+			extractErr = fmt.Errorf("extracted subtitle stream %d is empty", streamIndex)
+		}
+
+		e.pgsStreamsMu.Lock()
+		job.mu.Lock()
+		if readyToCommit {
+			if runtime.GOOS != "windows" || job.readers == 0 {
+				if renameErr := os.Rename(job.tmpPath, job.outPath); renameErr != nil {
+					extractErr = fmt.Errorf("commit streamed subtitle: %w", renameErr)
+				} else {
+					committed = true
+				}
+			} else {
+				// On Windows, readers still hold open handles to tmpPath; defer rename to the last releaseReader().
+				job.pendingCommit = true
+			}
+		}
+		// Only cache recent error when no active reader is currently attached to observe job.err directly
+		// (e.g., client received 202 Accepted and will poll shortly).
+		if extractErr != nil && job.readers == 0 {
+			e.recordRecentSubErr(sfKey, extractErr)
+		}
+		if e.pgsStreams[sfKey] == job {
+			delete(e.pgsStreams, sfKey)
+		}
+		job.done = true
+		job.committed = committed
+		job.err = extractErr
+		shouldRemove := !committed && !job.pendingCommit && job.readers == 0
+		tmpPath := job.tmpPath
+		job.cond.Broadcast()
+		job.mu.Unlock()
+		e.pgsStreamsMu.Unlock()
+
+		if shouldRemove && tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	ffInput, closeProxy, proxyErr := startExtractorInputProxyWithPolicy(resolvedMedia, headers, e.httpClient, true, allowLoopback)
+	if proxyErr != nil {
+		extractErr = proxyErr
+		return
+	}
+	defer closeProxy()
+
+	args := netutil.FilterFFmpegArgs(e.ffmpegPath, BuildSubtitleStreamExtractArgs(ffInput, streamIndex))
+	cmd := exec.CommandContext(runCtx, e.ffmpegPath, args...)
+	stderr := newSafeRingBuffer(maxStderrBytes)
+	cmd.Stderr = stderr
+	stdout, pipeErr := cmd.StdoutPipe()
+	if pipeErr != nil {
+		extractErr = fmt.Errorf("create ffmpeg stdout pipe: %w", pipeErr)
+		return
+	}
+	if startErr := cmd.Start(); startErr != nil {
+		extractErr = fmt.Errorf("start subtitle stream extract %d: %w", streamIndex, startErr)
+		return
+	}
+
+	buf := make([]byte, 32*1024)
+	var readLoopErr error
+	for {
+		n, rErr := stdout.Read(buf)
+		if n > 0 {
+			if totalWritten+int64(n) > maxBytes {
+				readLoopErr = fmt.Errorf("subtitle stream exceeds maximum size of %d bytes", maxBytes)
+				cancel()
+				break
+			}
+			if _, wErr := tmpFile.Write(buf[:n]); wErr != nil {
+				readLoopErr = fmt.Errorf("write subtitle stream temp file: %w", wErr)
+				cancel()
+				break
+			}
+			totalWritten += int64(n)
+			job.mu.Lock()
+			job.written = totalWritten
+			job.cond.Broadcast()
+			job.mu.Unlock()
+		}
+		if rErr != nil {
+			if rErr != io.EOF {
+				readLoopErr = rErr
+			}
+			break
+		}
+	}
+
+	waitErr := cmd.Wait()
+	if readLoopErr != nil {
+		extractErr = readLoopErr
+	} else if waitErr != nil {
+		extractErr = fmt.Errorf("extract subtitle stream %d: %w (%s)", streamIndex, waitErr, strings.TrimSpace(stderr.String()))
+	}
 }
 
 // ExtractFonts extracts embedded font attachments (e.g. TTF/OTF in MKV) for client-side ASS rendering (JASSUB).
