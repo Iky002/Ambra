@@ -1803,6 +1803,7 @@
   "playerUi.statFontsMountedCount": "{{count}}개 로드됨",
   "playerUi.statPlayMode": "재생 모드",
   "playerUi.statSubtitleEngine": "자막 엔진",
+  "playerUi.statSubtitleExtracting": "자막을 백그라운드에서 추출하는 중입니다(대용량 파일은 수십 초가 걸릴 수 있습니다)…",
   "playerUi.statSubtitleErrorPrefix": "자막 오류: {{error}}",
   "playerUi.statSubtitleNone": "꺼짐",
   "playerUi.statSubtitleOffset": "자막 싱크 오프셋",

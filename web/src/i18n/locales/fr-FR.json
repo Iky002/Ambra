@@ -1803,6 +1803,7 @@
   "playerUi.statFontsMountedCount": "{{count}} chargée(s)",
   "playerUi.statPlayMode": "Mode de lecture",
   "playerUi.statSubtitleEngine": "Moteur de sous-titres",
+  "playerUi.statSubtitleExtracting": "Extraction des sous-titres en arrière-plan (les fichiers volumineux peuvent prendre un moment)…",
   "playerUi.statSubtitleErrorPrefix": "Erreur de sous-titres : {{error}}",
   "playerUi.statSubtitleNone": "Désactivés",
   "playerUi.statSubtitleOffset": "Décalage des sous-titres",

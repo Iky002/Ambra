@@ -1803,6 +1803,7 @@
   "playerUi.statFontsMountedCount": "{{count}} geladen",
   "playerUi.statPlayMode": "Wiedergabemodus",
   "playerUi.statSubtitleEngine": "Untertitel-Engine",
+  "playerUi.statSubtitleExtracting": "Untertitel werden im Hintergrund extrahiert (große Dateien können etwas dauern)…",
   "playerUi.statSubtitleErrorPrefix": "Untertitelfehler: {{error}}",
   "playerUi.statSubtitleNone": "Aus",
   "playerUi.statSubtitleOffset": "Untertitel-Versatz",

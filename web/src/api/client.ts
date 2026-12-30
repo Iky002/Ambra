@@ -168,7 +168,7 @@ export function buildEmbyAuthHeader(token?: string): string {
     'Client="Ambra Web"',
     'Device="Web Browser"',
     `DeviceId="${deviceId}"`,
-    'Version="0.19.15"',
+    'Version="0.19.16"',
   ]
   if (token) {
     parts.push(`Token="${token}"`)

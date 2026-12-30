@@ -1803,6 +1803,7 @@
   "playerUi.statFontsMountedCount": "{{count}} carregada(s)",
   "playerUi.statPlayMode": "Modo de reprodução",
   "playerUi.statSubtitleEngine": "Motor de legendas",
+  "playerUi.statSubtitleExtracting": "Extraindo legendas em segundo plano (arquivos grandes podem levar alguns instantes)…",
   "playerUi.statSubtitleErrorPrefix": "Erro na legenda: {{error}}",
   "playerUi.statSubtitleNone": "Desativada",
   "playerUi.statSubtitleOffset": "Atraso da legenda",

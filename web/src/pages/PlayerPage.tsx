@@ -60,6 +60,7 @@ import { useI18n } from '../i18n/I18nContext'
 import { AssJassubRenderer } from '../player/assRenderer'
 import { parseBif, type BifArchive } from '../player/bifParser'
 import { PgsCanvasRenderer } from '../player/pgsRenderer'
+import { fetchSubtitleWithPolling, withAsyncSubtitleQuery } from '../player/subtitleFetch'
 import {
   loadPlaybackPrefs,
   pickPreferredAudioIndex,
@@ -428,6 +429,9 @@ export function PlayerPage() {
   const [showShortcuts, setShowShortcuts] = useState(false)
   const [playerError, setPlayerError] = useState<string | null>(null)
   const [subtitleError, setSubtitleError] = useState<string | null>(null)
+  const [subtitleExtracting, setSubtitleExtracting] = useState(false)
+  const isDraggingSeekRef = useRef(false)
+  const pendingDragSeekSecRef = useRef<number | null>(null)
   const [playMethod, setPlayMethod] = useState<PlayMethodMode>('DirectPlay')
   const [nextUpCountdown, setNextUpCountdown] = useState<number | null>(null)
 
@@ -1743,7 +1747,7 @@ export function PlayerPage() {
     (stream: MediaStream): string => {
       if (stream.DeliveryUrl) {
         return isSameOriginUrl(stream.DeliveryUrl)
-          ? resolveApiUrl(stream.DeliveryUrl)
+          ? withAsyncSubtitleQuery(resolveApiUrl(stream.DeliveryUrl))
           : stream.DeliveryUrl
       }
       const ext =
@@ -1753,8 +1757,10 @@ export function PlayerPage() {
             ? 'sup'
             : 'vtt'
       const msId = activeSource?.Id || id || ''
-      return resolveApiUrl(
-        `/emby/Videos/${encodeURIComponent(id || '')}/${encodeURIComponent(msId)}/Subtitles/${stream.Index}/Stream.${ext}`,
+      return withAsyncSubtitleQuery(
+        resolveApiUrl(
+          `/emby/Videos/${encodeURIComponent(id || '')}/${encodeURIComponent(msId)}/Subtitles/${stream.Index}/Stream.${ext}`,
+        ),
       )
     },
     [activeSource?.Id, id],
@@ -1772,6 +1778,7 @@ export function PlayerPage() {
     let cancelled = false
     const controller = new AbortController()
     setSubtitleError(null)
+    setSubtitleExtracting(false)
     setTextCues([])
     setLoadedFontCount(0)
 
@@ -1797,6 +1804,9 @@ export function PlayerPage() {
 
       const engine = detectSubtitleEngine(currentSubStream)
       const subUrl = resolveSubtitleUrl(currentSubStream)
+      const onExtracting = () => {
+        if (!cancelled) setSubtitleExtracting(true)
+      }
 
       try {
         if (engine === 'ass') {
@@ -1837,36 +1847,48 @@ export function PlayerPage() {
           await renderer.mount(videoRef.current, assCanvasRef.current, subUrl, {
             fonts: fontUrls,
             timeOffset: subtitlePrefsRef.current.offsetSec,
+            signal: controller.signal,
+            onExtracting,
           })
           if (cancelled || assRendererRef.current !== renderer) {
             await renderer.destroy()
             return
           }
+          setSubtitleExtracting(false)
         } else if (engine === 'pgs') {
           if (!pgsCanvasRef.current) return
           const renderer = new PgsCanvasRenderer(pgsCanvasRef.current)
           pgsRendererRef.current = renderer
-          await renderer.loadFromUrl(subUrl)
+          await renderer.loadFromUrl(subUrl, {
+            signal: controller.signal,
+            onExtracting,
+          })
           if (cancelled || pgsRendererRef.current !== renderer) {
             renderer.destroy()
             return
           }
+          setSubtitleExtracting(false)
           if (videoRef.current) {
             renderer.setTimeOffset(subtitlePrefsRef.current.offsetSec)
             renderer.renderAtTime(videoRef.current.currentTime)
           }
         } else {
-          const res = await fetch(subUrl, { signal: controller.signal })
-          if (!res.ok) {
+          const res = await fetchSubtitleWithPolling(subUrl, {
+            signal: controller.signal,
+            onExtracting,
+          })
+          if (!res.ok || res.status === 202) {
             throw new Error(tRef.current('playerUi.errLoadTextSubtitleStatus', { status: res.status }))
           }
           const raw = await res.text()
           if (!cancelled) {
+            setSubtitleExtracting(false)
             setTextCues(parseVttOrSrt(raw))
           }
         }
       } catch (err) {
         if (!cancelled && !controller.signal.aborted) {
+          setSubtitleExtracting(false)
           setSubtitleError(
             err instanceof Error ? err.message : tRef.current('playerUi.errSubtitleLoadFailed'),
           )
@@ -1896,14 +1918,22 @@ export function PlayerPage() {
     }
   }, [currentTime])
 
-  // 窗口变化时同步 JASSUB 画布尺寸
+  // 窗口变化、全屏切换及画面缩放模式变化时同步 JASSUB 画布尺寸与居中位置
   useEffect(() => {
     const onResize = () => {
       assRendererRef.current?.resize()
     }
     window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
+    document.addEventListener('fullscreenchange', onResize)
+    return () => {
+      window.removeEventListener('resize', onResize)
+      document.removeEventListener('fullscreenchange', onResize)
+    }
   }, [])
+
+  useEffect(() => {
+    assRendererRef.current?.resize()
+  }, [aspectMode])
 
   // 将音轨 / 字幕 / 播放模式 / 会话元数据保存在 ref 中，避免切换轨道或回退 HLS 时重建 reportState 触发多余的 Stopped -> Playing 循环
   const playbackMetaRef = useRef({
@@ -3104,8 +3134,14 @@ export function PlayerPage() {
             hybridAudioRef.current.play().catch(() => undefined)
           }
         }}
+        onCanPlay={() => {
+          setBuffering(false)
+        }}
         onSeeked={(e) => {
           const targetSec = Math.max(0, e.currentTarget.currentTime || 0)
+          if (e.currentTarget.readyState >= 3) {
+            setBuffering(false)
+          }
           if (Number.isFinite(targetSec)) {
             lastVideoTimeSecRef.current = targetSec
           }
@@ -3171,7 +3207,9 @@ export function PlayerPage() {
               snap.lastPositionSec = v.currentTime
             }
           }
-          setCurrentTime(v.currentTime)
+          if (!isDraggingSeekRef.current) {
+            setCurrentTime(v.currentTime)
+          }
           if (v.buffered.length > 0) {
             setBufferedEnd(v.buffered.end(v.buffered.length - 1))
           }
@@ -3647,6 +3685,11 @@ export function PlayerPage() {
                 {t('playerUi.statFallbackNoticePrefix', { notice: wasmFallbackNotice })}
               </p>
             )}
+            {subtitleExtracting && !subtitleError && (
+              <p className="pt-1 text-[11px] text-amber-300">
+                {t('playerUi.statSubtitleExtracting')}
+              </p>
+            )}
             {subtitleError && (
               <p className="pt-1 text-[11px] text-rose-400">
                 {t('playerUi.statSubtitleErrorPrefix', { error: subtitleError })}
@@ -3854,10 +3897,44 @@ export function PlayerPage() {
             max={effectiveDurationSec || 100}
             step={0.5}
             value={currentTime}
+            onPointerDown={(e) => {
+              isDraggingSeekRef.current = true
+              pendingDragSeekSecRef.current = null
+              try {
+                e.currentTarget.setPointerCapture?.(e.pointerId)
+              } catch {
+                // ignore unsupported pointer capture
+              }
+              const finishDrag = (report: boolean) => {
+                window.removeEventListener('pointerup', onWinUp)
+                window.removeEventListener('pointercancel', onWinCancel)
+                window.removeEventListener('blur', onWinCancel)
+                if (!isDraggingSeekRef.current && pendingDragSeekSecRef.current === null) return
+                const commitSec = pendingDragSeekSecRef.current
+                isDraggingSeekRef.current = false
+                pendingDragSeekSecRef.current = null
+                if (commitSec !== null && videoRef.current) {
+                  videoRef.current.currentTime = commitSec
+                }
+                setHoverSeek(null)
+                if (report) {
+                  reportSeekProgress()
+                }
+              }
+              const onWinUp = () => finishDrag(true)
+              const onWinCancel = () => finishDrag(false)
+              window.addEventListener('pointerup', onWinUp, { once: true })
+              window.addEventListener('pointercancel', onWinCancel, { once: true })
+              window.addEventListener('blur', onWinCancel, { once: true })
+            }}
             onChange={(e) => {
               const t = Number(e.target.value)
-              if (videoRef.current) videoRef.current.currentTime = t
               setCurrentTime(t)
+              if (isDraggingSeekRef.current) {
+                pendingDragSeekSecRef.current = t
+              } else if (videoRef.current) {
+                videoRef.current.currentTime = t
+              }
               if (effectiveDurationSec > 0) {
                 setHoverSeek({
                   timeSec: t,
@@ -3866,11 +3943,40 @@ export function PlayerPage() {
               }
             }}
             onPointerUp={() => {
+              const commitSec = pendingDragSeekSecRef.current
+              isDraggingSeekRef.current = false
+              pendingDragSeekSecRef.current = null
+              if (commitSec !== null && videoRef.current) {
+                videoRef.current.currentTime = commitSec
+              }
               setHoverSeek(null)
               reportSeekProgress()
             }}
-            onMouseUp={reportSeekProgress}
+            onPointerCancel={() => {
+              const commitSec = pendingDragSeekSecRef.current
+              isDraggingSeekRef.current = false
+              pendingDragSeekSecRef.current = null
+              if (commitSec !== null && videoRef.current) {
+                videoRef.current.currentTime = commitSec
+              }
+              setHoverSeek(null)
+            }}
+            onMouseUp={() => {
+              const commitSec = pendingDragSeekSecRef.current
+              isDraggingSeekRef.current = false
+              pendingDragSeekSecRef.current = null
+              if (commitSec !== null && videoRef.current) {
+                videoRef.current.currentTime = commitSec
+              }
+              reportSeekProgress()
+            }}
             onTouchEnd={() => {
+              const commitSec = pendingDragSeekSecRef.current
+              isDraggingSeekRef.current = false
+              pendingDragSeekSecRef.current = null
+              if (commitSec !== null && videoRef.current) {
+                videoRef.current.currentTime = commitSec
+              }
               setHoverSeek(null)
               reportSeekProgress()
             }}

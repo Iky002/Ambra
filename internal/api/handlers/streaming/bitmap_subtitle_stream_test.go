@@ -6,7 +6,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/ambra-media/ambra/internal/config"
 	"github.com/ambra-media/ambra/internal/core/imaging"
@@ -117,10 +120,93 @@ func TestServeLargeBitmapPGSSubtitleStreamsViaServeContent(t *testing.T) {
 		t.Fatalf("expected 200 OK for HEAD 24 MiB .sup, got %d", recHead.Code)
 	}
 
-	// Oversized > 128 MiB .sup is rejected with 500
+	// Oversized > 256 MiB .sup is rejected with 500
 	recBig := httptest.NewRecorder()
 	mux.ServeHTTP(recBig, httptest.NewRequest(http.MethodGet, "/Videos/"+itemID+"/"+msID+"/Subtitles/3/Stream.sup", nil))
 	if recBig.Code != http.StatusInternalServerError {
-		t.Fatalf("expected 500 for >128 MiB .sup, got %d", recBig.Code)
+		t.Fatalf("expected 500 for >256 MiB .sup, got %d", recBig.Code)
 	}
 }
+
+func TestGetSubtitleAsync202Then200(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake ffmpeg requires unix")
+	}
+	ctx := context.Background()
+	tmp := t.TempDir()
+	libDir := filepath.Join(tmp, "media")
+	if err := os.MkdirAll(libDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeFFmpeg := filepath.Join(tmp, "slow-ffmpeg.sh")
+	script := "#!/bin/sh\n" +
+		"sleep 0.2\n" +
+		"out=\"\"\n" +
+		"for arg in \"$@\"; do out=\"$arg\"; done\n" +
+		"printf 'PG\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x80\\x00\\x00' > \"$out\"\n"
+	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := sqlite.Open(filepath.Join(tmp, "pgs_async.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	cfg := config.Default(tmp)
+	cfg.FFmpegPath = fakeFFmpeg
+	repo := sqlite.NewLibraryRepo(store)
+	lib, err := repo.CreateLibrary(ctx, "Movies", "movies", []string{libDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := New(repo, playback.New(repo, plugins.NewRegistry(), cfg), imaging.New(repo))
+	h.SetExtractor(transcode.NewExtractor(cfg))
+	h.asyncSubtitleWait = 40 * time.Millisecond
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, AuthFuncs{})
+	mkvPath := filepath.Join(libDir, "jurassic.mkv")
+	if err := os.WriteFile(mkvPath, []byte("fake-mkv"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	itemID := guid.New()
+	msID := guid.New()
+	if err := repo.UpsertItem(ctx, &sqlite.ItemRecord{
+		ID: itemID, LibraryID: lib.ID, Type: "Movie", MediaType: "Video", Name: "Jurassic Park", Container: "mkv", Path: mkvPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReplaceMediaSourcesAndStreams(ctx, itemID, []sqlite.MediaSourceRecord{{
+		ID: msID, ItemID: itemID, Name: "jurassic.mkv", Path: mkvPath, Container: "mkv",
+		Streams: []sqlite.MediaStreamRecord{
+			{MediaSourceID: msID, ItemID: itemID, StreamIndex: 5, StreamType: "Subtitle", Codec: "pgssub", IsExternal: false},
+		},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// First poll with ?async=1 returns 202 Accepted quickly instead of blocking until proxy 504.
+	rec202 := httptest.NewRecorder()
+	mux.ServeHTTP(rec202, httptest.NewRequest(http.MethodGet, "/Videos/"+itemID+"/"+msID+"/Subtitles/5/Stream.sup?async=1", nil))
+	if rec202.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted on slow embedded PGS with ?async=1, got %d body=%s", rec202.Code, rec202.Body.String())
+	}
+	if rec202.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After header on 202 response")
+	}
+
+	// Wait briefly for background singleflight FFmpeg to finish, then next poll returns 200 OK with .sup bytes.
+	h.asyncSubtitleWait = 3 * time.Second
+	rec200 := httptest.NewRecorder()
+	mux.ServeHTTP(rec200, httptest.NewRequest(http.MethodGet, "/Videos/"+itemID+"/"+msID+"/Subtitles/5/Stream.sup?async=1", nil))
+	if rec200.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on follow-up ?async=1 poll, got %d body=%s", rec200.Code, rec200.Body.String())
+	}
+	if !strings.HasPrefix(rec200.Body.String(), "PG") {
+		t.Fatalf("expected PGS payload starting with PG, got %q", rec200.Body.Bytes())
+	}
+}
+

@@ -1803,6 +1803,7 @@
   "playerUi.statFontsMountedCount": "{{count}} loaded",
   "playerUi.statPlayMode": "Play Mode",
   "playerUi.statSubtitleEngine": "Subtitle Engine",
+  "playerUi.statSubtitleExtracting": "Extracting subtitle in background (large files may take a moment)…",
   "playerUi.statSubtitleErrorPrefix": "Subtitle error: {{error}}",
   "playerUi.statSubtitleNone": "Off",
   "playerUi.statSubtitleOffset": "Subtitle Offset",

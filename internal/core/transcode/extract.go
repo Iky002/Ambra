@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/singleflight"
@@ -73,14 +74,26 @@ func resolveMediaInputPathWithOpts(mediaPath string, client *http.Client, allowL
 	return abs, nil
 }
 
+type cachedExtractErr struct {
+	err       error
+	expiresAt time.Time
+}
+
+const (
+	defaultAsyncSubtitleWait   = 15 * time.Second
+	recentSubtitleErrCacheTTL  = 15 * time.Second
+)
+
 // Extractor extracts embedded subtitle tracks and font attachments from media containers
 // on demand, caching results under cfg.SubtitleCacheDir() and deduplicating concurrent requests.
 type Extractor struct {
-	cfg         *config.Config
-	ffmpegPath  string
-	ffprobePath string
-	httpClient  *http.Client
-	sf          singleflight.Group
+	cfg           *config.Config
+	ffmpegPath    string
+	ffprobePath   string
+	httpClient    *http.Client
+	sf            singleflight.Group
+	errMu         sync.Mutex
+	recentSubErrs map[string]cachedExtractErr
 }
 
 // SetHTTPClient overrides the HTTP client used for remote loopback proxy fetches (primarily for unit tests).
@@ -162,6 +175,42 @@ func (e *Extractor) ExtractSubtitleWithHeaders(ctx context.Context, mediaPath st
 	return e.ExtractSubtitleWithOptions(ctx, mediaPath, headers, false, itemID, mediaSourceID, streamIndex, targetExt)
 }
 
+func (e *Extractor) consumeRecentSubErr(sfKey string) error {
+	e.errMu.Lock()
+	defer e.errMu.Unlock()
+	if e.recentSubErrs == nil {
+		return nil
+	}
+	entry, ok := e.recentSubErrs[sfKey]
+	if !ok {
+		return nil
+	}
+	delete(e.recentSubErrs, sfKey)
+	if time.Now().After(entry.expiresAt) {
+		return nil
+	}
+	return entry.err
+}
+
+func (e *Extractor) recordRecentSubErr(sfKey string, err error) {
+	e.errMu.Lock()
+	defer e.errMu.Unlock()
+	now := time.Now()
+	if e.recentSubErrs == nil {
+		e.recentSubErrs = make(map[string]cachedExtractErr)
+	}
+	for k, v := range e.recentSubErrs {
+		if now.After(v.expiresAt) {
+			delete(e.recentSubErrs, k)
+		}
+	}
+	if err == nil {
+		delete(e.recentSubErrs, sfKey)
+		return
+	}
+	e.recentSubErrs[sfKey] = cachedExtractErr{err: err, expiresAt: now.Add(recentSubtitleErrCacheTTL)}
+}
+
 // ExtractSubtitleWithOptions extracts an embedded subtitle track with explicit loopback allowlist control.
 func (e *Extractor) ExtractSubtitleWithOptions(ctx context.Context, mediaPath string, headers map[string]string, allowLoopback bool, itemID, mediaSourceID string, streamIndex int, targetExt string) (string, error) {
 	resolvedMedia, err := resolveMediaInputPathWithOpts(mediaPath, e.httpClient, allowLoopback)
@@ -176,49 +225,101 @@ func (e *Extractor) ExtractSubtitleWithOptions(ctx context.Context, mediaPath st
 
 	sfKey := "sub:" + outPath
 	res, err, _ := e.sf.Do(sfKey, func() (any, error) {
-		if fileReady(outPath) {
-			return outPath, nil
-		}
-		if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
-			return "", fmt.Errorf("create subtitle cache dir: %w", err)
-		}
-
-		tmpFile, err := os.CreateTemp(filepath.Dir(outPath), ".ambra-sub-*."+ext)
-		if err != nil {
-			return "", fmt.Errorf("create subtitle temp file: %w", err)
-		}
-		tmpPath := tmpFile.Name()
-		_ = tmpFile.Close()
-		defer os.Remove(tmpPath)
-
-		runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultSubtitleExtractTimeout)
-		defer cancel()
-
-		ffInput, closeProxy, proxyErr := startExtractorInputProxyWithPolicy(resolvedMedia, headers, e.httpClient, true, allowLoopback)
-		if proxyErr != nil {
-			return "", proxyErr
-		}
-		defer closeProxy()
-
-		args := netutil.FilterFFmpegArgs(e.ffmpegPath, BuildSubtitleExtractArgs(ffInput, streamIndex, ext, tmpPath))
-		cmd := exec.CommandContext(runCtx, e.ffmpegPath, args...)
-		stderr := newSafeRingBuffer(maxStderrBytes)
-		cmd.Stderr = stderr
-		if err := cmd.Run(); err != nil {
-			return "", fmt.Errorf("extract subtitle stream %d: %w (%s)", streamIndex, err, strings.TrimSpace(stderr.String()))
-		}
-		if !fileReady(tmpPath) {
-			return "", fmt.Errorf("extracted subtitle stream %d is empty", streamIndex)
-		}
-		if err := os.Rename(tmpPath, outPath); err != nil {
-			return "", fmt.Errorf("commit extracted subtitle: %w", err)
-		}
-		return outPath, nil
+		return e.runSubtitleExtract(ctx, resolvedMedia, headers, allowLoopback, outPath, streamIndex, ext)
 	})
 	if err != nil {
 		return "", err
 	}
 	return res.(string), nil
+}
+
+// ExtractSubtitleAsync starts or joins the singleflight subtitle extraction and waits up to waitTimeout.
+// If the extraction is still in progress when waitTimeout elapses, it returns ("", true, nil) while
+// letting the background FFmpeg extraction continue to completion so subsequent polls hit the cache
+// without tripping reverse-proxy 504 Gateway Timeouts.
+func (e *Extractor) ExtractSubtitleAsync(ctx context.Context, mediaPath string, headers map[string]string, allowLoopback bool, itemID, mediaSourceID string, streamIndex int, targetExt string, waitTimeout time.Duration) (path string, pending bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	resolvedMedia, err := resolveMediaInputPathWithOpts(mediaPath, e.httpClient, allowLoopback)
+	if err != nil {
+		return "", false, err
+	}
+	ext := normalizeSubtitleExt(targetExt)
+	outPath := e.SubtitleCachePath(itemID, mediaSourceID, streamIndex, ext)
+	if fileReady(outPath) {
+		return outPath, false, nil
+	}
+	sfKey := "sub:" + outPath
+	if prevErr := e.consumeRecentSubErr(sfKey); prevErr != nil {
+		return "", false, prevErr
+	}
+	if waitTimeout <= 0 {
+		waitTimeout = defaultAsyncSubtitleWait
+	}
+
+	ch := e.sf.DoChan(sfKey, func() (any, error) {
+		p, extractErr := e.runSubtitleExtract(ctx, resolvedMedia, headers, allowLoopback, outPath, streamIndex, ext)
+		e.recordRecentSubErr(sfKey, extractErr)
+		return p, extractErr
+	})
+
+	timer := time.NewTimer(waitTimeout)
+	defer timer.Stop()
+
+	select {
+	case res := <-ch:
+		e.recordRecentSubErr(sfKey, nil)
+		if res.Err != nil {
+			return "", false, res.Err
+		}
+		return res.Val.(string), false, nil
+	case <-ctx.Done():
+		return "", false, ctx.Err()
+	case <-timer.C:
+		return "", true, nil
+	}
+}
+
+func (e *Extractor) runSubtitleExtract(ctx context.Context, resolvedMedia string, headers map[string]string, allowLoopback bool, outPath string, streamIndex int, ext string) (string, error) {
+	if fileReady(outPath) {
+		return outPath, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
+		return "", fmt.Errorf("create subtitle cache dir: %w", err)
+	}
+
+	tmpFile, err := os.CreateTemp(filepath.Dir(outPath), ".ambra-sub-*."+ext)
+	if err != nil {
+		return "", fmt.Errorf("create subtitle temp file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	defer os.Remove(tmpPath)
+
+	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultSubtitleExtractTimeout)
+	defer cancel()
+
+	ffInput, closeProxy, proxyErr := startExtractorInputProxyWithPolicy(resolvedMedia, headers, e.httpClient, true, allowLoopback)
+	if proxyErr != nil {
+		return "", proxyErr
+	}
+	defer closeProxy()
+
+	args := netutil.FilterFFmpegArgs(e.ffmpegPath, BuildSubtitleExtractArgs(ffInput, streamIndex, ext, tmpPath))
+	cmd := exec.CommandContext(runCtx, e.ffmpegPath, args...)
+	stderr := newSafeRingBuffer(maxStderrBytes)
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("extract subtitle stream %d: %w (%s)", streamIndex, err, strings.TrimSpace(stderr.String()))
+	}
+	if !fileReady(tmpPath) {
+		return "", fmt.Errorf("extracted subtitle stream %d is empty", streamIndex)
+	}
+	if err := os.Rename(tmpPath, outPath); err != nil {
+		return "", fmt.Errorf("commit extracted subtitle: %w", err)
+	}
+	return outPath, nil
 }
 
 // BuildSubtitleExtractArgs builds the FFmpeg arguments for extracting a single subtitle stream.

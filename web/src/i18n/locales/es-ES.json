@@ -1803,6 +1803,7 @@
   "playerUi.statFontsMountedCount": "{{count}} cargada(s)",
   "playerUi.statPlayMode": "Modo de reproducción",
   "playerUi.statSubtitleEngine": "Motor de subtítulos",
+  "playerUi.statSubtitleExtracting": "Extrayendo subtítulos en segundo plano (los archivos grandes pueden tardar un momento)…",
   "playerUi.statSubtitleErrorPrefix": "Error de subtítulos: {{error}}",
   "playerUi.statSubtitleNone": "Desactivados",
   "playerUi.statSubtitleOffset": "Desfase de subtítulos",

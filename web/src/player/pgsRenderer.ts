@@ -10,6 +10,11 @@
  * - 0x80 END (End of Display Set): 提交完整渲染帧
  */
 
+import {
+  isRetryableSubtitleExtractStatus,
+  pollSubtitleAfterRetryableResponse,
+} from './subtitleFetch'
+
 interface PgsPaletteEntry {
   r: number
   g: number
@@ -527,25 +532,58 @@ export class PgsCanvasRenderer {
     }
   }
 
-  async loadFromUrl(url: string): Promise<number> {
+  async loadFromUrl(
+    url: string,
+    opts?: { signal?: AbortSignal; onExtracting?: () => void; retryDelayMs?: number },
+  ): Promise<number> {
     this.cancel()
     const controller = new AbortController()
     this.abortController = controller
-    const res = await fetch(url, { signal: controller.signal })
-    if (controller.signal.aborted || this.abortController !== controller) {
-      return 0
+    const onExternalAbort = () => controller.abort()
+    if (opts?.signal) {
+      if (opts.signal.aborted) {
+        controller.abort()
+        return 0
+      }
+      opts.signal.addEventListener('abort', onExternalAbort, { once: true })
     }
-    if (!res.ok) {
-      throw new Error(`加载 PGS 字幕失败 (${res.status})`)
+    try {
+      let res: Response
+      try {
+        res = await fetch(url, { signal: controller.signal })
+        if (controller.signal.aborted || this.abortController !== controller) {
+          return 0
+        }
+        if (isRetryableSubtitleExtractStatus(res.status)) {
+          res = await pollSubtitleAfterRetryableResponse(url, res, {
+            signal: controller.signal,
+            onExtracting: opts?.onExtracting,
+            retryDelayMs: opts?.retryDelayMs,
+          })
+        }
+      } catch (err) {
+        if (controller.signal.aborted || this.abortController !== controller) {
+          return 0
+        }
+        throw err
+      }
+      if (controller.signal.aborted || this.abortController !== controller) {
+        return 0
+      }
+      if (!res.ok || res.status === 202) {
+        throw new Error(`加载 PGS 字幕失败 (${res.status})`)
+      }
+      const buf = await res.arrayBuffer()
+      if (controller.signal.aborted || this.abortController !== controller) {
+        return 0
+      }
+      this.displaySets = parsePgsSup(buf)
+      this.lastRenderedIndex = -2
+      this.clear()
+      return this.displaySets.length
+    } finally {
+      opts?.signal?.removeEventListener('abort', onExternalAbort)
     }
-    const buf = await res.arrayBuffer()
-    if (controller.signal.aborted || this.abortController !== controller) {
-      return 0
-    }
-    this.displaySets = parsePgsSup(buf)
-    this.lastRenderedIndex = -2
-    this.clear()
-    return this.displaySets.length
   }
 
   /**
